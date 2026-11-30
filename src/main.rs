@@ -1,0 +1,88 @@
+//! Somewhere Desktop — native GPU-rendered cross-platform desktop app built on Rune.
+//!
+//! Run interactively against the live `forged` / `swd` socket:
+//!   `cargo run`
+//!
+//! Render headless fixture scenes without touching the daemon socket or user state:
+//!   `cargo run -- --list-scenes`
+//!   `cargo run -- --snap /tmp/somewhere-machines.png --scene machines --theme dark`
+
+#![forbid(unsafe_code)]
+
+mod backend;
+mod fixtures;
+mod format;
+mod model;
+mod platform;
+mod prefs;
+mod state;
+mod state_activity;
+mod theme;
+mod ui;
+
+use rune::{App, AppSpec};
+
+use crate::state::AppState;
+use crate::theme::METRICS;
+
+/// Returns true when CLI flags invoke Rune's headless tooling (`--snap`, `--list-scenes`, etc.).
+fn is_headless_cli() -> bool {
+    std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--snap"
+                | "--list-scenes"
+                | "--tree"
+                | "--script"
+                | "--check"
+                | "--inspect"
+                | "--dump"
+                | "--help"
+                | "-h"
+        )
+    })
+}
+
+fn main() {
+    let mut spec = AppSpec::new(
+        "Somewhere",
+        (METRICS.window_w, METRICS.window_h),
+        AppState::default,
+        ui::view,
+    );
+    spec.min_size = Some((860.0, 560.0));
+    spec.on_key = Some(ui::handle_global_shortcut);
+    spec.fonts = rune_theme_opencode::FONTS;
+    spec.families = rune_theme_opencode::FAMILIES;
+    spec.scenes = &[
+        ("overview", |s| *s = AppState::scene_overview()),
+        ("machines", |s| *s = AppState::scene_machines()),
+        ("machines-controls", |s| {
+            *s = AppState::scene_machines_controls()
+        }),
+        ("vpn", |s| *s = AppState::scene_vpn()),
+        ("vpn-code-entry", |s| *s = AppState::scene_vpn_code_entry()),
+        ("operations", |s| *s = AppState::scene_operations()),
+        ("linux-settings", |s| *s = AppState::scene_linux_settings()),
+        ("windows-settings", |s| {
+            *s = AppState::scene_windows_settings()
+        }),
+        ("offline", |s| *s = AppState::scene_offline()),
+    ];
+
+    if is_headless_cli() {
+        rune::run(spec);
+        return;
+    }
+
+    let app = App::new(spec);
+    let handle = app.handle();
+    let socket_path = platform::resolve_socket_path();
+    let store_path = platform::resolve_store_path();
+    let prefs_path = platform::resolve_prefs_path();
+    let cfg = backend::make_core_config(socket_path.clone(), &store_path);
+    let worker = backend::spawn(cfg, handle);
+
+    app.init(move || AppState::live(socket_path, prefs_path, worker))
+        .run();
+}

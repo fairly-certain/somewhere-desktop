@@ -1,0 +1,422 @@
+//! Actionable Overview launchpad: quick machine actions, one-click VPN control, and pending approvals.
+
+use rune::{El, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, Divider};
+
+use crate::format::{format_count, format_status_pill};
+use crate::model::MachineInfo;
+use crate::state::{AppState, MachineDetailTab, Section};
+use crate::theme::{METRICS, Paint};
+use crate::ui::shared::{card, neutral_badge, status_pill};
+use crate::ui::{decisions, icons};
+
+fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) -> El {
+    let activity = state.machine_activity(m);
+    let busy = activity.is_some();
+    let pill = if !live {
+        neutral_badge("Cached", p)
+    } else if let Some(act) = &activity {
+        let colors = if act.needs_approval {
+            p.warning_colors()
+        } else {
+            p.info_colors()
+        };
+        status_pill(&act.pill, colors, p)
+    } else if m.is_running() {
+        status_pill(&format_status_pill(&m.observed), p.success_colors(), p)
+    } else {
+        neutral_badge(&format_status_pill(&m.observed), p)
+    };
+
+    let target_open = m.machine.clone();
+    let target_toggle = m.machine.clone();
+    let instance_toggle = m.provider_instance.clone();
+    let is_running = m.is_running();
+    let actionable = live && m.reachable && !busy;
+
+    let quick_btn = if is_running {
+        let endpoints = m.access_endpoints(state.self_daemon_id());
+        if let Some(ep) = endpoints.into_iter().next() {
+            let needs_resolve = ep.access != "direct";
+            let ep_label = format!("Open {}", ep.label);
+            let ep_url = ep.url;
+            let ep_port = ep.port;
+            let m_res = m.machine.clone();
+            let inst_res = Some(m.provider_instance.clone());
+            if needs_resolve {
+                Button::new(ep_label)
+                    .variant(ButtonVariant::Neutral)
+                    .icon(&icons::EXTERNAL)
+                    .disabled(!live)
+                    .on_press(move |s: &mut AppState| {
+                        s.resolve_preview_url(m_res.clone(), ep_port, inst_res.clone(), true);
+                    })
+                    .build(p.k)
+                    .key(format!("overview-machine-url-{}", m.name))
+            } else {
+                Button::new(ep_label)
+                    .variant(ButtonVariant::Neutral)
+                    .icon(&icons::EXTERNAL)
+                    .disabled(!live)
+                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        if let Err(err) = tx.open_url(&ep_url) {
+                            s.set_error(format!("Open URL failed: {err}"));
+                        }
+                    })
+                    .build(p.k)
+                    .key(format!("overview-machine-url-{}", m.name))
+            }
+        } else {
+            let m_ports = m.machine.clone();
+            Button::new("Ports")
+                .variant(ButtonVariant::Neutral)
+                .icon(&icons::EXTERNAL)
+                .on_press(move |s: &mut AppState| {
+                    s.selected_machine = Some(m_ports.clone());
+                    s.machine_tab = MachineDetailTab::Access;
+                    s.section = Section::Machines;
+                })
+                .build(p.k)
+                .key(format!("overview-machine-ports-{}", m.name))
+        }
+    } else {
+        Button::new("Start")
+            .variant(ButtonVariant::Contrast)
+            .icon(&icons::PLAY)
+            .disabled(!actionable)
+            .on_press(move |s: &mut AppState| {
+                let mut payload = serde_json::json!({ "machine": target_toggle });
+                if !instance_toggle.is_empty() {
+                    payload["instance"] = serde_json::Value::String(instance_toggle.clone());
+                }
+                s.submit_intent(
+                    sw_names::MACHINE_START_V1,
+                    payload.to_string(),
+                    format!("Start {target_toggle}"),
+                    Some(target_toggle.clone()),
+                    None,
+                );
+            })
+            .build(p.k)
+            .key(format!("overview-machine-start-{}", m.name))
+    };
+
+    row()
+        .w_full()
+        .min_w(0.0)
+        .min_h(METRICS.row_h)
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(&m.name).font(p.k.ty.mono).color(p.text()))
+                .child(
+                    text(format!("{} · {}", m.provider, m.host))
+                        .font(p.k.ty.small)
+                        .color(p.muted()),
+                ),
+        )
+        .child(pill)
+        .child(quick_btn)
+        .child(
+            Button::new("Manage")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut AppState| {
+                    s.selected_machine = Some(target_open.clone());
+                    s.machine_tab = MachineDetailTab::Controls;
+                    s.section = Section::Machines;
+                })
+                .build(p.k)
+                .key(format!("overview-machine-manage-{}", m.name)),
+        )
+}
+
+pub(crate) fn view(state: &AppState, p: Paint) -> El {
+    let live = state.is_live();
+    let mut root = col().w_full().min_w(0.0).gap(METRICS.gap_md);
+
+    if let Some(banner) = decisions::urgent_banner(state, p) {
+        root = root.child(banner);
+    }
+
+    // Hero 1: Actionable Machines launchpad card (unfiltered full-fleet shortlist).
+    let machines_title = if live {
+        format!(
+            "Machines ({}/{} running)",
+            state.running_machine_count(),
+            state.machines.len()
+        )
+    } else {
+        format!(
+            "Machines (last known: {}/{} running)",
+            state.running_machine_count(),
+            state.machines.len()
+        )
+    };
+    let mut machines_card = card(p).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_sm)
+            .child(
+                text(machines_title)
+                    .font(p.card_title())
+                    .color(p.text())
+                    .grow(1.0),
+            )
+            .child(
+                Button::new(if state.refreshing {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                })
+                .variant(ButtonVariant::Neutral)
+                .icon(&icons::REFRESH)
+                .disabled(state.refreshing)
+                .on_press(|s: &mut AppState| s.refresh_all())
+                .build(p.k)
+                .key("overview-refresh"),
+            )
+            .child(
+                Button::new("All machines")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState| s.section = Section::Machines)
+                    .build(p.k)
+                    .key("overview-open-machines"),
+            ),
+    );
+    machines_card = machines_card.child(Divider::horizontal().build(p.k));
+
+    if state.initial_load_pending && state.machines.is_empty() {
+        machines_card = machines_card.child(
+            text("Loading machines from daemon…")
+                .font(p.k.ty.ui)
+                .color(p.muted()),
+        );
+    } else if state.machines.is_empty() {
+        machines_card = machines_card.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("No machines yet.")
+                        .font(p.k.ty.ui)
+                        .color(p.muted())
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Create machine")
+                        .variant(ButtonVariant::Contrast)
+                        .icon(&icons::PLUS)
+                        .disabled(!live)
+                        .on_press(|s: &mut AppState| {
+                            s.show_create_machine = true;
+                            s.section = Section::Machines;
+                        })
+                        .build(p.k)
+                        .key("overview-create-machine"),
+                ),
+        );
+    } else {
+        let shortlist = state.overview_machines();
+        for m in shortlist.iter().take(4) {
+            machines_card = machines_card.child(machine_quick_row(state, m, live, p));
+        }
+        if shortlist.len() > 4 {
+            machines_card = machines_card.child(
+                text(format!(
+                    "Showing 4 of {} machines — open All machines for the full fleet.",
+                    shortlist.len()
+                ))
+                .font(p.k.ty.small)
+                .color(p.muted()),
+            );
+        }
+    }
+
+    // Hero 2: Side-by-side Work VPN quick toggle + Operations / Activity card.
+    let vpn_busy = state.vpn_activity().is_some();
+    let vpn_pill = if !live {
+        neutral_badge("Cached", p)
+    } else if state.pending_code_decision().is_some() {
+        status_pill("Needs code", p.warning_colors(), p)
+    } else if state.vpn.is_connected() && state.vpn.health_ok {
+        status_pill("Connected", p.success_colors(), p)
+    } else if state.vpn.is_connected() {
+        status_pill("Degraded", p.warning_colors(), p)
+    } else {
+        neutral_badge("Off", p)
+    };
+
+    let vpn_action_btn = if state.pending_code_decision().is_some() {
+        Button::new("Enter MFA code")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut AppState| s.section = Section::Vpn)
+            .build(p.k)
+            .key("overview-vpn-code")
+    } else if state.vpn.is_connected() {
+        Button::new(if vpn_busy { "Working…" } else { "Disconnect" })
+            .variant(ButtonVariant::Neutral)
+            .disabled(!live || vpn_busy)
+            .on_press(|s: &mut AppState| {
+                s.submit_intent(
+                    sw_names::VPN_DISCONNECT_V1,
+                    "{}".into(),
+                    "Disconnect work VPN",
+                    None,
+                    None,
+                );
+            })
+            .build(p.k)
+            .key("overview-vpn-disconnect")
+    } else {
+        Button::new(if vpn_busy {
+            "Connecting…"
+        } else {
+            "Connect VPN"
+        })
+        .variant(ButtonVariant::Contrast)
+        .disabled(!live || vpn_busy)
+        .on_press(|s: &mut AppState| {
+            s.submit_intent(
+                sw_names::VPN_CONNECT_V1,
+                "{}".into(),
+                "Connect work VPN",
+                None,
+                None,
+            );
+        })
+        .build(p.k)
+        .key("overview-vpn-connect")
+    };
+
+    let vpn_card = card(p)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Work VPN")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(vpn_pill),
+        )
+        .child(Divider::horizontal().build(p.k))
+        .child(
+            text(format!(
+                "Placement: {} · {} routing rules configured",
+                if state.vpn.placement.is_empty() {
+                    "-"
+                } else {
+                    &state.vpn.placement
+                },
+                state.rules.len()
+            ))
+            .font(p.k.ty.ui)
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(vpn_action_btn)
+                .child(
+                    Button::new("Manage VPN")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| s.section = Section::Vpn)
+                        .build(p.k)
+                        .key("overview-open-vpn"),
+                ),
+        );
+
+    let active_fwds = state
+        .operations
+        .iter()
+        .filter(|o| o.capability == sw_names::MACHINE_FORWARD_V1 && !o.terminal)
+        .count();
+    let active_ops = state.operations.iter().filter(|o| !o.terminal).count();
+
+    let activity_summary = format!(
+        "{}{} · {} · {}",
+        if live { "" } else { "Last known: " },
+        format_count(
+            state.decisions.len() as u64,
+            "action required",
+            "actions required"
+        ),
+        format_count(active_ops as u64, "active operation", "active operations"),
+        format_count(
+            active_fwds as u64,
+            "active port forward",
+            "active port forwards"
+        ),
+    );
+    let mut activity_header = row().w_full().items_center().gap(METRICS.gap_sm).child(
+        text("Activity & approvals")
+            .font(p.card_title())
+            .color(p.text())
+            .grow(1.0),
+    );
+    if !live {
+        activity_header = activity_header.child(neutral_badge("Cached", p));
+    }
+    activity_header = activity_header.child(
+        Button::new("Open")
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut AppState| s.section = Section::Operations)
+            .build(p.k)
+            .key("overview-open-operations"),
+    );
+
+    let activity_card = card(p)
+        .child(activity_header)
+        .child(Divider::horizontal().build(p.k))
+        .child(
+            text(activity_summary)
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(format!(
+                        "Desktop auto-approve: {}",
+                        state.auto_approve.badge_label()
+                    ))
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .grow(1.0),
+                )
+                .child(
+                    Button::new("Settings")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState| s.section = Section::Settings)
+                        .build(p.k)
+                        .key("overview-open-settings"),
+                ),
+        );
+
+    let lower_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(METRICS.gap_md)
+        .child(vpn_card.grow(1.0).min_w(0.0))
+        .child(activity_card.grow(1.0).min_w(0.0));
+
+    root.child(machines_card).child(lower_row)
+}

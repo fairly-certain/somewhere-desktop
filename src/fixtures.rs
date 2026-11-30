@@ -1,0 +1,442 @@
+//! Deterministic headless fixture scenes matching `contract/samples/kernel-view-*.json`.
+
+use std::collections::BTreeMap;
+
+use rune::ColorScheme;
+
+use crate::model::{
+    DaemonInfoView, DaemonStatus, DecisionInteraction, DecisionItem, InteractionKindView, LogLine,
+    LogStreamState, MachineEndpointInfo, MachineInfo, OperationItem, ProviderItem, ProxyStatusView,
+    ReadinessFix, ReadinessStep, VpnRule, VpnRuleKind, VpnView,
+};
+use crate::platform::{Capabilities, HostOs};
+use crate::state::{AppState, MachineDetailTab, Section};
+
+impl AppState {
+    fn sample_base() -> Self {
+        let mut services = BTreeMap::new();
+        services.insert("forge-vpn-dns".into(), "active".into());
+        services.insert("sw-vpnd".into(), "active".into());
+
+        let machines = vec![
+            MachineInfo {
+                key: "res_apple_int-9313".into(),
+                source: "local".into(),
+                machine: "apple/int-9313".into(),
+                name: "int-9313".into(),
+                provider: "apple".into(),
+                provider_instance: "local".into(),
+                host: "mac".into(),
+                platform: "linux-arm64".into(),
+                observed: "running".into(),
+                owner: "dmn_01mac".into(),
+                owner_freshness: "current".into(),
+                reachable: true,
+                last_seen: "2026-11-27T15:30:00Z".into(),
+                generation: 2,
+                can_wake: false,
+                can_sleep: true,
+                ticket: Some("INT-9313".into()),
+                frontend_url: Some("http://int-9313.localhost:30000/".into()),
+                mis_url: Some("http://int-9313.localhost:8080/mis/".into()),
+                endpoints: Vec::new(),
+                preview_capable: false,
+            },
+            MachineInfo {
+                key: "res_firecracker_linux-01".into(),
+                source: "dmn_02linux/local".into(),
+                machine: "firecracker/linux-builder-01".into(),
+                name: "linux-builder-01".into(),
+                provider: "firecracker".into(),
+                provider_instance: "local".into(),
+                host: "host-linux".into(),
+                platform: "linux-amd64".into(),
+                observed: "running".into(),
+                owner: "dmn_02linux".into(),
+                owner_freshness: "current".into(),
+                reachable: true,
+                last_seen: "2026-11-27T15:29:54Z".into(),
+                generation: 4,
+                can_wake: false,
+                can_sleep: true,
+                ticket: None,
+                frontend_url: None,
+                mis_url: None,
+                endpoints: Vec::new(),
+                preview_capable: false,
+            },
+            MachineInfo {
+                key: "res_boat_sandbox-04".into(),
+                source: "boat-forge-dev".into(),
+                machine: "boat/boat-sandbox-04".into(),
+                name: "boat-sandbox-04".into(),
+                provider: "boat".into(),
+                provider_instance: "boat-forge-dev".into(),
+                host: "cloud".into(),
+                platform: "linux-amd64".into(),
+                observed: "running".into(),
+                owner: "dmn_01mac".into(),
+                owner_freshness: "current".into(),
+                reachable: true,
+                last_seen: "2026-11-27T15:28:10Z".into(),
+                generation: 1,
+                can_wake: false,
+                can_sleep: true,
+                ticket: Some("INT-9401".into()),
+                frontend_url: None,
+                mis_url: None,
+                endpoints: vec![MachineEndpointInfo {
+                    label: "preview".into(),
+                    port: 3000,
+                    url: "https://sbx04-3000.boat.dev".into(),
+                    access: "resolve".into(),
+                }],
+                preview_capable: true,
+            },
+        ];
+
+        Self {
+            section: Section::Overview,
+            appearance: ColorScheme::System,
+            capabilities: Capabilities::for_os(HostOs::MacOs),
+            context_name: "personal".into(),
+            socket_path: "~/.local/state/somewhere/sw-api.sock".into(),
+            daemon_status: DaemonStatus::Connected,
+            daemon_info: Some(DaemonInfoView {
+                id: "dmn_01mac".into(),
+                build: "somewhere 0.9.0-dev".into(),
+                epoch: 3,
+                api_min: 8,
+                api_max: 8,
+                cached: false,
+                age_ms: 0,
+            }),
+            selected_machine: Some("apple/int-9313".into()),
+            machines,
+            vpn: VpnView {
+                loaded: true,
+                placement: "native".into(),
+                gateway_running: true,
+                state: "connected".into(),
+                desired_connected: true,
+                health_ok: true,
+                vpn_dns: "ok".into(),
+                problems: Vec::new(),
+                services,
+                freshness: "current".into(),
+                cached: false,
+                age_ms: 0,
+            },
+            rules: vec![
+                VpnRule {
+                    key: "rule:acme.example".into(),
+                    kind: VpnRuleKind::Rule,
+                    name: "acme.example".into(),
+                    detail: None,
+                    freshness: "current".into(),
+                },
+                VpnRule {
+                    key: "rule:corp.example.com".into(),
+                    kind: VpnRuleKind::Rule,
+                    name: "corp.example.com".into(),
+                    detail: None,
+                    freshness: "current".into(),
+                },
+                VpnRule {
+                    key: "exception:secure-access-office.tools.acme.example".into(),
+                    kind: VpnRuleKind::Exception,
+                    name: "secure-access-office.tools.acme.example".into(),
+                    detail: None,
+                    freshness: "current".into(),
+                },
+                VpnRule {
+                    key: "gateway:remote".into(),
+                    kind: VpnRuleKind::Gateway,
+                    name: "remote".into(),
+                    detail: Some("DNS 100.64.0.1 · prefix 198.18.0.0/16".into()),
+                    freshness: "current".into(),
+                },
+            ],
+            vpn_readiness: vec![
+                ReadinessStep {
+                    step: "profile".into(),
+                    subject: "vpn".into(),
+                    holds: true,
+                    detail: "~/.local/state/somewhere/vpn-native/profile".into(),
+                    freshness: "current".into(),
+                    checked_at: "2026-11-27T15:25:00Z".into(),
+                    fix: None,
+                },
+                ReadinessStep {
+                    step: "root helper".into(),
+                    subject: "vpn".into(),
+                    holds: true,
+                    detail: "sw-vpnd active".into(),
+                    freshness: "current".into(),
+                    checked_at: "2026-11-27T15:25:00Z".into(),
+                    fix: None,
+                },
+                ReadinessStep {
+                    step: "resolver guard".into(),
+                    subject: "vpn".into(),
+                    holds: false,
+                    detail: "/etc/resolver guard missing for corp.example.com".into(),
+                    freshness: "current".into(),
+                    checked_at: "2026-11-27T15:25:00Z".into(),
+                    fix: Some(ReadinessFix {
+                        kind: "copy".into(),
+                        title: "Copy forge vpn setup".into(),
+                        args: vec!["forge vpn setup".into()],
+                    }),
+                },
+            ],
+            machine_readiness: vec![
+                ReadinessStep {
+                    step: "hypervisor".into(),
+                    subject: "machine".into(),
+                    holds: true,
+                    detail: "Apple Virtualization framework ready".into(),
+                    freshness: "current".into(),
+                    checked_at: "2026-11-27T15:25:00Z".into(),
+                    fix: None,
+                },
+                ReadinessStep {
+                    step: "web proxy".into(),
+                    subject: "machine".into(),
+                    holds: true,
+                    detail: "listening on 127.0.0.1:80 / .localhost".into(),
+                    freshness: "current".into(),
+                    checked_at: "2026-11-27T15:25:00Z".into(),
+                    fix: None,
+                },
+            ],
+            daemon_readiness: vec![ReadinessStep {
+                step: "socket".into(),
+                subject: "daemon".into(),
+                holds: true,
+                detail: "forged v8 responding on Unix socket".into(),
+                freshness: "current".into(),
+                checked_at: "2026-11-27T15:25:00Z".into(),
+                fix: None,
+            }],
+            providers: vec![
+                ProviderItem {
+                    instance: "local".into(),
+                    kind: "apple".into(),
+                    health: "ok".into(),
+                    primary: true,
+                    resources: 1,
+                    memory_label: "host managed".into(),
+                    cost_label: "local".into(),
+                },
+                ProviderItem {
+                    instance: "boat-forge-dev".into(),
+                    kind: "boat".into(),
+                    health: "ok".into(),
+                    primary: false,
+                    resources: 1,
+                    memory_label: "4096 / 32768 MiB".into(),
+                    cost_label: "USD 0.080/h".into(),
+                },
+            ],
+            operations: vec![
+                OperationItem {
+                    id: "op_01M6GZ0NM81S1D9JQ8GS4GHR5Z".into(),
+                    capability: sw_names::MACHINE_FORWARD_V1.into(),
+                    state: "running".into(),
+                    terminal: false,
+                    cancel_requested: false,
+                    summary: "Forward apple/int-9313 :3000".into(),
+                    stages: vec!["accepted".into(), "running".into()],
+                    error: None,
+                    machine: Some("apple/int-9313".into()),
+                    forward_port: Some(3000),
+                    forward_listen: Some("http://127.0.0.1:13000/".into()),
+                    open_when_ready: false,
+                },
+                OperationItem {
+                    id: "op_01M6GZ0NM81S1D9JQ8GS4GHR44".into(),
+                    capability: sw_names::VPN_RULE_CHANGE_V1.into(),
+                    state: "succeeded".into(),
+                    terminal: true,
+                    cancel_requested: false,
+                    summary: "Add VPN rule corp.example.com".into(),
+                    stages: vec!["accepted".into(), "running".into(), "succeeded".into()],
+                    error: None,
+                    machine: None,
+                    forward_port: None,
+                    forward_listen: None,
+                    open_when_ready: false,
+                },
+            ],
+            proxy_status: ProxyStatusView {
+                checked: true,
+                running: true,
+                detail: "127.0.0.1:80 (*.localhost)".into(),
+            },
+            logs: LogStreamState {
+                machine: Some("apple/int-9313".into()),
+                active: true,
+                follow: true,
+                status_note: "Streaming mis, fe".into(),
+                lines: vec![
+                    LogLine {
+                        component: "mis".into(),
+                        timestamp: "15:29:51Z".into(),
+                        text: "Started Application in 4.12 seconds".into(),
+                    },
+                    LogLine {
+                        component: "fe".into(),
+                        timestamp: "15:29:53Z".into(),
+                        text: "VITE ready on http://0.0.0.0:3000/".into(),
+                    },
+                ],
+            },
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn scene_overview() -> Self {
+        Self::sample_base()
+    }
+
+    #[must_use]
+    pub(crate) fn scene_machines() -> Self {
+        Self {
+            section: Section::Machines,
+            machine_tab: MachineDetailTab::Access,
+            ..Self::sample_base()
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn scene_vpn() -> Self {
+        Self {
+            section: Section::Vpn,
+            ..Self::sample_base()
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn scene_vpn_code_entry() -> Self {
+        let mut s = Self::sample_base();
+        s.section = Section::Vpn;
+        s.vpn.state = "needs_code".into();
+        s.vpn.health_ok = false;
+        s.decisions = vec![DecisionItem {
+            operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR68".into(),
+            action: sw_names::VPN_CONNECT_V1.into(),
+            subject: "work-vpn".into(),
+            summary: "The work VPN asked for a fresh code to connect this computer to the company network.".into(),
+            answer_key: "attempt-1".into(),
+            asked_at: "2026-11-27T15:30:00Z".into(),
+            deadline: "2026-11-27T15:35:00Z".into(),
+            on_expiry: "fail".into(),
+            replies: Vec::new(),
+            save_pattern: None,
+            interaction: Some(DecisionInteraction {
+                kind: InteractionKindView::CodeEntry,
+                place: "app".into(),
+                account: "vpn".into(),
+                purpose: "Enter the 6-digit MFA code from your authenticator app.".into(),
+                attempt: "attempt-1".into(),
+                secret_path: Some("stdin_once".into()),
+            }),
+        }];
+        s
+    }
+
+    #[must_use]
+    pub(crate) fn scene_operations() -> Self {
+        let mut s = Self::scene_vpn_code_entry();
+        s.section = Section::Operations;
+        s.decisions.push(DecisionItem {
+            operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR99".into(),
+            action: sw_names::MACHINE_DELETE_V1.into(),
+            subject: "boat/boat-sandbox-04".into(),
+            summary: "Approve deleting stopped sandbox boat/boat-sandbox-04?".into(),
+            answer_key: "attempt-1".into(),
+            asked_at: "2026-11-27T15:31:00Z".into(),
+            deadline: "2026-11-27T15:36:00Z".into(),
+            on_expiry: "deny".into(),
+            replies: vec!["once".into(), "reject".into()],
+            save_pattern: None,
+            interaction: None,
+        });
+        s
+    }
+
+    #[must_use]
+    pub(crate) fn scene_linux_settings() -> Self {
+        Self {
+            section: Section::Settings,
+            capabilities: Capabilities::for_os(HostOs::Linux),
+            ..Self::sample_base()
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn scene_windows_settings() -> Self {
+        Self {
+            section: Section::Settings,
+            capabilities: Capabilities::for_os(HostOs::Windows),
+            socket_path: r"\\.\pipe\sw-api (or remote tailnet daemon)".into(),
+            ..Self::sample_base()
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn scene_machines_controls() -> Self {
+        let mut s = Self::scene_machines();
+        s.machine_tab = MachineDetailTab::Controls;
+        s.machines[0].observed = "stopped".into();
+        s.operations.insert(
+            0,
+            OperationItem {
+                id: "op_01M6GZ0NM81S1D9JQ8GS4GHR77".into(),
+                capability: sw_names::MACHINE_START_V1.into(),
+                state: "waiting".into(),
+                terminal: false,
+                cancel_requested: false,
+                summary: "Start apple/int-9313".into(),
+                stages: vec!["accepted".into(), "waiting".into()],
+                error: None,
+                machine: Some("apple/int-9313".into()),
+                forward_port: None,
+                forward_listen: None,
+                open_when_ready: false,
+            },
+        );
+        s.decisions = vec![DecisionItem {
+            operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR77".into(),
+            action: sw_names::MACHINE_START_V1.into(),
+            subject: "apple/int-9313".into(),
+            summary: "Approve starting apple/int-9313?".into(),
+            answer_key: "attempt-1".into(),
+            asked_at: "2026-11-27T15:30:00Z".into(),
+            deadline: "2026-11-27T15:35:00Z".into(),
+            on_expiry: "deny".into(),
+            replies: vec!["once".into(), "always".into(), "reject".into()],
+            save_pattern: Some("machine.start.v1 on apple/*".into()),
+            interaction: None,
+        }];
+        s
+    }
+
+    #[must_use]
+    pub(crate) fn scene_offline() -> Self {
+        let mut s = Self::sample_base();
+        s.section = Section::Overview;
+        s.daemon_status = DaemonStatus::Offline;
+        s.machines_cached = true;
+        s.machines_age_ms = 142_000;
+        s.vpn.cached = true;
+        s.vpn.age_ms = 142_000;
+        if let Some(info) = &mut s.daemon_info {
+            info.cached = true;
+            info.age_ms = 142_000;
+        }
+        s
+    }
+}

@@ -1,0 +1,497 @@
+//! Live `forge-client-core` background worker bridged into Rune via `AppHandle::update`.
+//!
+//! All socket I/O, View SSE subscriptions, Operation journal streams, and raw log streams
+//! execute off the UI thread. The UI thread never blocks on I/O and never polls.
+
+pub(crate) mod decode;
+mod listeners;
+mod worker;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+
+use rune::AppHandle;
+use sw_client_core::{Core, CoreConfig, OperationRecord, ViewPage, default_config};
+
+use crate::model::{DaemonStatus, ProxyStatusView};
+use crate::prefs::DesktopPrefs;
+use crate::state::AppState;
+
+/// Commands dispatched from UI handlers to the background `forge-client-core` worker.
+#[derive(Debug, Clone)]
+pub(crate) enum BackendCommand {
+    ProbeAndRefresh,
+    RefreshDecisions,
+    RefreshReadiness {
+        subject: String,
+        instance: Option<String>,
+    },
+    ScheduleToastExpiry {
+        seq: u64,
+    },
+    ScheduleCopiedExpiry {
+        seq: u64,
+    },
+    SavePrefs {
+        path: PathBuf,
+        prefs: DesktopPrefs,
+    },
+    SubmitIntent {
+        capability: String,
+        arguments_json: String,
+        summary: String,
+        machine: Option<String>,
+        forward_port: Option<u16>,
+        open_when_ready: bool,
+    },
+    AnswerDecision {
+        operation: String,
+        attempt: String,
+        arguments_json: String,
+        is_auto: bool,
+    },
+    CancelOperation {
+        operation: String,
+    },
+    UndoOperation {
+        operation: String,
+    },
+    StartLogs {
+        machine: String,
+        components: Vec<String>,
+        filter: Option<String>,
+        follow: bool,
+    },
+    StopLogs,
+    ResolvePreviewUrl {
+        machine: String,
+        port: u16,
+        instance: Option<String>,
+        open_in_browser: bool,
+    },
+    Shutdown,
+}
+
+/// Cloneable UI-to-worker handle held inside `AppState`.
+///
+/// The worker thread is owned by `WorkerOwner` (kept alive until the last handle drops, when
+/// sending `Shutdown` lets the worker cancel all subscriptions and exit cleanly).
+#[derive(Clone)]
+pub(crate) struct BackendHandle {
+    tx: mpsc::Sender<BackendCommand>,
+    _owner: Arc<WorkerOwner>,
+}
+
+struct WorkerOwner {
+    tx: mpsc::Sender<BackendCommand>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for WorkerOwner {
+    fn drop(&mut self) {
+        drop(self.tx.send(BackendCommand::Shutdown));
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            drop(handle.join());
+        }
+    }
+}
+
+impl fmt::Debug for BackendHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendHandle").finish_non_exhaustive()
+    }
+}
+
+impl BackendHandle {
+    pub(crate) fn send(&self, cmd: BackendCommand) {
+        drop(self.tx.send(cmd));
+    }
+}
+
+/// Builds a `CoreConfig` for `somewhere-desktop`, creating parent store directories if needed.
+#[must_use]
+pub(crate) fn make_core_config(socket_path: String, store_path: &Path) -> CoreConfig {
+    if let Some(parent) = store_path.parent() {
+        drop(std::fs::create_dir_all(parent));
+    }
+    default_config(
+        socket_path,
+        store_path.to_string_lossy().into_owned(),
+        "somewhere-desktop".into(),
+    )
+}
+
+/// Spawns the live background worker thread and returns a handle for `AppState`.
+#[must_use]
+pub(crate) fn spawn(config: CoreConfig, app: AppHandle<AppState>) -> BackendHandle {
+    let (tx, rx) = mpsc::channel();
+    let worker_tx = tx.clone();
+    let owner_tx = tx.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owned by WorkerOwner inside BackendHandle; joined on shutdown"
+    )]
+    let handle = std::thread::Builder::new()
+        .name("somewhere-core-worker".into())
+        .spawn(move || worker::run_worker(config, app, rx, worker_tx))
+        .ok();
+    BackendHandle {
+        tx,
+        _owner: Arc::new(WorkerOwner {
+            tx: owner_tx,
+            thread: Mutex::new(handle),
+        }),
+    }
+}
+
+pub(crate) fn push_notice(app: &AppHandle<AppState>, msg: String, is_error: bool) {
+    app.update(move |s, _tx| {
+        if is_error {
+            s.set_error(msg);
+        } else {
+            s.set_toast(msg);
+        }
+    });
+}
+
+pub(crate) fn apply_view_page(
+    app: &AppHandle<AppState>,
+    view_name: &str,
+    subject: Option<&str>,
+    page: ViewPage,
+) {
+    apply_view_page_scoped(app, view_name, subject, None, page);
+}
+
+pub(crate) fn apply_view_page_scoped(
+    app: &AppHandle<AppState>,
+    view_name: &str,
+    subject: Option<&str>,
+    instance: Option<&str>,
+    page: ViewPage,
+) {
+    let view = view_name.to_owned();
+    let subj = subject.map(str::to_owned);
+    let inst = instance.map(str::to_owned);
+    app.update(move |s, _tx| {
+        if !page.cached {
+            s.daemon_status = DaemonStatus::Connected;
+            s.initial_load_pending = false;
+        }
+        match view.as_str() {
+            "daemon" => {
+                s.initial_load_pending = false;
+                if let Some(info) = decode::decode_daemon(&page) {
+                    s.daemon_info = Some(info);
+                }
+            }
+            "machines" => {
+                s.initial_load_pending = false;
+                let machines = decode::decode_machines(&page);
+                let warnings = decode::decode_machines_coverage(&page);
+                let keep_selected = s
+                    .selected_machine
+                    .as_deref()
+                    .is_some_and(|sel| machines.iter().any(|m| m.machine == sel));
+                if !keep_selected {
+                    s.selected_machine = machines.first().map(|m| m.machine.clone());
+                }
+                s.machines = machines;
+                s.machines_coverage_warnings = warnings;
+                s.machines_cached = page.cached;
+                s.machines_age_ms = page.age_ms;
+            }
+            "vpn" => {
+                s.vpn = decode::decode_vpn(&page);
+            }
+            "rules" => {
+                s.rules = decode::decode_rules(&page);
+            }
+            "decisions" => {
+                s.decisions = decode::decode_decisions(&page);
+                s.apply_desktop_auto_approve();
+            }
+            "providers" => {
+                s.providers = decode::decode_providers(&page);
+            }
+            "readiness" => {
+                let steps = decode::decode_readiness(&page);
+                match subj.as_deref() {
+                    Some("vpn") => s.vpn_readiness = steps,
+                    Some("machine") => {
+                        if let Some(key) = inst {
+                            s.machine_readiness_by_instance.insert(key, steps);
+                        } else {
+                            s.machine_readiness = steps;
+                        }
+                    }
+                    Some("daemon") => s.daemon_readiness = steps,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &OperationRecord) {
+    let (error, forward_listen, proxy_update) = decode::decode_operation_details(record);
+    let op_id = record.id.clone();
+    let state = record.state.clone();
+    let terminal = record.terminal;
+    let cancel_requested = record.cancel_requested;
+    app.update(move |s, tx| {
+        let mut launch_url: Option<(String, u16, String)> = None;
+        if let Some(op) = s.operations.iter_mut().find(|o| o.id == op_id) {
+            op.state = state;
+            op.terminal = terminal;
+            op.cancel_requested = cancel_requested;
+            if let Some(err) = error {
+                op.error = Some(err);
+            }
+            if let Some(listen) = forward_listen {
+                if op.open_when_ready && listen.starts_with("http://") {
+                    op.open_when_ready = false;
+                    if let Some(machine) = op.machine.clone() {
+                        launch_url = Some((machine, op.forward_port.unwrap_or(0), listen.clone()));
+                    }
+                }
+                op.forward_listen = Some(listen);
+            }
+        }
+        if let Some((machine, port, listen)) = launch_url {
+            s.resolved_preview = Some((machine, port, listen.clone(), "forward".into()));
+            if let Err(err) = tx.open_url(&listen) {
+                s.set_error(format!("Open URL failed: {err}"));
+            } else {
+                s.set_toast(format!("Opened {listen}"));
+            }
+        }
+        if let Some((running, detail)) = proxy_update {
+            s.proxy_status = ProxyStatusView {
+                checked: true,
+                running,
+                detail,
+            };
+        }
+    });
+}
+
+fn refresh_readiness_all(core: &Core, app: &AppHandle<AppState>) {
+    for subject in ["vpn", "machine", "daemon"] {
+        if let Ok(page) = core.view_of("readiness".into(), subject.into(), None, None, None) {
+            apply_view_page(app, "readiness", Some(subject), page);
+        }
+    }
+}
+
+pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
+    match core.probe() {
+        Ok(info) => {
+            let id = info.id;
+            let build = info.build.unwrap_or_else(|| "unknown".into());
+            let epoch = info.epoch.unwrap_or(0);
+            let api_max = info.api_max.unwrap_or(8);
+            app.update(move |s, _tx| {
+                s.daemon_status = DaemonStatus::Connected;
+                s.initial_load_pending = false;
+                s.last_error = None;
+                if s.daemon_info.is_none() {
+                    s.daemon_info = Some(crate::model::DaemonInfoView {
+                        id,
+                        build,
+                        epoch,
+                        api_min: api_max,
+                        api_max,
+                        cached: false,
+                        age_ms: 0,
+                    });
+                }
+            });
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            app.update(move |s, _tx| {
+                s.daemon_status = DaemonStatus::Offline;
+                s.initial_load_pending = false;
+                s.set_error(msg);
+            });
+        }
+    }
+    for view_name in [
+        "daemon",
+        "machines",
+        "vpn",
+        "rules",
+        "decisions",
+        "providers",
+    ] {
+        if let Ok(page) = core.view(view_name.into(), None, None, None) {
+            apply_view_page(app, view_name, None, page);
+        }
+    }
+    refresh_readiness_all(core, app);
+    app.update(|s, _tx| {
+        s.refreshing = false;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sw_client_core::Outcome;
+    use sw_client_core::SystemClock;
+    use sw_client_core::fake::FakeDaemon;
+    use sw_client_core::fixture::load_client_fixture;
+
+    #[test]
+    fn fake_daemon_views_machine_start_and_code_entry_round_trip() {
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("client-s1.yaml");
+        let fixture = load_client_fixture(fixture_path.display().to_string())
+            .expect("load client-s1 fixture");
+
+        let dir = tempfile::Builder::new()
+            .prefix("sw-desk-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("desktop-core.db");
+        let fake = FakeDaemon::start(
+            sock.display().to_string(),
+            repo_root.display().to_string(),
+            fixture.setup,
+            Arc::new(SystemClock),
+        )
+        .expect("start fake daemon");
+
+        let vpn_sample =
+            std::fs::read_to_string(repo_root.join("contract/samples/kernel-view-vpn.json"))
+                .expect("vpn sample");
+        fake.serve_view("vpn".into(), None, vpn_sample)
+            .expect("serve vpn view");
+        let rules_sample =
+            std::fs::read_to_string(repo_root.join("contract/samples/kernel-view-rules.json"))
+                .expect("rules sample");
+        fake.serve_view("rules".into(), None, rules_sample)
+            .expect("serve rules view");
+
+        let cfg = make_core_config(sock.display().to_string(), &store);
+        let core = Core::new(cfg).expect("open core");
+
+        let machines_page = core
+            .view("machines".into(), None, None, None)
+            .expect("read machines view");
+        let machines = decode::decode_machines(&machines_page);
+        assert_eq!(machines.len(), 2);
+        assert_eq!(machines[0].machine, "apple/int-9299");
+
+        let vpn_page = core
+            .view("vpn".into(), None, None, None)
+            .expect("read vpn view");
+        let vpn = decode::decode_vpn(&vpn_page);
+        assert!(vpn.is_connected());
+        assert_eq!(vpn.placement, "native");
+
+        let rules_page = core
+            .view("rules".into(), None, None, None)
+            .expect("read rules view");
+        let rules = decode::decode_rules(&rules_page);
+        assert_eq!(rules.len(), 5);
+
+        let sub = core
+            .submit(
+                sw_names::MACHINE_START_V1.into(),
+                serde_json::json!({ "machine": "apple/int-9299" }).to_string(),
+                None,
+            )
+            .expect("submit machine.start.v1");
+        assert_eq!(sub.outcome, Outcome::Accepted);
+        let op = sub.operation.expect("operation returned");
+
+        let code_row = serde_json::json!({
+            "operation": op.id,
+            "tree_root": op.id,
+            "subject": "work-vpn",
+            "summary": "Enter VPN MFA code",
+            "asked_at": "2026-11-27T15:30:00Z",
+            "deadline": "2026-11-27T15:35:00Z",
+            "answer_key": "attempt-1",
+            "action": sw_names::VPN_CONNECT_V1,
+            "replies": [],
+            "on_expiry": "fail",
+            "interaction": {
+                "kind": "code_entry",
+                "subject": "work-vpn",
+                "account": "vpn",
+                "purpose": "Enter MFA code",
+                "attempt": "attempt-1",
+                "place": "app",
+                "secret_path": "stdin_once"
+            }
+        });
+        fake.raise(op.id.clone(), code_row.to_string())
+            .expect("raise code_entry decision");
+
+        let dec_page = core
+            .view("decisions".into(), None, None, None)
+            .expect("read decisions view");
+        let decisions = decode::decode_decisions(&dec_page);
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].is_code_entry());
+
+        let ans = core
+            .answer(
+                op.id,
+                decisions[0].attempt_key().to_owned(),
+                serde_json::json!({ "code": "123456" }).to_string(),
+            )
+            .expect("answer code_entry");
+        assert_eq!(ans.outcome, Outcome::Accepted);
+        assert!(
+            !ans.intent.arguments.contains("123456"),
+            "one-shot code must not be stored in SQLite"
+        );
+        drop(fake);
+    }
+
+    #[test]
+    #[ignore = "requires a live forged daemon socket on the host"]
+    fn live_daemon_socket_views_decode() {
+        let sock = crate::platform::resolve_socket_path();
+        assert!(
+            Path::new(&sock).exists(),
+            "expected live daemon socket at {sock}"
+        );
+        let dir = tempfile::Builder::new()
+            .prefix("sw-live-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let store = dir.path().join("live-check.db");
+        let cfg = make_core_config(sock, &store);
+        let core = Core::new(cfg).expect("open core");
+
+        let info = core.probe().expect("probe live forged daemon");
+        assert!(!info.id.is_empty());
+
+        let daemon_page = core
+            .view("daemon".into(), None, None, None)
+            .expect("daemon view");
+        let daemon = decode::decode_daemon(&daemon_page).expect("decode live daemon view");
+        assert_eq!(daemon.id, info.id);
+
+        for name in ["machines", "vpn", "rules", "decisions", "providers"] {
+            let page = core
+                .view(name.into(), None, None, None)
+                .unwrap_or_else(|e| panic!("live view {name} failed: {e}"));
+            match name {
+                "machines" => drop(decode::decode_machines(&page)),
+                "vpn" => drop(decode::decode_vpn(&page)),
+                "rules" => drop(decode::decode_rules(&page)),
+                "decisions" => drop(decode::decode_decisions(&page)),
+                "providers" => drop(decode::decode_providers(&page)),
+                _ => {}
+            }
+        }
+    }
+}

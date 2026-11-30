@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Build, bundle, ad-hoc sign, and install Somewhere.app on macOS.
+#
+# Usage:
+#   scripts/install-macos.sh [--profile release|dev] [--dir /Applications] [--open]
+#
+# Re-run at any time after pulling or editing code to update /Applications/Somewhere.app
+# in place (if Somewhere is currently running, it is quit cleanly and relaunched when --open
+# is passed).
+
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "install-macos.sh only runs on macOS." >&2
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+PROFILE="${PROFILE:-release}"
+INSTALL_DIR="${INSTALL_DIR:-/Applications}"
+APP_NAME="Somewhere.app"
+BUNDLE_ID="dev.fairlycertain.somewhere"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+OPEN_AFTER=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      PROFILE="${2:-}"
+      shift 2
+      ;;
+    --dir)
+      INSTALL_DIR="${2:-}"
+      shift 2
+      ;;
+    --open)
+      OPEN_AFTER=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,10p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$PROFILE" in
+  release)
+    CARGO_FLAGS=(--release)
+    TARGET_SUBDIR="release"
+    ;;
+  dev|debug)
+    CARGO_FLAGS=()
+    TARGET_SUBDIR="debug"
+    ;;
+  *)
+    echo "Unsupported profile: $PROFILE (use release or dev)" >&2
+    exit 2
+    ;;
+esac
+
+echo "Building somewhere-desktop ($PROFILE)..."
+cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" "${CARGO_FLAGS[@]}"
+
+BIN_PATH="$DESKTOP_DIR/target/$TARGET_SUBDIR/somewhere-desktop"
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "Expected binary at $BIN_PATH" >&2
+  exit 1
+fi
+
+PKG_VERSION="$(
+  awk -F'"' '/^version = /{print $2; exit}' "$DESKTOP_DIR/Cargo.toml"
+)"
+GIT_SHA="$(git -C "$DESKTOP_DIR" rev-parse --short HEAD 2>/dev/null || echo "dev")"
+BUNDLE_VERSION="${PKG_VERSION:-0.1.0}+${GIT_SHA}"
+
+mkdir -p "$INSTALL_DIR"
+STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.somewhere-stage.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+STAGE_APP="$STAGE_DIR/$APP_NAME"
+mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
+
+cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/somewhere-desktop"
+chmod 755 "$STAGE_APP/Contents/MacOS/somewhere-desktop"
+
+cat >"$STAGE_APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Somewhere</string>
+	<key>CFBundleExecutable</key>
+	<string>somewhere-desktop</string>
+	<key>CFBundleIdentifier</key>
+	<string>${BUNDLE_ID}</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Somewhere</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${PKG_VERSION:-0.1.0}</string>
+	<key>CFBundleVersion</key>
+	<string>${BUNDLE_VERSION}</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>${BUNDLE_ID}</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>somewhere</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>
+EOF
+
+codesign --force --deep --sign "$CODESIGN_IDENTITY" "$STAGE_APP" >/dev/null
+
+DEST_APP="$INSTALL_DIR/$APP_NAME"
+WAS_RUNNING=0
+if pgrep -x "somewhere-desktop" >/dev/null 2>&1; then
+  WAS_RUNNING=1
+  osascript -e 'tell application "Somewhere" to quit' >/dev/null 2>&1 || true
+  pkill -x "somewhere-desktop" >/dev/null 2>&1 || true
+  sleep 0.3
+fi
+
+rm -rf "$DEST_APP"
+mv "$STAGE_APP" "$DEST_APP"
+touch "$DEST_APP"
+
+echo "Installed $DEST_APP ($PROFILE, $BUNDLE_VERSION)"
+
+if [[ "$OPEN_AFTER" -eq 1 || "$WAS_RUNNING" -eq 1 ]]; then
+  open -a "$DEST_APP"
+fi

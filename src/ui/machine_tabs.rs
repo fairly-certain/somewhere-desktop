@@ -1,0 +1,561 @@
+//! Machine detail sub-tabs for URL/Port access and live log streaming.
+
+use rune::{El, ScrollSpec, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, Divider, TextInput};
+
+use crate::model::MachineInfo;
+use crate::state::AppState;
+use crate::theme::{METRICS, Paint};
+use crate::ui::icons;
+use crate::ui::shared::{card, copy_button, field_group, kv_row, neutral_badge, status_pill};
+
+fn submit_preview_port(s: &mut AppState, machine: &str, instance: Option<String>) {
+    let port: u16 = match s.preview_port_input.text.trim().parse() {
+        Ok(p) if p > 0 => p,
+        _ => {
+            s.set_error("Enter a valid port number (1–65535).");
+            return;
+        }
+    };
+    s.resolve_preview_url(machine.to_owned(), port, instance, true);
+}
+
+fn submit_forward_port(s: &mut AppState, machine: &str, instance: &str) {
+    let port: u16 = match s.forward_port_input.text.trim().parse() {
+        Ok(p) if p > 0 => p,
+        _ => {
+            s.set_error("Enter a valid port number (1–65535).");
+            return;
+        }
+    };
+    let mut payload = serde_json::json!({
+        "machine": machine,
+        "guest_port": port,
+        "listen_port": 0,
+    });
+    if !instance.is_empty() {
+        payload["instance"] = serde_json::Value::String(instance.to_owned());
+    }
+    s.submit_intent(
+        sw_names::MACHINE_FORWARD_V1,
+        payload.to_string(),
+        format!("Forward {machine} :{port}"),
+        Some(machine.to_owned()),
+        Some(port),
+    );
+}
+
+pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
+    let live = state.is_live();
+    let actionable = live && m.reachable && m.is_running();
+    let is_local = m.is_local_owner(state.self_daemon_id());
+    let endpoints = m.access_endpoints(state.self_daemon_id());
+
+    let mut url_card = card(p).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_sm)
+            .child(
+                text("Open a port in browser")
+                    .font(p.card_title())
+                    .color(p.text())
+                    .grow(1.0),
+            )
+            .child(
+                Button::new("Check web proxy")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::REFRESH)
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| {
+                        s.submit_intent(
+                            sw_names::MACHINE_PROXY_STATUS_V1,
+                            "{}".into(),
+                            "Check web proxy status",
+                            None,
+                            None,
+                        );
+                    })
+                    .build(p.k)
+                    .key("machine-check-proxy"),
+            ),
+    );
+    url_card = url_card.child(Divider::horizontal().build(p.k));
+
+    if state.proxy_status.checked && !m.preview_capable {
+        url_card = url_card.child(kv_row(
+            "Local web proxy",
+            &format!(
+                "{} · {}",
+                if state.proxy_status.running {
+                    "Running"
+                } else {
+                    "Stopped"
+                },
+                state.proxy_status.detail
+            ),
+            p,
+        ));
+    }
+
+    let m_submit = m.machine.clone();
+    let i_submit = Some(m.provider_instance.clone());
+    let m_btn = m.machine.clone();
+    let i_btn = Some(m.provider_instance.clone());
+
+    url_card = url_card
+        .child(
+            text("Enter any web port running inside this machine. Somewhere automatically chooses direct proxy, Tailnet tunnel, or cloud preview.")
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_end()
+                .gap(METRICS.gap_sm)
+                .child(field_group(
+                    "Port",
+                    TextInput::new(&state.preview_port_input)
+                        .label("Preview port")
+                        .placeholder("e.g. 3000, 8080, 30000")
+                        .width(Some(200.0))
+                        .disabled(!actionable)
+                        .on_edit(|s: &mut AppState| &mut s.preview_port_input)
+                        .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                            submit_preview_port(s, &m_submit, i_submit.clone());
+                        })
+                        .build(p.k)
+                        .key("machine-preview-port-input"),
+                    p,
+                ))
+                .child(
+                    Button::new("Resolve & open")
+                        .variant(if endpoints.is_empty() {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .icon(&icons::EXTERNAL)
+                        .disabled(!actionable)
+                        .on_press(move |s: &mut AppState| {
+                            submit_preview_port(s, &m_btn, i_btn.clone());
+                        })
+                        .build(p.k)
+                        .key("machine-preview-resolve-open"),
+                ),
+        );
+
+    if let Some((res_m, res_port, res_url, res_access)) = &state.resolved_preview
+        && res_m == &m.machine
+    {
+        url_card = url_card.child(kv_row(
+            &format!("Last opened (:{res_port} · {res_access})"),
+            res_url,
+            p,
+        ));
+    }
+
+    if endpoints.is_empty() {
+        let empty_msg = if !m.reachable {
+            format!(
+                "Host {} is currently unreachable — reconnect this peer before opening ports.",
+                m.host
+            )
+        } else if !m.is_running() {
+            "Start this machine to advertise endpoints or open a port.".into()
+        } else if !is_local && !m.preview_capable {
+            format!(
+                "This machine runs on {}. Enter a port above and press Enter or Resolve & open to tunnel straight into it over your Tailnet.",
+                m.host
+            )
+        } else {
+            "No endpoints advertised yet. Enter any port above and press Enter to open it in your browser.".into()
+        };
+        url_card = url_card.child(
+            text(empty_msg)
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+    } else {
+        url_card = url_card.child(Divider::horizontal().build(p.k));
+        for (idx, ep) in endpoints.into_iter().enumerate() {
+            let copy_u = ep.url.clone();
+            let open_u = ep.url.clone();
+            let needs_resolve = ep.access != "direct";
+            let res_machine = m.machine.clone();
+            let res_inst = Some(m.provider_instance.clone());
+            let ep_port = ep.port;
+            let access_pill = match ep.access.as_str() {
+                "resolve" | "token_url" => status_pill("Token preview", p.info_colors(), p),
+                "tailnet_tunnel" => status_pill("Tailnet tunnel", p.info_colors(), p),
+                "forward" => status_pill("Loopback proxy", p.warning_colors(), p),
+                _ => neutral_badge("Direct", p),
+            };
+
+            let open_btn = if needs_resolve {
+                Button::new("Open")
+                    .variant(if idx == 0 {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .icon(&icons::EXTERNAL)
+                    .disabled(!live)
+                    .on_press(move |s: &mut AppState| {
+                        s.resolve_preview_url(res_machine.clone(), ep_port, res_inst.clone(), true);
+                    })
+                    .build(p.k)
+                    .key(format!("machine-url-open-{idx}"))
+            } else {
+                Button::new("Open")
+                    .variant(if idx == 0 {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .icon(&icons::EXTERNAL)
+                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        if let Err(err) = tx.open_url(&open_u) {
+                            s.set_error(format!("Open URL failed: {err}"));
+                        }
+                    })
+                    .build(p.k)
+                    .key(format!("machine-url-open-{idx}"))
+            };
+
+            url_card = url_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .min_h(METRICS.row_h)
+                    .items_center()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(METRICS.gap_sm)
+                                    .child(
+                                        text(format!("{} (:{})", ep.label, ep.port))
+                                            .font(p.k.ty.ui_medium)
+                                            .color(p.text()),
+                                    )
+                                    .child(access_pill),
+                            )
+                            .child(
+                                text(ep.url)
+                                    .font(p.k.ty.mono)
+                                    .color(p.muted())
+                                    .truncate_middle(),
+                            ),
+                    )
+                    .child(copy_button(
+                        state,
+                        &format!("machine-url-copy-{idx}"),
+                        copy_u,
+                        p,
+                    ))
+                    .child(open_btn),
+            );
+        }
+    }
+
+    let active_fwds: Vec<_> = state
+        .operations
+        .iter()
+        .filter(|o| {
+            o.capability == sw_names::MACHINE_FORWARD_V1
+                && !o.terminal
+                && o.machine.as_deref() == Some(m.machine.as_str())
+        })
+        .collect();
+    let fwd_expanded = state.show_advanced_forward || !active_fwds.is_empty();
+
+    let mut fwd_card = card(p).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_sm)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("Advanced: Local TCP port forwarding")
+                            .font(p.card_title())
+                            .color(p.text()),
+                    )
+                    .child(
+                        text("Bind a guest port to 127.0.0.1 on this computer for non-HTTP tools (databases, Redis, SSH).")
+                            .font(p.k.ty.small)
+                            .color(p.muted())
+                            .wrap()
+                            .w_full(),
+                    ),
+            )
+            .child(
+                Button::new(if fwd_expanded { "Hide" } else { "Show" })
+                    .variant(ButtonVariant::Outline)
+                    .icon(if fwd_expanded {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    })
+                    .on_press(|s: &mut AppState| {
+                        s.show_advanced_forward = !s.show_advanced_forward;
+                    })
+                    .build(p.k)
+                    .key("machine-forward-toggle"),
+            ),
+    );
+
+    if fwd_expanded {
+        let m_fwd_submit = m.machine.clone();
+        let i_fwd_submit = m.provider_instance.clone();
+        let m_fwd_btn = m.machine.clone();
+        let i_fwd_btn = m.provider_instance.clone();
+
+        fwd_card = fwd_card.child(Divider::horizontal().build(p.k)).child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_end()
+                .gap(METRICS.gap_sm)
+                .child(field_group(
+                    "Guest port",
+                    TextInput::new(&state.forward_port_input)
+                        .label("Guest port")
+                        .placeholder("e.g. 5432, 6379, 8080")
+                        .width(Some(200.0))
+                        .disabled(!actionable)
+                        .on_edit(|s: &mut AppState| &mut s.forward_port_input)
+                        .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                            submit_forward_port(s, &m_fwd_submit, &i_fwd_submit);
+                        })
+                        .build(p.k)
+                        .key("machine-forward-port-input"),
+                    p,
+                ))
+                .child(
+                    Button::new("Forward port")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(!actionable)
+                        .on_press(move |s: &mut AppState| {
+                            submit_forward_port(s, &m_fwd_btn, &i_fwd_btn);
+                        })
+                        .build(p.k)
+                        .key("machine-forward-start"),
+                ),
+        );
+
+        for op in active_fwds {
+            let op_id = op.id.clone();
+            let listen = op
+                .forward_listen
+                .clone()
+                .unwrap_or_else(|| "Binding loopback…".into());
+            let open_listen = listen.clone();
+            let mut r = row()
+                .w_full()
+                .min_w(0.0)
+                .min_h(METRICS.row_h)
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(format!(":{} → {}", op.forward_port.unwrap_or(0), listen))
+                        .font(p.k.ty.mono)
+                        .color(p.text())
+                        .truncate_middle()
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            if open_listen.starts_with("http://") {
+                r = r.child(
+                    Button::new("Open")
+                        .variant(ButtonVariant::Neutral)
+                        .icon(&icons::EXTERNAL)
+                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                            if let Err(err) = tx.open_url(&open_listen) {
+                                s.set_error(format!("Open URL failed: {err}"));
+                            }
+                        })
+                        .build(p.k)
+                        .key(format!("fwd-open-{}", op.id)),
+                );
+            }
+            r = r.child(
+                Button::new("Stop forward")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!live || op.cancel_requested)
+                    .on_press(move |s: &mut AppState| s.cancel_operation(&op_id))
+                    .build(p.k)
+                    .key(format!("fwd-stop-{}", op.id)),
+            );
+            fwd_card = fwd_card.child(r);
+        }
+    }
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(METRICS.gap_md)
+        .child(url_card)
+        .child(fwd_card)
+}
+
+pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
+    let live = state.is_live();
+    let machine_name = m.machine.clone();
+    let machine_for_comp = m.machine.clone();
+    let machine_for_filter = m.machine.clone();
+    let same_machine = state.logs.machine.as_deref() == Some(m.machine.as_str());
+    let streaming = same_machine && state.logs.active;
+    let has_lines = same_machine && !state.logs.lines.is_empty();
+
+    let controls = row()
+        .w_full()
+        .min_w(0.0)
+        .items_end()
+        .gap(METRICS.gap_sm)
+        .child(field_group(
+            "Components (optional)",
+            TextInput::new(&state.log_components_input)
+                .label("Log components")
+                .placeholder("e.g. web,api")
+                .width(Some(156.0))
+                .disabled(!live)
+                .on_edit(|s: &mut AppState| &mut s.log_components_input)
+                .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                    s.start_logs(machine_for_comp.clone(), true);
+                })
+                .build(p.k)
+                .key("log-components-input"),
+            p,
+        ))
+        .child(
+            field_group(
+                "Filter",
+                TextInput::new(&state.log_filter_input)
+                    .label("Log filter")
+                    .placeholder("Substring filter…")
+                    .width(None)
+                    .disabled(!live)
+                    .on_edit(|s: &mut AppState| &mut s.log_filter_input)
+                    .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                        s.start_logs(machine_for_filter.clone(), true);
+                    })
+                    .build(p.k)
+                    .key("log-filter-input")
+                    .w_full(),
+                p,
+            )
+            .grow(1.0),
+        )
+        .child(if streaming {
+            Button::new("Stop")
+                .variant(ButtonVariant::Neutral)
+                .icon(&icons::STOP)
+                .on_press(|s: &mut AppState| s.stop_logs())
+                .build(p.k)
+                .key("log-stop-btn")
+        } else {
+            Button::new("Stream logs")
+                .variant(ButtonVariant::Contrast)
+                .icon(&icons::TERMINAL)
+                .disabled(!live)
+                .on_press(move |s: &mut AppState| s.start_logs(machine_name.clone(), true))
+                .build(p.k)
+                .key("log-start-btn")
+        });
+
+    let mut viewport = col()
+        .w_full()
+        .min_w(0.0)
+        .h(METRICS.log_h)
+        .padding(METRICS.gap_sm)
+        .gap(METRICS.gap_xs)
+        .radius(p.k.radius.sm)
+        .fill(p.bg_shell())
+        .border(1.0, p.border())
+        .scroll(ScrollSpec::stick_bottom())
+        .scroll_edge_fade(12.0);
+
+    if has_lines {
+        for line in &state.logs.lines {
+            let formatted = if line.timestamp.is_empty() {
+                format!("[{}] {}", line.component, line.text)
+            } else {
+                format!("{} [{}] {}", line.timestamp, line.component, line.text)
+            };
+            viewport = viewport.child(
+                text(formatted)
+                    .font(p.k.ty.mono)
+                    .color(p.text())
+                    .wrap()
+                    .w_full(),
+            );
+        }
+    } else {
+        viewport = viewport.child(
+            text("Click Stream logs (or press Enter) to follow live output from this machine.")
+                .font(p.k.ty.mono)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    let note = if same_machine && !state.logs.status_note.is_empty() {
+        state.logs.status_note.as_str()
+    } else {
+        "Idle"
+    };
+
+    let mut header_row = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            text("Live output")
+                .font(p.card_title())
+                .color(p.text())
+                .grow(1.0),
+        )
+        .child(text(note).font(p.k.ty.small).color(p.muted()));
+
+    if has_lines {
+        let all_logs = state
+            .logs
+            .lines
+            .iter()
+            .map(|l| format!("{} [{}] {}", l.timestamp, l.component, l.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        header_row = header_row
+            .child(copy_button(state, "log-copy-btn", all_logs, p))
+            .child(
+                Button::new("Clear")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState| s.clear_logs())
+                    .build(p.k)
+                    .key("log-clear-btn"),
+            );
+    }
+
+    let log_area = rune_kit::scroll_bar(p.k, "machine-log-area", "machine-log-viewport", viewport)
+        .w_full()
+        .h(METRICS.log_h);
+
+    card(p).child(header_row).child(controls).child(log_area)
+}

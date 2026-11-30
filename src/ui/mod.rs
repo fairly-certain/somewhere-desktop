@@ -1,0 +1,523 @@
+//! Shared desktop UI modules (sidebar, panes, overview, machines, VPN, decisions, operations, settings).
+
+mod decisions;
+mod icons;
+mod machine_controls;
+mod machine_tabs;
+mod machines;
+mod operations;
+mod overview;
+mod panes;
+mod settings;
+mod shared;
+mod sidebar;
+mod vpn;
+
+use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, row};
+
+use crate::state::{AppState, Section};
+use crate::theme::{METRICS, Paint};
+
+/// Resolves whether the current frame should render in dark mode.
+#[must_use]
+fn is_dark(state: &AppState, cx: &Cx<AppState>) -> bool {
+    match state.appearance {
+        ColorScheme::Dark => true,
+        ColorScheme::Light => false,
+        ColorScheme::System => cx.system_dark(),
+    }
+}
+
+/// Global keyboard shortcuts (Cmd on macOS, Ctrl elsewhere) and Escape dismissal.
+pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('1') {
+        state.section = Section::Overview;
+        return true;
+    }
+    if ev.is_command('2') {
+        state.section = Section::Machines;
+        return true;
+    }
+    if ev.is_command('3') {
+        state.section = Section::Vpn;
+        return true;
+    }
+    if ev.is_command('4') {
+        state.section = Section::Operations;
+        return true;
+    }
+    if ev.is_command('5') {
+        state.section = Section::Settings;
+        return true;
+    }
+    if ev.is_command('r') {
+        state.refresh_all();
+        return true;
+    }
+    if ev.is_command('k') {
+        state.section = Section::Machines;
+        tx.focus("machines-search-input", true);
+        return true;
+    }
+    if ev.key == Key::Escape {
+        if state.confirm_action.is_some() {
+            state.confirm_action = None;
+            return true;
+        }
+        if state.show_create_machine {
+            state.show_create_machine = false;
+            return true;
+        }
+        if state.last_error.is_some() {
+            state.last_error = None;
+            return true;
+        }
+        if state.toast.is_some() {
+            state.toast = None;
+            return true;
+        }
+    }
+    false
+}
+
+/// Top-level Rune view function for `somewhere-desktop`.
+pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
+    let p = Paint::new(is_dark(state, cx));
+    let mut layer = Vec::new();
+    let hover_anim = Anim::new(Curve::tween(0.10, Easing::EASE));
+
+    let shell = row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        .fill(p.bg_shell())
+        .padding(METRICS.gap_sm)
+        .gap(METRICS.gap_sm)
+        .hover_motion_within(hover_anim, hover_anim)
+        .on_key_preview(handle_global_shortcut)
+        .child(sidebar::view(state, p))
+        .child(panes::view(state, p, &mut layer));
+
+    rune_kit::root(shell, layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DecisionInteraction, DecisionItem, InteractionKindView};
+    use crate::prefs::AutoApproveMode;
+    use crate::state::{ConfirmAction, MachineDetailTab, Section};
+    use rune::{Env, Mods, Runtime};
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected element key {key:?}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn switching_sections_and_selecting_machines_works() {
+        let mut rt = Runtime::new(
+            AppState::scene_overview(),
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, Section::Overview);
+
+        click(&mut rt, "nav-machines");
+        assert_eq!(rt.state.section, Section::Machines);
+
+        click(&mut rt, "machine-row-boat-sandbox-04");
+        assert_eq!(
+            rt.state.selected_machine.as_deref(),
+            Some("boat/boat-sandbox-04")
+        );
+
+        click(&mut rt, "nav-vpn");
+        assert_eq!(rt.state.section, Section::Vpn);
+
+        click(&mut rt, "nav-operations");
+        assert_eq!(rt.state.section, Section::Operations);
+
+        click(&mut rt, "nav-settings");
+        assert_eq!(rt.state.section, Section::Settings);
+    }
+
+    #[test]
+    fn vpn_code_entry_validates_format_before_clearing_and_clears_on_valid_submit() {
+        let mut state = AppState::scene_vpn_code_entry();
+        state.code_input.text = "12ab".into();
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.decisions.len(), 1);
+
+        // Malformed entry must stay in the field and show an inline error instead of wiping input.
+        click(&mut rt, "vpn-code-submit");
+        assert_eq!(rt.state.code_input.text, "12ab");
+        assert_eq!(rt.state.decisions.len(), 1);
+        assert!(!rt.state.decision_errors.is_empty());
+
+        // Valid 6-digit code submits and clears buffer immediately.
+        rt.update(|s, _tx| s.code_input.text = "654 321".into());
+        rt.frame(0.0);
+        click(&mut rt, "vpn-code-submit");
+        assert!(
+            rt.state.code_input.text.is_empty(),
+            "one-shot code buffer must clear immediately after valid submit"
+        );
+        assert!(rt.state.decisions.is_empty());
+        assert!(rt.state.decision_errors.is_empty());
+    }
+
+    #[test]
+    fn machine_url_open_and_delete_centered_modal_confirmation() {
+        let mut rt = Runtime::new(
+            AppState::scene_machines(),
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        click(&mut rt, "machine-url-open-0");
+        let opened = rt.take_url_requests();
+        assert_eq!(opened, vec!["http://int-9313.localhost:30000/".to_owned()]);
+
+        // Select remote Boat sandbox and trigger server-side preview URL resolution.
+        click(&mut rt, "machine-row-boat-sandbox-04");
+        click(&mut rt, "machine-url-open-0");
+        assert!(
+            rt.state.resolved_preview.is_some(),
+            "remote preview endpoint should invoke server-side preview resolver"
+        );
+
+        rt.update(|s, _tx| {
+            s.selected_machine = Some("apple/int-9313".into());
+            s.machine_tab = MachineDetailTab::Controls;
+        });
+        rt.frame(0.0);
+        click(&mut rt, "machine-action-delete");
+        assert_eq!(
+            rt.state.confirm_action,
+            Some(ConfirmAction::DeleteMachine("apple/int-9313".into()))
+        );
+        assert!(
+            rt.find("confirm-cancel").is_some(),
+            "centered modal confirmation dialog must expose Cancel button"
+        );
+        click(&mut rt, "confirm-cancel");
+        assert_eq!(rt.state.confirm_action, None);
+    }
+
+    #[test]
+    fn overlay_toasts_do_not_shift_layout_and_errors_replace_pending_toasts() {
+        let mut rt = Runtime::new(
+            AppState::scene_machines(),
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let (_, list_y_before) = rt.find("machines-list").expect("machines-list");
+
+        rt.update(|s, _tx| {
+            s.set_toast("Resolving firecracker/int-9327 :30000…");
+            s.set_error("Resolve preview URL failed");
+        });
+        rt.frame(0.0);
+        let (_, list_y_with_error) = rt.find("machines-list").expect("machines-list");
+        assert!(
+            (list_y_before - list_y_with_error).abs() < 0.01,
+            "floating error overlay must not shift pane content (before={list_y_before}, after={list_y_with_error})"
+        );
+        assert!(rt.find("error-banner").is_some());
+        assert_eq!(
+            rt.state.toast, None,
+            "set_error must clear any older pending toast"
+        );
+
+        click(&mut rt, "dismiss-banner");
+        assert_eq!(rt.state.last_error, None);
+        assert_eq!(rt.state.toast, None);
+        assert!(rt.find("toast-banner").is_none());
+    }
+
+    #[test]
+    fn machine_start_shows_live_status_and_inline_approval_below_controls() {
+        let mut state = AppState::scene_machines();
+        state.machine_tab = MachineDetailTab::Controls;
+        state.machines[0].observed = "stopped".into();
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("machine-activity-strip").is_none());
+
+        click(&mut rt, "machine-action-start");
+        assert!(
+            rt.find("machine-activity-strip").is_some(),
+            "activity strip should appear immediately below controls while starting"
+        );
+        let op_id = rt.state.operations[0].id.clone();
+        let ops_after_start = rt.state.operations.len();
+
+        click(&mut rt, "machine-action-start");
+        assert_eq!(
+            rt.state.operations.len(),
+            ops_after_start,
+            "Start button must stay disabled while machine is already starting"
+        );
+
+        rt.update(|s, _tx| {
+            s.decisions.push(DecisionItem {
+                operation: op_id.clone(),
+                action: sw_names::MACHINE_START_V1.into(),
+                subject: "apple/int-9313".into(),
+                summary: "Approve starting apple/int-9313?".into(),
+                answer_key: "attempt-1".into(),
+                asked_at: "2026-11-27T21:30:00Z".into(),
+                deadline: "2026-11-27T21:35:00Z".into(),
+                on_expiry: "deny".into(),
+                replies: vec!["once".into(), "always".into(), "reject".into()],
+                save_pattern: Some("machine.start.v1 on apple/*".into()),
+                interaction: None,
+            });
+        });
+        rt.frame(0.0);
+        let approve_key = format!("decision-{op_id}-once");
+        assert!(
+            rt.find(&approve_key).is_some(),
+            "inline approval card must render right below controls in Machines pane"
+        );
+
+        click(&mut rt, &approve_key);
+        assert!(rt.state.decisions.is_empty());
+        assert!(rt.find(&approve_key).is_none());
+        assert!(rt.find("machine-activity-strip").is_some());
+    }
+
+    #[test]
+    fn desktop_auto_approval_never_retroactively_approves_queued_prompts_or_mfa() {
+        let mut state = AppState::scene_overview();
+        let make_decision = |op: &str, action: &str, subject: &str, is_mfa: bool| DecisionItem {
+            operation: op.into(),
+            action: action.into(),
+            subject: subject.into(),
+            summary: format!("Approve {action}?"),
+            answer_key: "attempt-1".into(),
+            asked_at: "2026-11-27T15:30:00Z".into(),
+            deadline: "2026-11-27T15:35:00Z".into(),
+            on_expiry: "deny".into(),
+            replies: if is_mfa {
+                Vec::new()
+            } else {
+                vec!["once".into(), "reject".into()]
+            },
+            save_pattern: None,
+            interaction: is_mfa.then(|| DecisionInteraction {
+                kind: InteractionKindView::CodeEntry,
+                place: "app".into(),
+                account: "vpn".into(),
+                purpose: "Enter 6-digit MFA code".into(),
+                attempt: "attempt-1".into(),
+                secret_path: Some("stdin_once".into()),
+            }),
+        };
+
+        // Existing queued delete must NOT be retroactively approved when enabling All non-MFA.
+        state.decisions = vec![make_decision(
+            "op_existing_delete",
+            sw_names::MACHINE_DELETE_V1,
+            "boat/boat-sandbox-04",
+            false,
+        )];
+        state.set_auto_approve(AutoApproveMode::All);
+        state.apply_desktop_auto_approve();
+        assert_eq!(
+            state.decisions.len(),
+            1,
+            "switching auto-approve mode must never retroactively approve already-queued decisions"
+        );
+
+        // Switching to Safe: newly arriving start is approved; newly arriving delete and MFA remain.
+        state.set_auto_approve(AutoApproveMode::Safe);
+        state.decisions.push(make_decision(
+            "op_new_start",
+            sw_names::MACHINE_START_V1,
+            "apple/int-9313",
+            false,
+        ));
+        state.decisions.push(make_decision(
+            "op_new_delete",
+            sw_names::MACHINE_DELETE_V1,
+            "boat/boat-sandbox-04",
+            false,
+        ));
+        state.decisions.push(make_decision(
+            "op_new_mfa",
+            sw_names::VPN_CONNECT_V1,
+            "work-vpn",
+            true,
+        ));
+        state.apply_desktop_auto_approve();
+        let remaining_safe: Vec<&str> = state
+            .decisions
+            .iter()
+            .map(|d| d.operation.as_str())
+            .collect();
+        assert_eq!(
+            remaining_safe,
+            vec!["op_existing_delete", "op_new_delete", "op_new_mfa"]
+        );
+
+        // Under All non-MFA, a brand-new delete is auto-approved, while MFA still remains.
+        state.set_auto_approve(AutoApproveMode::All);
+        state.decisions.push(make_decision(
+            "op_future_delete",
+            sw_names::MACHINE_DELETE_V1,
+            "boat/boat-sandbox-04",
+            false,
+        ));
+        state.apply_desktop_auto_approve();
+        assert!(
+            state
+                .decisions
+                .iter()
+                .all(|d| d.operation != "op_future_delete")
+        );
+        assert!(state.decisions.iter().any(|d| d.operation == "op_new_mfa"));
+        assert!(
+            state
+                .decisions
+                .iter()
+                .any(|d| d.operation == "op_existing_delete")
+        );
+    }
+
+    #[test]
+    fn min_window_size_renders_machines_without_missing_controls() {
+        let mut rt = Runtime::new(
+            AppState::scene_machines_controls(),
+            view,
+            (860.0, 560.0),
+            Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("machines-search-input").is_some());
+        assert!(rt.find("machine-detail-header").is_some());
+        assert!(rt.find("machine-action-start").is_some());
+        assert!(rt.find("machine-activity-strip").is_some());
+    }
+
+    #[test]
+    fn global_shortcuts_and_machine_search_filter_work() {
+        let mut state = AppState::scene_overview();
+        state.set_error("Transient error");
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Focus a control inside the shell so on_key_preview receives keyboard chords.
+        click(&mut rt, "nav-overview");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.last_error, None);
+
+        rt.key(KeyEvent {
+            key: Key::Command('2'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, Section::Machines);
+
+        rt.update(|s, _tx| {
+            s.machine_search_input.text = "boat".into();
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.filtered_machines().len(), 1);
+        assert!(rt.find("machine-row-boat-sandbox-04").is_some());
+        assert!(rt.find("machine-row-int-9313").is_none());
+    }
+
+    #[test]
+    fn offline_state_disables_mutating_actions() {
+        let mut state = AppState::scene_offline();
+        state.section = Section::Vpn;
+        let before = state.operations.len();
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("offline-banner").is_some());
+
+        click(&mut rt, "vpn-action-connect");
+        assert_eq!(
+            rt.state.operations.len(),
+            before,
+            "offline connect click must not submit an Intent"
+        );
+    }
+
+    #[test]
+    fn accessibility_all_scenes_expose_labelled_navigation_and_controls() {
+        let scenes = [
+            AppState::scene_overview(),
+            AppState::scene_machines(),
+            AppState::scene_vpn(),
+            AppState::scene_vpn_code_entry(),
+            AppState::scene_operations(),
+            AppState::scene_linux_settings(),
+            AppState::scene_windows_settings(),
+            AppState::scene_offline(),
+        ];
+        for scene in scenes {
+            for dark in [true, false] {
+                let mut rt = Runtime::new(
+                    scene.clone(),
+                    view,
+                    (METRICS.window_w, METRICS.window_h),
+                    Env::new(dark, 2.0),
+                );
+                rt.frame(0.0);
+                let tree = rt.accessibility_tree();
+                for section in Section::ALL {
+                    let found = tree
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label() == Some(section.label()));
+                    assert!(
+                        found,
+                        "missing AccessKit label for section {:?}",
+                        section.label()
+                    );
+                }
+            }
+        }
+    }
+}

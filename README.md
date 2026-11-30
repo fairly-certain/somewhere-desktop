@@ -1,0 +1,127 @@
+# Somewhere Desktop
+
+Native, GPU-rendered cross-platform desktop app for **Somewhere** (FairlyCertain) on **macOS,
+Linux, and Windows**, built with [Rune](https://github.com/anomalyco/rune) (`rune`, `rune-kit`,
+`rune-theme-opencode`).
+
+This directory is the new desktop client basis (`somewhere-desktop`, bundle ID
+`dev.fairlycertain.somewhere`). The legacy SwiftUI app in `clients/macos/` was removed on 27
+November 2026.
+
+> **Status:** Phase 1 wired onto [`clients/core`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/clients/core/README.md). Interactive launches connect
+> to the live daemon socket (`SW_SOCKET` / `SOMEWHERE_SOCKET`, defaulting to
+> `~/.local/state/somewhere/sw-api.sock` with fallback to `~/.local/state/somewhere/sw-api.sock`)
+> on a background worker thread and drive **Machines** (lifecycle, URLs/web proxy, loopback port
+> forwards, raw-output log streaming, host readiness), **VPN** (tunnel controls, one-shot MFA code
+> entry, hostname rules/exceptions, resolver guard, setup & gateway readiness), **Decisions**, and
+> **Operations** (journal stages, cancel, undo). Headless `--snap` scenes and tests never touch user
+> state or the live daemon ([desktop client plan](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/clients/desktop.md)).
+
+## Getting started
+
+### Prerequisites
+
+- **Rust toolchain:** `1.100.0` (selected automatically by the repository's
+  [`rust-toolchain.toml`](rust-toolchain.toml)).
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`); renders on Metal via `wgpu`.
+- **Linux:** Wayland or X11 development libraries plus Vulkan/Mesa (`libxkbcommon`, `libwayland`
+  or `libx11`, and Vulkan ICD; on GPU-less Linux CI set
+  `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` for headless `--snap`).
+- **Windows:** MSVC toolchain (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) with Visual
+  Studio C++ Build Tools; renders on DX12 via `wgpu`.
+
+### Run the app
+
+```sh
+make run
+```
+
+Or directly with Cargo:
+
+```sh
+cargo run --manifest-path Cargo.toml
+```
+
+### Install & update on macOS (`/Applications/Somewhere.app`)
+
+Build, bundle, ad-hoc sign, and install `Somewhere.app` into `/Applications` (and open or relaunch
+it automatically):
+
+```sh
+# Optimized release build (recommended for daily use)
+make install
+
+# Fast incremental dev rebuild (~1-2s after code edits)
+make install-dev
+
+# Re-open the installed app later (or launch from Spotlight / Dock)
+make open
+```
+
+To install into `~/Applications` instead of `/Applications`, pass
+`INSTALL_DIR=~/Applications`. Re-running `make install` (or `install-dev`) after
+any code change cleanly quits the running app, replaces the bundle in place, and relaunches it.
+
+### Render headless scenes (no daemon or live OS services required)
+
+Every screen is driven by pure fixture state so both humans and agents can verify layout, dark/light
+themes, and OS capability states headlessly:
+
+```sh
+# List registered fixture scenes
+cargo run --manifest-path Cargo.toml -- --list-scenes
+
+# Render one scene to PNG
+make snap SCENE=overview THEME=dark
+make snap SCENE=windows-settings THEME=light
+
+# Render every registered scene in both dark and light modes to /tmp/somewhere-desktop-snaps/
+make snap-all
+```
+
+### Run checks and tests
+
+```sh
+make check
+```
+
+`check` runs:
+
+1. `scripts/check-rune-pins.py` — confirms every `anomalyco/rune` dependency and
+   `[patch.crates-io]` fork in `Cargo.toml` matches the same URL and commit SHA.
+2. `scripts/check-design-tokens.py` — forbids raw colour literals outside `src/theme.rs` and
+   enforces the 600-line non-test file-size cap.
+3. `cargo fmt --all -- --check`
+4. `cargo clippy --all-targets -- -D warnings`
+5. `cargo test` — headless `rune::Runtime` interaction tests, AccessKit accessibility checks, and
+   cross-OS capability parity tests.
+
+## Documentation map
+
+| Document | Covers |
+| --- | --- |
+| [`docs/architecture.md`](docs/architecture.md) | Workspace boundary, thin-client contract (`clients/core`), OS capability matrix, and phased wiring plan |
+| [`docs/design-system.md`](docs/design-system.md) | Visual language (Swiss-timetable aesthetic on `rune-kit` tokens), 4 pt scale, AccessKit rules, and headless `--snap` verification |
+| [`docs/proposals/clients/desktop.md`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/clients/desktop.md) | Client delivery plan and milestones across macOS, Linux, and Windows |
+| [`docs/proposals/clients/client-core.md`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/clients/client-core.md) | Shared Rust client-runtime contract (`clients/core`) |
+
+## Workspace isolation and Rune pin bumps
+
+The desktop has its own Cargo workspace and lockfile. That isolates Rune's pre-release git revision and its 8 required
+`[patch.crates-io]` vendor forks from the daemon workspace's `deny.toml` (`allow-git = []`) and
+headless server CI.
+
+When bumping Rune to a newer `anomalyco/rune` `dev` revision:
+
+1. Check Rune's root `Cargo.toml` for any added or removed `[patch.crates-io]` entries and review
+   Rune's `CHANGELOG.md`.
+2. Update every `anomalyco/rune.git` `rev` in `Cargo.toml` to the same commit SHA.
+3. Run `make check` and inspect rendered `--snap` PNGs before committing.
+
+## First release gate
+
+The staged lockfile supplies the in-tree resolution as a starting point. Once
+the public core tag is available, run `cargo generate-lockfile` only if resolving
+with `cargo check` cannot update the existing lockfile. Review Git source pins in
+the resulting diff, verify all core crates resolve to the approved core tag's
+commit, then run the CI checks with `--locked` and commit the refreshed lockfile.

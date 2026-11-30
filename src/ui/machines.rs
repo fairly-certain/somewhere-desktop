@@ -1,0 +1,392 @@
+//! Machines pane: searchable master-detail split view with independent scroll panes.
+
+use rune::{El, Key, KeyEvent, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, SegmentedControl, TextInput};
+
+use crate::format::format_status_pill;
+use crate::model::{MachineActivity, MachineInfo};
+use crate::state::{AppState, MachineDetailTab};
+use crate::theme::{METRICS, Paint};
+use crate::ui::shared::{
+    card, field_group, neutral_badge, readiness_card, scroll_pane, selection_bar, status_pill,
+};
+use crate::ui::{decisions, icons, machine_controls, machine_tabs};
+
+fn machine_list_row(
+    m: &MachineInfo,
+    activity: Option<&MachineActivity>,
+    selected: bool,
+    live: bool,
+    p: Paint,
+) -> El {
+    let fill = if selected {
+        p.bg_elevated()
+    } else {
+        p.bg_subtle()
+    };
+    let border = if selected {
+        p.border_strong()
+    } else {
+        p.border()
+    };
+    let state_pill = if !live {
+        neutral_badge("Cached", p)
+    } else if let Some(act) = activity {
+        let colors = if act.needs_approval {
+            p.warning_colors()
+        } else {
+            p.info_colors()
+        };
+        status_pill(&act.pill, colors, p)
+    } else if m.is_running() {
+        status_pill(&format_status_pill(&m.observed), p.success_colors(), p)
+    } else {
+        neutral_badge(&format_status_pill(&m.observed), p)
+    };
+    let target = m.machine.clone();
+    let mut meta = format!("{} · {}", m.provider, m.host);
+    if m.is_stale() {
+        meta.push_str(" · stale");
+    }
+
+    row()
+        .key(format!("machine-row-{}", m.name))
+        .role("button")
+        .label(format!("Select machine {}", m.name))
+        .focusable(true)
+        .focus_selected(selected)
+        .focus_ring(2.0, 1.0, p.focus_ring())
+        .w_full()
+        .min_w(0.0)
+        .padding(METRICS.gap_sm)
+        .gap(METRICS.gap_sm)
+        .items_center()
+        .radius(p.k.radius.sm)
+        .fill(fill)
+        .hover_fill(p.bg_elevated())
+        .border(1.0, border)
+        .on_press(move |s: &mut AppState| {
+            s.selected_machine = Some(target.clone());
+            s.confirm_action = None;
+        })
+        .on_key(
+            |s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| match ev.key {
+                Key::Up => {
+                    s.select_adjacent_machine(-1);
+                    true
+                }
+                Key::Down => {
+                    s.select_adjacent_machine(1);
+                    true
+                }
+                _ => false,
+            },
+        )
+        .child(selection_bar(selected, p))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(&m.name).font(p.k.ty.mono).color(p.text()).truncate())
+                .child(text(meta).font(p.k.ty.small).color(p.muted()).truncate()),
+        )
+        .child(state_pill)
+}
+
+pub(crate) fn view(state: &AppState, p: Paint) -> El {
+    let live = state.is_live();
+
+    let mut root = col()
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(METRICS.gap_md);
+
+    let toolbar = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            text(format!(
+                "{} machines ({} running)",
+                state.machines.len(),
+                state.running_machine_count()
+            ))
+            .font(p.card_title())
+            .color(p.text())
+            .grow(1.0),
+        )
+        .child(
+            Button::new(if state.show_create_machine {
+                "Close"
+            } else {
+                "New machine"
+            })
+            .variant(ButtonVariant::Neutral)
+            .icon(&icons::PLUS)
+            .disabled(!live)
+            .on_press(|s: &mut AppState| s.show_create_machine = !s.show_create_machine)
+            .build(p.k)
+            .key("machines-toggle-create"),
+        )
+        .child(
+            Button::new("Refresh inventory")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| {
+                    s.submit_intent(
+                        sw_names::INVENTORY_OBSERVE_V1,
+                        "{}".into(),
+                        "Refresh fleet inventory",
+                        None,
+                        None,
+                    );
+                })
+                .build(p.k)
+                .key("machines-refresh-inventory"),
+        );
+
+    root = root.child(toolbar);
+    if state.show_create_machine {
+        root = root.child(machine_controls::create_machine_drawer(state, p));
+    }
+
+    let filter_controls = col()
+        .w_full()
+        .gap(METRICS.gap_xs)
+        .child(field_group(
+            "Search machines",
+            TextInput::new(&state.machine_search_input)
+                .label("Search machines")
+                .placeholder("Name, ticket, or host…")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.machine_search_input)
+                .build(p.k)
+                .key("machines-search-input")
+                .w_full(),
+            p,
+        ))
+        .child(
+            SegmentedControl::new(
+                &["All", "Running"],
+                Some(usize::from(state.machine_filter_running_only)),
+            )
+            .label("Filter machines by status")
+            .width(None)
+            .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                s.machine_filter_running_only = idx == 1;
+            })
+            .build(p.k)
+            .key("machines-status-filter"),
+        );
+
+    let filtered = state.filtered_machines();
+    let selected_in_filtered = state
+        .selected_machine
+        .as_deref()
+        .is_some_and(|sel| filtered.iter().any(|m| m.machine == sel));
+    let mut rows_col = col().key("machines-list").w_full().gap(METRICS.gap_xs);
+    if state.initial_load_pending && state.machines.is_empty() {
+        rows_col = rows_col.child(
+            card(p).child(
+                text("Loading machines from daemon…")
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            ),
+        );
+    } else if state.machines.is_empty() {
+        rows_col = rows_col.child(
+            card(p).child(
+                col()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text("No machines yet.")
+                            .font(p.k.ty.ui)
+                            .color(p.muted())
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(
+                        Button::new("Create machine")
+                            .variant(ButtonVariant::Contrast)
+                            .icon(&icons::PLUS)
+                            .disabled(!live)
+                            .on_press(|s: &mut AppState| s.show_create_machine = true)
+                            .build(p.k)
+                            .key("machines-empty-create"),
+                    ),
+            ),
+        );
+    } else if filtered.is_empty() {
+        rows_col = rows_col.child(
+            card(p).child(
+                text("No machines match the current search or filter.")
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            ),
+        );
+    } else {
+        for m in filtered {
+            let selected = state.selected_machine.as_deref() == Some(m.machine.as_str());
+            let act = state.machine_activity(m);
+            rows_col = rows_col.child(machine_list_row(m, act.as_ref(), selected, live, p));
+        }
+    }
+
+    let list_col = col()
+        .w(METRICS.list_w)
+        .h_full()
+        .min_h(0.0)
+        .gap(METRICS.gap_sm)
+        .child(filter_controls)
+        .child(scroll_pane(
+            "machines-list-area",
+            "machines-list-scroll",
+            rows_col,
+            p,
+        ));
+
+    let detail_col = if let Some(m) = state.current_machine() {
+        let activity = state.machine_activity(m);
+        let machine_decisions = state.decisions_for_machine(m);
+        let tabs = SegmentedControl::new(
+            &["Controls", "URLs & Ports", "Logs", "Readiness"],
+            Some(state.machine_tab.index()),
+        )
+        .label("Machine detail tab")
+        .width(None)
+        .as_tabs()
+        .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+            s.machine_tab = MachineDetailTab::from_index(idx);
+        })
+        .build(p.k)
+        .key("machine-detail-tabs");
+
+        let tab_body = match state.machine_tab {
+            MachineDetailTab::Controls => {
+                machine_controls::controls_tab(state, m, activity.as_ref(), &machine_decisions, p)
+            }
+            MachineDetailTab::Access => machine_tabs::access_tab(state, m, p),
+            MachineDetailTab::Logs => machine_tabs::logs_tab(state, m, p),
+            MachineDetailTab::Readiness => {
+                let instance = m.provider_instance.clone();
+                let instance_for_refresh = m.provider_instance.clone();
+                let steps = state.readiness_for_machine(m);
+                readiness_card(
+                    &format!("Host readiness ({})", m.provider_instance),
+                    steps,
+                    "Run check",
+                    "machine-readiness-check",
+                    move |s: &mut AppState| {
+                        let args = serde_json::json!({ "instance": instance }).to_string();
+                        s.submit_intent(
+                            sw_names::READINESS_CHECK_MACHINE_V1,
+                            args,
+                            format!("Check machine readiness ({instance})"),
+                            None,
+                            None,
+                        );
+                        s.refresh_readiness("machine", Some(instance_for_refresh.clone()));
+                    },
+                    live,
+                    p,
+                )
+            }
+        };
+
+        let mut scroll_inner = col().w_full().min_w(0.0).gap(METRICS.gap_md);
+        if state.machine_tab != MachineDetailTab::Controls {
+            for dec in machine_decisions {
+                scroll_inner = scroll_inner.child(decisions::decision_card(state, dec, p));
+            }
+        }
+        scroll_inner = scroll_inner.child(tab_body);
+
+        let mut detail_col_inner = col()
+            .key("machine-detail")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .gap(METRICS.gap_sm)
+            .child(machine_controls::selected_machine_header(
+                m,
+                activity.as_ref(),
+                live,
+                p,
+            ));
+        if !selected_in_filtered {
+            let colors = p.info_colors();
+            detail_col_inner = detail_col_inner.child(
+                row()
+                    .key("machine-selection-filtered-banner")
+                    .role("status")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(METRICS.gap_sm)
+                    .gap(METRICS.gap_sm)
+                    .items_center()
+                    .radius(p.k.radius.sm)
+                    .fill(colors.bg)
+                    .border(1.0, colors.border)
+                    .child(
+                        text(format!(
+                            "Showing {} — currently hidden by your list filter.",
+                            m.name
+                        ))
+                        .font(p.k.ty.small)
+                        .color(colors.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("Clear filter")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut AppState| {
+                                s.machine_search_input = rune::TextEdit::default();
+                                s.machine_filter_running_only = false;
+                            })
+                            .build(p.k)
+                            .key("machine-clear-filter-btn"),
+                    ),
+            );
+        }
+        detail_col_inner.child(tabs).child(scroll_pane(
+            "machine-detail-area",
+            "machine-detail-scroll",
+            scroll_inner,
+            p,
+        ))
+    } else {
+        col().grow(1.0).min_w(0.0).child(
+            card(p).child(
+                text(
+                    "Select a machine on the left to inspect controls, URLs, logs, and readiness.",
+                )
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+            ),
+        )
+    };
+
+    root.child(
+        row()
+            .grow(1.0)
+            .w_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .gap(METRICS.gap_md)
+            .child(list_col)
+            .child(detail_col),
+    )
+}

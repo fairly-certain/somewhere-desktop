@@ -1,0 +1,418 @@
+//! Machine detail header, create-machine drawer, and lifecycle controls tab.
+
+use rune::{El, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Divider, TextInput};
+
+use crate::format::{format_status_pill, is_destructive_capability};
+use crate::model::{DecisionItem, MachineActivity, MachineInfo};
+use crate::state::{AppState, ConfirmAction};
+use crate::theme::{METRICS, Paint};
+use crate::ui::shared::{
+    activity_strip, card, field_group, kv_row, neutral_badge, status_pill, warning_banner,
+};
+use crate::ui::{decisions, icons};
+
+fn submit_create_machine(s: &mut AppState) {
+    let name = s.create_machine_name.text.trim().to_owned();
+    if name.is_empty() {
+        s.set_error("Enter a machine name to create.");
+        return;
+    }
+    let instance = s.create_machine_provider.text.trim().to_owned();
+    let mut payload = serde_json::json!({ "machine": name });
+    if !instance.is_empty() {
+        payload["instance"] = serde_json::Value::String(instance);
+    }
+    s.create_machine_name = rune::TextEdit::default();
+    s.show_create_machine = false;
+    s.submit_intent(
+        sw_names::MACHINE_CREATE_V1,
+        payload.to_string(),
+        format!("Create {name}"),
+        Some(name),
+        None,
+    );
+}
+
+pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
+    let live = state.is_live();
+    let mut box_el = card(p)
+        .key("create-machine-form")
+        .child(text("Create machine").font(p.card_title()).color(p.text()))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_end()
+                .gap(METRICS.gap_sm)
+                .child(
+                    field_group(
+                        "Machine name",
+                        TextInput::new(&state.create_machine_name)
+                            .label("Machine name")
+                            .placeholder("e.g. dev-box or ticket-123")
+                            .width(None)
+                            .disabled(!live)
+                            .on_edit(|s: &mut AppState| &mut s.create_machine_name)
+                            .on_submit(|s: &mut AppState, _tx: &mut Tx| submit_create_machine(s))
+                            .build(p.k)
+                            .key("create-machine-name")
+                            .w_full(),
+                        p,
+                    )
+                    .grow(1.0),
+                )
+                .child(field_group(
+                    "Provider (optional)",
+                    TextInput::new(&state.create_machine_provider)
+                        .label("Provider instance")
+                        .placeholder("auto")
+                        .width(Some(190.0))
+                        .disabled(!live)
+                        .on_edit(|s: &mut AppState| &mut s.create_machine_provider)
+                        .on_submit(|s: &mut AppState, _tx: &mut Tx| submit_create_machine(s))
+                        .build(p.k)
+                        .key("create-machine-provider"),
+                    p,
+                ))
+                .child(
+                    Button::new("Create")
+                        .variant(ButtonVariant::Contrast)
+                        .icon(&icons::PLUS)
+                        .disabled(!live)
+                        .on_press(submit_create_machine)
+                        .build(p.k)
+                        .key("create-machine-submit"),
+                ),
+        );
+
+    if !state.providers.is_empty() {
+        let mut chips = row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .gap(METRICS.gap_xs)
+            .child(text("Quick pick:").font(p.k.ty.small).color(p.muted()));
+        for prov in state.providers.iter().take(4) {
+            let inst = prov.instance.clone();
+            let active = state.create_machine_provider.text.trim() == inst;
+            let label = format!("{} ({})", prov.instance, prov.cost_label);
+            chips = chips.child(
+                Button::new(label)
+                    .variant(if active {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(move |s: &mut AppState| {
+                        s.create_machine_provider.text = inst.clone();
+                    })
+                    .build(p.k)
+                    .key(format!("create-provider-chip-{}", prov.instance)),
+            );
+        }
+        box_el = box_el.child(chips);
+    }
+
+    box_el
+}
+
+fn machine_args_json(m: &MachineInfo, include_generation: bool) -> String {
+    let mut payload = serde_json::json!({ "machine": m.machine });
+    if !m.provider_instance.is_empty() {
+        payload["instance"] = serde_json::Value::String(m.provider_instance.clone());
+    }
+    if include_generation && m.generation > 0 {
+        payload["resource_generation"] = serde_json::json!(m.generation);
+    }
+    payload.to_string()
+}
+
+pub(crate) fn selected_machine_header(
+    m: &MachineInfo,
+    activity: Option<&MachineActivity>,
+    live: bool,
+    p: Paint,
+) -> El {
+    let pill = if !live {
+        neutral_badge("Cached", p)
+    } else if let Some(act) = activity {
+        let colors = if act.needs_approval {
+            p.warning_colors()
+        } else {
+            p.info_colors()
+        };
+        status_pill(&act.pill, colors, p)
+    } else if m.is_running() {
+        status_pill(&format_status_pill(&m.observed), p.success_colors(), p)
+    } else {
+        neutral_badge(&format_status_pill(&m.observed), p)
+    };
+
+    let mut header = row()
+        .key("machine-detail-header")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&m.name)
+                        .font(p.detail_title())
+                        .color(p.text())
+                        .level(2),
+                )
+                .child(
+                    text(format!("{} · {} · {}", m.provider, m.host, m.platform))
+                        .font(p.k.ty.small)
+                        .color(p.muted()),
+                ),
+        );
+
+    if let Some(ticket) = &m.ticket {
+        header = header.child(neutral_badge(ticket, p));
+    }
+    header.child(pill)
+}
+
+pub(crate) fn controls_tab(
+    state: &AppState,
+    m: &MachineInfo,
+    activity: Option<&MachineActivity>,
+    machine_decisions: &[&DecisionItem],
+    p: Paint,
+) -> El {
+    let live = state.is_live();
+    let actionable = live && m.reachable;
+    let busy = activity.is_some();
+    let is_starting = activity.is_some_and(|a| a.capability == sw_names::MACHINE_START_V1);
+    let is_stopping = activity.is_some_and(|a| a.capability == sw_names::MACHINE_STOP_V1);
+    let target_start = m.machine.clone();
+    let start_args = machine_args_json(m, false);
+    let target_stop = m.machine.clone();
+    let stop_args = machine_args_json(m, true);
+    let target_refresh = m.machine.clone();
+    let refresh_args = machine_args_json(m, false);
+    let target_prov = m.machine.clone();
+    let prov_args = machine_args_json(m, false);
+    let target_ckpt = m.machine.clone();
+    let ckpt_args = machine_args_json(m, false);
+    let target_rev = m.machine.clone();
+    let rev_args = machine_args_json(m, false);
+    let target_del = m.machine.clone();
+
+    let primary_row = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            Button::new(if is_starting { "Starting…" } else { "Start" })
+                .variant(if !m.is_running() && !busy {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .icon(&icons::PLAY)
+                .disabled(!actionable || busy || m.is_running())
+                .on_press(move |s: &mut AppState| {
+                    s.submit_intent(
+                        sw_names::MACHINE_START_V1,
+                        start_args.clone(),
+                        format!("Start {target_start}"),
+                        Some(target_start.clone()),
+                        None,
+                    );
+                })
+                .build(p.k)
+                .key("machine-action-start"),
+        )
+        .child(
+            Button::new(if is_stopping { "Stopping…" } else { "Stop" })
+                .variant(if m.is_running() && !busy {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .icon(&icons::STOP)
+                .disabled(!actionable || busy || !m.is_running())
+                .on_press(move |s: &mut AppState| {
+                    s.submit_intent(
+                        sw_names::MACHINE_STOP_V1,
+                        stop_args.clone(),
+                        format!("Stop {target_stop}"),
+                        Some(target_stop.clone()),
+                        None,
+                    );
+                })
+                .build(p.k)
+                .key("machine-action-stop"),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Neutral)
+                .icon(&icons::REFRESH)
+                .disabled(!actionable || busy)
+                .on_press(move |s: &mut AppState| {
+                    s.submit_intent(
+                        sw_names::MACHINE_REFRESH_V1,
+                        refresh_args.clone(),
+                        format!("Refresh {target_refresh}"),
+                        Some(target_refresh.clone()),
+                        None,
+                    );
+                })
+                .build(p.k)
+                .key("machine-action-refresh"),
+        )
+        .child(
+            Button::new("Provision")
+                .variant(ButtonVariant::Neutral)
+                .disabled(!actionable || busy)
+                .on_press(move |s: &mut AppState| {
+                    s.submit_intent(
+                        sw_names::MACHINE_PROVISION_V1,
+                        prov_args.clone(),
+                        format!("Provision {target_prov}"),
+                        Some(target_prov.clone()),
+                        None,
+                    );
+                })
+                .build(p.k)
+                .key("machine-action-provision"),
+        );
+
+    let secondary_row = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            Button::new("Checkpoint")
+                .variant(ButtonVariant::Outline)
+                .disabled(!actionable || busy)
+                .on_press(move |s: &mut AppState| {
+                    s.submit_intent(
+                        sw_names::MACHINE_CHECKPOINT_V1,
+                        ckpt_args.clone(),
+                        format!("Checkpoint {target_ckpt}"),
+                        Some(target_ckpt.clone()),
+                        None,
+                    );
+                })
+                .build(p.k)
+                .key("machine-action-checkpoint"),
+        )
+        .child(
+            Button::new("Revert")
+                .variant(if is_destructive_capability(sw_names::MACHINE_REVERT_V1) {
+                    ButtonVariant::Warning
+                } else {
+                    ButtonVariant::Outline
+                })
+                .disabled(!actionable || busy)
+                .on_press(move |s: &mut AppState| {
+                    s.submit_intent(
+                        sw_names::MACHINE_REVERT_V1,
+                        rev_args.clone(),
+                        format!("Revert {target_rev}"),
+                        Some(target_rev.clone()),
+                        None,
+                    );
+                })
+                .build(p.k)
+                .key("machine-action-revert"),
+        )
+        .child(spacer())
+        .child(
+            Button::new("Delete…")
+                .variant(ButtonVariant::Danger)
+                .icon(&icons::TRASH)
+                .disabled(!actionable || busy)
+                .on_press(move |s: &mut AppState| {
+                    s.confirm_action = Some(ConfirmAction::DeleteMachine(target_del.clone()));
+                })
+                .build(p.k)
+                .key("machine-action-delete"),
+        );
+
+    let mut controls_card = card(p)
+        .child(
+            text("Lifecycle controls")
+                .font(p.card_title())
+                .color(p.text()),
+        )
+        .child(Divider::horizontal().build(p.k));
+
+    if !m.reachable {
+        let msg = if let Some(warn) = state.coverage_warning_for(m) {
+            format!(
+                "Host {} ({}) is {}: {} Controls are disabled until this peer reconnects.",
+                m.host, m.owner, warn.status, warn.detail
+            )
+        } else {
+            format!(
+                "Host {} ({}) is currently unreachable (freshness: {}). Showing last known row; controls are disabled until this peer reconnects.",
+                m.host, m.owner, m.owner_freshness
+            )
+        };
+        controls_card = controls_card.child(warning_banner("machine-unreachable-banner", &msg, p));
+    }
+
+    controls_card = controls_card.child(primary_row).child(secondary_row);
+
+    if let Some(act) = activity {
+        let cancel = if act.cancel_requested {
+            None
+        } else {
+            act.operation_id
+                .clone()
+                .map(|id| (id, "machine-activity-cancel"))
+        };
+        controls_card = controls_card.child(activity_strip(
+            "machine-activity-strip",
+            &act.pill,
+            &act.detail,
+            act.needs_approval,
+            cancel,
+            live,
+            p,
+        ));
+    }
+
+    let mut details_card = card(p)
+        .child(text("Machine details").font(p.card_title()).color(p.text()))
+        .child(Divider::horizontal().build(p.k))
+        .child(kv_row("Target", &m.machine, p))
+        .child(kv_row(
+            "Provider / instance",
+            &format!("{} ({})", m.provider, m.provider_instance),
+            p,
+        ))
+        .child(kv_row(
+            "Host / platform",
+            &format!("{} · {}", m.host, m.platform),
+            p,
+        ))
+        .child(kv_row(
+            "Owner / freshness",
+            &format!("{} · {}", m.owner, m.owner_freshness),
+            p,
+        ))
+        .child(kv_row("Generation", &format!("gen {}", m.generation), p));
+    if let Some(ticket) = &m.ticket {
+        details_card = details_card.child(kv_row("Ticket", ticket, p));
+    }
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(METRICS.gap_md)
+        .child(controls_card);
+    for dec in machine_decisions {
+        body = body.child(decisions::decision_card(state, dec, p));
+    }
+    body.child(details_card)
+}

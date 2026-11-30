@@ -1,0 +1,65 @@
+# Somewhere Desktop (Rune) — standalone Cargo workspace.
+#
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "somewhere-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Cross-platform native desktop client for Somewhere (FairlyCertain), built with Rune (macOS, Linux, Windows)."
+
+# Line tables keep file:line backtraces while shrinking dev/test target/ artifacts.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+codegen-units = 16
+
+# Rune is pre-release: pin a single dev rev across every rune crate and every
+# [patch.crates-io] entry below. Cargo does not inherit [patch.crates-io] from
+# dependencies. Run `python3 scripts/check-rune-pins.py` after any bump.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+naga = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+
+[dependencies]
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", tag = "v0.1.0" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", tag = "v0.1.0" }
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", tag = "v0.1.0", features = ["fake-daemon"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_must_use = "deny"

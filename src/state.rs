@@ -1,0 +1,645 @@
+//! Client view state and Intent dispatch helpers.
+//!
+//! Follows the Forge client contract (`docs/proposals/clients/README.md`):
+//! the desktop app sends Intents and folds Views through `forge-client-core`
+//! and never embeds daemon policy, placement, or retry logic.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use rune::{ColorScheme, TextEdit};
+
+use crate::backend::{BackendCommand, BackendHandle};
+use crate::model::{
+    DaemonInfoView, DaemonStatus, DecisionItem, LogStreamState, MachineCoverageWarning,
+    MachineInfo, OperationItem, ProviderItem, ProxyStatusView, ReadinessStep, VpnRule, VpnView,
+};
+use crate::platform::{Capabilities, HostOs};
+use crate::prefs::{AutoApproveMode, DesktopPrefs, load_prefs, save_prefs};
+
+/// Top-level navigation sections in the desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    Overview,
+    Machines,
+    Vpn,
+    Operations,
+    Settings,
+}
+
+impl Section {
+    pub(crate) const ALL: &[Self] = &[
+        Self::Overview,
+        Self::Machines,
+        Self::Vpn,
+        Self::Operations,
+        Self::Settings,
+    ];
+
+    #[must_use]
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "nav-overview",
+            Self::Machines => "nav-machines",
+            Self::Vpn => "nav-vpn",
+            Self::Operations => "nav-operations",
+            Self::Settings => "nav-settings",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Machines => "Machines",
+            Self::Vpn => "VPN",
+            Self::Operations => "Operations",
+            Self::Settings => "Settings",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Overview => "Quick actions across your machines, work VPN, and pending approvals",
+            Self::Machines => {
+                "Start, stop, open ports, stream logs, and check readiness across your fleet"
+            }
+            Self::Vpn => "Work VPN connection, one-shot MFA codes, and hostname routing rules",
+            Self::Operations => "Pending approvals and live activity history from this session",
+            Self::Settings => {
+                "Appearance, desktop auto-approval, compute providers, and daemon diagnostics"
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn shortcut_digit(self) -> char {
+        match self {
+            Self::Overview => '1',
+            Self::Machines => '2',
+            Self::Vpn => '3',
+            Self::Operations => '4',
+            Self::Settings => '5',
+        }
+    }
+}
+
+/// Active sub-tab in the Machines detail panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MachineDetailTab {
+    Controls,
+    Access,
+    Logs,
+    Readiness,
+}
+
+impl MachineDetailTab {
+    #[must_use]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Controls => 0,
+            Self::Access => 1,
+            Self::Logs => 2,
+            Self::Readiness => 3,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Access,
+            2 => Self::Logs,
+            3 => Self::Readiness,
+            _ => Self::Controls,
+        }
+    }
+}
+
+/// Two-step confirmation target for destructive or high-impact actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfirmAction {
+    DeleteMachine(String),
+    RemoveRule { action: String, name: String },
+    EnableAllAutoApprove,
+}
+
+/// Root state for `somewhere-desktop`.
+#[derive(Debug, Clone)]
+pub(crate) struct AppState {
+    pub(crate) section: Section,
+    pub(crate) appearance: ColorScheme,
+    pub(crate) auto_approve: AutoApproveMode,
+    pub(crate) prefs_path: Option<PathBuf>,
+    pub(crate) auto_answered_ops: BTreeSet<String>,
+    pub(crate) auto_in_flight_ops: BTreeSet<String>,
+    pub(crate) pending_decision_answers: BTreeSet<String>,
+    pub(crate) decision_errors: BTreeMap<String, String>,
+
+    pub(crate) capabilities: Capabilities,
+    pub(crate) context_name: String,
+    pub(crate) socket_path: String,
+    pub(crate) daemon_status: DaemonStatus,
+    pub(crate) daemon_info: Option<DaemonInfoView>,
+    pub(crate) initial_load_pending: bool,
+    pub(crate) refreshing: bool,
+    pub(crate) last_error: Option<String>,
+    pub(crate) toast: Option<String>,
+    pub(crate) toast_seq: u64,
+    pub(crate) copied_key: Option<(String, u64)>,
+
+    pub(crate) machines: Vec<MachineInfo>,
+    pub(crate) machines_coverage_warnings: Vec<MachineCoverageWarning>,
+    pub(crate) machines_cached: bool,
+    pub(crate) machines_age_ms: u64,
+    pub(crate) selected_machine: Option<String>,
+    pub(crate) machine_tab: MachineDetailTab,
+    pub(crate) machine_search_input: TextEdit,
+    pub(crate) machine_filter_running_only: bool,
+    pub(crate) show_advanced_forward: bool,
+
+    pub(crate) vpn: VpnView,
+    pub(crate) rules: Vec<VpnRule>,
+    pub(crate) show_advanced_vpn: bool,
+    pub(crate) pending_vpn_submit: Option<String>,
+    pub(crate) vpn_readiness: Vec<ReadinessStep>,
+    pub(crate) machine_readiness: Vec<ReadinessStep>,
+    pub(crate) machine_readiness_by_instance: BTreeMap<String, Vec<ReadinessStep>>,
+    pub(crate) daemon_readiness: Vec<ReadinessStep>,
+
+    pub(crate) decisions: Vec<DecisionItem>,
+    pub(crate) providers: Vec<ProviderItem>,
+    pub(crate) operations: Vec<OperationItem>,
+    /// Optimistic in-flight machine submissions (machine target -> capability) before `forged`
+    /// returns `202 Accepted`, ensuring zero-lag `"Starting…"` / `"Stopping…"` feedback.
+    pub(crate) pending_machine_submits: BTreeMap<String, String>,
+    pub(crate) proxy_status: ProxyStatusView,
+    pub(crate) logs: LogStreamState,
+
+    // Interactive form buffers (empty by default so placeholders and visible labels stay crisp).
+    pub(crate) code_input: TextEdit,
+    pub(crate) rule_name_input: TextEdit,
+    pub(crate) rule_filter_input: TextEdit,
+    pub(crate) rule_action_idx: usize,
+    pub(crate) create_machine_name: TextEdit,
+    pub(crate) create_machine_provider: TextEdit,
+    pub(crate) show_create_machine: bool,
+    pub(crate) forward_port_input: TextEdit,
+    pub(crate) preview_port_input: TextEdit,
+    pub(crate) resolved_preview: Option<(String, u16, String, String)>,
+    pub(crate) log_components_input: TextEdit,
+    pub(crate) log_filter_input: TextEdit,
+    pub(crate) confirm_action: Option<ConfirmAction>,
+
+    pub(crate) backend: Option<BackendHandle>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let caps = Capabilities::for_os(HostOs::current());
+        Self {
+            section: Section::Overview,
+            appearance: ColorScheme::System,
+            auto_approve: AutoApproveMode::Off,
+            prefs_path: None,
+            auto_answered_ops: BTreeSet::new(),
+            auto_in_flight_ops: BTreeSet::new(),
+            pending_decision_answers: BTreeSet::new(),
+            decision_errors: BTreeMap::new(),
+            capabilities: caps,
+            context_name: "personal".into(),
+            socket_path: caps.os.default_socket_hint().into(),
+            daemon_status: DaemonStatus::Reconnecting,
+            daemon_info: None,
+            initial_load_pending: false,
+            refreshing: false,
+            last_error: None,
+            toast: None,
+            toast_seq: 0,
+            copied_key: None,
+            machines: Vec::new(),
+            machines_coverage_warnings: Vec::new(),
+            machines_cached: false,
+            machines_age_ms: 0,
+            selected_machine: None,
+            machine_tab: MachineDetailTab::Controls,
+            machine_search_input: TextEdit::default(),
+            machine_filter_running_only: false,
+            show_advanced_forward: false,
+            vpn: VpnView::default(),
+            rules: Vec::new(),
+            show_advanced_vpn: false,
+            pending_vpn_submit: None,
+            vpn_readiness: Vec::new(),
+            machine_readiness: Vec::new(),
+            machine_readiness_by_instance: BTreeMap::new(),
+            daemon_readiness: Vec::new(),
+            decisions: Vec::new(),
+            providers: Vec::new(),
+            operations: Vec::new(),
+            pending_machine_submits: BTreeMap::new(),
+            proxy_status: ProxyStatusView::default(),
+            logs: LogStreamState::default(),
+            code_input: TextEdit::default(),
+            rule_name_input: TextEdit::default(),
+            rule_filter_input: TextEdit::default(),
+            rule_action_idx: 0,
+            create_machine_name: TextEdit::default(),
+            create_machine_provider: TextEdit::default(),
+            show_create_machine: false,
+            forward_port_input: TextEdit::default(),
+            preview_port_input: TextEdit::default(),
+            resolved_preview: None,
+            log_components_input: TextEdit::default(),
+            log_filter_input: TextEdit::default(),
+            confirm_action: None,
+            backend: None,
+        }
+    }
+}
+
+impl AppState {
+    /// Creates an interactive state bound to a live background worker and local prefs file.
+    #[must_use]
+    pub(crate) fn live(socket_path: String, prefs_path: PathBuf, backend: BackendHandle) -> Self {
+        let loaded = load_prefs(&prefs_path);
+        Self {
+            socket_path,
+            appearance: loaded.appearance,
+            auto_approve: loaded.auto_approve,
+            prefs_path: Some(prefs_path),
+            initial_load_pending: true,
+            backend: Some(backend),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn persist_prefs(&mut self) {
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let prefs = DesktopPrefs {
+            appearance: self.appearance,
+            auto_approve: self.auto_approve,
+        };
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::SavePrefs { path, prefs });
+        } else if let Err(err) = save_prefs(&path, prefs) {
+            self.set_error(format!(
+                "Applied for this session only — could not save preferences: {err}"
+            ));
+        }
+    }
+
+    pub(crate) fn set_appearance(&mut self, scheme: ColorScheme) {
+        self.appearance = scheme;
+        self.persist_prefs();
+    }
+
+    /// Updates Desktop auto-approval for **future** prompts only.
+    ///
+    /// Existing queued prompts are explicitly marked skipped so changing this setting never
+    /// retroactively approves an already-waiting prompt (such as a pending deletion).
+    pub(crate) fn set_auto_approve(&mut self, mode: AutoApproveMode) {
+        if mode != AutoApproveMode::Off {
+            for dec in &self.decisions {
+                self.auto_answered_ops.insert(dec.operation.clone());
+            }
+        }
+        self.auto_approve = mode;
+        self.persist_prefs();
+    }
+
+    #[must_use]
+    pub(crate) fn is_live(&self) -> bool {
+        self.daemon_status.is_live()
+    }
+
+    #[must_use]
+    pub(crate) fn current_machine(&self) -> Option<&MachineInfo> {
+        let sel = self.selected_machine.as_deref()?;
+        self.machines.iter().find(|m| m.machine == sel)
+    }
+
+    #[must_use]
+    pub(crate) fn self_daemon_id(&self) -> Option<&str> {
+        self.daemon_info.as_ref().map(|d| d.id.as_str())
+    }
+
+    #[must_use]
+    pub(crate) fn coverage_warning_for(&self, m: &MachineInfo) -> Option<&MachineCoverageWarning> {
+        self.machines_coverage_warnings
+            .iter()
+            .find(|w| w.source == m.owner || w.source == m.source)
+    }
+
+    /// Shows an error toast, clearing any older status toast so dismissing never reveals stale state.
+    pub(crate) fn set_error(&mut self, msg: impl Into<String>) {
+        self.last_error = Some(msg.into());
+        self.toast = None;
+    }
+
+    /// Shows an auto-dismissing status toast, clearing any older error toast.
+    pub(crate) fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toast = Some(msg.into());
+        self.last_error = None;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ScheduleToastExpiry {
+                seq: self.toast_seq,
+            });
+        }
+    }
+
+    /// Briefly flips a copy button to `"Copied"` inline (auto-resetting after 1.6 s).
+    pub(crate) fn mark_copied(&mut self, key: impl Into<String>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.copied_key = Some((key.into(), self.toast_seq));
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ScheduleCopiedExpiry {
+                seq: self.toast_seq,
+            });
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_copied(&self, key: &str) -> bool {
+        self.copied_key
+            .as_ref()
+            .is_some_and(|(k, _)| k.as_str() == key)
+    }
+
+    #[must_use]
+    pub(crate) fn running_machine_count(&self) -> usize {
+        self.machines.iter().filter(|m| m.is_running()).count()
+    }
+
+    #[must_use]
+    pub(crate) fn pending_code_decision(&self) -> Option<&DecisionItem> {
+        self.decisions.iter().find(|d| d.is_code_entry())
+    }
+
+    #[must_use]
+    pub(crate) fn cached_age_ms(&self) -> u64 {
+        self.machines_age_ms
+            .max(self.vpn.age_ms)
+            .max(self.daemon_info.as_ref().map_or(0, |d| d.age_ms))
+    }
+
+    /// Submits a typed Intent to `forged` via `forge-client-core`.
+    pub(crate) fn submit_intent(
+        &mut self,
+        capability: &str,
+        arguments_json: String,
+        summary: impl Into<String>,
+        machine: Option<String>,
+        forward_port: Option<u16>,
+    ) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; cached views are read-only.");
+            return;
+        }
+        let summary = summary.into();
+        if let Some(backend) = &self.backend {
+            if let Some(ref target) = machine
+                && capability != sw_names::MACHINE_FORWARD_V1
+            {
+                self.pending_machine_submits
+                    .insert(target.clone(), capability.to_owned());
+            } else if capability.starts_with("vpn.") {
+                self.pending_vpn_submit = Some(capability.to_owned());
+            }
+            backend.send(BackendCommand::SubmitIntent {
+                capability: capability.to_owned(),
+                arguments_json,
+                summary: summary.clone(),
+                machine,
+                forward_port,
+                open_when_ready: false,
+            });
+            self.set_toast(format!("Sending {summary}…"));
+        } else {
+            let id = format!("op_fixture_{}", self.operations.len() + 1);
+            self.operations.insert(
+                0,
+                OperationItem {
+                    id,
+                    capability: capability.to_owned(),
+                    state: "accepted".into(),
+                    terminal: false,
+                    cancel_requested: false,
+                    summary: summary.clone(),
+                    stages: vec!["accepted".into()],
+                    error: None,
+                    machine,
+                    forward_port,
+                    forward_listen: forward_port.map(|p| format!("http://127.0.0.1:{p}/")),
+                    open_when_ready: false,
+                },
+            );
+            self.set_toast(format!("Submitted {summary}"));
+        }
+    }
+
+    /// Validates a 6-digit one-shot MFA code before clearing the input buffer and submitting.
+    pub(crate) fn submit_code_answer(&mut self, operation: &str, attempt: &str) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; cannot submit verification code.");
+            return;
+        }
+        let cleaned: String = self
+            .code_input
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .collect();
+        if cleaned.len() != 6 || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            self.decision_errors.insert(
+                operation.to_owned(),
+                "Enter a 6-digit numeric code from your authenticator app.".into(),
+            );
+            return;
+        }
+        self.decision_errors.remove(operation);
+        self.code_input = TextEdit::default();
+        let arguments_json = serde_json::json!({ "code": cleaned }).to_string();
+        if let Some(backend) = &self.backend {
+            self.pending_decision_answers.insert(operation.to_owned());
+            backend.send(BackendCommand::AnswerDecision {
+                operation: operation.to_owned(),
+                attempt: attempt.to_owned(),
+                arguments_json,
+                is_auto: false,
+            });
+        } else {
+            self.decisions.retain(|d| d.operation != operation);
+            self.set_toast("Verification code submitted");
+        }
+    }
+
+    /// Submits a policy reply (`once`, `always`, `reject`) for a pending Decision.
+    ///
+    /// Keeps the card in a disabled `Sending reply…` state until the daemon acknowledges it.
+    pub(crate) fn submit_policy_answer(&mut self, operation: &str, attempt: &str, reply: &str) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; cannot answer decision.");
+            return;
+        }
+        self.decision_errors.remove(operation);
+        let arguments_json = serde_json::json!({ "reply": reply }).to_string();
+        if let Some(backend) = &self.backend {
+            self.pending_decision_answers.insert(operation.to_owned());
+            backend.send(BackendCommand::AnswerDecision {
+                operation: operation.to_owned(),
+                attempt: attempt.to_owned(),
+                arguments_json,
+                is_auto: false,
+            });
+        } else {
+            self.decisions.retain(|d| d.operation != operation);
+            self.set_toast(format!("Replied '{reply}'"));
+        }
+    }
+
+    /// Submits an explicit confirmation (`confirmed: true`) for a `Confirm` interaction.
+    pub(crate) fn submit_confirm_answer(&mut self, operation: &str, attempt: &str) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; cannot confirm action.");
+            return;
+        }
+        self.decision_errors.remove(operation);
+        let arguments_json = serde_json::json!({ "confirmed": true }).to_string();
+        if let Some(backend) = &self.backend {
+            self.pending_decision_answers.insert(operation.to_owned());
+            backend.send(BackendCommand::AnswerDecision {
+                operation: operation.to_owned(),
+                attempt: attempt.to_owned(),
+                arguments_json,
+                is_auto: false,
+            });
+        } else {
+            self.decisions.retain(|d| d.operation != operation);
+            self.set_toast("Confirmed action");
+        }
+    }
+
+    pub(crate) fn cancel_operation(&mut self, operation: &str) {
+        if !self.is_live() {
+            return;
+        }
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::CancelOperation {
+                operation: operation.to_owned(),
+            });
+        }
+        if let Some(op) = self.operations.iter_mut().find(|o| o.id == operation) {
+            op.cancel_requested = true;
+        }
+        self.set_toast("Cancel requested");
+    }
+
+    pub(crate) fn undo_operation(&mut self, operation: &str) {
+        if !self.is_live() {
+            return;
+        }
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::UndoOperation {
+                operation: operation.to_owned(),
+            });
+        }
+        self.set_toast("Undo requested");
+    }
+
+    pub(crate) fn start_logs(&mut self, machine: String, follow: bool) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; live log streaming unavailable.");
+            return;
+        }
+        let components: Vec<String> = self
+            .log_components_input
+            .text
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let filter = {
+            let trimmed = self.log_filter_input.text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::StartLogs {
+                machine,
+                components,
+                filter,
+                follow,
+            });
+        } else {
+            self.logs.machine = Some(machine);
+            self.logs.active = true;
+            self.logs.follow = follow;
+            self.logs.status_note = "Streaming live output".into();
+        }
+    }
+
+    pub(crate) fn stop_logs(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::StopLogs);
+        }
+        self.logs.active = false;
+        self.logs.status_note = "Stopped".into();
+    }
+
+    pub(crate) fn clear_logs(&mut self) {
+        self.logs.lines.clear();
+    }
+
+    pub(crate) fn refresh_all(&mut self) {
+        if let Some(backend) = &self.backend {
+            self.refreshing = true;
+            backend.send(BackendCommand::ProbeAndRefresh);
+            self.set_toast("Refreshing…");
+        } else {
+            self.set_toast("Views refreshed");
+        }
+    }
+
+    pub(crate) fn refresh_readiness(&mut self, subject: &str, instance: Option<String>) {
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::RefreshReadiness {
+                subject: subject.to_owned(),
+                instance,
+            });
+        }
+    }
+
+    /// Resolves a machine's server-side preview URL (`POST /v1/preview/url`) off the UI thread.
+    pub(crate) fn resolve_preview_url(
+        &mut self,
+        machine: String,
+        port: u16,
+        instance: Option<String>,
+        open_in_browser: bool,
+    ) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; cannot open port.");
+            return;
+        }
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ResolvePreviewUrl {
+                machine: machine.clone(),
+                port,
+                instance,
+                open_in_browser,
+            });
+            self.set_toast(format!("Opening {machine} :{port}…"));
+        } else {
+            let clean = format!("https://{}-{port}.boat.dev", machine.replace('/', "-"));
+            self.resolved_preview = Some((machine, port, clean.clone(), "token_url".into()));
+            self.set_toast(format!("Opened {clean}"));
+        }
+    }
+}

@@ -1,0 +1,389 @@
+//! Pending Decisions and one-shot MFA code entry surfaces.
+//!
+//! Unknown interaction kinds and places are shown read-only and never offer an answer action.
+//! One-shot codes are validated before clearing the input field and never written to SQLite or logs.
+
+use rune::{El, Tx, row, text};
+use rune_kit::{Button, ButtonVariant, Divider, Loader, TextInput};
+
+use crate::format::{format_deadline_label, human_capability_title, is_destructive_capability};
+use crate::model::{DecisionItem, InteractionKindView};
+use crate::state::{AppState, MachineDetailTab, Section};
+use crate::theme::{METRICS, Paint};
+use crate::ui::shared::{card, field_group, neutral_badge, status_pill};
+
+/// Compact alert bar shown on Overview when any Decision awaits a reply.
+#[must_use]
+pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
+    let first = state.decisions.first()?;
+    let colors = p.warning_colors();
+    let count = state.decisions.len();
+    let title = human_capability_title(&first.action);
+    let headline = if first.is_code_entry() {
+        format!("MFA code required ({}): {}", first.subject, first.summary)
+    } else if count == 1 {
+        format!("Action required — {title}: {}", first.summary)
+    } else {
+        format!("{count} actions waiting — earliest: {}", first.summary)
+    };
+    let jump_label = if first.is_code_entry() {
+        "Enter code"
+    } else if first.action.starts_with("machine.") {
+        "Review in Machines"
+    } else {
+        "Review actions"
+    };
+    let is_machine = !first.is_code_entry() && first.action.starts_with("machine.");
+    let target = if first.is_code_entry() && state.section != Section::Vpn {
+        Section::Vpn
+    } else if is_machine {
+        Section::Machines
+    } else {
+        Section::Operations
+    };
+    let subject_for_jump = first.subject.clone();
+
+    Some(
+        row()
+            .key("decision-urgent-banner")
+            .role("status")
+            .w_full()
+            .min_w(0.0)
+            .padding(METRICS.gap_sm)
+            .gap(METRICS.gap_sm)
+            .items_center()
+            .radius(p.k.radius.md)
+            .fill(colors.bg)
+            .border(1.0, colors.border)
+            .child(
+                text(headline)
+                    .font(p.k.ty.ui_medium)
+                    .color(colors.fg)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new(jump_label)
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(move |s: &mut AppState| {
+                        if is_machine {
+                            let suffix = format!("/{subject_for_jump}");
+                            if let Some(found) = s.machines.iter().find(|m| {
+                                m.machine == subject_for_jump
+                                    || m.name == subject_for_jump
+                                    || m.key == subject_for_jump
+                                    || subject_for_jump.ends_with(&format!("/{}", m.name))
+                                    || m.machine.ends_with(&suffix)
+                            }) {
+                                s.selected_machine = Some(found.machine.clone());
+                            }
+                            s.machine_tab = MachineDetailTab::Controls;
+                        }
+                        s.section = target;
+                    })
+                    .build(p.k)
+                    .key("decision-banner-open"),
+            ),
+    )
+}
+
+/// Interactive card for one pending Decision (code entry, policy approval, or read-only notice).
+#[must_use]
+pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> El {
+    let live = state.is_live();
+    let sending = state.pending_decision_answers.contains(&item.operation);
+    let inline_error = state.decision_errors.get(&item.operation);
+    let destructive = is_destructive_capability(&item.action);
+    let title = human_capability_title(&item.action);
+    let (deadline_text, expired) =
+        format_deadline_label(&item.deadline, &item.asked_at, state.backend.is_some());
+    let expiry_effect = match item.on_expiry.as_str() {
+        "deny" => "denies if unanswered",
+        "fail" => "fails if unanswered",
+        other => other,
+    };
+    let actionable = live && !sending && !expired;
+
+    let mut box_el = card(p)
+        .key(format!("decision-{}", item.operation))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(title)
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(neutral_badge(&item.subject, p))
+                .child(status_pill(
+                    if expired {
+                        "Expired"
+                    } else if sending {
+                        "Sending…"
+                    } else if item.is_code_entry() {
+                        "Code entry"
+                    } else if destructive {
+                        "High-impact approval"
+                    } else {
+                        "Awaiting reply"
+                    },
+                    if expired || destructive {
+                        p.danger_colors()
+                    } else if sending {
+                        p.info_colors()
+                    } else {
+                        p.warning_colors()
+                    },
+                    p,
+                )),
+        )
+        .child(
+            text(&item.summary)
+                .font(p.k.ty.ui)
+                .color(p.text())
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            text(format!(
+                "{deadline_text} · {expiry_effect} · {}",
+                item.operation
+            ))
+            .font(p.k.ty.small)
+            .color(if expired {
+                p.danger_colors().fg
+            } else {
+                p.muted()
+            })
+            .wrap()
+            .w_full(),
+        );
+
+    if let Some(err) = inline_error {
+        box_el = box_el.child(
+            text(err)
+                .font(p.k.ty.small)
+                .color(p.danger_colors().fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    box_el = box_el.child(Divider::horizontal().build(p.k));
+
+    if sending {
+        box_el = box_el.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Loader::new()
+                        .size(14.0)
+                        .color(p.info_colors().fg)
+                        .build(p.k),
+                )
+                .child(
+                    text("Sending reply to daemon…")
+                        .font(p.k.ty.ui)
+                        .color(p.muted()),
+                ),
+        );
+        return box_el;
+    }
+
+    if let Some(inter) = &item.interaction {
+        match &inter.kind {
+            InteractionKindView::CodeEntry => {
+                let op_submit = item.operation.clone();
+                let att_submit = item.attempt_key().to_owned();
+                let op_btn = item.operation.clone();
+                let att_btn = item.attempt_key().to_owned();
+
+                if !inter.purpose.is_empty() && inter.purpose != item.summary {
+                    box_el = box_el.child(
+                        text(&inter.purpose)
+                            .font(p.k.ty.ui)
+                            .color(p.text())
+                            .wrap()
+                            .w_full(),
+                    );
+                }
+
+                let input = TextInput::new(&state.code_input)
+                    .label("Verification code")
+                    .placeholder("Enter 6-digit code…")
+                    .width(None)
+                    .disabled(!actionable)
+                    .on_edit(|s: &mut AppState| &mut s.code_input)
+                    .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                        s.submit_code_answer(&op_submit, &att_submit);
+                    })
+                    .build(p.k)
+                    .key("vpn-code-input")
+                    .w_full();
+
+                let submit = Button::new("Submit code")
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(!actionable)
+                    .on_press(move |s: &mut AppState| {
+                        s.submit_code_answer(&op_btn, &att_btn);
+                    })
+                    .build(p.k)
+                    .key("vpn-code-submit");
+
+                box_el = box_el
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .items_end()
+                            .gap(METRICS.gap_sm)
+                            .child(field_group("One-time verification code", input, p).grow(1.0))
+                            .child(submit),
+                    )
+                    .child(
+                        text("Cleared from the input field on send and never written to local SQLite or logs.")
+                            .font(p.k.ty.small)
+                            .color(p.muted())
+                            .wrap()
+                            .w_full(),
+                    );
+            }
+            InteractionKindView::Browser => {
+                box_el = box_el.child(
+                    text(format!(
+                        "This action requires completing authentication in your browser ({}). Finish the browser prompt to continue.",
+                        inter.place
+                    ))
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                );
+            }
+            InteractionKindView::OsPrompt => {
+                box_el = box_el.child(
+                    text(format!(
+                        "Waiting on an operating-system prompt ({}). Complete the OS dialog to continue.",
+                        inter.place
+                    ))
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                );
+            }
+            InteractionKindView::Confirm => {
+                let op_yes = item.operation.clone();
+                let att_yes = item.attempt_key().to_owned();
+                let op_no = item.operation.clone();
+                let att_no = item.attempt_key().to_owned();
+                box_el = box_el.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(METRICS.gap_sm)
+                        .child(
+                            Button::new("Confirm")
+                                .variant(if destructive {
+                                    ButtonVariant::Danger
+                                } else {
+                                    ButtonVariant::Contrast
+                                })
+                                .disabled(!actionable)
+                                .on_press(move |s: &mut AppState| {
+                                    s.submit_confirm_answer(&op_yes, &att_yes);
+                                })
+                                .build(p.k)
+                                .key(format!("decision-confirm-{}", item.operation)),
+                        )
+                        .child(
+                            Button::new("Reject")
+                                .variant(ButtonVariant::Neutral)
+                                .disabled(!actionable)
+                                .on_press(move |s: &mut AppState| {
+                                    s.submit_policy_answer(&op_no, &att_no, "reject");
+                                })
+                                .build(p.k)
+                                .key(format!("decision-reject-{}", item.operation)),
+                        ),
+                );
+            }
+            InteractionKindView::Unknown(kind) => {
+                box_el = box_el.child(
+                    text(format!(
+                        "Prompt type '{kind}' is newer than this version of Somewhere Desktop. Answer it in the CLI or update the app."
+                    ))
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                );
+            }
+        }
+        return box_el;
+    }
+
+    // Policy approval ask (`replies`: once / always / reject).
+    if item.replies.is_empty() {
+        box_el = box_el.child(
+            text("No recognised reply choices offered by this daemon.")
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+        return box_el;
+    }
+
+    let mut actions = row().w_full().items_center().gap(METRICS.gap_sm);
+    for reply in &item.replies {
+        let label = match reply.as_str() {
+            "once" => "Approve once",
+            "always" => "Always approve",
+            "reject" => "Reject",
+            other => other,
+        };
+        let variant = match reply.as_str() {
+            "once" if destructive => ButtonVariant::Danger,
+            "once" => ButtonVariant::Contrast,
+            "always" => ButtonVariant::Neutral,
+            _ => ButtonVariant::Outline,
+        };
+        let op = item.operation.clone();
+        let att = item.attempt_key().to_owned();
+        let rep = reply.clone();
+        let key = format!("decision-{}-{}", item.operation, reply);
+        actions = actions.child(
+            Button::new(label)
+                .variant(variant)
+                .disabled(!actionable)
+                .on_press(move |s: &mut AppState| s.submit_policy_answer(&op, &att, &rep))
+                .build(p.k)
+                .key(key),
+        );
+    }
+    box_el = box_el.child(actions);
+
+    if item.replies.iter().any(|r| r == "always")
+        && let Some(pattern) = &item.save_pattern
+        && !pattern.trim().is_empty()
+    {
+        box_el = box_el.child(
+            text(format!("Always approve saves rule: {pattern}"))
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    box_el
+}
