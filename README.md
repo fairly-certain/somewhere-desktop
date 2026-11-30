@@ -8,14 +8,14 @@ This directory is the new desktop client basis (`somewhere-desktop`, bundle ID
 `dev.fairlycertain.somewhere`). The legacy SwiftUI app in `clients/macos/` was removed on 27
 November 2026.
 
-> **Status:** Phase 1 wired onto [`clients/core`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/clients/core/README.md). Interactive launches connect
+> **Status:** Phase 1 wired onto [`clients/core`](https://github.com/fairly-certain/somewhere/blob/d693574ca9d0dca63acd3b2e4bf5850e908a5bbd/clients/core/README.md). Interactive launches connect
 > to the live daemon socket (`SW_SOCKET` / `SOMEWHERE_SOCKET`, defaulting to
 > `~/.local/state/somewhere/sw-api.sock` with fallback to `~/.local/state/somewhere/sw-api.sock`)
 > on a background worker thread and drive **Machines** (lifecycle, URLs/web proxy, loopback port
 > forwards, raw-output log streaming, host readiness), **VPN** (tunnel controls, one-shot MFA code
 > entry, hostname rules/exceptions, resolver guard, setup & gateway readiness), **Decisions**, and
 > **Operations** (journal stages, cancel, undo). Headless `--snap` scenes and tests never touch user
-> state or the live daemon ([desktop client plan](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/clients/desktop.md)).
+> state or the live daemon.
 
 ## Getting started
 
@@ -102,8 +102,7 @@ make check
 | --- | --- |
 | [`docs/architecture.md`](docs/architecture.md) | Workspace boundary, thin-client contract (`clients/core`), OS capability matrix, and phased wiring plan |
 | [`docs/design-system.md`](docs/design-system.md) | Visual language (Swiss-timetable aesthetic on `rune-kit` tokens), 4 pt scale, AccessKit rules, and headless `--snap` verification |
-| [`docs/proposals/clients/desktop.md`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/clients/desktop.md) | Client delivery plan and milestones across macOS, Linux, and Windows |
-| [`docs/proposals/clients/client-core.md`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/clients/client-core.md) | Shared Rust client-runtime contract (`clients/core`) |
+| [`clients/core/README.md`](https://github.com/fairly-certain/somewhere/blob/d693574ca9d0dca63acd3b2e4bf5850e908a5bbd/clients/core/README.md) | Shared Rust client-runtime contract (`clients/core`) |
 
 ## Workspace isolation and Rune pin bumps
 
@@ -118,10 +117,12 @@ When bumping Rune to a newer `anomalyco/rune` `dev` revision:
 2. Update every `anomalyco/rune.git` `rev` in `Cargo.toml` to the same commit SHA.
 3. Run `make check` and inspect rendered `--snap` PNGs before committing.
 
-## First release gate
+## Updating the core pin
 
-The staged lockfile supplies the in-tree resolution as a starting point. Once
-the public core tag is available, run `cargo generate-lockfile` only if resolving
-with `cargo check` cannot update the existing lockfile. Review Git source pins in
-the resulting diff, verify all core crates resolve to the approved core tag's
-commit, then run the CI checks with `--locked` and commit the refreshed lockfile.
+Private staging uses an exact commit from `fairly-certain/somewhere`. Building
+Desktop requires read access to that repository. When updating core, set the
+same approved revision for `sw-client-core` (including its dev dependency) and
+`sw-names` in `Cargo.toml`, then run `cargo check` to refresh `Cargo.lock`.
+Check that each core package in the lockfile points to the official GitHub URL
+and the approved commit. Run the locked Clippy, test and build checks before
+committing the manifest and lockfile together.

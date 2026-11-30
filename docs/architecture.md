@@ -2,12 +2,9 @@
 
 ## Core invariant: thin client over `clients/core`
 
-`somewhere-desktop` follows the standing client rule in
-[`docs/proposals/clients/README.md`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/clients/README.md):
-
 - **Sends Intents and folds Views only.** The desktop app never embeds placement, retry policy,
   provider selection, or recovery logic.
-- **One daemon boundary.** All daemon traffic goes through [`clients/core`](https://github.com/fairly-certain/somewhere/blob/v0.1.0/clients/core/README.md)
+- **One daemon boundary.** All daemon traffic goes through [`clients/core`](https://github.com/fairly-certain/somewhere/blob/d693574ca9d0dca63acd3b2e4bf5850e908a5bbd/clients/core/README.md)
   over the daemon socket (`~/.local/state/somewhere/sw-api.sock` until Stage 5 flips to
   `~/.local/state/somewhere/sw-api.sock`, or authenticated remote transport on Windows/remote
   hosts). Never spawn CLI subprocesses or independent background pollers.

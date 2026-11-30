@@ -1,8 +1,7 @@
 # Somewhere Desktop Design System
 
 Adapted from `anomalyco/hex`'s Rune design-system discipline and aligned with FairlyCertain's
-utilitarian Swiss-timetable visual direction
-([platform master plan](https://github.com/fairly-certain/somewhere/blob/v0.1.0/docs/proposals/forge/forge-platform-release-and-contexts-plan.md#2-fairlycertain-brand-system-honest-public-surface--12-verb-sw-cli)).
+utilitarian Swiss-timetable visual direction.
 
 ## Visual direction
 
