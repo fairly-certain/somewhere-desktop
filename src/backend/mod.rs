@@ -347,7 +347,8 @@ mod tests {
 
     #[test]
     fn fake_daemon_views_machine_start_and_code_entry_round_trip() {
-        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("client-s1.yaml");
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixture_path = fixture_root.join("client-s1.yaml");
         let fixture = load_client_fixture(fixture_path.display().to_string())
             .expect("load client-s1 fixture");
 
@@ -359,19 +360,19 @@ mod tests {
         let store = dir.path().join("desktop-core.db");
         let fake = FakeDaemon::start(
             sock.display().to_string(),
-            repo_root.display().to_string(),
+            fixture_root.display().to_string(),
             fixture.setup,
             Arc::new(SystemClock),
         )
         .expect("start fake daemon");
 
         let vpn_sample =
-            std::fs::read_to_string(repo_root.join("contract/samples/kernel-view-vpn.json"))
+            std::fs::read_to_string(fixture_root.join("contract/samples/kernel-view-vpn.json"))
                 .expect("vpn sample");
         fake.serve_view("vpn".into(), None, vpn_sample)
             .expect("serve vpn view");
         let rules_sample =
-            std::fs::read_to_string(repo_root.join("contract/samples/kernel-view-rules.json"))
+            std::fs::read_to_string(fixture_root.join("contract/samples/kernel-view-rules.json"))
                 .expect("rules sample");
         fake.serve_view("rules".into(), None, rules_sample)
             .expect("serve rules view");
