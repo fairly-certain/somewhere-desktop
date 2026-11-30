@@ -550,7 +550,7 @@ mod tests {
     fn decodes_contract_sample_views_faithfully() {
         let daemon = decode_daemon(&sample_page("daemon", "kernel-view-daemon.json"))
             .expect("daemon sample");
-        assert_eq!(daemon.api_max, 8);
+        assert_eq!(daemon.api_max, 9);
         assert_eq!(daemon.epoch, 1);
 
         let machines = decode_machines(&sample_page("machines", "kernel-view-machines.json"));
