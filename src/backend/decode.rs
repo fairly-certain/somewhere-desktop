@@ -530,7 +530,7 @@ mod tests {
 
     fn sample_page(name: &str, file: &str) -> ViewPage {
         let path = format!(
-            "{}/../../contract/samples/{file}",
+            "{}/tests/fixtures/contract/samples/{file}",
             env!("CARGO_MANIFEST_DIR")
         );
         let body =
