@@ -3,12 +3,44 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  check:
+  guards:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
+        with:
+          persist-credentials: false
       - run: python3 scripts/check-path-deps.py
       - run: make pins tokens fmt
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+
+  check:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: guards
+    environment: private-core-read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
+      - name: Fetch locked dependencies
+        shell: bash
+        env:
+          CORE_READ_DEPLOY_KEY: ${{ secrets.CORE_READ_DEPLOY_KEY }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: url.git@github.com:fairly-certain/somewhere.git.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/fairly-certain/somewhere.git
+        run: |
+          set -euo pipefail
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "${CORE_READ_DEPLOY_KEY:?missing core read key}" > "$ssh_dir/key"
+          unset CORE_READ_DEPLOY_KEY
+          # GitHub's Ed25519 host key from https://api.github.com/meta (ssh_keys).
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          printf -v GIT_SSH_COMMAND 'ssh -F /dev/null -i %q -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=%q' "$ssh_dir/key" "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND
+          cargo fetch --locked
+      - run: cargo clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo test --locked --offline
