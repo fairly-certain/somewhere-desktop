@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::platform::{Capabilities, HostOs};
 use crate::prefs::{AutoApproveMode, DesktopPrefs, load_prefs, save_prefs};
+use crate::vpn_discover::VpnDiscoverState;
 use crate::vpn_profiles::{VpnProfileForm, VpnProfileItem};
 
 /// Top-level navigation sections in the desktop shell.
@@ -167,6 +168,7 @@ pub(crate) struct AppState {
     pub(crate) vpn: VpnView,
     pub(crate) vpn_profiles: Vec<VpnProfileItem>,
     pub(crate) vpn_profile_form: VpnProfileForm,
+    pub(crate) vpn_discover: VpnDiscoverState,
     pub(crate) rules: Vec<VpnRule>,
     pub(crate) show_advanced_vpn: bool,
     pub(crate) pending_vpn_submit: Option<String>,
@@ -244,6 +246,7 @@ impl Default for AppState {
             vpn: VpnView::default(),
             vpn_profiles: Vec::new(),
             vpn_profile_form: VpnProfileForm::default(),
+            vpn_discover: VpnDiscoverState::default(),
             rules: Vec::new(),
             show_advanced_vpn: false,
             pending_vpn_submit: None,

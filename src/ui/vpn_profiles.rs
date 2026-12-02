@@ -390,6 +390,15 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                 .key("vpn-profiles-refresh"),
         )
         .child(
+            Button::new("Scan existing VPNs")
+                .variant(ButtonVariant::Neutral)
+                .icon(&icons::REFRESH)
+                .disabled(!live || state.vpn_discover.scanning)
+                .on_press(|s: &mut AppState| s.submit_vpn_profiles_discover())
+                .build(p.k)
+                .key("vpn-profiles-discover"),
+        )
+        .child(
             Button::new("Import / Add VPN")
                 .variant(ButtonVariant::Contrast)
                 .icon(&icons::PLUS)
@@ -402,6 +411,10 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
     let mut box_el = card(p)
         .child(header)
         .child(Divider::horizontal().build(p.k));
+
+    if let Some(disc_panel) = crate::ui::vpn_discover::discovered_panel(state, p) {
+        box_el = box_el.child(disc_panel);
+    }
 
     if state.vpn_profile_form.open {
         box_el = box_el.child(profile_form_section(state, p));

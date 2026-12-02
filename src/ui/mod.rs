@@ -13,6 +13,7 @@ mod settings;
 mod shared;
 mod sidebar;
 mod vpn;
+mod vpn_discover;
 mod vpn_profiles;
 
 use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, row};
@@ -72,6 +73,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         }
         if state.vpn_profile_form.open {
             state.close_vpn_profile_form();
+            return true;
+        }
+        if state.vpn_discover.open {
+            state.close_vpn_discover_panel();
             return true;
         }
         if state.last_error.is_some() {
@@ -626,6 +631,86 @@ mod tests {
             rt.state.operations[0].capability,
             sw_names::VPN_PROFILE_DELETE_V1
         );
+    }
+
+    #[test]
+    fn discover_existing_vpns_panel_imports_viscosity_and_wireguard() {
+        let mut rt = Runtime::new(
+            AppState::scene_vpn(),
+            view,
+            (METRICS.window_w, 1280.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        click(&mut rt, "vpn-profiles-discover");
+        assert!(rt.state.vpn_discover.open);
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILES_DISCOVER_V1
+        );
+
+        rt.update(|s, _tx| {
+            s.vpn_discover.scanning = false;
+            s.vpn_discover.items = vec![
+                crate::vpn_discover::DiscoveredVpnItem {
+                    source: "viscosity".into(),
+                    display_name: "Work Prod".into(),
+                    suggested_id: "work-prod".into(),
+                    driver: "openvpn".into(),
+                    config_path:
+                        "/Users/m/Library/Application Support/Viscosity/OpenVPN/1/config.conf"
+                            .into(),
+                    remote: Some("vpn.corp.example:1194".into()),
+                    protocol: Some("udp".into()),
+                    mfa_mode: "static_challenge".into(),
+                    needs_auth: true,
+                    has_external_files: true,
+                    domains: vec!["corp.example".into()],
+                    routes: Vec::new(),
+                    dns: Vec::new(),
+                    already_imported: false,
+                },
+                crate::vpn_discover::DiscoveredVpnItem {
+                    source: "wireguard".into(),
+                    display_name: "Home WG".into(),
+                    suggested_id: "home-wg".into(),
+                    driver: "wireguard".into(),
+                    config_path: "/Users/m/.config/wireguard/home-wg.conf".into(),
+                    remote: Some("wg.home.example:51820".into()),
+                    protocol: None,
+                    mfa_mode: "none".into(),
+                    needs_auth: false,
+                    has_external_files: false,
+                    domains: Vec::new(),
+                    routes: vec!["10.6.0.0/24".into()],
+                    dns: vec!["10.6.0.1".into()],
+                    already_imported: false,
+                },
+            ];
+        });
+        rt.frame(0.0);
+
+        // Item 0 needs_auth -> clicking Configure & Import opens pre-filled form.
+        click(&mut rt, "vpn-discover-import-0");
+        assert!(rt.state.vpn_profile_form.open);
+        assert_eq!(rt.state.vpn_profile_form.id_input.text, "work-prod");
+        assert!(
+            rt.state
+                .vpn_profile_form
+                .config_file_input
+                .text
+                .contains("Viscosity")
+        );
+        click(&mut rt, "vpn-form-cancel");
+
+        // Item 1 has no auth -> clicking Import submits vpn.profile.upsert.v1 directly.
+        click(&mut rt, "vpn-discover-import-1");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILE_UPSERT_V1
+        );
+        assert!(rt.state.vpn_discover.items[1].already_imported);
     }
 
     #[test]

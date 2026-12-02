@@ -10,7 +10,8 @@ use crate::backend::listeners::{OpListener, RawLogListener, ViewListener};
 use crate::backend::repair;
 use crate::backend::{
     BackendCommand, apply_ingress_operation_update, apply_view_page, apply_view_page_scoped,
-    decode, decode_ingress, probe_and_refresh, push_notice, update_operation_record,
+    apply_vpn_operation_updates, decode, decode_ingress, probe_and_refresh, push_notice,
+    update_operation_record,
 };
 use crate::model::{DaemonStatus, MAX_OPERATIONS, OperationItem, ProxyStatusView};
 use crate::state::AppState;
@@ -442,6 +443,8 @@ fn handle_submit_intent(
                     let ingress_update = decode_ingress::decode_ingress_operation(&op);
                     let vpn_profiles_update =
                         crate::vpn_profiles::decode_vpn_profiles_operation(&op);
+                    let vpn_discover_update =
+                        crate::vpn_discover::decode_vpn_discover_operation(&op);
                     let launch_now = open_when_ready
                         .then(|| forward_listen.clone())
                         .flatten()
@@ -495,9 +498,7 @@ fn handle_submit_intent(
                                 detail,
                             };
                         }
-                        if let Some(profiles) = vpn_profiles_update {
-                            s.vpn_profiles = profiles;
-                        }
+                        apply_vpn_operation_updates(s, vpn_profiles_update, vpn_discover_update);
                         apply_ingress_operation_update(s, ingress_update);
                     });
                     if !op.terminal {

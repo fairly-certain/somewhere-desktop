@@ -261,6 +261,7 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
     let (error, forward_listen, proxy_update) = decode::decode_operation_details(record);
     let ingress_update = decode_ingress::decode_ingress_operation(record);
     let vpn_profiles_update = crate::vpn_profiles::decode_vpn_profiles_operation(record);
+    let vpn_discover_update = crate::vpn_discover::decode_vpn_discover_operation(record);
     let op_id = record.id.clone();
     let state = record.state.clone();
     let terminal = record.terminal;
@@ -299,11 +300,25 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
                 detail,
             };
         }
-        if let Some(profiles) = vpn_profiles_update {
-            s.vpn_profiles = profiles;
-        }
+        apply_vpn_operation_updates(s, vpn_profiles_update, vpn_discover_update);
         apply_ingress_operation_update(s, ingress_update);
     });
+}
+
+pub(crate) fn apply_vpn_operation_updates(
+    s: &mut AppState,
+    profiles: Option<Vec<crate::vpn_profiles::VpnProfileItem>>,
+    discovered: Option<(Vec<crate::vpn_discover::DiscoveredVpnItem>, Vec<String>)>,
+) {
+    if let Some(profiles) = profiles {
+        s.vpn_profiles = profiles;
+    }
+    if let Some((items, scanned)) = discovered {
+        s.vpn_discover.items = items;
+        s.vpn_discover.scanned_locations = scanned;
+        s.vpn_discover.scanning = false;
+        s.vpn_discover.open = true;
+    }
 }
 
 pub(crate) fn apply_ingress_operation_update(
