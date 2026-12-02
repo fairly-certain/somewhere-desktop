@@ -205,6 +205,10 @@ pub(crate) fn apply_view_page_scoped(
             }
             "vpn" => {
                 s.vpn = decode::decode_vpn(&page);
+                let profiles = crate::vpn_profiles::decode_vpn_profiles(&page);
+                if !profiles.is_empty() || s.vpn_profiles.is_empty() {
+                    s.vpn_profiles = profiles;
+                }
             }
             "rules" => {
                 s.rules = decode::decode_rules(&page);
@@ -254,6 +258,7 @@ pub(crate) fn apply_view_page_scoped(
 pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &OperationRecord) {
     let (error, forward_listen, proxy_update) = decode::decode_operation_details(record);
     let ingress_update = decode_ingress::decode_ingress_operation(record);
+    let vpn_profiles_update = crate::vpn_profiles::decode_vpn_profiles_operation(record);
     let op_id = record.id.clone();
     let state = record.state.clone();
     let terminal = record.terminal;
@@ -291,6 +296,9 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
                 running,
                 detail,
             };
+        }
+        if let Some(profiles) = vpn_profiles_update {
+            s.vpn_profiles = profiles;
         }
         apply_ingress_operation_update(s, ingress_update);
     });
@@ -554,12 +562,60 @@ mod tests {
         for optional in ["vpn", "rules", "peers"] {
             if let Ok(page) = core.view(optional.into(), None, None, None) {
                 match optional {
-                    "vpn" => drop(decode::decode_vpn(&page)),
+                    "vpn" => {
+                        drop(decode::decode_vpn(&page));
+                        drop(crate::vpn_profiles::decode_vpn_profiles(&page));
+                    }
                     "rules" => drop(decode::decode_rules(&page)),
                     "peers" => drop(decode_ingress::decode_peer_labels(&page)),
                     _ => {}
                 }
             }
+        }
+        let obs = core
+            .submit(sw_names::VPN_PROFILES_OBSERVE_V1.into(), "{}".into(), None)
+            .expect("submit vpn.profiles.observe.v1");
+        assert_eq!(obs.outcome, Outcome::Accepted);
+        if let Some(mut op) = obs.operation {
+            if !op.terminal {
+                struct DoneWaiter(mpsc::Sender<()>);
+                impl sw_client_core::StreamListener for DoneWaiter {
+                    fn on_frame(&self, _frame: sw_client_core::Frame) {
+                        if self.0.send(()).is_err() {}
+                    }
+                    fn on_snapshot(&self, _page: ViewPage) {}
+                    fn on_operation(&self, _record: OperationRecord) {
+                        if self.0.send(()).is_err() {}
+                    }
+                    fn on_state(&self, state: sw_client_core::StreamState) {
+                        if matches!(state, sw_client_core::StreamState::Ended { .. })
+                            && self.0.send(()).is_err()
+                        {}
+                    }
+                }
+                let (tx, rx) = mpsc::channel();
+                let sub = core.events(op.id.clone(), op.cursor.clone(), Arc::new(DoneWaiter(tx)));
+                for _ in 0..10 {
+                    if let Ok(updated) = core.operation(op.id.clone()) {
+                        op = updated;
+                        if op.terminal {
+                            break;
+                        }
+                    }
+                    if rx
+                        .recv_timeout(std::time::Duration::from_millis(200))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                sub.cancel();
+            }
+            assert!(
+                crate::vpn_profiles::decode_vpn_profiles_operation(&op).is_some(),
+                "expected profiles list in vpn.profiles.observe.v1 result: {}",
+                op.body
+            );
         }
     }
 }

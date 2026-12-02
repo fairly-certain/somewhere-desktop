@@ -239,16 +239,40 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     // Hero 2: Side-by-side Work VPN quick toggle + Operations / Activity card.
     let vpn_busy = state.vpn_activity().is_some();
+    let connected_profiles = state
+        .vpn_profiles
+        .iter()
+        .filter(|pr| pr.is_connected())
+        .count();
     let vpn_pill = if !live {
         neutral_badge("Cached", p)
     } else if state.pending_code_decision().is_some() {
         status_pill("Needs code", p.warning_colors(), p)
-    } else if state.vpn.is_connected() && state.vpn.health_ok {
+    } else if (state.vpn.is_connected() && state.vpn.health_ok) || connected_profiles > 0 {
         status_pill("Connected", p.success_colors(), p)
     } else if state.vpn.is_connected() {
         status_pill("Degraded", p.warning_colors(), p)
     } else {
         neutral_badge("Off", p)
+    };
+
+    let vpn_summary = if !state.vpn_profiles.is_empty() {
+        format!(
+            "{}/{} VPN connections active · {} routing rules configured",
+            connected_profiles,
+            state.vpn_profiles.len(),
+            state.rules.len()
+        )
+    } else {
+        format!(
+            "Placement: {} · {} routing rules configured",
+            if state.vpn.placement.is_empty() {
+                "-"
+            } else {
+                &state.vpn.placement
+            },
+            state.rules.len()
+        )
     };
 
     let vpn_action_btn = if state.pending_code_decision().is_some() {
@@ -309,19 +333,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         )
         .child(Divider::horizontal().build(p.k))
         .child(
-            text(format!(
-                "Placement: {} · {} routing rules configured",
-                if state.vpn.placement.is_empty() {
-                    "-"
-                } else {
-                    &state.vpn.placement
-                },
-                state.rules.len()
-            ))
-            .font(p.k.ty.ui)
-            .color(p.muted())
-            .wrap()
-            .w_full(),
+            text(vpn_summary)
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
         )
         .child(
             row()

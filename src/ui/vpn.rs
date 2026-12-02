@@ -559,6 +559,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     }
 
     root = root
+        .child(crate::ui::vpn_profiles::profiles_card(state, p))
         .child(status_card(state, p))
         .child(rules_card(state, p))
         .child(setup_gateway_card(state, p))

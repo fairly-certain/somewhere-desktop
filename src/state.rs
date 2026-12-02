@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::platform::{Capabilities, HostOs};
 use crate::prefs::{AutoApproveMode, DesktopPrefs, load_prefs, save_prefs};
+use crate::vpn_profiles::{VpnProfileForm, VpnProfileItem};
 
 /// Top-level navigation sections in the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +126,7 @@ impl MachineDetailTab {
 pub(crate) enum ConfirmAction {
     DeleteMachine(String),
     RemoveRule { action: String, name: String },
+    DeleteVpnProfile(String),
     EnableAllAutoApprove,
 }
 
@@ -163,6 +165,8 @@ pub(crate) struct AppState {
     pub(crate) show_advanced_forward: bool,
 
     pub(crate) vpn: VpnView,
+    pub(crate) vpn_profiles: Vec<VpnProfileItem>,
+    pub(crate) vpn_profile_form: VpnProfileForm,
     pub(crate) rules: Vec<VpnRule>,
     pub(crate) show_advanced_vpn: bool,
     pub(crate) pending_vpn_submit: Option<String>,
@@ -238,6 +242,8 @@ impl Default for AppState {
             machine_filter_running_only: false,
             show_advanced_forward: false,
             vpn: VpnView::default(),
+            vpn_profiles: Vec::new(),
+            vpn_profile_form: VpnProfileForm::default(),
             rules: Vec::new(),
             show_advanced_vpn: false,
             pending_vpn_submit: None,

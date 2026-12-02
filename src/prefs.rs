@@ -129,6 +129,7 @@ fn is_safe_auto_approve_action(action: &str) -> bool {
             | sw_names::INGRESS_PERSONA_CLEAR_V1
             | sw_names::INVENTORY_OBSERVE_V1
             | sw_names::VPN_OBSERVE_V1
+            | sw_names::VPN_PROFILES_OBSERVE_V1
             | sw_names::VPN_GATEWAY_STATUS_V1
             | sw_names::READINESS_CHECK_DAEMON_V1
             | sw_names::READINESS_CHECK_MACHINE_V1

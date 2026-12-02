@@ -15,6 +15,7 @@ use crate::model::{
 };
 use crate::platform::{Capabilities, HostOs};
 use crate::state::{AppState, MachineDetailTab, Section};
+use crate::vpn_profiles::sample_vpn_profiles;
 
 impl AppState {
     fn sample_base() -> Self {
@@ -131,6 +132,7 @@ impl AppState {
                 cached: false,
                 age_ms: 0,
             },
+            vpn_profiles: sample_vpn_profiles(),
             rules: vec![
                 VpnRule {
                     key: "rule:acme.example".into(),

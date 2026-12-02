@@ -20,6 +20,7 @@ mod state;
 mod state_activity;
 mod theme;
 mod ui;
+mod vpn_profiles;
 
 use rune::{App, AppSpec};
 

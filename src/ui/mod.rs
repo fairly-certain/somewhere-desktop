@@ -13,6 +13,7 @@ mod settings;
 mod shared;
 mod sidebar;
 mod vpn;
+mod vpn_profiles;
 
 use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, row};
 
@@ -67,6 +68,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         }
         if state.show_create_machine {
             state.show_create_machine = false;
+            return true;
+        }
+        if state.vpn_profile_form.open {
+            state.close_vpn_profile_form();
             return true;
         }
         if state.last_error.is_some() {
@@ -549,6 +554,70 @@ mod tests {
             rt.state.operations.len(),
             before,
             "offline connect click must not submit an Intent"
+        );
+    }
+
+    #[test]
+    fn multi_vpn_profile_import_connect_and_delete_works() {
+        let mut rt = Runtime::new(
+            AppState::scene_vpn(),
+            view,
+            (METRICS.window_w, 1280.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Open import form, fill .ovpn content + password, save -> submits upsert & wipes secrets.
+        click(&mut rt, "vpn-profile-add-open");
+        assert!(rt.state.vpn_profile_form.open);
+        rt.update(|s, _tx| {
+            s.vpn_profile_form.id_input.text = "client-c".into();
+            s.vpn_profile_form.config_content_input.text =
+                "client\nremote vpn.client-c.example 1194\n".into();
+            s.vpn_profile_form.username_input.text = "bob".into();
+            s.vpn_profile_form.password_input.text = "super-secret".into();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "vpn-form-save");
+        assert!(!rt.state.vpn_profile_form.open);
+        assert!(rt.state.vpn_profile_form.password_input.text.is_empty());
+        assert!(
+            rt.state
+                .vpn_profile_form
+                .config_content_input
+                .text
+                .is_empty()
+        );
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILE_UPSERT_V1
+        );
+
+        // Disconnect connected profile 0, connect disconnected profile 1, switch default, delete.
+        click(&mut rt, "vpn-profile-disconnect-0");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILE_DISCONNECT_V1
+        );
+        click(&mut rt, "vpn-profile-connect-1");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILE_CONNECT_V1
+        );
+        click(&mut rt, "vpn-profile-default-1");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILE_SWITCH_DEFAULT_V1
+        );
+        click(&mut rt, "vpn-profile-delete-1");
+        assert_eq!(
+            rt.state.confirm_action,
+            Some(ConfirmAction::DeleteVpnProfile("client-b".into()))
+        );
+        click(&mut rt, "confirm-execute");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILE_DELETE_V1
         );
     }
 

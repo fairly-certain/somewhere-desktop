@@ -335,6 +335,13 @@ pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, lay
             ButtonVariant::Danger,
             Some(&icons::TRASH),
         ),
+        ConfirmAction::DeleteVpnProfile(id) => (
+            format!("Delete VPN profile {id}?"),
+            "This removes the saved profile, imported config file, and stored credentials from this host.".to_owned(),
+            "Confirm delete",
+            ButtonVariant::Danger,
+            Some(&icons::TRASH),
+        ),
         ConfirmAction::EnableAllAutoApprove => (
             "Enable All non-MFA auto-approval?".to_owned(),
             "Future daemon approval prompts—including machine deletions, reverts, and VPN rule changes—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
@@ -378,6 +385,9 @@ pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, lay
                         None,
                         None,
                     );
+                }
+                ConfirmAction::DeleteVpnProfile(id) => {
+                    s.submit_vpn_profile_delete(id);
                 }
                 ConfirmAction::EnableAllAutoApprove => {
                     s.set_auto_approve(crate::prefs::AutoApproveMode::All);

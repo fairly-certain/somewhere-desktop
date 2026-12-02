@@ -65,6 +65,10 @@ pub(crate) fn run_worker(
         view_subs.push(core.subscribe(view_name.into(), None, listener));
     }
 
+    // Trigger one initial multi-VPN profiles observation after ViewListener is subscribed so
+    // profiles populate even on hosts where legacy vpn.observe.v1 is not scheduled.
+    drop(core.submit(sw_names::VPN_PROFILES_OBSERVE_V1.into(), "{}".into(), None));
+
     let mut op_subs: Vec<Arc<Subscription>> = Vec::new();
     let mut active_logs: Option<Arc<RawOutput>> = None;
     let mut toast_expiry: Option<(u64, Instant)> = None;
@@ -347,6 +351,8 @@ fn handle_submit_intent(
                     let (error, forward_listen, proxy_update) =
                         decode::decode_operation_details(&op);
                     let ingress_update = decode_ingress::decode_ingress_operation(&op);
+                    let vpn_profiles_update =
+                        crate::vpn_profiles::decode_vpn_profiles_operation(&op);
                     let launch_now = open_when_ready
                         .then(|| forward_listen.clone())
                         .flatten()
@@ -399,6 +405,9 @@ fn handle_submit_intent(
                                 running,
                                 detail,
                             };
+                        }
+                        if let Some(profiles) = vpn_profiles_update {
+                            s.vpn_profiles = profiles;
                         }
                         apply_ingress_operation_update(s, ingress_update);
                     });
