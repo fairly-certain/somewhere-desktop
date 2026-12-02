@@ -6,6 +6,7 @@
 pub(crate) mod decode;
 pub(crate) mod decode_ingress;
 mod listeners;
+pub(crate) mod repair;
 mod worker;
 
 use std::fmt;
@@ -23,6 +24,7 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub(crate) enum BackendCommand {
     ProbeAndRefresh,
+    RepairDaemon,
     RefreshDecisions,
     RefreshReadiness {
         subject: String,

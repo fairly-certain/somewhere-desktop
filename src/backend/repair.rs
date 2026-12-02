@@ -1,0 +1,202 @@
+//! Client-store migration recovery (`SW_STORE_FOREIGN`) and one-click local daemon start/repair.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use sw_client_core::{Core, CoreConfig};
+
+use crate::backend::BackendCommand;
+use crate::model::DaemonStatus;
+use crate::state::AppState;
+
+/// Returns true when a `Core::new` error indicates a legacy/foreign client cache DB
+/// (e.g., an older Forge `0x46524745` `desktop-core.db` after upgrading to Somewhere).
+#[must_use]
+pub(crate) fn is_foreign_store_error(err: &str) -> bool {
+    err.contains("SW_STORE_FOREIGN") || err.contains("belongs to another application")
+}
+
+/// Moves aside a foreign/legacy client cache SQLite DB and clears its WAL/SHM/lock sidecars.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "rotates a foreign legacy client-side cache DB (SW_STORE_FOREIGN) outside sw-store"
+)]
+pub(crate) fn reset_client_store(store_path: &Path) -> Result<(), String> {
+    if store_path.exists() {
+        let backup = PathBuf::from(format!("{}.legacy", store_path.display()));
+        if backup.exists() {
+            drop(std::fs::remove_file(&backup));
+        }
+        std::fs::rename(store_path, &backup)
+            .or_else(|_| std::fs::remove_file(store_path))
+            .map_err(|e| format!("reset legacy client store {}: {e}", store_path.display()))?;
+    }
+    for suffix in ["-wal", "-shm", ".lock"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", store_path.display()));
+        if sidecar.exists() {
+            drop(std::fs::remove_file(&sidecar));
+        }
+    }
+    Ok(())
+}
+
+/// Opens `sw-client-core`, automatically migrating away a legacy/foreign local cache DB if needed.
+///
+/// Returns `(core, migrated)` where `migrated == true` means a stale foreign cache DB was rotated.
+pub(crate) fn open_core_with_recovery(config: &CoreConfig) -> Result<(Arc<Core>, bool), String> {
+    match Core::new(config.clone()) {
+        Ok(core) => Ok((core, false)),
+        Err(err) => {
+            let msg = err.to_string();
+            if is_foreign_store_error(&msg) {
+                reset_client_store(Path::new(&config.store_path))?;
+                let core = Core::new(config.clone()).map_err(|e| e.to_string())?;
+                return Ok((core, true));
+            }
+            Err(msg)
+        }
+    }
+}
+
+/// Locates the local `somewhere` or `sw` CLI binary even when launched from a GUI app bundle
+/// whose inherited `PATH` omits `~/.local/bin` or Homebrew.
+#[must_use]
+pub(crate) fn find_somewhere_cli() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local").join("bin").join("somewhere"));
+        candidates.push(h.join(".local").join("bin").join("sw"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/somewhere"));
+    candidates.push(PathBuf::from("/opt/homebrew/bin/sw"));
+    candidates.push(PathBuf::from("/usr/local/bin/somewhere"));
+    candidates.push(PathBuf::from("/usr/local/bin/sw"));
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            candidates.push(dir.join("somewhere"));
+            candidates.push(dir.join("sw"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn enriched_path() -> String {
+    let mut entries: Vec<String> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        entries.push(format!("{home}/.local/bin"));
+    }
+    entries.push("/opt/homebrew/bin".into());
+    entries.push("/usr/local/bin".into());
+    entries.push("/usr/bin".into());
+    entries.push("/bin".into());
+    entries.push("/usr/sbin".into());
+    entries.push("/sbin".into());
+    if let Ok(existing) = std::env::var("PATH")
+        && !existing.is_empty()
+    {
+        entries.push(existing);
+    }
+    entries.join(":")
+}
+
+/// Installs/starts or repairs the local `swd` daemon via `somewhere admin daemon install`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "desktop client invokes local somewhere CLI to install/start swd when the daemon is stopped"
+)]
+pub(crate) fn start_or_repair_daemon(store_path: &str) -> Result<String, String> {
+    let cli = find_somewhere_cli().ok_or_else(|| {
+        "Could not find `somewhere` or `sw` CLI in ~/.local/bin, /opt/homebrew/bin, or PATH. Install Somewhere CLI first."
+            .to_owned()
+    })?;
+    let output = Command::new(&cli)
+        .args(["admin", "daemon", "install", "--non-interactive"])
+        .env("PATH", enriched_path())
+        .output()
+        .map_err(|e| format!("Failed to launch {}: {e}", cli.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            format!("{} exited with {}", cli.display(), output.status)
+        } else {
+            format!("Daemon repair failed: {detail}")
+        });
+    }
+    // If a stale foreign client cache existed, clear it before reconnecting.
+    let path = Path::new(store_path);
+    if path.exists() && is_foreign_sqlite_header(path) {
+        reset_client_store(path)?;
+    }
+    Ok("Started local Somewhere daemon".into())
+}
+
+fn is_foreign_sqlite_header(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    // SQLite 3 application_id sits at big-endian bytes 68..72; legacy Forge used 0x46524745 ("FRGE").
+    bytes.len() >= 72 && &bytes[68..72] == b"FRGE"
+}
+
+impl AppState {
+    /// Launches or repairs the local `swd` daemon and reconnects the desktop client.
+    pub(crate) fn repair_daemon(&mut self) {
+        self.daemon_status = DaemonStatus::Reconnecting;
+        self.refreshing = true;
+        self.last_error = None;
+        self.set_toast("Starting / repairing local Somewhere daemon…");
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::RepairDaemon);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::make_core_config;
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test intentionally corrupts SQLite header bytes to simulate legacy Forge 0x46524745 DB"
+    )]
+    fn recovers_automatically_from_legacy_forge_client_cache_db() {
+        let dir = tempfile::Builder::new()
+            .prefix("sw-repair-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("desktop-core.db");
+        let cfg = make_core_config(sock.display().to_string(), &store);
+
+        // Create a valid DB, close it, then stamp legacy Forge application_id (0x46524745 = "FRGE").
+        {
+            let _core = Core::new(cfg.clone()).expect("create initial store");
+        }
+        let mut raw = std::fs::read(&store).expect("read sqlite db");
+        assert!(raw.len() >= 72);
+        raw[68..72].copy_from_slice(b"FRGE");
+        std::fs::write(&store, &raw).expect("stamp legacy application_id");
+
+        let direct_err = Core::new(cfg.clone())
+            .expect_err("direct open must fail with SW_STORE_FOREIGN")
+            .to_string();
+        assert!(
+            is_foreign_store_error(&direct_err),
+            "unexpected error: {direct_err}"
+        );
+
+        let (_core, migrated) =
+            open_core_with_recovery(&cfg).expect("recovery should rotate legacy DB and reopen");
+        assert!(migrated, "expected migrated == true");
+        assert!(
+            PathBuf::from(format!("{}.legacy", store.display())).exists(),
+            "legacy cache should be moved aside cleanly"
+        );
+    }
+}

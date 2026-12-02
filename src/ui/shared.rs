@@ -288,8 +288,8 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
         .key("offline-banner")
         .role("status")
         .live_region(LiveRegion::Polite)
-        .w(400.0)
-        .max_w(460.0)
+        .w(520.0)
+        .max_w(560.0)
         .padding(METRICS.gap_sm)
         .gap(METRICS.gap_sm)
         .items_center()
@@ -303,6 +303,14 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
                 .wrap()
                 .grow(1.0)
                 .min_w(0.0),
+        )
+        .child(
+            Button::new("Start / Repair")
+                .variant(ButtonVariant::Contrast)
+                .icon(&icons::PLAY)
+                .on_press(|s: &mut AppState| s.repair_daemon())
+                .build(p.k)
+                .key("offline-repair-daemon"),
         )
         .child(
             Button::new("Retry now")

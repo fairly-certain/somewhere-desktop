@@ -213,6 +213,19 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     p,
                 ))
                 .child(
+                    Button::new("Start / Repair daemon")
+                        .variant(if live {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Contrast
+                        })
+                        .icon(&icons::PLAY)
+                        .disabled(state.refreshing)
+                        .on_press(|s: &mut AppState| s.repair_daemon())
+                        .build(p.k)
+                        .key("settings-daemon-repair"),
+                )
+                .child(
                     Button::new(if diag_copied {
                         "Copied"
                     } else {

@@ -548,12 +548,19 @@ mod tests {
         );
         rt.frame(0.0);
         assert!(rt.find("offline-banner").is_some());
+        assert!(rt.find("offline-repair-daemon").is_some());
 
         click(&mut rt, "vpn-action-connect");
         assert_eq!(
             rt.state.operations.len(),
             before,
             "offline connect click must not submit an Intent"
+        );
+
+        click(&mut rt, "offline-repair-daemon");
+        assert_eq!(
+            rt.state.daemon_status,
+            crate::model::DaemonStatus::Reconnecting
         );
     }
 
