@@ -35,8 +35,7 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
     let actionable = live && m.reachable && !busy;
 
     let quick_btn = if is_running {
-        let endpoints = m.access_endpoints(state.self_daemon_id());
-        if let Some(ep) = endpoints.into_iter().next() {
+        if let Some(ep) = state.primary_open_endpoint(m) {
             let needs_resolve = ep.access != "direct";
             let ep_label = format!("Open {}", ep.label);
             let ep_url = ep.url;

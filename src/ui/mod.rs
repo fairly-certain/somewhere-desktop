@@ -3,6 +3,7 @@
 mod decisions;
 mod icons;
 mod machine_controls;
+mod machine_ingress;
 mod machine_tabs;
 mod machines;
 mod operations;
@@ -191,7 +192,10 @@ mod tests {
 
         click(&mut rt, "machine-url-open-0");
         let opened = rt.take_url_requests();
-        assert_eq!(opened, vec!["http://int-9313.localhost:30000/".to_owned()]);
+        assert_eq!(
+            opened,
+            vec!["http://int-9313.sw.localhost:30000/".to_owned()]
+        );
 
         // Select remote Boat sandbox and trigger server-side preview URL resolution.
         click(&mut rt, "machine-row-boat-sandbox-04");
@@ -217,6 +221,70 @@ mod tests {
         );
         click(&mut rt, "confirm-cancel");
         assert_eq!(rt.state.confirm_action, None);
+    }
+
+    #[test]
+    fn unified_ingress_controls_submit_pin_share_persona_and_grant_intents() {
+        let mut rt = Runtime::new(
+            AppState::scene_machines(),
+            view,
+            (METRICS.window_w, 1280.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        // Endpoint 0 (frontend :30000) is pinned -> Unpin submits ingress.unpin.v1.
+        click(&mut rt, "ingress-ep-unpin-0");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::INGRESS_UNPIN_V1
+        );
+
+        // Endpoint 1 (mis :8080) is unpinned -> Pin submits ingress.pin.v1.
+        click(&mut rt, "ingress-ep-pin-1");
+        assert_eq!(rt.state.operations[0].capability, sw_names::INGRESS_PIN_V1);
+
+        // 1-click Tailnet mobile share submits ingress.share.v1.
+        click(&mut rt, "ingress-share-mobile");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::INGRESS_SHARE_V1
+        );
+
+        // Active share revoke submits ingress.revoke.v1.
+        click(&mut rt, "ingress-share-revoke-0");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::INGRESS_REVOKE_V1
+        );
+
+        // Switching dev SSO persona submits ingress.persona.set.v1; Clear submits ingress.persona.clear.v1.
+        click(&mut rt, "ingress-persona-set-readonly");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::INGRESS_PERSONA_SET_V1
+        );
+        click(&mut rt, "ingress-persona-clear");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::INGRESS_PERSONA_CLEAR_V1
+        );
+
+        // Active agent grant revoke submits ingress.grant.revoke.v1.
+        click(&mut rt, "ingress-grant-revoke-0");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::INGRESS_GRANT_REVOKE_V1
+        );
+
+        // Selecting remote Tailnet peer machine projects <machine>.<peer>.sw.localhost URL.
+        click(&mut rt, "machine-row-linux-builder-01");
+        click(&mut rt, "machine-url-open-0");
+        let opened = rt.take_url_requests();
+        assert_eq!(
+            opened,
+            vec!["http://linux-builder-01.linux-dev.sw.localhost:3000/".to_owned()]
+        );
     }
 
     #[test]

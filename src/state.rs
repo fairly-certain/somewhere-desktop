@@ -10,6 +10,10 @@ use std::path::PathBuf;
 use rune::{ColorScheme, TextEdit};
 
 use crate::backend::{BackendCommand, BackendHandle};
+use crate::ingress::{
+    IngressEndpointRow, IngressGrantRow, IngressPersonaBinding, IngressPersonaSpec,
+    IngressRuntimeInfo, IngressShareRow,
+};
 use crate::model::{
     DaemonInfoView, DaemonStatus, DecisionItem, LogStreamState, MachineCoverageWarning,
     MachineInfo, OperationItem, ProviderItem, ProxyStatusView, ReadinessStep, VpnRule, VpnView,
@@ -174,6 +178,13 @@ pub(crate) struct AppState {
     /// returns `202 Accepted`, ensuring zero-lag `"Starting…"` / `"Stopping…"` feedback.
     pub(crate) pending_machine_submits: BTreeMap<String, String>,
     pub(crate) proxy_status: ProxyStatusView,
+    pub(crate) ingress_endpoints: Vec<IngressEndpointRow>,
+    pub(crate) ingress_shares: Vec<IngressShareRow>,
+    pub(crate) ingress_grants: Vec<IngressGrantRow>,
+    pub(crate) ingress_personas: Vec<IngressPersonaBinding>,
+    pub(crate) ingress_persona_catalog: Vec<IngressPersonaSpec>,
+    pub(crate) ingress_runtime: IngressRuntimeInfo,
+    pub(crate) peer_labels: BTreeMap<String, String>,
     pub(crate) logs: LogStreamState,
 
     // Interactive form buffers (empty by default so placeholders and visible labels stay crisp).
@@ -239,6 +250,13 @@ impl Default for AppState {
             operations: Vec::new(),
             pending_machine_submits: BTreeMap::new(),
             proxy_status: ProxyStatusView::default(),
+            ingress_endpoints: Vec::new(),
+            ingress_shares: Vec::new(),
+            ingress_grants: Vec::new(),
+            ingress_personas: Vec::new(),
+            ingress_persona_catalog: Vec::new(),
+            ingress_runtime: IngressRuntimeInfo::default(),
+            peer_labels: BTreeMap::new(),
             logs: LogStreamState::default(),
             code_input: TextEdit::default(),
             rule_name_input: TextEdit::default(),

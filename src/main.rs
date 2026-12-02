@@ -12,6 +12,7 @@
 mod backend;
 mod fixtures;
 mod format;
+mod ingress;
 mod model;
 mod platform;
 mod prefs;

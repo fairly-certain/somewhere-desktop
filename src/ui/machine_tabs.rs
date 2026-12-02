@@ -7,6 +7,7 @@ use crate::model::MachineInfo;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
+use crate::ui::machine_ingress;
 use crate::ui::shared::{card, copy_button, field_group, kv_row, neutral_badge, status_pill};
 
 fn submit_preview_port(s: &mut AppState, machine: &str, instance: Option<String>) {
@@ -49,7 +50,13 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let live = state.is_live();
     let actionable = live && m.reachable && m.is_running();
     let is_local = m.is_local_owner(state.self_daemon_id());
-    let endpoints = m.access_endpoints(state.self_daemon_id());
+    let ingress_eps = state.ingress_endpoints_for(m);
+    let legacy_endpoints: Vec<_> = m
+        .access_endpoints(state.self_daemon_id())
+        .into_iter()
+        .filter(|ep| !ingress_eps.iter().any(|iep| iep.port == ep.port))
+        .collect();
+    let has_any_endpoints = !ingress_eps.is_empty() || !legacy_endpoints.is_empty();
 
     let mut url_card = card(p).child(
         row()
@@ -63,19 +70,11 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .grow(1.0),
             )
             .child(
-                Button::new("Check web proxy")
+                Button::new("Refresh ingress")
                     .variant(ButtonVariant::Outline)
                     .icon(&icons::REFRESH)
                     .disabled(!live)
-                    .on_press(|s: &mut AppState| {
-                        s.submit_intent(
-                            sw_names::MACHINE_PROXY_STATUS_V1,
-                            "{}".into(),
-                            "Check web proxy status",
-                            None,
-                            None,
-                        );
-                    })
+                    .on_press(|s: &mut AppState| s.submit_ingress_observe(true))
                     .build(p.k)
                     .key("machine-check-proxy"),
             ),
@@ -134,7 +133,7 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 ))
                 .child(
                     Button::new("Resolve & open")
-                        .variant(if endpoints.is_empty() {
+                        .variant(if !has_any_endpoints {
                             ButtonVariant::Contrast
                         } else {
                             ButtonVariant::Neutral
@@ -159,7 +158,7 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         ));
     }
 
-    if endpoints.is_empty() {
+    if !has_any_endpoints {
         let empty_msg = if !m.reachable {
             format!(
                 "Host {} is currently unreachable — reconnect this peer before opening ports.",
@@ -184,7 +183,17 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         );
     } else {
         url_card = url_card.child(Divider::horizontal().build(p.k));
-        for (idx, ep) in endpoints.into_iter().enumerate() {
+        let mut row_idx = 0usize;
+        for ep in &ingress_eps {
+            if let Some(el) = machine_ingress::ingress_endpoint_row(state, m, ep, row_idx, live, p)
+            {
+                url_card = url_card.child(el);
+                row_idx += 1;
+            }
+        }
+        for ep in legacy_endpoints {
+            let idx = row_idx;
+            row_idx += 1;
             let copy_u = ep.url.clone();
             let open_u = ep.url.clone();
             let needs_resolve = ep.access != "direct";
@@ -406,12 +415,19 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         }
     }
 
-    col()
+    let mut stack = col()
         .w_full()
         .min_w(0.0)
         .gap(METRICS.gap_md)
         .child(url_card)
-        .child(fwd_card)
+        .child(machine_ingress::shares_card(state, m, p));
+    if is_local || state.active_persona_for(m).is_some() {
+        stack = stack.child(machine_ingress::persona_card(state, m, p));
+    }
+    if let Some(grants_el) = machine_ingress::grants_card(state, m, p) {
+        stack = stack.child(grants_el);
+    }
+    stack.child(fwd_card)
 }
 
 pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {

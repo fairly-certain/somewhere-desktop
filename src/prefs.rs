@@ -121,6 +121,12 @@ fn is_safe_auto_approve_action(action: &str) -> bool {
             | sw_names::MACHINE_CHECKPOINT_V1
             | sw_names::MACHINE_FORWARD_V1
             | sw_names::MACHINE_PROXY_STATUS_V1
+            | sw_names::INGRESS_OBSERVE_V1
+            | sw_names::INGRESS_PERSONAS_OBSERVE_V1
+            | sw_names::INGRESS_PIN_V1
+            | sw_names::INGRESS_UNPIN_V1
+            | sw_names::INGRESS_PERSONA_SET_V1
+            | sw_names::INGRESS_PERSONA_CLEAR_V1
             | sw_names::INVENTORY_OBSERVE_V1
             | sw_names::VPN_OBSERVE_V1
             | sw_names::VPN_GATEWAY_STATUS_V1

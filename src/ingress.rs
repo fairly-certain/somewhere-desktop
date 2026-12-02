@@ -1,0 +1,548 @@
+//! Unified Ingress view models, viewer-side `*.sw.localhost` URL projection, and Intent dispatch.
+//!
+//! Owning daemons publish abstract `ServiceEndpoint`, `ActiveShare`, `ActiveGrant`, and
+//! `ActivePersonaBinding` facts into Views without hardcoding owner-local `.localhost` URLs
+//! or leaking bearer tokens. This module projects canonical viewer-local URLs matching
+//! `clients/cli/pkg/cli/ingress_cmd.go`.
+
+use std::collections::BTreeMap;
+
+use crate::model::{MachineEndpointInfo, MachineInfo};
+use crate::state::AppState;
+
+/// Default share lifetime (1 hour) for one-click mobile Tailnet sharing.
+pub(crate) const DEFAULT_SHARE_TTL_SECONDS: u64 = 3600;
+
+/// Default dev SSO persona lifetime (4 hours).
+pub(crate) const DEFAULT_PERSONA_TTL_SECONDS: u64 = 14_400;
+
+/// Default Tailnet HTTPS share provider.
+pub(crate) const DEFAULT_SHARE_PROVIDER: &str = "tailscale-serve";
+
+/// One abstract web/TCP service endpoint folded from `sw://views/endpoints`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IngressEndpointRow {
+    pub(crate) key: String,
+    pub(crate) source: String,
+    pub(crate) authority: String,
+    pub(crate) provider_instance: String,
+    pub(crate) machine: String,
+    pub(crate) machine_generation: Option<String>,
+    pub(crate) realm: Option<String>,
+    pub(crate) service: String,
+    pub(crate) port: u16,
+    pub(crate) protocol: String,
+    pub(crate) host_rewrite: String,
+    pub(crate) state: String,
+    pub(crate) pinned_localhost: bool,
+    pub(crate) exposure: String,
+}
+
+impl IngressEndpointRow {
+    #[must_use]
+    pub(crate) fn is_local_owner(&self, self_daemon_id: Option<&str>) -> bool {
+        if self.source.contains('/') {
+            return false;
+        }
+        if let Some(self_id) = self_daemon_id
+            && !self.authority.is_empty()
+            && !self.authority.eq_ignore_ascii_case("local")
+            && !self.authority.eq_ignore_ascii_case(self_id)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[must_use]
+    pub(crate) fn scheme(&self) -> &'static str {
+        if self.protocol.trim().eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
+    /// Resolves the normalized DNS peer label when this endpoint is owned by a remote peer.
+    #[must_use]
+    pub(crate) fn peer_label(
+        &self,
+        self_daemon_id: Option<&str>,
+        peer_labels: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        if self.is_local_owner(self_daemon_id) {
+            return None;
+        }
+        let key = self.authority.trim().to_ascii_lowercase();
+        if let Some(label) = peer_labels.get(&key) {
+            return Some(label.clone());
+        }
+        if let Some((src_peer, _)) = self.source.split_once('/') {
+            let src_key = src_peer.trim().to_ascii_lowercase();
+            if let Some(label) = peer_labels.get(&src_key) {
+                return Some(label.clone());
+            }
+            let sanitized = sanitize_dns_label(src_peer);
+            if !sanitized.is_empty() {
+                return Some(sanitized);
+            }
+        }
+        let fallback = sanitize_dns_label(&self.authority);
+        if fallback.is_empty() {
+            None
+        } else {
+            Some(fallback)
+        }
+    }
+
+    /// Projects the canonical viewer-local `*.sw.localhost` browser URL.
+    #[must_use]
+    pub(crate) fn projected_url(
+        &self,
+        self_daemon_id: Option<&str>,
+        peer_labels: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        let machine = self.machine.trim();
+        if machine.is_empty() || self.port == 0 {
+            return None;
+        }
+        if self.is_local_owner(self_daemon_id) {
+            let domain = sw_localhost_domain(machine, self.realm.as_deref());
+            return Some(format!("{}://{domain}:{}/", self.scheme(), self.port));
+        }
+        let peer = self.peer_label(self_daemon_id, peer_labels)?;
+        let domain = sw_peer_localhost_domain(machine, &peer, self.realm.as_deref());
+        Some(format!("{}://{domain}:{}/", self.scheme(), self.port))
+    }
+
+    /// Projects the conflict-free single-port mux URL when `mux_port` is active.
+    #[must_use]
+    pub(crate) fn projected_mux_url(
+        &self,
+        self_daemon_id: Option<&str>,
+        peer_labels: &BTreeMap<String, String>,
+        mux_port: Option<u16>,
+    ) -> Option<String> {
+        let mux_port = mux_port.filter(|p| *p > 0)?;
+        let machine = self.machine.trim();
+        if machine.is_empty() || self.port == 0 {
+            return None;
+        }
+        if self.is_local_owner(self_daemon_id) {
+            let service = self.service.trim();
+            if service.is_empty() {
+                return None;
+            }
+            let domain = sw_localhost_domain(machine, self.realm.as_deref());
+            return Some(format!("http://{service}--{domain}:{mux_port}/"));
+        }
+        let peer = self.peer_label(self_daemon_id, peer_labels)?;
+        let domain = sw_peer_localhost_domain(machine, &peer, self.realm.as_deref());
+        Some(format!("http://{}--{domain}:{mux_port}/", self.port))
+    }
+
+    /// Returns `http://localhost:<port>/` when this local endpoint holds the bare-localhost pin.
+    #[must_use]
+    pub(crate) fn pinned_url(&self, self_daemon_id: Option<&str>) -> Option<String> {
+        if !self.pinned_localhost || !self.is_local_owner(self_daemon_id) || self.port == 0 {
+            return None;
+        }
+        Some(format!("http://localhost:{}/", self.port))
+    }
+}
+
+/// One active time-bounded HTTPS share folded from `sw://views/shares`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IngressShareRow {
+    pub(crate) key: String,
+    pub(crate) share_id: String,
+    pub(crate) authority: String,
+    pub(crate) machine: String,
+    pub(crate) machine_generation: Option<String>,
+    pub(crate) service: String,
+    pub(crate) port: u16,
+    pub(crate) provider: String,
+    pub(crate) scope: String,
+    pub(crate) url: String,
+    pub(crate) https_port: Option<u16>,
+    pub(crate) created_at: String,
+    pub(crate) expires_at: String,
+    pub(crate) block_dev_paths: bool,
+    pub(crate) stale: bool,
+}
+
+/// One active scoped agent browser grant folded from `sw://views/grants`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IngressGrantRow {
+    pub(crate) key: String,
+    pub(crate) grant_id: String,
+    pub(crate) authority: String,
+    pub(crate) machine: String,
+    pub(crate) machine_generation: Option<String>,
+    pub(crate) service: String,
+    pub(crate) port: u16,
+    pub(crate) agent_principal: String,
+    pub(crate) methods: Vec<String>,
+    pub(crate) path_prefixes: Vec<String>,
+    pub(crate) persona: Option<String>,
+    pub(crate) token_sha256: String,
+    pub(crate) created_at: String,
+    pub(crate) expires_at: String,
+    pub(crate) stale: bool,
+}
+
+/// One configured dev SSO persona from `ingress.personas.observe.v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IngressPersonaSpec {
+    pub(crate) name: String,
+    pub(crate) sub: String,
+    pub(crate) email: Option<String>,
+    pub(crate) display_name: Option<String>,
+    pub(crate) roles: Vec<String>,
+    pub(crate) agent_allowed: bool,
+}
+
+/// One active machine dev SSO persona binding folded from `sw://views/personas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IngressPersonaBinding {
+    pub(crate) key: String,
+    pub(crate) authority: String,
+    pub(crate) machine: String,
+    pub(crate) machine_generation: Option<String>,
+    pub(crate) persona: String,
+    pub(crate) sub: String,
+    pub(crate) email: Option<String>,
+    pub(crate) roles: Vec<String>,
+    pub(crate) acting_principal: String,
+    pub(crate) created_at: String,
+    pub(crate) expires_at: String,
+    pub(crate) stale: bool,
+}
+
+/// Summary of the local ingress proxy observed by `ingress.observe.v1`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct IngressRuntimeInfo {
+    pub(crate) observed: bool,
+    pub(crate) serving: bool,
+    pub(crate) mux_port: Option<u16>,
+    pub(crate) mux_conflict: Option<String>,
+    pub(crate) conflict_count: usize,
+}
+
+/// Normalizes a peer daemon ID or Tailnet node name into a safe RFC 1123 DNS label.
+#[must_use]
+pub(crate) fn sanitize_dns_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            prev_dash = false;
+        } else if ch.is_ascii_uppercase() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+#[must_use]
+fn sw_localhost_domain(machine: &str, realm: Option<&str>) -> String {
+    let machine = machine.trim();
+    match realm.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("{machine}.{r}.sw.localhost"),
+        None => format!("{machine}.sw.localhost"),
+    }
+}
+
+#[must_use]
+fn sw_peer_localhost_domain(machine: &str, peer_label: &str, realm: Option<&str>) -> String {
+    let machine = machine.trim();
+    let peer_label = peer_label.trim();
+    match realm.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("{machine}.{peer_label}.{r}.sw.localhost"),
+        None => format!("{machine}.{peer_label}.sw.localhost"),
+    }
+}
+
+fn authority_matches_machine(authority: &str, m: &MachineInfo, self_id: Option<&str>) -> bool {
+    if authority.is_empty() || authority.eq_ignore_ascii_case("local") {
+        return m.is_local_owner(self_id);
+    }
+    if !m.owner.is_empty() && authority.eq_ignore_ascii_case(&m.owner) {
+        return true;
+    }
+    if m.owner.eq_ignore_ascii_case("local")
+        && let Some(id) = self_id
+        && authority.eq_ignore_ascii_case(id)
+    {
+        return true;
+    }
+    false
+}
+
+impl AppState {
+    /// Returns all Unified Ingress endpoints belonging to `m`.
+    #[must_use]
+    pub(crate) fn ingress_endpoints_for(&self, m: &MachineInfo) -> Vec<&IngressEndpointRow> {
+        let self_id = self.self_daemon_id();
+        self.ingress_endpoints
+            .iter()
+            .filter(|ep| {
+                (ep.machine == m.name || ep.machine == m.machine)
+                    && authority_matches_machine(&ep.authority, m, self_id)
+            })
+            .collect()
+    }
+
+    /// Returns the preferred one-click browser endpoint for Overview (prefers `*.sw.localhost`
+    /// from the `endpoints` View, falling back to `machines` View endpoints).
+    #[must_use]
+    pub(crate) fn primary_open_endpoint(&self, m: &MachineInfo) -> Option<MachineEndpointInfo> {
+        let self_id = self.self_daemon_id();
+        for ep in self.ingress_endpoints_for(m) {
+            if let Some(url) = ep.projected_url(self_id, &self.peer_labels) {
+                return Some(MachineEndpointInfo {
+                    label: ep.service.clone(),
+                    port: ep.port,
+                    url,
+                    access: "direct".into(),
+                });
+            }
+        }
+        m.access_endpoints(self_id).into_iter().next()
+    }
+
+    /// Returns all active HTTPS shares targeting `m`.
+    #[must_use]
+    pub(crate) fn ingress_shares_for(&self, m: &MachineInfo) -> Vec<&IngressShareRow> {
+        let self_id = self.self_daemon_id();
+        self.ingress_shares
+            .iter()
+            .filter(|s| {
+                (s.machine == m.name || s.machine == m.machine)
+                    && authority_matches_machine(&s.authority, m, self_id)
+            })
+            .collect()
+    }
+
+    /// Returns all active scoped agent browser grants targeting `m`.
+    #[must_use]
+    pub(crate) fn ingress_grants_for(&self, m: &MachineInfo) -> Vec<&IngressGrantRow> {
+        let self_id = self.self_daemon_id();
+        self.ingress_grants
+            .iter()
+            .filter(|g| {
+                (g.machine == m.name || g.machine == m.machine)
+                    && authority_matches_machine(&g.authority, m, self_id)
+            })
+            .collect()
+    }
+
+    /// Returns the active dev SSO persona binding on `m`, if any.
+    #[must_use]
+    pub(crate) fn active_persona_for(&self, m: &MachineInfo) -> Option<&IngressPersonaBinding> {
+        let self_id = self.self_daemon_id();
+        self.ingress_personas.iter().find(|b| {
+            (b.machine == m.name || b.machine == m.machine)
+                && authority_matches_machine(&b.authority, m, self_id)
+        })
+    }
+
+    pub(crate) fn submit_ingress_observe(&mut self, reread: bool) {
+        let args = serde_json::json!({ "reread": reread }).to_string();
+        self.submit_intent(
+            sw_names::INGRESS_OBSERVE_V1,
+            args,
+            "Refresh ingress endpoints",
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_personas_observe(&mut self) {
+        self.submit_intent(
+            sw_names::INGRESS_PERSONAS_OBSERVE_V1,
+            "{}".into(),
+            "Refresh dev SSO personas",
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_pin(&mut self, machine_name: &str, port: u16, force: bool) {
+        let args = serde_json::json!({
+            "machine": machine_name,
+            "port": port,
+            "force": force,
+        })
+        .to_string();
+        self.submit_intent(
+            sw_names::INGRESS_PIN_V1,
+            args,
+            format!("Pin localhost:{port} → {machine_name}"),
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_unpin(&mut self, port: u16) {
+        let args = serde_json::json!({ "port": port }).to_string();
+        self.submit_intent(
+            sw_names::INGRESS_UNPIN_V1,
+            args,
+            format!("Unpin localhost:{port}"),
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_share(
+        &mut self,
+        machine_name: &str,
+        service: Option<&str>,
+        port: Option<u16>,
+    ) {
+        let mut payload = serde_json::json!({
+            "machine": machine_name,
+            "provider": DEFAULT_SHARE_PROVIDER,
+            "scope": "tailnet",
+            "ttl_seconds": DEFAULT_SHARE_TTL_SECONDS,
+            "block_dev_paths": true,
+        });
+        if let Some(svc) = service.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["service"] = serde_json::Value::String(svc.to_owned());
+        }
+        if let Some(p) = port.filter(|p| *p >= 1024) {
+            payload["port"] = serde_json::Value::from(p);
+        }
+        let target_label = service
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || port.map_or_else(|| "default".into(), |p| format!(":{p}")),
+                str::to_owned,
+            );
+        self.submit_intent(
+            sw_names::INGRESS_SHARE_V1,
+            payload.to_string(),
+            format!("Share {machine_name}/{target_label} (Tailnet 1h)"),
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_revoke(&mut self, share_id: &str) {
+        let args = serde_json::json!({ "share_id": share_id }).to_string();
+        self.submit_intent(
+            sw_names::INGRESS_REVOKE_V1,
+            args,
+            format!("Revoke share {share_id}"),
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_grant_revoke(&mut self, grant_id: &str) {
+        let args = serde_json::json!({ "grant_id": grant_id }).to_string();
+        self.submit_intent(
+            sw_names::INGRESS_GRANT_REVOKE_V1,
+            args,
+            format!("Revoke agent grant {grant_id}"),
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_persona_set(&mut self, machine_name: &str, persona: &str) {
+        let args = serde_json::json!({
+            "machine": machine_name,
+            "persona": persona,
+            "ttl_seconds": DEFAULT_PERSONA_TTL_SECONDS,
+        })
+        .to_string();
+        self.submit_intent(
+            sw_names::INGRESS_PERSONA_SET_V1,
+            args,
+            format!("Set persona {persona} on {machine_name}"),
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_persona_clear(&mut self, machine_name: &str) {
+        let args = serde_json::json!({ "machine": machine_name }).to_string();
+        self.submit_intent(
+            sw_names::INGRESS_PERSONA_CLEAR_V1,
+            args,
+            format!("Clear persona on {machine_name}"),
+            None,
+            None,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ep(authority: &str, source: &str) -> IngressEndpointRow {
+        IngressEndpointRow {
+            key: format!("{authority}/int-9709/frontend"),
+            source: source.into(),
+            authority: authority.into(),
+            provider_instance: "local".into(),
+            machine: "int-9709".into(),
+            machine_generation: Some("gen_1".into()),
+            realm: None,
+            service: "frontend".into(),
+            port: 30000,
+            protocol: "http".into(),
+            host_rewrite: "preserve".into(),
+            state: "running".into(),
+            pinned_localhost: true,
+            exposure: "local-only".into(),
+        }
+    }
+
+    #[test]
+    fn projects_local_and_peer_sw_localhost_and_mux_urls() {
+        let mut peers = BTreeMap::new();
+        peers.insert("dmn_linux".into(), "linux-dev".into());
+
+        let local_ep = sample_ep("dmn_mac", "local");
+        assert_eq!(
+            local_ep.projected_url(Some("dmn_mac"), &peers).as_deref(),
+            Some("http://int-9709.sw.localhost:30000/")
+        );
+        assert_eq!(
+            local_ep
+                .projected_mux_url(Some("dmn_mac"), &peers, Some(18080))
+                .as_deref(),
+            Some("http://frontend--int-9709.sw.localhost:18080/")
+        );
+        assert_eq!(
+            local_ep.pinned_url(Some("dmn_mac")).as_deref(),
+            Some("http://localhost:30000/")
+        );
+
+        let peer_ep = sample_ep("dmn_linux", "dmn_linux/endpoints");
+        assert_eq!(
+            peer_ep.projected_url(Some("dmn_mac"), &peers).as_deref(),
+            Some("http://int-9709.linux-dev.sw.localhost:30000/")
+        );
+        assert_eq!(
+            peer_ep
+                .projected_mux_url(Some("dmn_mac"), &peers, Some(18080))
+                .as_deref(),
+            Some("http://30000--int-9709.linux-dev.sw.localhost:18080/")
+        );
+        assert_eq!(peer_ep.pinned_url(Some("dmn_mac")), None);
+    }
+}

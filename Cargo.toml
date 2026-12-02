@@ -37,8 +37,8 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = 
 accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "d693574ca9d0dca63acd3b2e4bf5850e908a5bbd" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "d693574ca9d0dca63acd3b2e4bf5850e908a5bbd" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "5dab5d8fbcf043c03a0f046ad22fc981e19f1cda" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "5dab5d8fbcf043c03a0f046ad22fc981e19f1cda" }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
@@ -46,7 +46,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "d693574ca9d0dca63acd3b2e4bf5850e908a5bbd", features = ["fake-daemon"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "5dab5d8fbcf043c03a0f046ad22fc981e19f1cda", features = ["fake-daemon"] }
 tempfile = "3"
 
 [lints.rust]

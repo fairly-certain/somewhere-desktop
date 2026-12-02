@@ -8,8 +8,8 @@ use sw_client_core::{Core, CoreConfig, Outcome, OutputQuery, RawOutput, Subscrip
 
 use crate::backend::listeners::{OpListener, RawLogListener, ViewListener};
 use crate::backend::{
-    BackendCommand, apply_view_page, apply_view_page_scoped, decode, probe_and_refresh,
-    push_notice, update_operation_record,
+    BackendCommand, apply_ingress_operation_update, apply_view_page, apply_view_page_scoped,
+    decode, decode_ingress, probe_and_refresh, push_notice, update_operation_record,
 };
 use crate::model::{DaemonStatus, MAX_OPERATIONS, OperationItem, ProxyStatusView};
 use crate::state::AppState;
@@ -50,6 +50,11 @@ pub(crate) fn run_worker(
         "rules",
         "decisions",
         "providers",
+        "endpoints",
+        "shares",
+        "grants",
+        "personas",
+        "peers",
     ] {
         let listener = Arc::new(ViewListener {
             view_name: view_name.into(),
@@ -341,6 +346,7 @@ fn handle_submit_intent(
                 if let Some(op) = sub.operation {
                     let (error, forward_listen, proxy_update) =
                         decode::decode_operation_details(&op);
+                    let ingress_update = decode_ingress::decode_ingress_operation(&op);
                     let launch_now = open_when_ready
                         .then(|| forward_listen.clone())
                         .flatten()
@@ -394,6 +400,7 @@ fn handle_submit_intent(
                                 detail,
                             };
                         }
+                        apply_ingress_operation_update(s, ingress_update);
                     });
                     if !op.terminal {
                         let listener = Arc::new(OpListener {

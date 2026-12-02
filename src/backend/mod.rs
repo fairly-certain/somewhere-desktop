@@ -4,6 +4,7 @@
 //! execute off the UI thread. The UI thread never blocks on I/O and never polls.
 
 pub(crate) mod decode;
+pub(crate) mod decode_ingress;
 mod listeners;
 mod worker;
 
@@ -215,6 +216,21 @@ pub(crate) fn apply_view_page_scoped(
             "providers" => {
                 s.providers = decode::decode_providers(&page);
             }
+            "endpoints" => {
+                s.ingress_endpoints = decode_ingress::decode_endpoints(&page);
+            }
+            "shares" => {
+                s.ingress_shares = decode_ingress::decode_shares(&page);
+            }
+            "grants" => {
+                s.ingress_grants = decode_ingress::decode_grants(&page);
+            }
+            "personas" => {
+                s.ingress_personas = decode_ingress::decode_personas(&page);
+            }
+            "peers" => {
+                s.peer_labels = decode_ingress::decode_peer_labels(&page);
+            }
             "readiness" => {
                 let steps = decode::decode_readiness(&page);
                 match subj.as_deref() {
@@ -237,6 +253,7 @@ pub(crate) fn apply_view_page_scoped(
 
 pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &OperationRecord) {
     let (error, forward_listen, proxy_update) = decode::decode_operation_details(record);
+    let ingress_update = decode_ingress::decode_ingress_operation(record);
     let op_id = record.id.clone();
     let state = record.state.clone();
     let terminal = record.terminal;
@@ -275,7 +292,32 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
                 detail,
             };
         }
+        apply_ingress_operation_update(s, ingress_update);
     });
+}
+
+pub(crate) fn apply_ingress_operation_update(
+    s: &mut AppState,
+    update: decode_ingress::IngressOperationUpdate,
+) {
+    if let Some(info) = update.runtime_info {
+        let detail = match info.mux_port {
+            Some(mp) => format!("*.sw.localhost · mux :{mp}"),
+            None => "*.sw.localhost".into(),
+        };
+        s.proxy_status = ProxyStatusView {
+            checked: true,
+            running: info.serving,
+            detail,
+        };
+        s.ingress_runtime = info;
+    }
+    if let Some(catalog) = update.persona_catalog {
+        s.ingress_persona_catalog = catalog;
+    }
+    if let Some(url) = update.shared_url {
+        s.set_toast(format!("Shared at {url}"));
+    }
 }
 
 fn refresh_readiness_all(core: &Core, app: &AppHandle<AppState>) {
@@ -326,6 +368,11 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
         "rules",
         "decisions",
         "providers",
+        "endpoints",
+        "shares",
+        "grants",
+        "personas",
+        "peers",
     ] {
         if let Ok(page) = core.view(view_name.into(), None, None, None) {
             apply_view_page(app, view_name, None, page);
@@ -481,17 +528,37 @@ mod tests {
         let daemon = decode::decode_daemon(&daemon_page).expect("decode live daemon view");
         assert_eq!(daemon.id, info.id);
 
-        for name in ["machines", "vpn", "rules", "decisions", "providers"] {
+        for name in [
+            "machines",
+            "decisions",
+            "providers",
+            "endpoints",
+            "shares",
+            "grants",
+            "personas",
+        ] {
             let page = core
                 .view(name.into(), None, None, None)
                 .unwrap_or_else(|e| panic!("live view {name} failed: {e}"));
             match name {
                 "machines" => drop(decode::decode_machines(&page)),
-                "vpn" => drop(decode::decode_vpn(&page)),
-                "rules" => drop(decode::decode_rules(&page)),
                 "decisions" => drop(decode::decode_decisions(&page)),
                 "providers" => drop(decode::decode_providers(&page)),
+                "endpoints" => drop(decode_ingress::decode_endpoints(&page)),
+                "shares" => drop(decode_ingress::decode_shares(&page)),
+                "grants" => drop(decode_ingress::decode_grants(&page)),
+                "personas" => drop(decode_ingress::decode_personas(&page)),
                 _ => {}
+            }
+        }
+        for optional in ["vpn", "rules", "peers"] {
+            if let Ok(page) = core.view(optional.into(), None, None, None) {
+                match optional {
+                    "vpn" => drop(decode::decode_vpn(&page)),
+                    "rules" => drop(decode::decode_rules(&page)),
+                    "peers" => drop(decode_ingress::decode_peer_labels(&page)),
+                    _ => {}
+                }
             }
         }
     }
