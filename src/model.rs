@@ -354,6 +354,7 @@ pub(crate) struct DecisionInteraction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecisionItem {
     pub(crate) operation: String,
+    pub(crate) tree_root: String,
     pub(crate) action: String,
     pub(crate) subject: String,
     pub(crate) summary: String,

@@ -12,6 +12,8 @@
 mod backend;
 mod fixtures;
 mod format;
+mod host_approvals;
+mod host_config;
 mod ingress;
 mod model;
 mod platform;

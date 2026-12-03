@@ -456,6 +456,7 @@ impl AppState {
         s.vpn.health_ok = false;
         s.decisions = vec![DecisionItem {
             operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR68".into(),
+            tree_root: "op_01M6GZ0NM81S1D9JQ8GS4GHR68".into(),
             action: sw_names::VPN_CONNECT_V1.into(),
             subject: "work-vpn".into(),
             summary: "The work VPN asked for a fresh code to connect this computer to the company network.".into(),
@@ -483,6 +484,7 @@ impl AppState {
         s.section = Section::Operations;
         s.decisions.push(DecisionItem {
             operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR99".into(),
+            tree_root: "op_01M6GZ0NM81S1D9JQ8GS4GHR99".into(),
             action: sw_names::MACHINE_DELETE_V1.into(),
             subject: "boat/boat-sandbox-04".into(),
             summary: "Approve deleting stopped sandbox boat/boat-sandbox-04?".into(),
@@ -540,6 +542,7 @@ impl AppState {
         );
         s.decisions = vec![DecisionItem {
             operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR77".into(),
+            tree_root: "op_01M6GZ0NM81S1D9JQ8GS4GHR77".into(),
             action: sw_names::MACHINE_START_V1.into(),
             subject: "apple/int-9313".into(),
             summary: "Approve starting apple/int-9313?".into(),

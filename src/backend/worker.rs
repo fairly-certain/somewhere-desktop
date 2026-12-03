@@ -102,6 +102,7 @@ pub(crate) fn run_worker(
 ) {
     let mut core_slot: Option<Arc<Core>> = None;
     let mut view_subs: Vec<Arc<Subscription>> = Vec::new();
+    repair::load_host_config_into(&app);
     let _ = ensure_core(&config, &mut core_slot, &mut view_subs, &app);
 
     let mut op_subs: Vec<Arc<Subscription>> = Vec::new();
@@ -172,6 +173,14 @@ pub(crate) fn run_worker(
                     );
                 }
             }
+            BackendCommand::LoadHostConfig => repair::load_host_config_into(&app),
+            BackendCommand::SaveHostConfig {
+                values,
+                restart_daemon,
+            } => repair::save_host_config_from_worker(&app, &values, restart_daemon, &worker_tx),
+            BackendCommand::SaveApprovals { rules } => {
+                repair::save_approvals_from_worker(&app, &rules);
+            }
             BackendCommand::ProbeAndRefresh => {
                 if let Some(core) = ensure_core(&config, &mut core_slot, &mut view_subs, &app) {
                     probe_and_refresh(&core, &app);
@@ -187,6 +196,9 @@ pub(crate) fn run_worker(
                             ensure_core(&config, &mut core_slot, &mut view_subs, &app)
                         {
                             probe_and_refresh(&core, &app);
+                            app.update(|s, _tx| {
+                                s.host_config.restart_recommended = false;
+                            });
                             push_notice(&app, msg, false);
                         }
                     }
@@ -393,7 +405,7 @@ pub(crate) fn run_worker(
                 open_in_browser,
             } => {
                 if let Some(core) = ensure_core(&config, &mut core_slot, &mut view_subs, &app) {
-                    handle_resolve_preview(
+                    repair::handle_resolve_preview(
                         &core,
                         &app,
                         &worker_tx,
@@ -472,8 +484,11 @@ fn handle_submit_intent(
                         if is_vpn {
                             s.pending_vpn_submit = None;
                         }
+                        let triggered_id = item.id.clone();
+                        s.triggered_operations.insert(triggered_id);
                         s.operations.insert(0, item);
                         s.operations.truncate(MAX_OPERATIONS);
+                        s.apply_desktop_auto_approve();
                         if let Some(url) = launch_now {
                             if let Some(m) = machine {
                                 s.resolved_preview = Some((
@@ -551,63 +566,4 @@ fn clear_pending_submit(app: &AppHandle<AppState>, target: Option<String>, is_vp
             s.pending_vpn_submit = None;
         }
     });
-}
-
-fn handle_resolve_preview(
-    core: &Arc<Core>,
-    app: &AppHandle<AppState>,
-    worker_tx: &mpsc::Sender<BackendCommand>,
-    machine: String,
-    port: u16,
-    instance: Option<String>,
-    open_in_browser: bool,
-) {
-    match core.preview_url(machine.clone(), port, instance.clone()) {
-        Ok(preview) => {
-            if preview.requires_forward {
-                let mut fwd_args = serde_json::json!({
-                    "machine": machine,
-                    "guest_port": port,
-                    "listen_port": 0,
-                });
-                if let Some(inst) = instance {
-                    fwd_args["instance"] = serde_json::Value::String(inst);
-                }
-                let clean = preview.url.clone();
-                let m_clone = machine.clone();
-                app.update(move |s, _tx| {
-                    s.resolved_preview = Some((m_clone, port, clean, "forward".into()));
-                    s.set_toast(format!("Starting loopback proxy for :{port}…"));
-                });
-                drop(worker_tx.send(BackendCommand::SubmitIntent {
-                    capability: sw_names::MACHINE_FORWARD_V1.into(),
-                    arguments_json: fwd_args.to_string(),
-                    summary: format!("Forward {machine} :{port}"),
-                    machine: Some(machine),
-                    forward_port: Some(port),
-                    open_when_ready: open_in_browser,
-                }));
-            } else {
-                let clean = preview.url.clone();
-                let access = preview.access.clone();
-                let target_open = preview.launch_url.unwrap_or_else(|| clean.clone());
-                let m_clone = machine.clone();
-                app.update(move |s, tx| {
-                    s.resolved_preview = Some((m_clone, port, clean.clone(), access));
-                    if open_in_browser {
-                        if let Err(err) = tx.open_url(&target_open) {
-                            s.set_error(format!("Open URL failed: {err}"));
-                        } else {
-                            s.set_toast(format!("Opened {clean}"));
-                        }
-                    } else {
-                        s.set_toast(format!("Resolved {clean}"));
-                    }
-                });
-            }
-        }
-        Err(err) => {
-            push_notice(app, format!("Could not open {machine}:{port}: {err}"), true);
-        }
-    }
 }

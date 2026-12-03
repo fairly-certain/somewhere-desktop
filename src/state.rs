@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use rune::{ColorScheme, TextEdit};
 
 use crate::backend::{BackendCommand, BackendHandle};
+use crate::host_config::HostConfigState;
 use crate::ingress::{
     IngressEndpointRow, IngressGrantRow, IngressPersonaBinding, IngressPersonaSpec,
     IngressRuntimeInfo, IngressShareRow,
@@ -137,11 +138,14 @@ pub(crate) struct AppState {
     pub(crate) section: Section,
     pub(crate) appearance: ColorScheme,
     pub(crate) auto_approve: AutoApproveMode,
+    pub(crate) auto_approve_save_always: bool,
     pub(crate) prefs_path: Option<PathBuf>,
+    pub(crate) triggered_operations: BTreeSet<String>,
     pub(crate) auto_answered_ops: BTreeSet<String>,
     pub(crate) auto_in_flight_ops: BTreeSet<String>,
     pub(crate) pending_decision_answers: BTreeSet<String>,
     pub(crate) decision_errors: BTreeMap<String, String>,
+    pub(crate) host_config: HostConfigState,
 
     pub(crate) capabilities: Capabilities,
     pub(crate) context_name: String,
@@ -218,11 +222,14 @@ impl Default for AppState {
             section: Section::Overview,
             appearance: ColorScheme::System,
             auto_approve: AutoApproveMode::Off,
+            auto_approve_save_always: false,
             prefs_path: None,
+            triggered_operations: BTreeSet::new(),
             auto_answered_ops: BTreeSet::new(),
             auto_in_flight_ops: BTreeSet::new(),
             pending_decision_answers: BTreeSet::new(),
             decision_errors: BTreeMap::new(),
+            host_config: HostConfigState::default(),
             capabilities: caps,
             context_name: "personal".into(),
             socket_path: caps.os.default_socket_hint().into(),
@@ -294,6 +301,7 @@ impl AppState {
             socket_path,
             appearance: loaded.appearance,
             auto_approve: loaded.auto_approve,
+            auto_approve_save_always: loaded.auto_approve_save_always,
             prefs_path: Some(prefs_path),
             initial_load_pending: true,
             backend: Some(backend),
@@ -308,6 +316,7 @@ impl AppState {
         let prefs = DesktopPrefs {
             appearance: self.appearance,
             auto_approve: self.auto_approve,
+            auto_approve_save_always: self.auto_approve_save_always,
         };
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::SavePrefs { path, prefs });
@@ -334,6 +343,12 @@ impl AppState {
             }
         }
         self.auto_approve = mode;
+        self.persist_prefs();
+    }
+
+    /// Toggles whether Desktop auto-approval sends `always` (persisting the rule in swd) vs `once`.
+    pub(crate) fn set_auto_approve_save_always(&mut self, save_always: bool) {
+        self.auto_approve_save_always = save_always;
         self.persist_prefs();
     }
 
@@ -447,6 +462,7 @@ impl AppState {
             self.set_toast(format!("Sending {summary}…"));
         } else {
             let id = format!("op_fixture_{}", self.operations.len() + 1);
+            self.triggered_operations.insert(id.clone());
             self.operations.insert(
                 0,
                 OperationItem {

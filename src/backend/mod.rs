@@ -40,6 +40,14 @@ pub(crate) enum BackendCommand {
         path: PathBuf,
         prefs: DesktopPrefs,
     },
+    LoadHostConfig,
+    SaveHostConfig {
+        values: crate::host_config::HostConfigValues,
+        restart_daemon: bool,
+    },
+    SaveApprovals {
+        rules: Vec<crate::host_config::SavedApprovalRule>,
+    },
     SubmitIntent {
         capability: String,
         arguments_json: String,

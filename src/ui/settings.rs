@@ -55,6 +55,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     let auto_badge = match state.auto_approve {
         AutoApproveMode::Off => neutral_badge("Off", p),
+        AutoApproveMode::Triggered => status_pill("My actions", p.success_colors(), p),
         AutoApproveMode::Safe => status_pill("Safe actions", p.info_colors(), p),
         AutoApproveMode::All => status_pill("All non-MFA", p.warning_colors(), p),
     };
@@ -76,52 +77,72 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         )
         .child(Divider::horizontal().build(p.k))
         .child(
+            SegmentedControl::new(
+                &["Off", "My actions", "Safe actions", "All non-MFA"],
+                Some(state.auto_approve.index()),
+            )
+            .label("Desktop auto-approval")
+            .width(None)
+            .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                let mode = AutoApproveMode::from_index(idx);
+                if mode == AutoApproveMode::All && s.auto_approve != AutoApproveMode::All {
+                    s.confirm_action = Some(ConfirmAction::EnableAllAutoApprove);
+                } else {
+                    s.set_auto_approve(mode);
+                    s.set_toast(format!(
+                        "Desktop auto-approval set to {} (future prompts)",
+                        mode.badge_label()
+                    ));
+                }
+            })
+            .build(p.k)
+            .key("settings-auto-approve")
+            .w_full(),
+        )
+        .child(
+            text(state.auto_approve.description())
+                .font(p.k.ty.ui)
+                .color(p.text())
+                .wrap()
+                .w_full(),
+        )
+        .child(
             row()
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .gap(METRICS.gap_md)
+                .gap(METRICS.gap_sm)
                 .child(
-                    col()
+                    text("When auto-approving, send 'always' so swd remembers the rule permanently across Desktop and CLI.")
+                        .font(p.k.ty.small)
+                        .color(p.muted())
+                        .wrap()
                         .grow(1.0)
-                        .min_w(0.0)
-                        .gap(METRICS.gap_xs)
-                        .child(
-                            text(state.auto_approve.description())
-                                .font(p.k.ty.ui)
-                                .color(p.text())
-                                .wrap()
-                                .w_full(),
-                        )
-                        .child(
-                            text("Desktop-only preference saved locally. Core skip-permission mode is configured separately in the daemon.")
-                                .font(p.k.ty.small)
-                                .color(p.muted())
-                                .wrap()
-                                .w_full(),
-                        ),
+                        .min_w(0.0),
                 )
                 .child(
-                    SegmentedControl::new(
-                        &["Off", "Safe actions", "All non-MFA"],
-                        Some(state.auto_approve.index()),
-                    )
-                    .label("Desktop auto-approval")
-                    .width(Some(308.0))
-                    .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                        let mode = AutoApproveMode::from_index(idx);
-                        if mode == AutoApproveMode::All && s.auto_approve != AutoApproveMode::All {
-                            s.confirm_action = Some(ConfirmAction::EnableAllAutoApprove);
+                    Button::new(if state.auto_approve_save_always {
+                        "Reply: Always save"
+                    } else {
+                        "Reply: Approve once"
+                    })
+                    .variant(if state.auto_approve_save_always {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .disabled(state.auto_approve == AutoApproveMode::Off)
+                    .on_press(|s: &mut AppState| {
+                        let next = !s.auto_approve_save_always;
+                        s.set_auto_approve_save_always(next);
+                        s.set_toast(if next {
+                            "Auto-approval will save rules permanently in swd"
                         } else {
-                            s.set_auto_approve(mode);
-                            s.set_toast(format!(
-                                "Desktop auto-approval set to {} (future prompts)",
-                                mode.badge_label()
-                            ));
-                        }
+                            "Auto-approval will approve once per operation"
+                        });
                     })
                     .build(p.k)
-                    .key("settings-auto-approve"),
+                    .key("settings-auto-approve-save-always"),
                 ),
         );
 
@@ -351,6 +372,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .gap(METRICS.gap_md)
         .child(appearance)
         .child(auto_approval)
+        .child(crate::ui::settings_config::saved_approvals_card(state, p))
+        .child(crate::ui::settings_config::host_config_card(state, p))
         .child(providers_card)
         .child(diagnostics_card)
         .child(daemon_ready)

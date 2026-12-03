@@ -216,7 +216,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         );
 
     if state.auto_approve != AutoApproveMode::Off {
-        let colors = p.warning_colors();
+        let colors = match state.auto_approve {
+            AutoApproveMode::Triggered => p.success_colors(),
+            AutoApproveMode::Safe => p.info_colors(),
+            _ => p.warning_colors(),
+        };
         footer = footer.child(
             row()
                 .key("sidebar-auto-approve-badge")

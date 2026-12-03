@@ -44,6 +44,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe62313
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml_edit = "0.25"
 
 [dev-dependencies]
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "e2faaf50d81a3230a9fe20059ffd5d7f44c79422", features = ["fake-daemon"] }

@@ -10,6 +10,7 @@ mod operations;
 mod overview;
 mod panes;
 mod settings;
+mod settings_config;
 mod shared;
 mod sidebar;
 mod vpn;
@@ -362,6 +363,7 @@ mod tests {
         rt.update(|s, _tx| {
             s.decisions.push(DecisionItem {
                 operation: op_id.clone(),
+                tree_root: op_id.clone(),
                 action: sw_names::MACHINE_START_V1.into(),
                 subject: "apple/int-9313".into(),
                 summary: "Approve starting apple/int-9313?".into(),
@@ -392,6 +394,7 @@ mod tests {
         let mut state = AppState::scene_overview();
         let make_decision = |op: &str, action: &str, subject: &str, is_mfa: bool| DecisionItem {
             operation: op.into(),
+            tree_root: op.into(),
             action: action.into(),
             subject: subject.into(),
             summary: format!("Approve {action}?"),
@@ -711,6 +714,73 @@ mod tests {
             sw_names::VPN_PROFILE_UPSERT_V1
         );
         assert!(rt.state.vpn_discover.items[1].already_imported);
+    }
+
+    #[test]
+    fn triggered_auto_approve_and_settings_host_config_work() {
+        let mut state = AppState::scene_linux_settings();
+        state.set_auto_approve(AutoApproveMode::Triggered);
+        // Submit an operation from Desktop (records it in triggered_operations).
+        state.submit_intent(
+            sw_names::VPN_PROFILE_CONNECT_V1,
+            r#"{"id":"work"}"#.into(),
+            "Connect VPN work",
+            None,
+            None,
+        );
+        let triggered_op = state.operations[0].id.clone();
+
+        // One decision for the Desktop-triggered root op (via child tree_root) and one external op.
+        state.decisions = vec![
+            DecisionItem {
+                operation: "op_child_step".into(),
+                tree_root: triggered_op,
+                action: sw_names::VPN_PROFILE_CONNECT_V1.into(),
+                subject: "vpn:work".into(),
+                summary: "Approve VPN connect?".into(),
+                answer_key: "attempt-1".into(),
+                asked_at: "2026-12-03T18:00:00Z".into(),
+                deadline: "2026-12-03T18:05:00Z".into(),
+                on_expiry: "deny".into(),
+                replies: vec!["once".into(), "always".into(), "reject".into()],
+                save_pattern: None,
+                interaction: None,
+            },
+            DecisionItem {
+                operation: "op_external_agent".into(),
+                tree_root: "op_external_agent".into(),
+                action: sw_names::MACHINE_DELETE_V1.into(),
+                subject: "boat/sbx".into(),
+                summary: "Approve external delete?".into(),
+                answer_key: "attempt-1".into(),
+                asked_at: "2026-12-03T18:00:00Z".into(),
+                deadline: "2026-12-03T18:05:00Z".into(),
+                on_expiry: "deny".into(),
+                replies: vec!["once".into(), "reject".into()],
+                save_pattern: None,
+                interaction: None,
+            },
+        ];
+        state.apply_desktop_auto_approve();
+        assert_eq!(state.decisions.len(), 1);
+        assert_eq!(state.decisions[0].operation, "op_external_agent");
+
+        // Verify Settings renders saved approvals + host config controls cleanly.
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("settings-saved-approvals-card").is_some());
+        assert!(rt.find("settings-host-config-card").is_some());
+        assert!(rt.find("settings-auto-approve-save-always").is_some());
+
+        click(&mut rt, "settings-approval-preset-all");
+        assert_eq!(rt.state.host_config.saved_approvals.len(), 1);
+        assert_eq!(rt.state.host_config.saved_approvals[0].action, "*");
+        assert!(rt.state.host_config.restart_recommended);
     }
 
     #[test]

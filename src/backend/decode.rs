@@ -356,8 +356,13 @@ pub(crate) fn decode_decisions(page: &ViewPage) -> Vec<DecisionItem> {
                     secret_path: str_at(i, &["secret_path"]).map(str::to_owned),
                 });
 
+        let tree_root = str_at(row, &["tree_root"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&operation)
+            .to_owned();
         out.push(DecisionItem {
             operation,
+            tree_root,
             action: str_at(row, &["action"]).unwrap_or("unknown").to_owned(),
             subject: str_at(row, &["subject"]).unwrap_or("-").to_owned(),
             summary: str_at(row, &["summary"]).unwrap_or_default().to_owned(),

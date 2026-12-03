@@ -4,9 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use rune::AppHandle;
 use sw_client_core::{Core, CoreConfig};
 
-use crate::backend::BackendCommand;
+use crate::backend::{BackendCommand, push_notice};
+use crate::host_config::{
+    HostConfigValues, SavedApprovalRule, load_host_config_dir, resolve_config_dir,
+    save_host_config_toml, write_saved_approvals,
+};
 use crate::model::DaemonStatus;
 use crate::state::AppState;
 
@@ -151,6 +156,135 @@ impl AppState {
         self.set_toast("Starting / repairing local Somewhere daemon…");
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::RepairDaemon);
+        }
+    }
+}
+
+pub(crate) fn load_host_config_into(app: &AppHandle<AppState>) {
+    let dir = resolve_config_dir();
+    let snap = load_host_config_dir(&dir);
+    app.update(move |s, _tx| {
+        s.host_config.apply_snapshot(snap);
+    });
+}
+
+pub(crate) fn save_host_config_from_worker(
+    app: &AppHandle<AppState>,
+    values: &HostConfigValues,
+    restart_daemon: bool,
+    worker_tx: &std::sync::mpsc::Sender<BackendCommand>,
+) {
+    let dir = resolve_config_dir();
+    let path = dir.join("config.toml");
+    match save_host_config_toml(&path, values) {
+        Ok(()) => {
+            let snap = load_host_config_dir(&dir);
+            app.update(move |s, _tx| {
+                s.host_config.apply_snapshot(snap);
+                s.host_config.error = None;
+                s.host_config.restart_recommended = !restart_daemon;
+            });
+            if restart_daemon {
+                drop(worker_tx.send(BackendCommand::RepairDaemon));
+            } else {
+                push_notice(
+                    app,
+                    "Saved config.toml (restart daemon to apply)".into(),
+                    false,
+                );
+            }
+        }
+        Err(err) => {
+            let inline = err.clone();
+            app.update(move |s, _tx| {
+                s.host_config.saving = false;
+                s.host_config.error = Some(inline);
+            });
+            push_notice(app, err, true);
+        }
+    }
+}
+
+pub(crate) fn save_approvals_from_worker(app: &AppHandle<AppState>, rules: &[SavedApprovalRule]) {
+    let dir = resolve_config_dir();
+    let path = dir.join("saved-approvals.yaml");
+    match write_saved_approvals(&path, rules) {
+        Ok(()) => {
+            let snap = load_host_config_dir(&dir);
+            app.update(move |s, _tx| {
+                s.host_config.apply_snapshot(snap);
+                s.host_config.restart_recommended = true;
+            });
+            push_notice(
+                app,
+                "Saved daemon approvals (restart daemon to apply)".into(),
+                false,
+            );
+        }
+        Err(err) => {
+            app.update(|s, _tx| {
+                s.host_config.saving = false;
+            });
+            push_notice(app, err, true);
+        }
+    }
+}
+
+pub(crate) fn handle_resolve_preview(
+    core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    worker_tx: &std::sync::mpsc::Sender<BackendCommand>,
+    machine: String,
+    port: u16,
+    instance: Option<String>,
+    open_in_browser: bool,
+) {
+    match core.preview_url(machine.clone(), port, instance.clone()) {
+        Ok(preview) => {
+            if preview.requires_forward {
+                let mut fwd_args = serde_json::json!({
+                    "machine": machine,
+                    "guest_port": port,
+                    "listen_port": 0,
+                });
+                if let Some(inst) = instance {
+                    fwd_args["instance"] = serde_json::Value::String(inst);
+                }
+                let clean = preview.url.clone();
+                let m_clone = machine.clone();
+                app.update(move |s, _tx| {
+                    s.resolved_preview = Some((m_clone, port, clean, "forward".into()));
+                    s.set_toast(format!("Starting loopback proxy for :{port}…"));
+                });
+                drop(worker_tx.send(BackendCommand::SubmitIntent {
+                    capability: sw_names::MACHINE_FORWARD_V1.into(),
+                    arguments_json: fwd_args.to_string(),
+                    summary: format!("Forward {machine} :{port}"),
+                    machine: Some(machine),
+                    forward_port: Some(port),
+                    open_when_ready: open_in_browser,
+                }));
+            } else {
+                let clean = preview.url.clone();
+                let access = preview.access.clone();
+                let target_open = preview.launch_url.unwrap_or_else(|| clean.clone());
+                let m_clone = machine.clone();
+                app.update(move |s, tx| {
+                    s.resolved_preview = Some((m_clone, port, clean.clone(), access));
+                    if open_in_browser {
+                        if let Err(err) = tx.open_url(&target_open) {
+                            s.set_error(format!("Open URL failed: {err}"));
+                        } else {
+                            s.set_toast(format!("Opened {clean}"));
+                        }
+                    } else {
+                        s.set_toast(format!("Resolved {clean}"));
+                    }
+                });
+            }
+        }
+        Err(err) => {
+            push_notice(app, format!("Could not open {machine}:{port}: {err}"), true);
         }
     }
 }

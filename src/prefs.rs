@@ -23,7 +23,9 @@ pub(crate) enum AutoApproveMode {
     /// Always show approval prompts inline and wait for an explicit click.
     #[default]
     Off,
-    /// Automatically approve non-destructive lifecycle, observe, and readiness prompts.
+    /// Automatically approve policy/confirmation prompts for operations triggered from Somewhere Desktop.
+    Triggered,
+    /// Automatically approve non-destructive lifecycle, observe, VPN, and readiness prompts.
     Safe,
     /// Automatically approve all policy/confirmation prompts except MFA and unknown kinds.
     All,
@@ -34,16 +36,18 @@ impl AutoApproveMode {
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::Off => 0,
-            Self::Safe => 1,
-            Self::All => 2,
+            Self::Triggered => 1,
+            Self::Safe => 2,
+            Self::All => 3,
         }
     }
 
     #[must_use]
     pub(crate) const fn from_index(idx: usize) -> Self {
         match idx {
-            1 => Self::Safe,
-            2 => Self::All,
+            1 => Self::Triggered,
+            2 => Self::Safe,
+            3 => Self::All,
             _ => Self::Off,
         }
     }
@@ -52,6 +56,7 @@ impl AutoApproveMode {
     pub(crate) const fn badge_label(self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Triggered => "My actions",
             Self::Safe => "Safe",
             Self::All => "All non-MFA",
         }
@@ -61,8 +66,11 @@ impl AutoApproveMode {
     pub(crate) const fn description(self) -> &'static str {
         match self {
             Self::Off => "Every daemon approval prompt waits for your explicit confirmation.",
+            Self::Triggered => {
+                "Auto-accepts policy and confirmation prompts for operations you trigger directly from Somewhere Desktop (including child steps). External agent/CLI prompts and 2FA codes still ask."
+            }
             Self::Safe => {
-                "Applies to future prompts only: auto-approves non-destructive actions (start, stop, refresh, port forward, readiness). Existing queued prompts, deletions, reverts, rule changes, and MFA still ask."
+                "Applies to future prompts only: auto-approves non-destructive actions (machine lifecycle, VPN profile connect/disconnect, port forward, readiness). Existing queued prompts, deletions, reverts, rule changes, and MFA still ask."
             }
             Self::All => {
                 "Applies to future prompts only: auto-approves all policy and confirmation prompts (including deletions and rule changes) while Desktop is open. Existing queued prompts and one-shot MFA codes still require manual action."
@@ -71,15 +79,28 @@ impl AutoApproveMode {
     }
 
     /// Returns the JSON reply arguments when this mode permits auto-answering `item`.
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn auto_answer_json(self, item: &DecisionItem) -> Option<String> {
+        self.auto_answer_json_for(item, false, false)
+    }
+
+    /// Returns the JSON reply arguments when this mode permits auto-answering `item`.
     ///
     /// Guarantees:
     /// - `CodeEntry` (MFA) is NEVER auto-approved.
     /// - `Unknown`, `Browser`, and `OsPrompt` interactions are NEVER auto-approved.
     /// - `Off` never auto-approves.
+    /// - `Triggered` auto-approves only operations submitted by Somewhere Desktop (`triggered_by_desktop == true`).
     /// - `Safe` refuses destructive capabilities (`*.delete.*`, `*.revert.*`, `*.revoke.*`,
     ///   `vpn.rule.change.*`, `vpn.use.*`, `vpn.setup.*`).
     #[must_use]
-    pub(crate) fn auto_answer_json(self, item: &DecisionItem) -> Option<String> {
+    pub(crate) fn auto_answer_json_for(
+        self,
+        item: &DecisionItem,
+        triggered_by_desktop: bool,
+        save_always: bool,
+    ) -> Option<String> {
         if self == Self::Off {
             return None;
         }
@@ -92,13 +113,19 @@ impl AutoApproveMode {
                 | InteractionKindView::Unknown(_) => return None,
             }
         }
-        if self == Self::Safe && !is_safe_auto_approve_action(&item.action) {
-            return None;
+        match self {
+            Self::Off => return None,
+            Self::Triggered if !triggered_by_desktop => return None,
+            Self::Safe if !is_safe_auto_approve_action(&item.action) => return None,
+            Self::Triggered | Self::Safe | Self::All => {}
         }
         if let Some(inter) = &item.interaction
             && inter.kind == InteractionKindView::Confirm
         {
             return Some(serde_json::json!({ "confirmed": true }).to_string());
+        }
+        if save_always && item.replies.iter().any(|r| r == "always") {
+            return Some(serde_json::json!({ "reply": "always" }).to_string());
         }
         if item.replies.iter().any(|r| r == "once") {
             return Some(serde_json::json!({ "reply": "once" }).to_string());
@@ -121,6 +148,7 @@ fn is_safe_auto_approve_action(action: &str) -> bool {
             | sw_names::MACHINE_CHECKPOINT_V1
             | sw_names::MACHINE_FORWARD_V1
             | sw_names::MACHINE_PROXY_STATUS_V1
+            | sw_names::MACHINE_URL_V1
             | sw_names::INGRESS_OBSERVE_V1
             | sw_names::INGRESS_PERSONAS_OBSERVE_V1
             | sw_names::INGRESS_PIN_V1
@@ -129,8 +157,16 @@ fn is_safe_auto_approve_action(action: &str) -> bool {
             | sw_names::INGRESS_PERSONA_CLEAR_V1
             | sw_names::INVENTORY_OBSERVE_V1
             | sw_names::VPN_OBSERVE_V1
+            | sw_names::VPN_CONNECT_V1
+            | sw_names::VPN_DISCONNECT_V1
+            | sw_names::VPN_ON_V1
+            | sw_names::VPN_OFF_V1
             | sw_names::VPN_PROFILES_OBSERVE_V1
             | sw_names::VPN_PROFILES_DISCOVER_V1
+            | sw_names::VPN_PROFILE_UPSERT_V1
+            | sw_names::VPN_PROFILE_CONNECT_V1
+            | sw_names::VPN_PROFILE_DISCONNECT_V1
+            | sw_names::VPN_PROFILE_SWITCH_DEFAULT_V1
             | sw_names::VPN_GATEWAY_STATUS_V1
             | sw_names::READINESS_CHECK_DAEMON_V1
             | sw_names::READINESS_CHECK_MACHINE_V1
@@ -173,6 +209,8 @@ struct DesktopPrefsFile {
     appearance: SavedAppearance,
     #[serde(default)]
     auto_approve: AutoApproveMode,
+    #[serde(default)]
+    auto_approve_save_always: bool,
 }
 
 /// Persisted client-only preferences loaded on startup.
@@ -180,6 +218,7 @@ struct DesktopPrefsFile {
 pub(crate) struct DesktopPrefs {
     pub(crate) appearance: ColorScheme,
     pub(crate) auto_approve: AutoApproveMode,
+    pub(crate) auto_approve_save_always: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -187,6 +226,7 @@ impl Default for DesktopPrefs {
         Self {
             appearance: ColorScheme::System,
             auto_approve: AutoApproveMode::Off,
+            auto_approve_save_always: false,
         }
     }
 }
@@ -203,6 +243,7 @@ pub(crate) fn load_prefs(path: &Path) -> DesktopPrefs {
     DesktopPrefs {
         appearance: parsed.appearance.into(),
         auto_approve: parsed.auto_approve,
+        auto_approve_save_always: parsed.auto_approve_save_always,
     }
 }
 
@@ -218,6 +259,7 @@ pub(crate) fn save_prefs(path: &Path, prefs: DesktopPrefs) -> std::io::Result<()
     let file = DesktopPrefsFile {
         appearance: prefs.appearance.into(),
         auto_approve: prefs.auto_approve,
+        auto_approve_save_always: prefs.auto_approve_save_always,
     };
     let json = serde_json::to_string_pretty(&file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -241,6 +283,7 @@ mod tests {
     fn policy_decision(action: &str) -> DecisionItem {
         DecisionItem {
             operation: "op_test".into(),
+            tree_root: "op_test".into(),
             action: action.into(),
             subject: "apple/int-9313".into(),
             summary: "Approve action?".into(),
@@ -267,6 +310,10 @@ mod tests {
         });
         assert_eq!(AutoApproveMode::All.auto_answer_json(&mfa), None);
         assert_eq!(AutoApproveMode::Safe.auto_answer_json(&mfa), None);
+        assert_eq!(
+            AutoApproveMode::Triggered.auto_answer_json_for(&mfa, true, true),
+            None
+        );
 
         let mut unknown = policy_decision(sw_names::MACHINE_START_V1);
         unknown.interaction = Some(DecisionInteraction {
@@ -278,17 +325,48 @@ mod tests {
             secret_path: None,
         });
         assert_eq!(AutoApproveMode::All.auto_answer_json(&unknown), None);
+        assert_eq!(
+            AutoApproveMode::Triggered.auto_answer_json_for(&unknown, true, true),
+            None
+        );
     }
 
     #[test]
     fn safe_mode_allows_start_but_blocks_delete_while_all_mode_allows_both() {
         let start = policy_decision(sw_names::MACHINE_START_V1);
+        let vpn_connect = policy_decision(sw_names::VPN_PROFILE_CONNECT_V1);
         let delete = policy_decision(sw_names::MACHINE_DELETE_V1);
 
         assert_eq!(AutoApproveMode::Off.auto_answer_json(&start), None);
         assert!(AutoApproveMode::Safe.auto_answer_json(&start).is_some());
+        assert!(
+            AutoApproveMode::Safe
+                .auto_answer_json(&vpn_connect)
+                .is_some()
+        );
         assert_eq!(AutoApproveMode::Safe.auto_answer_json(&delete), None);
         assert!(AutoApproveMode::All.auto_answer_json(&delete).is_some());
+    }
+
+    #[test]
+    fn triggered_mode_only_approves_desktop_triggered_operations_and_respects_save_always() {
+        let vpn_disconnect = policy_decision(sw_names::VPN_PROFILE_DISCONNECT_V1);
+        assert_eq!(
+            AutoApproveMode::Triggered.auto_answer_json_for(&vpn_disconnect, false, false),
+            None
+        );
+        assert_eq!(
+            AutoApproveMode::Triggered
+                .auto_answer_json_for(&vpn_disconnect, true, false)
+                .as_deref(),
+            Some(r#"{"reply":"once"}"#)
+        );
+        assert_eq!(
+            AutoApproveMode::Triggered
+                .auto_answer_json_for(&vpn_disconnect, true, true)
+                .as_deref(),
+            Some(r#"{"reply":"always"}"#)
+        );
     }
 
     #[test]
@@ -300,7 +378,8 @@ mod tests {
         let path = dir.path().join("desktop-prefs.json");
         let saved = DesktopPrefs {
             appearance: ColorScheme::Dark,
-            auto_approve: AutoApproveMode::Safe,
+            auto_approve: AutoApproveMode::Triggered,
+            auto_approve_save_always: true,
         };
         save_prefs(&path, saved).expect("save prefs");
         assert_eq!(load_prefs(&path), saved);

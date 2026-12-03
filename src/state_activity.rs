@@ -348,7 +348,13 @@ impl AppState {
             {
                 continue;
             }
-            if let Some(args_json) = self.auto_approve.auto_answer_json(dec) {
+            let triggered = self.triggered_operations.contains(&dec.operation)
+                || self.triggered_operations.contains(&dec.tree_root);
+            if let Some(args_json) = self.auto_approve.auto_answer_json_for(
+                dec,
+                triggered,
+                self.auto_approve_save_always,
+            ) {
                 let label = format!("{} ({})", human_capability_title(&dec.action), dec.subject);
                 to_answer.push((
                     dec.operation.clone(),
