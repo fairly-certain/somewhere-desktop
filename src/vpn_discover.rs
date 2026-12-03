@@ -224,6 +224,45 @@ impl AppState {
     }
 }
 
+/// Deterministic sample discovered VPN configs for headless fixture scenes.
+#[must_use]
+pub(crate) fn sample_discovered_vpns() -> Vec<DiscoveredVpnItem> {
+    vec![
+        DiscoveredVpnItem {
+            source: "viscosity".into(),
+            display_name: "Work Prod VPN".into(),
+            suggested_id: "work-prod-vpn".into(),
+            driver: "openvpn".into(),
+            config_path: "~/Library/Application Support/Viscosity/OpenVPN/1/config.conf".into(),
+            remote: Some("vpn.corp.example:1194".into()),
+            protocol: Some("udp".into()),
+            mfa_mode: "static_challenge".into(),
+            needs_auth: true,
+            has_external_files: true,
+            domains: vec!["corp.example".into()],
+            routes: Vec::new(),
+            dns: vec!["10.0.0.2".into()],
+            already_imported: false,
+        },
+        DiscoveredVpnItem {
+            source: "wireguard".into(),
+            display_name: "Home Lab WireGuard".into(),
+            suggested_id: "home-lab-wg".into(),
+            driver: "wireguard".into(),
+            config_path: "~/.config/wireguard/home-lab.conf".into(),
+            remote: Some("wg.home.example:51820".into()),
+            protocol: None,
+            mfa_mode: "none".into(),
+            needs_auth: false,
+            has_external_files: false,
+            domains: Vec::new(),
+            routes: vec!["10.6.0.0/24".into()],
+            dns: vec!["10.6.0.1".into()],
+            already_imported: false,
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

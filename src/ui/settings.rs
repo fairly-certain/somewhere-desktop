@@ -211,7 +211,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     state.daemon_status.short_label(),
                     pill_colors,
                     p,
-                ))
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
                 .child(
                     Button::new("Start / Repair daemon")
                         .variant(if live {

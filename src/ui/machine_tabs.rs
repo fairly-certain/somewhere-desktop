@@ -116,21 +116,25 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 .min_w(0.0)
                 .items_end()
                 .gap(METRICS.gap_sm)
-                .child(field_group(
-                    "Port",
-                    TextInput::new(&state.preview_port_input)
-                        .label("Preview port")
-                        .placeholder("e.g. 3000, 8080, 30000")
-                        .width(Some(200.0))
-                        .disabled(!actionable)
-                        .on_edit(|s: &mut AppState| &mut s.preview_port_input)
-                        .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                            submit_preview_port(s, &m_submit, i_submit.clone());
-                        })
-                        .build(p.k)
-                        .key("machine-preview-port-input"),
-                    p,
-                ))
+                .child(
+                    field_group(
+                        "Port",
+                        TextInput::new(&state.preview_port_input)
+                            .label("Preview port")
+                            .placeholder("e.g. 3000, 8080, 30000")
+                            .width(None)
+                            .disabled(!actionable)
+                            .on_edit(|s: &mut AppState| &mut s.preview_port_input)
+                            .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                                submit_preview_port(s, &m_submit, i_submit.clone());
+                            })
+                            .build(p.k)
+                            .key("machine-preview-port-input")
+                            .w_full(),
+                        p,
+                    )
+                    .grow(1.0),
+                )
                 .child(
                     Button::new("Resolve & open")
                         .variant(if !has_any_endpoints {

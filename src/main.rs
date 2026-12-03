@@ -64,6 +64,17 @@ fn main() {
             *s = AppState::scene_machines_controls()
         }),
         ("vpn", |s| *s = AppState::scene_vpn()),
+        ("vpn-form", |s| {
+            let mut st = AppState::scene_vpn();
+            st.open_new_vpn_profile_form();
+            *s = st;
+        }),
+        ("vpn-discover", |s| {
+            let mut st = AppState::scene_vpn();
+            st.vpn_discover.open = true;
+            st.vpn_discover.items = crate::vpn_discover::sample_discovered_vpns();
+            *s = st;
+        }),
         ("vpn-code-entry", |s| *s = AppState::scene_vpn_code_entry()),
         ("operations", |s| *s = AppState::scene_operations()),
         ("linux-settings", |s| *s = AppState::scene_linux_settings()),

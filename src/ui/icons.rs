@@ -2,6 +2,12 @@
 
 use rune::Icon;
 
+pub(crate) static BRAND: Icon = Icon {
+    name: "sw-brand",
+    view: 24.0,
+    body: r#"<path d="M13 4H8a4 4 0 0 0-4 4v8a4 4 0 0 0 4 4h8a4 4 0 0 0 4-4v-5M12 12l7.25-7.25" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/><circle cx="19.25" cy="4.75" r="1.75" fill="currentColor"/>"#,
+};
+
 pub(crate) static OVERVIEW: Icon = Icon {
     name: "sw-overview",
     view: 16.0,

@@ -1,4 +1,8 @@
 //! Viscosity-style multi-VPN connections manager and `.ovpn` / WireGuard import form.
+//!
+//! Layout is responsive down to the 860×560 minimum window size: full-width segmented
+//! controls for protocol & 2FA selection, max 2 columns per form row, and stacked
+//! card headers/rows so labels and actions stay readable at every scale.
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl, TextInput};
@@ -58,7 +62,7 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
         .key("vpn-profile-form")
         .w_full()
         .min_w(0.0)
-        .padding(METRICS.gap_sm)
+        .padding(METRICS.pad_card)
         .gap(METRICS.gap_sm)
         .radius(p.k.radius.sm)
         .fill(p.bg_shell())
@@ -72,7 +76,8 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                     text(heading)
                         .font(p.k.ty.ui_medium)
                         .color(p.text())
-                        .grow(1.0),
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     Button::new(if form.make_default {
@@ -99,23 +104,28 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                         .key("vpn-form-cancel"),
                 ),
         )
+        .child(Divider::horizontal().build(p.k))
+        .child(
+            field_group(
+                "VPN protocol / driver",
+                SegmentedControl::new(&driver_labels, Some(form.driver_idx))
+                    .label("VPN driver")
+                    .width(None)
+                    .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                        s.vpn_profile_form.driver_idx = idx;
+                    })
+                    .build(p.k)
+                    .key("vpn-form-driver"),
+                p,
+            )
+            .w_full(),
+        )
         .child(
             row()
                 .w_full()
                 .min_w(0.0)
                 .items_end()
                 .gap(METRICS.gap_sm)
-                .child(field_group(
-                    "VPN protocol / driver",
-                    SegmentedControl::new(&driver_labels, Some(form.driver_idx))
-                        .label("VPN driver")
-                        .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                            s.vpn_profile_form.driver_idx = idx;
-                        })
-                        .build(p.k)
-                        .key("vpn-form-driver"),
-                    p,
-                ))
                 .child(
                     field_group(
                         "Profile name",
@@ -127,29 +137,6 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                             .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.id_input)
                             .build(p.k)
                             .key("vpn-form-id")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Import config file (.ovpn / .conf path)",
-                        TextInput::new(&form.config_file_input)
-                            .label("VPN config file path")
-                            .placeholder(config_hint)
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_file_input)
-                            .build(p.k)
-                            .key("vpn-form-config-file")
                             .w_full(),
                         p,
                     )
@@ -172,19 +159,38 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                     .grow(1.0),
                 ),
         )
-        .child(field_group(
-            "Or paste raw .ovpn / WireGuard .conf content",
-            TextInput::new(&form.config_content_input)
-                .label("Paste VPN config content")
-                .placeholder(paste_hint)
-                .width(None)
-                .disabled(!live)
-                .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_content_input)
-                .build(p.k)
-                .key("vpn-form-config-content")
-                .w_full(),
-            p,
-        ))
+        .child(
+            field_group(
+                "Import config file (.ovpn / .conf path)",
+                TextInput::new(&form.config_file_input)
+                    .label("VPN config file path")
+                    .placeholder(config_hint)
+                    .width(None)
+                    .disabled(!live)
+                    .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_file_input)
+                    .build(p.k)
+                    .key("vpn-form-config-file")
+                    .w_full(),
+                p,
+            )
+            .w_full(),
+        )
+        .child(
+            field_group(
+                "Or paste raw .ovpn / WireGuard .conf content",
+                TextInput::new(&form.config_content_input)
+                    .label("Paste VPN config content")
+                    .placeholder(paste_hint)
+                    .width(None)
+                    .disabled(!live)
+                    .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_content_input)
+                    .build(p.k)
+                    .key("vpn-form-config-content")
+                    .w_full(),
+                p,
+            )
+            .w_full(),
+        )
         .child(
             row()
                 .w_full()
@@ -226,19 +232,22 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                         p,
                     )
                     .grow(1.0),
-                )
-                .child(field_group(
-                    "Protocol (optional)",
-                    TextInput::new(&form.protocol_input)
-                        .label("VPN transport protocol")
-                        .placeholder("udp, tcp, anyconnect, gp")
-                        .width(Some(160.0))
-                        .disabled(!live)
-                        .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.protocol_input)
-                        .build(p.k)
-                        .key("vpn-form-protocol"),
-                    p,
-                )),
+                ),
+        )
+        .child(
+            field_group(
+                "Two-factor authentication (2FA)",
+                SegmentedControl::new(&mfa_labels, Some(form.mfa_idx))
+                    .label("VPN 2FA mode")
+                    .width(None)
+                    .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                        s.vpn_profile_form.mfa_idx = idx;
+                    })
+                    .build(p.k)
+                    .key("vpn-form-mfa"),
+                p,
+            )
+            .w_full(),
         )
         .child(
             row()
@@ -246,17 +255,6 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                 .min_w(0.0)
                 .items_end()
                 .gap(METRICS.gap_sm)
-                .child(field_group(
-                    "Two-factor authentication (2FA)",
-                    SegmentedControl::new(&mfa_labels, Some(form.mfa_idx))
-                        .label("VPN 2FA mode")
-                        .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                            s.vpn_profile_form.mfa_idx = idx;
-                        })
-                        .build(p.k)
-                        .key("vpn-form-mfa"),
-                    p,
-                ))
                 .child(
                     field_group(
                         "Key passphrase (optional)",
@@ -272,7 +270,39 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                         p,
                     )
                     .grow(1.0),
+                )
+                .child(
+                    field_group(
+                        "Transport protocol (optional)",
+                        TextInput::new(&form.protocol_input)
+                            .label("VPN transport protocol")
+                            .placeholder("udp, tcp, anyconnect, gp")
+                            .width(None)
+                            .disabled(!live)
+                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.protocol_input)
+                            .build(p.k)
+                            .key("vpn-form-protocol")
+                            .w_full(),
+                        p,
+                    )
+                    .grow(1.0),
                 ),
+        )
+        .child(
+            field_group(
+                "Split-tunnel domains (comma-separated)",
+                TextInput::new(&form.domains_input)
+                    .label("VPN split-tunnel domains")
+                    .placeholder("e.g. corp.example, internal.net")
+                    .width(None)
+                    .disabled(!live)
+                    .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.domains_input)
+                    .build(p.k)
+                    .key("vpn-form-domains")
+                    .w_full(),
+                p,
+            )
+            .w_full(),
         )
         .child(
             row()
@@ -280,22 +310,6 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                 .min_w(0.0)
                 .items_end()
                 .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Split-tunnel domains (comma-separated)",
-                        TextInput::new(&form.domains_input)
-                            .label("VPN split-tunnel domains")
-                            .placeholder("e.g. corp.example, internal.net")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.domains_input)
-                            .build(p.k)
-                            .key("vpn-form-domains")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                )
                 .child(
                     field_group(
                         "Routes / CIDRs",
@@ -312,18 +326,22 @@ fn profile_form_section(state: &AppState, p: Paint) -> El {
                     )
                     .grow(1.0),
                 )
-                .child(field_group(
-                    "DNS servers",
-                    TextInput::new(&form.dns_input)
-                        .label("VPN DNS servers")
-                        .placeholder("e.g. 10.0.0.2")
-                        .width(Some(150.0))
-                        .disabled(!live)
-                        .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.dns_input)
-                        .build(p.k)
-                        .key("vpn-form-dns"),
-                    p,
-                )),
+                .child(
+                    field_group(
+                        "DNS servers",
+                        TextInput::new(&form.dns_input)
+                            .label("VPN DNS servers")
+                            .placeholder("e.g. 10.0.0.2")
+                            .width(None)
+                            .disabled(!live)
+                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.dns_input)
+                            .build(p.k)
+                            .key("vpn-form-dns")
+                            .w_full(),
+                        p,
+                    )
+                    .grow(1.0),
+                ),
         )
         .child(
             row()
@@ -360,15 +378,14 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         .filter(|pr| pr.is_connected())
         .count();
 
-    let mut header = row().w_full().items_center().gap(METRICS.gap_sm).child(
+    let mut title_row = row().w_full().items_center().gap(METRICS.gap_sm).child(
         text("VPN connections")
             .font(p.card_title())
             .color(p.text())
             .grow(1.0),
     );
-
     if !state.vpn_profiles.is_empty() {
-        header = header.child(status_pill(
+        title_row = title_row.child(status_pill(
             &format!("{}/{} connected", connected_count, state.vpn_profiles.len()),
             if connected_count > 0 {
                 p.success_colors()
@@ -379,15 +396,19 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         ));
     }
 
-    header = header
+    let toolbar = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(METRICS.gap_sm)
         .child(
-            Button::new("Refresh")
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::REFRESH)
+            Button::new("Import / Add VPN")
+                .variant(ButtonVariant::Contrast)
+                .icon(&icons::PLUS)
                 .disabled(!live)
-                .on_press(|s: &mut AppState| s.submit_vpn_profiles_observe())
+                .on_press(|s: &mut AppState| s.open_new_vpn_profile_form())
                 .build(p.k)
-                .key("vpn-profiles-refresh"),
+                .key("vpn-profile-add-open"),
         )
         .child(
             Button::new("Scan existing VPNs")
@@ -399,17 +420,18 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                 .key("vpn-profiles-discover"),
         )
         .child(
-            Button::new("Import / Add VPN")
-                .variant(ButtonVariant::Contrast)
-                .icon(&icons::PLUS)
+            Button::new("Refresh")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
                 .disabled(!live)
-                .on_press(|s: &mut AppState| s.open_new_vpn_profile_form())
+                .on_press(|s: &mut AppState| s.submit_vpn_profiles_observe())
                 .build(p.k)
-                .key("vpn-profile-add-open"),
+                .key("vpn-profiles-refresh"),
         );
 
     let mut box_el = card(p)
-        .child(header)
+        .child(title_row)
+        .child(toolbar)
         .child(Divider::horizontal().build(p.k));
 
     if let Some(disc_panel) = crate::ui::vpn_discover::discovered_panel(state, p) {
@@ -422,7 +444,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
 
     if state.vpn_profiles.is_empty() {
         return box_el.child(
-            text("No VPN connections configured yet. Click Import / Add VPN to import an OpenVPN (.ovpn) or WireGuard (.conf) file, add OpenConnect or Tailscale, configure split-tunnel domains, and connect with inline 2FA.")
+            text("No VPN connections configured yet. Click Scan existing VPNs to import Viscosity, Tunnelblick, OpenVPN, or WireGuard configs, or Import / Add VPN to add one manually.")
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()
@@ -474,24 +496,6 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             meta_parts.join(" · ")
         };
 
-        let mut info_col = col().grow(1.0).min_w(0.0).gap(2.0).child(badges).child(
-            text(subtitle)
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        );
-
-        if let Some(problem) = &prof.problem {
-            info_col = info_col.child(
-                text(problem)
-                    .font(p.k.ty.small)
-                    .color(p.warning_colors().fg)
-                    .wrap()
-                    .w_full(),
-            );
-        }
-
         let id_connect = prof.id.clone();
         let id_disconnect = prof.id.clone();
         let id_default = prof.id.clone();
@@ -516,17 +520,15 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                 .key(format!("vpn-profile-connect-{idx}"))
         };
 
-        let mut r = row()
+        let mut actions = row()
             .w_full()
             .min_w(0.0)
-            .min_h(METRICS.row_h)
             .items_center()
             .gap(METRICS.gap_sm)
-            .child(info_col)
             .child(toggle_btn);
 
         if !prof.default {
-            r = r.child(
+            actions = actions.child(
                 Button::new("Set default")
                     .variant(ButtonVariant::Outline)
                     .disabled(!live)
@@ -538,7 +540,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             );
         }
 
-        r = r
+        actions = actions
             .child(
                 Button::new("Edit")
                     .variant(ButtonVariant::Outline)
@@ -561,7 +563,31 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                     .key(format!("vpn-profile-delete-{idx}")),
             );
 
-        box_el = box_el.child(r);
+        let mut item_col = col()
+            .w_full()
+            .min_w(0.0)
+            .py(METRICS.gap_xs)
+            .gap(METRICS.gap_xs)
+            .child(badges)
+            .child(
+                text(subtitle)
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            );
+
+        if let Some(problem) = &prof.problem {
+            item_col = item_col.child(
+                text(problem)
+                    .font(p.k.ty.small)
+                    .color(p.warning_colors().fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+
+        box_el = box_el.child(item_col.child(actions));
     }
 
     box_el

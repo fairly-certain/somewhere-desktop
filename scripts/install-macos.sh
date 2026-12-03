@@ -90,6 +90,12 @@ mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/somewhere-desktop"
 chmod 755 "$STAGE_APP/Contents/MacOS/somewhere-desktop"
 
+ICON_PLIST=""
+if [[ -f "$DESKTOP_DIR/assets/icons/Somewhere.icns" ]]; then
+  cp "$DESKTOP_DIR/assets/icons/Somewhere.icns" "$STAGE_APP/Contents/Resources/Somewhere.icns"
+  ICON_PLIST=$'\t<key>CFBundleIconFile</key>\n\t<string>Somewhere</string>'
+fi
+
 cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -101,6 +107,7 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 	<string>Somewhere</string>
 	<key>CFBundleExecutable</key>
 	<string>somewhere-desktop</string>
+${ICON_PLIST}
 	<key>CFBundleIdentifier</key>
 	<string>${BUNDLE_ID}</string>
 	<key>CFBundleInfoDictionaryVersion</key>

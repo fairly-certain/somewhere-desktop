@@ -135,13 +135,11 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
             "Import"
         };
 
-        let mut r = row()
+        let mut action_row = row()
             .w_full()
             .min_w(0.0)
-            .min_h(METRICS.row_h)
             .items_center()
             .gap(METRICS.gap_sm)
-            .child(info_col)
             .child(
                 Button::new(primary_label)
                     .variant(if item.already_imported {
@@ -157,7 +155,7 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
             );
 
         if !item.needs_auth {
-            r = r.child(
+            action_row = action_row.child(
                 Button::new("Customize")
                     .variant(ButtonVariant::Outline)
                     .disabled(!live)
@@ -167,7 +165,15 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
             );
         }
 
-        panel = panel.child(r);
+        let item_row = col()
+            .w_full()
+            .min_w(0.0)
+            .py(METRICS.gap_xs)
+            .gap(METRICS.gap_xs)
+            .child(info_col)
+            .child(action_row);
+
+        panel = panel.child(item_row);
     }
 
     Some(panel)

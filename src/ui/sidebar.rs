@@ -52,19 +52,21 @@ fn nav_pill(label: String, colors: Option<rune_kit::StateColors>, p: Paint) -> E
 }
 
 fn vpn_status_badge(state: &AppState, p: Paint) -> Option<(El, &'static str)> {
-    if !state.vpn.loaded {
+    let any_profile_connected = state.vpn_profiles.iter().any(|pr| pr.is_connected());
+    let any_profile_needs_code = state.vpn_profiles.iter().any(|pr| pr.needs_code());
+    if !state.vpn.loaded && state.vpn_profiles.is_empty() {
         return None;
     }
     if !state.is_live() {
         return Some((nav_pill("Cached".into(), None, p), "cached"));
     }
-    if state.pending_code_decision().is_some() {
+    if state.pending_code_decision().is_some() || any_profile_needs_code {
         return Some((
             nav_pill("Code".into(), Some(p.warning_colors()), p),
             "needs verification code",
         ));
     }
-    if state.vpn.is_connected() && state.vpn.health_ok {
+    if (state.vpn.is_connected() && state.vpn.health_ok) || any_profile_connected {
         return Some((
             nav_pill("On".into(), Some(p.success_colors()), p),
             "connected",
@@ -171,7 +173,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             row()
                 .items_center()
                 .gap(METRICS.gap_sm)
-                .child(text("[::]").font(p.k.ty.mono).color(p.accent()))
+                .child(icon(&icons::BRAND, 19.0).color(p.accent()))
                 .child(text("Somewhere").font(p.detail_title()).color(p.text())),
         )
         .child(

@@ -48,7 +48,7 @@ pub(crate) fn ingress_endpoint_row(
 
     if ep.pinned_localhost {
         header = header.child(status_pill(
-            &format!("Pinned localhost:{}", ep.port),
+            &format!("Pinned :{}", ep.port),
             p.success_colors(),
             p,
         ));
@@ -81,19 +81,13 @@ pub(crate) fn ingress_endpoint_row(
     }
 
     let open_url = projected.clone();
-    let mut actions = row()
-        .w_full()
-        .min_w(0.0)
-        .min_h(METRICS.row_h)
-        .items_center()
-        .gap(METRICS.gap_sm)
-        .child(info);
+    let mut action_bar = row().w_full().min_w(0.0).items_center().gap(METRICS.gap_sm);
 
     if local_ep {
         let port = ep.port;
         let machine_name = m.name.clone();
         if ep.pinned_localhost {
-            actions = actions.child(
+            action_bar = action_bar.child(
                 Button::new("Unpin")
                     .variant(ButtonVariant::Outline)
                     .disabled(!live)
@@ -102,7 +96,7 @@ pub(crate) fn ingress_endpoint_row(
                     .key(format!("ingress-ep-unpin-{idx}")),
             );
         } else {
-            actions = actions.child(
+            action_bar = action_bar.child(
                 Button::new("Pin")
                     .variant(ButtonVariant::Outline)
                     .disabled(!live || !m.is_running())
@@ -116,7 +110,7 @@ pub(crate) fn ingress_endpoint_row(
 
         let share_machine = m.name.clone();
         let share_service = ep.service.clone();
-        actions = actions.child(
+        action_bar = action_bar.child(
             Button::new("Share")
                 .variant(ButtonVariant::Outline)
                 .disabled(!live || !m.is_running())
@@ -128,7 +122,7 @@ pub(crate) fn ingress_endpoint_row(
         );
     }
 
-    actions = actions
+    action_bar = action_bar
         .child(copy_button(
             state,
             &format!("machine-url-copy-{idx}"),
@@ -152,7 +146,15 @@ pub(crate) fn ingress_endpoint_row(
                 .key(format!("machine-url-open-{idx}")),
         );
 
-    Some(actions)
+    Some(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .py(METRICS.gap_xs)
+            .gap(METRICS.gap_xs)
+            .child(info)
+            .child(action_bar),
+    )
 }
 
 /// Renders the `Mobile & HTTPS shares` card for a machine.

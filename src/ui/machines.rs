@@ -257,7 +257,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         let activity = state.machine_activity(m);
         let machine_decisions = state.decisions_for_machine(m);
         let tabs = SegmentedControl::new(
-            &["Controls", "URLs & Ports", "Logs", "Readiness"],
+            &["Controls", "Access", "Logs", "Readiness"],
             Some(state.machine_tab.index()),
         )
         .label("Machine detail tab")
