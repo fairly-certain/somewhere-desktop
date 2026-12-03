@@ -14,7 +14,9 @@ use crate::model::{
     ReadinessFix, ReadinessStep, VpnRule, VpnRuleKind, VpnView,
 };
 use crate::platform::{Capabilities, HostOs};
+use crate::secrets::sample_secrets_state;
 use crate::state::{AppState, MachineDetailTab, Section};
+use crate::vpn_gateway::{sample_vpn_gateway_split_dns, sample_vpn_packs};
 use crate::vpn_profiles::sample_vpn_profiles;
 
 impl AppState {
@@ -133,6 +135,9 @@ impl AppState {
                 age_ms: 0,
             },
             vpn_profiles: sample_vpn_profiles(),
+            vpn_gateway: sample_vpn_gateway_split_dns(),
+            vpn_packs: sample_vpn_packs(),
+            secrets: sample_secrets_state(),
             rules: vec![
                 VpnRule {
                     key: "rule:acme.example".into(),

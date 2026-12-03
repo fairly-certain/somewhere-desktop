@@ -219,6 +219,23 @@ pub(crate) fn apply_view_page_scoped(
                 if !profiles.is_empty() || s.vpn_profiles.is_empty() {
                     s.vpn_profiles = profiles;
                 }
+                if let Some(gw) = crate::vpn_gateway::decode_vpn_gateway_split_dns(&page) {
+                    let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
+                    s.vpn_gateway = gw;
+                    if !prev_oauth.text.trim().is_empty() {
+                        s.vpn_gateway.oauth_binding_input = prev_oauth;
+                    }
+                }
+                let packs = crate::vpn_gateway::decode_vpn_packs(&page);
+                if !packs.is_empty() || s.vpn_packs.is_empty() {
+                    s.vpn_packs = packs;
+                }
+            }
+            "secrets_providers" => {
+                s.secrets.providers = crate::secrets::decode_secret_providers(&page);
+            }
+            "secrets_bindings" => {
+                s.secrets.bindings = crate::secrets::decode_secret_bindings(&page);
             }
             "rules" => {
                 s.rules = decode::decode_rules(&page);
@@ -270,6 +287,8 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
     let ingress_update = decode_ingress::decode_ingress_operation(record);
     let vpn_profiles_update = crate::vpn_profiles::decode_vpn_profiles_operation(record);
     let vpn_discover_update = crate::vpn_discover::decode_vpn_discover_operation(record);
+    let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(record);
+    let secrets_update = crate::secrets::decode_secrets_operation(record);
     let op_id = record.id.clone();
     let state = record.state.clone();
     let terminal = record.terminal;
@@ -309,6 +328,8 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
             };
         }
         apply_vpn_operation_updates(s, vpn_profiles_update, vpn_discover_update);
+        apply_vpn_gateway_operation_update(s, vpn_gateway_update);
+        apply_secrets_operation_update(s, secrets_update);
         apply_ingress_operation_update(s, ingress_update);
     });
 }
@@ -326,6 +347,43 @@ pub(crate) fn apply_vpn_operation_updates(
         s.vpn_discover.scanned_locations = scanned;
         s.vpn_discover.scanning = false;
         s.vpn_discover.open = true;
+    }
+}
+
+pub(crate) fn apply_vpn_gateway_operation_update(
+    s: &mut AppState,
+    update: crate::vpn_gateway::VpnGatewayOperationUpdate,
+) {
+    if let Some(gw) = update.gateway_split_dns {
+        let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
+        s.vpn_gateway = gw;
+        if !prev_oauth.text.trim().is_empty() {
+            s.vpn_gateway.oauth_binding_input = prev_oauth;
+        }
+    }
+    if let Some(packs) = update.packs {
+        s.vpn_packs = packs;
+    }
+}
+
+pub(crate) fn apply_secrets_operation_update(
+    s: &mut AppState,
+    update: crate::secrets::SecretsOperationUpdate,
+) {
+    if let Some(providers) = update.providers {
+        s.secrets.providers = providers;
+    }
+    if let Some(bindings) = update.bindings {
+        s.secrets.bindings = bindings;
+    }
+    if let Some((provider, items)) = update.discovered_items {
+        s.secrets.discovery.provider = provider;
+        s.secrets.discovery.items = items;
+        s.secrets.discovery.loading = false;
+        s.secrets.discovery.open = true;
+    }
+    if let Some((name, badge)) = update.test_result {
+        s.secrets.test_results.insert(name, badge);
     }
 }
 
@@ -406,6 +464,8 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
         "grants",
         "personas",
         "peers",
+        "secrets_providers",
+        "secrets_bindings",
     ] {
         if let Ok(page) = core.view(view_name.into(), None, None, None) {
             apply_view_page(app, view_name, None, page);

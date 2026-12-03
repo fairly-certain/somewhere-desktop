@@ -11,10 +11,14 @@ mod overview;
 mod panes;
 mod settings;
 mod settings_config;
+mod settings_secrets;
+mod settings_secrets_forms;
 mod shared;
 mod sidebar;
 mod vpn;
 mod vpn_discover;
+mod vpn_gateway;
+mod vpn_profile_form;
 mod vpn_profiles;
 
 use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, row};
@@ -78,6 +82,18 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         }
         if state.vpn_discover.open {
             state.close_vpn_discover_panel();
+            return true;
+        }
+        if state.secrets.discovery.open {
+            state.secrets.discovery.open = false;
+            return true;
+        }
+        if state.secrets.provider_form.open {
+            state.secrets.provider_form.open = false;
+            return true;
+        }
+        if state.secrets.binding_form.open {
+            state.secrets.binding_form.open = false;
             return true;
         }
         if state.last_error.is_some() {
@@ -781,6 +797,127 @@ mod tests {
         assert_eq!(rt.state.host_config.saved_approvals.len(), 1);
         assert_eq!(rt.state.host_config.saved_approvals[0].action, "*");
         assert!(rt.state.host_config.restart_recommended);
+    }
+
+    #[test]
+    fn settings_secret_providers_discovery_and_bindings_submit_typed_intents() {
+        let mut rt = Runtime::new(
+            AppState::scene_linux_settings(),
+            view,
+            (METRICS.window_w, 2600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("settings-secrets-providers-card").is_some());
+        assert!(rt.find("settings-secrets-bindings-card").is_some());
+
+        // Add a secret provider via form -> submits secrets.provider.upsert.v1.
+        click(&mut rt, "secrets-provider-add-open");
+        assert!(rt.state.secrets.provider_form.open);
+        rt.update(|s, _tx| {
+            s.secrets.provider_form.id_input.text = "team-bw".into();
+            s.secrets.provider_form.kind_idx = 1; // bitwarden
+            s.secrets.provider_form.vault_input.text = "Ops".into();
+        });
+        rt.frame(0.0);
+        click(&mut rt, "secrets-provider-form-save");
+        assert!(!rt.state.secrets.provider_form.open);
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::secrets::CAP_SECRETS_PROVIDER_UPSERT
+        );
+
+        // Discover items (metadata-only) -> click Bind on item -> opens pre-filled binding form.
+        click(&mut rt, "secrets-provider-discover-0");
+        assert!(rt.state.secrets.discovery.open);
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::secrets::CAP_SECRETS_PROVIDER_ITEMS
+        );
+        rt.update(|s, _tx| {
+            s.secrets.discovery.loading = false;
+            s.secrets.discovery.items = vec![crate::secrets::SecretItemMetaRow {
+                id: "item_1".into(),
+                title: "Staging VPN".into(),
+                vault: Some("Engineering".into()),
+                has_otp: true,
+                fields: vec!["one-time password".into()],
+            }];
+        });
+        rt.frame(0.0);
+        click(&mut rt, "secrets-discovery-bind-0");
+        assert!(rt.state.secrets.binding_form.open);
+        assert_eq!(rt.state.secrets.binding_form.item_input.text, "Staging VPN");
+        assert_eq!(rt.state.secrets.binding_form.provider_input.text, "work-op");
+        click(&mut rt, "secrets-binding-form-save");
+        assert!(!rt.state.secrets.binding_form.open);
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::secrets::CAP_SECRETS_BIND
+        );
+
+        // Test binding -> submits secrets.test.v1; Unbind -> modal -> secrets.unbind.v1.
+        click(&mut rt, "secrets-binding-test-0");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::secrets::CAP_SECRETS_TEST
+        );
+        click(&mut rt, "secrets-binding-unbind-0");
+        assert_eq!(
+            rt.state.confirm_action,
+            Some(ConfirmAction::UnbindSecret("work-vpn-otp".into()))
+        );
+        click(&mut rt, "confirm-execute");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::secrets::CAP_SECRETS_UNBIND
+        );
+    }
+
+    #[test]
+    fn vpn_split_gateway_drift_reconcile_pack_binding_and_profile_otp_pick_work() {
+        let mut rt = Runtime::new(
+            AppState::scene_vpn(),
+            view,
+            (METRICS.window_w, 2200.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("vpn-split-dns-drift-banner").is_some());
+        assert!(rt.find("vpn-split-gateway-card").is_some());
+        assert!(rt.find("vpn-packs-card").is_some());
+
+        // Drift banner Reconcile submits vpn.gateway.reconcile.v1; Clear submits clear=true.
+        click(&mut rt, "vpn-drift-reconcile");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::vpn_gateway::CAP_VPN_GATEWAY_RECONCILE
+        );
+        click(&mut rt, "vpn-drift-clear");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::vpn_gateway::CAP_VPN_GATEWAY_RECONCILE
+        );
+
+        // Open new VPN profile form, pick OTP binding chip, verify form prefill & save.
+        click(&mut rt, "vpn-profile-add-open");
+        assert!(rt.find("vpn-form-routing-mode").is_some());
+        assert!(rt.find("vpn-form-pick-otp-0").is_some());
+        click(&mut rt, "vpn-form-pick-otp-0");
+        assert_eq!(
+            rt.state.vpn_profile_form.otp_binding_input.text,
+            "work-vpn-otp"
+        );
+        click(&mut rt, "vpn-form-cancel");
+
+        // Missing pack binding button jumps to Settings with binding form pre-filled.
+        click(&mut rt, "vpn-pack-bind-0-1");
+        assert_eq!(rt.state.section, Section::Settings);
+        assert!(rt.state.secrets.binding_form.open);
+        assert_eq!(
+            rt.state.secrets.binding_form.name_input.text,
+            "corp-vpn-password"
+        );
     }
 
     #[test]

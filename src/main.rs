@@ -18,11 +18,13 @@ mod ingress;
 mod model;
 mod platform;
 mod prefs;
+mod secrets;
 mod state;
 mod state_activity;
 mod theme;
 mod ui;
 mod vpn_discover;
+mod vpn_gateway;
 mod vpn_profiles;
 
 use rune::{App, AppSpec};

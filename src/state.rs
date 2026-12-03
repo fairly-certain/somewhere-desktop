@@ -21,7 +21,9 @@ use crate::model::{
 };
 use crate::platform::{Capabilities, HostOs};
 use crate::prefs::{AutoApproveMode, DesktopPrefs, load_prefs, save_prefs};
+use crate::secrets::SecretsState;
 use crate::vpn_discover::VpnDiscoverState;
+use crate::vpn_gateway::{VpnGatewaySplitDnsState, VpnPackItem};
 use crate::vpn_profiles::{VpnProfileForm, VpnProfileItem};
 
 /// Top-level navigation sections in the desktop shell.
@@ -129,6 +131,8 @@ pub(crate) enum ConfirmAction {
     DeleteMachine(String),
     RemoveRule { action: String, name: String },
     DeleteVpnProfile(String),
+    DeleteSecretProvider(String),
+    UnbindSecret(String),
     EnableAllAutoApprove,
 }
 
@@ -173,6 +177,9 @@ pub(crate) struct AppState {
     pub(crate) vpn_profiles: Vec<VpnProfileItem>,
     pub(crate) vpn_profile_form: VpnProfileForm,
     pub(crate) vpn_discover: VpnDiscoverState,
+    pub(crate) vpn_gateway: VpnGatewaySplitDnsState,
+    pub(crate) vpn_packs: Vec<VpnPackItem>,
+    pub(crate) secrets: SecretsState,
     pub(crate) rules: Vec<VpnRule>,
     pub(crate) show_advanced_vpn: bool,
     pub(crate) pending_vpn_submit: Option<String>,
@@ -254,6 +261,9 @@ impl Default for AppState {
             vpn_profiles: Vec::new(),
             vpn_profile_form: VpnProfileForm::default(),
             vpn_discover: VpnDiscoverState::default(),
+            vpn_gateway: VpnGatewaySplitDnsState::default(),
+            vpn_packs: Vec::new(),
+            secrets: SecretsState::default(),
             rules: Vec::new(),
             show_advanced_vpn: false,
             pending_vpn_submit: None,

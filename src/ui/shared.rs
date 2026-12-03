@@ -350,6 +350,20 @@ pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, lay
             ButtonVariant::Danger,
             Some(&icons::TRASH),
         ),
+        ConfirmAction::DeleteSecretProvider(id) => (
+            format!("Remove secret provider {id}?"),
+            "Removes this password-manager provider from ~/.config/somewhere/secrets.toml. Any bindings referencing it must be unbound first.".to_owned(),
+            "Confirm remove",
+            ButtonVariant::Danger,
+            Some(&icons::TRASH),
+        ),
+        ConfirmAction::UnbindSecret(name) => (
+            format!("Unbind secret {name}?"),
+            "Removes the logical pointer from Somewhere. Your underlying password-manager item is never modified or deleted.".to_owned(),
+            "Confirm unbind",
+            ButtonVariant::Danger,
+            Some(&icons::TRASH),
+        ),
         ConfirmAction::EnableAllAutoApprove => (
             "Enable All non-MFA auto-approval?".to_owned(),
             "Future daemon approval prompts—including machine deletions, reverts, and VPN rule changes—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
@@ -396,6 +410,12 @@ pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, lay
                 }
                 ConfirmAction::DeleteVpnProfile(id) => {
                     s.submit_vpn_profile_delete(id);
+                }
+                ConfirmAction::DeleteSecretProvider(id) => {
+                    s.submit_secret_provider_delete(id);
+                }
+                ConfirmAction::UnbindSecret(name) => {
+                    s.submit_secret_unbind(name);
                 }
                 ConfirmAction::EnableAllAutoApprove => {
                     s.set_auto_approve(crate::prefs::AutoApproveMode::All);

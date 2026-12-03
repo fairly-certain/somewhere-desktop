@@ -374,6 +374,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(auto_approval)
         .child(crate::ui::settings_config::saved_approvals_card(state, p))
         .child(crate::ui::settings_config::host_config_card(state, p))
+        .child(crate::ui::settings_secrets::providers_card(state, p))
+        .child(crate::ui::settings_secrets::bindings_card(state, p))
         .child(providers_card)
         .child(diagnostics_card)
         .child(daemon_ready)

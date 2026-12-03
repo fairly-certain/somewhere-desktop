@@ -558,8 +558,20 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         root = root.child(decisions::decision_card(state, code_decision, p));
     }
 
+    // High-visibility Split-DNS / full-tunnel drift warning banner when findings exist.
+    if let Some(banner) = crate::ui::vpn_gateway::drift_banner(state, p) {
+        root = root.child(banner);
+    }
+
     root = root
         .child(crate::ui::vpn_profiles::profiles_card(state, p))
+        .child(crate::ui::vpn_gateway::split_gateway_card(state, p));
+
+    if let Some(packs_card) = crate::ui::vpn_gateway::vpn_packs_card(state, p) {
+        root = root.child(packs_card);
+    }
+
+    root = root
         .child(status_card(state, p))
         .child(rules_card(state, p))
         .child(setup_gateway_card(state, p))

@@ -24,6 +24,12 @@ pub(crate) const VPN_MFA_MODES: &[(&str, &str)] = &[
     ("static_challenge", "2FA Challenge"),
 ];
 
+pub(crate) const VPN_ROUTING_MODES: &[(&str, &str)] = &[
+    ("split_gateway", "Split gateway"),
+    ("proxy_only", "Proxy only"),
+    ("full_tunnel", "Full tunnel"),
+];
+
 /// One named multi-VPN profile decoded from `sw://views/vpn` (`kind: "profile:<id>"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VpnProfileItem {
@@ -43,6 +49,9 @@ pub(crate) struct VpnProfileItem {
     pub(crate) socks_addr: Option<String>,
     pub(crate) http_addr: Option<String>,
     pub(crate) mfa_mode: String,
+    pub(crate) routing_mode: String,
+    pub(crate) otp_binding: Option<String>,
+    pub(crate) password_binding: Option<String>,
     pub(crate) has_config_file: bool,
     pub(crate) has_credentials: bool,
     pub(crate) username: Option<String>,
@@ -78,6 +87,14 @@ impl VpnProfileItem {
             other => other,
         }
     }
+    #[must_use]
+    pub(crate) fn routing_mode_label(&self) -> &str {
+        match self.routing_mode.as_str() {
+            "proxy_only" | "proxy-only" => "Proxy only",
+            "full_tunnel" | "full-tunnel" => "Full tunnel",
+            _ => "Split gateway",
+        }
+    }
 }
 
 /// Interactive form state for importing or editing a VPN profile in Somewhere Desktop.
@@ -86,6 +103,7 @@ pub(crate) struct VpnProfileForm {
     pub(crate) open: bool,
     pub(crate) editing_id: Option<String>,
     pub(crate) driver_idx: usize,
+    pub(crate) routing_mode_idx: usize,
     pub(crate) mfa_idx: usize,
     pub(crate) id_input: TextEdit,
     pub(crate) config_file_input: TextEdit,
@@ -95,6 +113,10 @@ pub(crate) struct VpnProfileForm {
     pub(crate) username_input: TextEdit,
     pub(crate) password_input: TextEdit,
     pub(crate) passphrase_input: TextEdit,
+    pub(crate) otp_binding_input: TextEdit,
+    pub(crate) password_binding_input: TextEdit,
+    pub(crate) had_otp_binding: bool,
+    pub(crate) had_password_binding: bool,
     pub(crate) domains_input: TextEdit,
     pub(crate) routes_input: TextEdit,
     pub(crate) dns_input: TextEdit,
@@ -153,6 +175,9 @@ fn decode_profile_object(prof: &Value) -> Option<VpnProfileItem> {
         socks_addr: str_field(prof, "socks_addr"),
         http_addr: str_field(prof, "http_addr"),
         mfa_mode: str_field(prof, "mfa_mode").unwrap_or_else(|| "auto".into()),
+        routing_mode: str_field(prof, "routing_mode").unwrap_or_else(|| "split_gateway".into()),
+        otp_binding: str_field(prof, "otp_binding"),
+        password_binding: str_field(prof, "password_binding"),
         has_config_file: prof
             .get("has_config_file")
             .and_then(Value::as_bool)
@@ -241,6 +266,14 @@ fn mfa_index(mfa: &str) -> usize {
         .unwrap_or(0)
 }
 
+fn routing_mode_index(mode: &str) -> usize {
+    let norm = mode.trim().replace('-', "_");
+    VPN_ROUTING_MODES
+        .iter()
+        .position(|(slug, _)| *slug == norm)
+        .unwrap_or(0)
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "desktop client stages pasted .ovpn/.conf into a 0600 local file so private keys never enter operation arguments"
@@ -288,7 +321,10 @@ impl AppState {
             open: true,
             editing_id: Some(prof.id.clone()),
             driver_idx: driver_index(&prof.driver),
+            routing_mode_idx: routing_mode_index(&prof.routing_mode),
             mfa_idx: mfa_index(&prof.mfa_mode),
+            had_otp_binding: prof.otp_binding.is_some(),
+            had_password_binding: prof.password_binding.is_some(),
             make_default: prof.default,
             ..VpnProfileForm::default()
         };
@@ -301,6 +337,12 @@ impl AppState {
         }
         if let Some(user) = &prof.username {
             form.username_input.text = user.clone();
+        }
+        if let Some(otp) = &prof.otp_binding {
+            form.otp_binding_input.text = otp.clone();
+        }
+        if let Some(pw) = &prof.password_binding {
+            form.password_binding_input.text = pw.clone();
         }
         form.domains_input.text = prof.domains.join(", ");
         form.routes_input.text = prof.routes.join(", ");
@@ -338,6 +380,9 @@ impl AppState {
         let driver = VPN_DRIVERS
             .get(self.vpn_profile_form.driver_idx)
             .map_or("openvpn", |(slug, _)| *slug);
+        let routing_mode = VPN_ROUTING_MODES
+            .get(self.vpn_profile_form.routing_mode_idx)
+            .map_or("split_gateway", |(slug, _)| *slug);
         let mfa_mode = VPN_MFA_MODES
             .get(self.vpn_profile_form.mfa_idx)
             .map_or("auto", |(slug, _)| *slug);
@@ -345,6 +390,7 @@ impl AppState {
         let mut payload = serde_json::json!({
             "id": id,
             "driver": driver,
+            "routing_mode": routing_mode,
             "mfa_mode": mfa_mode,
             "domains": split_csv(&self.vpn_profile_form.domains_input.text),
             "routes": split_csv(&self.vpn_profile_form.routes_input.text),
@@ -352,6 +398,18 @@ impl AppState {
             "enabled": true,
             "make_default": self.vpn_profile_form.make_default,
         });
+        let otp_binding = self.vpn_profile_form.otp_binding_input.text.trim();
+        if !otp_binding.is_empty() {
+            payload["otp_binding"] = Value::String(otp_binding.to_owned());
+        } else if self.vpn_profile_form.had_otp_binding {
+            payload["clear_otp_binding"] = Value::Bool(true);
+        }
+        let pw_binding = self.vpn_profile_form.password_binding_input.text.trim();
+        if !pw_binding.is_empty() {
+            payload["password_binding"] = Value::String(pw_binding.to_owned());
+        } else if self.vpn_profile_form.had_password_binding {
+            payload["clear_password_binding"] = Value::Bool(true);
+        }
         let set_opt = |map: &mut Value, key: &str, raw: &str| {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -497,6 +555,9 @@ pub(crate) fn sample_vpn_profiles() -> Vec<VpnProfileItem> {
             socks_addr: Some("127.0.0.1:1080".into()),
             http_addr: None,
             mfa_mode: "static_challenge".into(),
+            routing_mode: "split_gateway".into(),
+            otp_binding: Some("work-vpn-otp".into()),
+            password_binding: None,
             has_config_file: true,
             has_credentials: true,
             username: Some("alice".into()),
@@ -521,6 +582,9 @@ pub(crate) fn sample_vpn_profiles() -> Vec<VpnProfileItem> {
             socks_addr: Some("127.0.0.1:1081".into()),
             http_addr: None,
             mfa_mode: "none".into(),
+            routing_mode: "proxy_only".into(),
+            otp_binding: None,
+            password_binding: None,
             has_config_file: true,
             has_credentials: false,
             username: None,

@@ -44,6 +44,8 @@ fn attach_view_subs(
         "grants",
         "personas",
         "peers",
+        "secrets_providers",
+        "secrets_bindings",
     ] {
         let listener = Arc::new(ViewListener {
             view_name: view_name.into(),
@@ -53,9 +55,24 @@ fn attach_view_subs(
         });
         view_subs.push(core.subscribe(view_name.into(), None, listener));
     }
-    // Trigger one initial multi-VPN profiles observation after ViewListener is subscribed so
-    // profiles populate even on hosts where legacy vpn.observe.v1 is not scheduled.
+    // Trigger initial observations after ViewListener is subscribed so multi-VPN profiles,
+    // BP2 VPN packs, and secret providers/bindings populate immediately.
     drop(core.submit(sw_names::VPN_PROFILES_OBSERVE_V1.into(), "{}".into(), None));
+    drop(core.submit(
+        crate::vpn_gateway::CAP_VPN_PACKS_OBSERVE.into(),
+        "{}".into(),
+        None,
+    ));
+    drop(core.submit(
+        crate::secrets::CAP_SECRETS_PROVIDERS_OBSERVE.into(),
+        "{}".into(),
+        None,
+    ));
+    drop(core.submit(
+        crate::secrets::CAP_SECRETS_BINDINGS_OBSERVE.into(),
+        "{}".into(),
+        None,
+    ));
 }
 
 fn ensure_core(
