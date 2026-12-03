@@ -11,15 +11,15 @@ use sw_client_core::{OperationRecord, ViewPage};
 
 use crate::state::AppState;
 
-/// Canonical capability names matching `sw-names` (`somewhere` core).
-pub(crate) const CAP_SECRETS_PROVIDERS_OBSERVE: &str = "secrets.providers.observe.v1";
-pub(crate) const CAP_SECRETS_PROVIDER_UPSERT: &str = "secrets.provider.upsert.v1";
-pub(crate) const CAP_SECRETS_PROVIDER_DELETE: &str = "secrets.provider.delete.v1";
-pub(crate) const CAP_SECRETS_PROVIDER_ITEMS: &str = "secrets.provider.items.v1";
-pub(crate) const CAP_SECRETS_BINDINGS_OBSERVE: &str = "secrets.bindings.observe.v1";
-pub(crate) const CAP_SECRETS_BIND: &str = "secrets.bind.v1";
-pub(crate) const CAP_SECRETS_UNBIND: &str = "secrets.unbind.v1";
-pub(crate) const CAP_SECRETS_TEST: &str = "secrets.test.v1";
+/// Canonical capability names re-exported from `sw-names`.
+pub(crate) const CAP_SECRETS_PROVIDERS_OBSERVE: &str = sw_names::SECRETS_PROVIDERS_OBSERVE_V1;
+pub(crate) const CAP_SECRETS_PROVIDER_UPSERT: &str = sw_names::SECRETS_PROVIDER_UPSERT_V1;
+pub(crate) const CAP_SECRETS_PROVIDER_DELETE: &str = sw_names::SECRETS_PROVIDER_DELETE_V1;
+pub(crate) const CAP_SECRETS_PROVIDER_ITEMS: &str = sw_names::SECRETS_PROVIDER_ITEMS_V1;
+pub(crate) const CAP_SECRETS_BINDINGS_OBSERVE: &str = sw_names::SECRETS_BINDINGS_OBSERVE_V1;
+pub(crate) const CAP_SECRETS_BIND: &str = sw_names::SECRETS_BIND_V1;
+pub(crate) const CAP_SECRETS_UNBIND: &str = sw_names::SECRETS_UNBIND_V1;
+pub(crate) const CAP_SECRETS_TEST: &str = sw_names::SECRETS_TEST_V1;
 
 pub(crate) const SECRET_PROVIDER_KINDS: &[(&str, &str)] = &[
     ("1password", "1Password"),

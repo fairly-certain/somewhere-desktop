@@ -3459,6 +3459,7 @@ dependencies = [
  "sw-client-core",
  "sw-names",
  "tempfile",
+ "toml_edit",
 ]
 
 [[package]]
@@ -3537,7 +3538,7 @@ dependencies = [
 [[package]]
 name = "sw-client-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=e2faaf50d81a3230a9fe20059ffd5d7f44c79422#e2faaf50d81a3230a9fe20059ffd5d7f44c79422"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=3a228830da989a984a493e18f78a808dc703b419#3a228830da989a984a493e18f78a808dc703b419"
 dependencies = [
  "rand",
  "rusqlite",
@@ -3556,7 +3557,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=e2faaf50d81a3230a9fe20059ffd5d7f44c79422#e2faaf50d81a3230a9fe20059ffd5d7f44c79422"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=3a228830da989a984a493e18f78a808dc703b419#3a228830da989a984a493e18f78a808dc703b419"
 dependencies = [
  "jiff",
  "regress",
@@ -3567,7 +3568,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=e2faaf50d81a3230a9fe20059ffd5d7f44c79422#e2faaf50d81a3230a9fe20059ffd5d7f44c79422"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=3a228830da989a984a493e18f78a808dc703b419#3a228830da989a984a493e18f78a808dc703b419"
 dependencies = [
  "sha2",
  "thiserror 2.0.21",
@@ -3576,12 +3577,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=e2faaf50d81a3230a9fe20059ffd5d7f44c79422#e2faaf50d81a3230a9fe20059ffd5d7f44c79422"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=3a228830da989a984a493e18f78a808dc703b419#3a228830da989a984a493e18f78a808dc703b419"
 
 [[package]]
 name = "sw-store"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=e2faaf50d81a3230a9fe20059ffd5d7f44c79422#e2faaf50d81a3230a9fe20059ffd5d7f44c79422"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=3a228830da989a984a493e18f78a808dc703b419#3a228830da989a984a493e18f78a808dc703b419"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -3885,6 +3886,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

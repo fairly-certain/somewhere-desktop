@@ -7,9 +7,9 @@ use sw_client_core::{OperationRecord, ViewPage};
 
 use crate::state::AppState;
 
-/// Canonical capability names matching `sw-names` (`somewhere` core).
-pub(crate) const CAP_VPN_GATEWAY_RECONCILE: &str = "vpn.gateway.reconcile.v1";
-pub(crate) const CAP_VPN_PACKS_OBSERVE: &str = "vpn.packs.observe.v1";
+/// Canonical capability names re-exported from `sw-names`.
+pub(crate) const CAP_VPN_GATEWAY_RECONCILE: &str = sw_names::VPN_GATEWAY_RECONCILE_V1;
+pub(crate) const CAP_VPN_PACKS_OBSERVE: &str = sw_names::VPN_PACKS_OBSERVE_V1;
 
 pub(crate) const GATEWAY_PLACEMENTS: &[(&str, &str)] = &[
     ("off", "Off"),
