@@ -434,6 +434,10 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         .child(toolbar)
         .child(Divider::horizontal().build(p.k));
 
+    if let Some(strip) = crate::ui::vpn_discover::profile_activity_banner(state, p) {
+        box_el = box_el.child(strip);
+    }
+
     if let Some(disc_panel) = crate::ui::vpn_discover::discovered_panel(state, p) {
         box_el = box_el.child(disc_panel);
     }

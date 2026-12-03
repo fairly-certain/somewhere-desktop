@@ -1,5 +1,7 @@
 //! Derived activity, filtering, scoped readiness, and desktop auto-approval logic on `AppState`.
 
+use rune::TextEdit;
+
 use crate::backend::BackendCommand;
 use crate::format::{human_capability_title, machine_transition_verb, vpn_transition_verb};
 use crate::model::{DecisionItem, MachineActivity, MachineInfo, ReadinessStep, VpnActivity};
@@ -270,6 +272,64 @@ impl AppState {
         }
 
         None
+    }
+
+    /// Validates a one-shot MFA code before clearing the input buffer and submitting.
+    pub(crate) fn submit_code_answer(&mut self, operation: &str, attempt: &str) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; cannot submit verification code.");
+            return;
+        }
+        let is_profile_connect = self
+            .decisions
+            .iter()
+            .find(|d| d.operation == operation)
+            .is_some_and(|d| d.action == sw_names::VPN_PROFILE_CONNECT_V1);
+        let raw = self.code_input.text.trim();
+        let cleaned: String = if raw
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace() || c == '-')
+        {
+            raw.chars()
+                .filter(|c| !c.is_whitespace() && *c != '-')
+                .collect()
+        } else {
+            raw.to_owned()
+        };
+        let valid = if is_profile_connect {
+            cleaned.len() >= 4
+                && cleaned.len() <= 128
+                && !cleaned
+                    .chars()
+                    .any(|c| matches!(c, '\r' | '\n' | '\0' | '"' | '\\'))
+        } else {
+            cleaned.len() == 6 && cleaned.bytes().all(|b| b.is_ascii_digit())
+        };
+        if !valid {
+            let msg = if is_profile_connect {
+                "Enter your 2FA verification code (4–128 characters)."
+            } else {
+                "Enter a 6-digit numeric code from your authenticator app."
+            };
+            self.decision_errors
+                .insert(operation.to_owned(), msg.into());
+            return;
+        }
+        self.decision_errors.remove(operation);
+        self.code_input = TextEdit::default();
+        let arguments_json = serde_json::json!({ "code": cleaned }).to_string();
+        if let Some(backend) = &self.backend {
+            self.pending_decision_answers.insert(operation.to_owned());
+            backend.send(BackendCommand::AnswerDecision {
+                operation: operation.to_owned(),
+                attempt: attempt.to_owned(),
+                arguments_json,
+                is_auto: false,
+            });
+        } else {
+            self.decisions.retain(|d| d.operation != operation);
+            self.set_toast("Verification code submitted");
+        }
     }
 
     /// Evaluates newly arrived Decisions against Desktop's client-side `auto_approve` preference.

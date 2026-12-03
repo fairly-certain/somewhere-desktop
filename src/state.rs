@@ -468,42 +468,6 @@ impl AppState {
         }
     }
 
-    /// Validates a 6-digit one-shot MFA code before clearing the input buffer and submitting.
-    pub(crate) fn submit_code_answer(&mut self, operation: &str, attempt: &str) {
-        if !self.is_live() {
-            self.set_error("Daemon is offline; cannot submit verification code.");
-            return;
-        }
-        let cleaned: String = self
-            .code_input
-            .text
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .collect();
-        if cleaned.len() != 6 || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
-            self.decision_errors.insert(
-                operation.to_owned(),
-                "Enter a 6-digit numeric code from your authenticator app.".into(),
-            );
-            return;
-        }
-        self.decision_errors.remove(operation);
-        self.code_input = TextEdit::default();
-        let arguments_json = serde_json::json!({ "code": cleaned }).to_string();
-        if let Some(backend) = &self.backend {
-            self.pending_decision_answers.insert(operation.to_owned());
-            backend.send(BackendCommand::AnswerDecision {
-                operation: operation.to_owned(),
-                attempt: attempt.to_owned(),
-                arguments_json,
-                is_auto: false,
-            });
-        } else {
-            self.decisions.retain(|d| d.operation != operation);
-            self.set_toast("Verification code submitted");
-        }
-    }
-
     /// Submits a policy reply (`once`, `always`, `reject`) for a pending Decision.
     ///
     /// Keeps the card in a disabled `Sending reply…` state until the daemon acknowledges it.

@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Loader};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
-use crate::ui::shared::{neutral_badge, status_pill};
+use crate::ui::shared::{activity_strip, neutral_badge, status_pill};
 
 /// Renders the inline discovered-VPNs panel when the user clicks "Scan existing VPNs".
 #[must_use]
@@ -177,4 +177,29 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
     }
 
     Some(panel)
+}
+
+/// Renders an inline activity strip inside the `VPN connections` card whenever a named
+/// profile connect/disconnect operation is in progress or waiting for a 2FA code.
+#[must_use]
+pub(crate) fn profile_activity_banner(state: &AppState, p: Paint) -> Option<El> {
+    let act = state.vpn_activity()?;
+    if !act.capability.starts_with("vpn.profile.") {
+        return None;
+    }
+    let cancel = if act.cancel_requested {
+        None
+    } else {
+        act.operation_id
+            .map(|id| (id, "vpn-profile-activity-cancel"))
+    };
+    Some(activity_strip(
+        "vpn-profile-activity-strip",
+        &act.pill,
+        &act.detail,
+        act.needs_code,
+        cancel,
+        state.is_live(),
+        p,
+    ))
 }
