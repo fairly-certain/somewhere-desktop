@@ -5,7 +5,7 @@ use rune::{El, Icon, col, el, icon, row, text};
 use crate::model::DaemonStatus;
 use crate::platform::HostOs;
 use crate::prefs::AutoApproveMode;
-use crate::state::{AppState, Section};
+use crate::state::{AppState, Section, SettingsPane};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::selection_bar;
@@ -29,10 +29,22 @@ fn section_icon(section: Section) -> &'static Icon {
     match section {
         Section::Overview => &icons::OVERVIEW,
         Section::Machines => &icons::MACHINES,
+        Section::Sharing => &icons::SHARING,
         Section::Vpn => &icons::VPN,
+        Section::Routing => &icons::ROUTING,
         Section::Operations => &icons::OPERATIONS,
+        Section::Secrets => &icons::SECRETS,
         Section::Settings => &icons::SETTINGS,
     }
+}
+
+fn section_group_label(label: &str, p: Paint) -> El {
+    row()
+        .w_full()
+        .px(METRICS.gap_sm)
+        .pt(METRICS.gap_sm)
+        .pb(2.0)
+        .child(text(label).font(p.k.ty.small_medium).color(p.muted()))
 }
 
 fn nav_pill(label: String, colors: Option<rune_kit::StateColors>, p: Paint) -> El {
@@ -97,10 +109,35 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
             let badge = nav_pill(count, None, p);
             (Some(badge), None)
         }
+        Section::Sharing => {
+            let total = state.ingress_shares.len() + state.ingress_grants.len();
+            if total > 0 {
+                let any_stale = state.ingress_shares.iter().any(|s| s.stale)
+                    || state.ingress_grants.iter().any(|g| g.stale);
+                (
+                    Some(nav_pill(
+                        total.to_string(),
+                        if any_stale {
+                            Some(p.warning_colors())
+                        } else {
+                            None
+                        },
+                        p,
+                    )),
+                    Some("active shares"),
+                )
+            } else {
+                (None, None)
+            }
+        }
         Section::Vpn => match vpn_status_badge(state, p) {
             Some((el, desc)) => (Some(el), Some(desc)),
             None => (None, None),
         },
+        Section::Routing if !state.vpn_gateway.findings.is_empty() => (
+            Some(nav_pill("Drift".into(), Some(p.warning_colors()), p)),
+            Some("split DNS drift"),
+        ),
         Section::Operations if !state.decisions.is_empty() => (
             Some(nav_pill(
                 state.decisions.len().to_string(),
@@ -109,6 +146,27 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
             )),
             Some("pending approvals"),
         ),
+        Section::Secrets => {
+            let unhealthy = state
+                .secrets
+                .providers
+                .iter()
+                .filter(|pr| !pr.is_ready())
+                .count();
+            if unhealthy > 0 {
+                (
+                    Some(nav_pill("Setup".into(), Some(p.warning_colors()), p)),
+                    Some("vault needs attention"),
+                )
+            } else if !state.secrets.bindings.is_empty() {
+                (
+                    Some(nav_pill(state.secrets.bindings.len().to_string(), None, p)),
+                    None,
+                )
+            } else {
+                (None, None)
+            }
+        }
         _ => (None, None),
     };
 
@@ -186,14 +244,55 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .color(p.muted()),
         );
 
-    let mut nav = col()
+    let nav = col()
         .role("navigation")
         .label("Primary navigation")
         .w_full()
-        .gap(METRICS.gap_xs);
-    for &section in Section::ALL {
-        nav = nav.child(nav_item(state, section, state.section == section, p));
-    }
+        .gap(METRICS.gap_xs)
+        .child(nav_item(
+            state,
+            Section::Overview,
+            state.section == Section::Overview,
+            p,
+        ))
+        .child(nav_item(
+            state,
+            Section::Machines,
+            state.section == Section::Machines,
+            p,
+        ))
+        .child(nav_item(
+            state,
+            Section::Sharing,
+            state.section == Section::Sharing,
+            p,
+        ))
+        .child(section_group_label("NETWORK", p))
+        .child(nav_item(
+            state,
+            Section::Vpn,
+            state.section == Section::Vpn,
+            p,
+        ))
+        .child(nav_item(
+            state,
+            Section::Routing,
+            state.section == Section::Routing,
+            p,
+        ))
+        .child(section_group_label("TRUST", p))
+        .child(nav_item(
+            state,
+            Section::Operations,
+            state.section == Section::Operations,
+            p,
+        ))
+        .child(nav_item(
+            state,
+            Section::Secrets,
+            state.section == Section::Secrets,
+            p,
+        ));
 
     let mut footer = col()
         .w_full()
@@ -239,7 +338,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .radius(p.k.radius.sm)
                 .fill(colors.bg)
                 .border(1.0, colors.border)
-                .on_press(|s: &mut AppState| s.section = Section::Settings)
+                .on_press(|s: &mut AppState| {
+                    s.section = Section::Settings;
+                    s.settings_pane = SettingsPane::Approvals;
+                })
                 .child(
                     text(format!(
                         "Auto-approve: {}",
@@ -262,13 +364,24 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     };
     footer = footer.child(text(mode_caption).font(p.k.ty.small).color(p.muted()));
 
+    let footer_stack = col()
+        .w_full()
+        .gap(METRICS.gap_xs)
+        .child(footer)
+        .child(nav_item(
+            state,
+            Section::Settings,
+            state.section == Section::Settings,
+            p,
+        ));
+
     col()
         .key("sidebar")
         .w(METRICS.sidebar_w)
         .h_full()
         .py(METRICS.gap_xs)
-        .gap(METRICS.gap_md)
+        .gap(METRICS.gap_sm)
         .child(header)
         .child(nav.grow(1.0).min_h(0.0))
-        .child(footer)
+        .child(footer_stack)
 }

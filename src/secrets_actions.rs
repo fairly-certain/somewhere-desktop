@@ -56,23 +56,60 @@ impl AppState {
         self.secrets.provider_form.kind_idx = idx;
     }
 
+    pub(crate) fn open_edit_secret_provider_form(
+        &mut self,
+        provider: &crate::secrets::SecretProviderItem,
+    ) {
+        let mut form = SecretProviderForm {
+            open: true,
+            kind_idx: SECRET_PROVIDER_KINDS
+                .iter()
+                .position(|(slug, _)| *slug == provider.kind)
+                .unwrap_or(0),
+            auth_mode_idx: 0,
+            ..SecretProviderForm::default()
+        };
+        form.id_input.text = provider.id.clone();
+        if let Some(ref v) = provider.vault {
+            if provider.kind == "env-file" {
+                form.path_input.text = v.clone();
+            } else {
+                form.vault_input.text = v.clone();
+            }
+        }
+        self.secrets.provider_form = form;
+    }
+
     /// 1-click zero-typing setup for common host secret providers (1Password, Keychain, etc.).
     pub(crate) fn quick_connect_secret_provider(&mut self, kind: &str) {
         if !self.is_live() {
             self.set_error("Daemon is offline; cannot configure secret provider.");
             return;
         }
-        let base_id = default_provider_id_for_kind(kind);
-        let mut id = base_id.to_owned();
-        if self.secrets.providers.iter().any(|p| p.id == id) {
-            for n in 2..=9 {
-                let candidate = format!("{base_id}-{n}");
-                if self.secrets.providers.iter().all(|p| p.id != candidate) {
-                    id = candidate;
-                    break;
+        // If an unhealthy provider of this kind already exists, reconnect it in place instead of
+        // creating duplicates (`1password-2`, etc.).
+        let existing_unhealthy = self
+            .secrets
+            .providers
+            .iter()
+            .find(|p| p.kind == kind && !p.is_ready())
+            .map(|p| p.id.clone());
+        let id = if let Some(existing_id) = existing_unhealthy {
+            existing_id
+        } else {
+            let base_id = default_provider_id_for_kind(kind);
+            let mut id = base_id.to_owned();
+            if self.secrets.providers.iter().any(|p| p.id == id) {
+                for n in 2..=9 {
+                    let candidate = format!("{base_id}-{n}");
+                    if self.secrets.providers.iter().all(|p| p.id != candidate) {
+                        id = candidate;
+                        break;
+                    }
                 }
             }
-        }
+            id
+        };
         let mut payload = serde_json::json!({
             "id": id,
             "kind": kind,
@@ -108,6 +145,10 @@ impl AppState {
         };
         if let Some(n) = name {
             form.name_input.text = n.to_owned();
+            if n.contains("tailscale") || n.contains("oauth") {
+                form.user_field_input.text = "username".into();
+                form.secret_field_input.text = "credential".into();
+            }
         }
         if let Some(p) = provider {
             form.provider_input.text = p.to_owned();
@@ -295,6 +336,35 @@ impl AppState {
         let field = self.secrets.binding_form.field_input.text.trim();
         if !field.is_empty() {
             payload["field"] = Value::String(field.to_owned());
+        }
+        if kind == "username_password" {
+            let mut fields = serde_json::Map::new();
+            let uf = self.secrets.binding_form.user_field_input.text.trim();
+            let sf = self.secrets.binding_form.secret_field_input.text.trim();
+            let is_tailscale = name.contains("tailscale") || name.contains("oauth");
+            if !uf.is_empty() {
+                fields.insert(
+                    if is_tailscale {
+                        "client_id".into()
+                    } else {
+                        "username".into()
+                    },
+                    Value::String(uf.to_owned()),
+                );
+            }
+            if !sf.is_empty() {
+                fields.insert(
+                    if is_tailscale {
+                        "client_secret".into()
+                    } else {
+                        "password".into()
+                    },
+                    Value::String(sf.to_owned()),
+                );
+            }
+            if !fields.is_empty() {
+                payload["fields"] = Value::Object(fields);
+            }
         }
         let vault = self.secrets.binding_form.vault_input.text.trim();
         if !vault.is_empty() {

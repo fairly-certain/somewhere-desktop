@@ -103,3 +103,21 @@ pub(crate) static CHEVRON_RIGHT: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6.25 4.5L9.75 8L6.25 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+pub(crate) static SHARING: Icon = Icon {
+    name: "sw-sharing",
+    view: 16.0,
+    body: r#"<circle cx="12" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.35" fill="none"/><circle cx="4" cy="8" r="1.75" stroke="currentColor" stroke-width="1.35" fill="none"/><circle cx="12" cy="12.5" r="1.75" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M5.6 7.1L10.4 4.4M5.6 8.9L10.4 11.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+pub(crate) static ROUTING: Icon = Icon {
+    name: "sw-routing",
+    view: 16.0,
+    body: r#"<path d="M2.5 5H13.5M10.75 2.5L13.5 5L10.75 7.5M13.5 11H2.5M5.25 8.5L2.5 11L5.25 13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(crate) static SECRETS: Icon = Icon {
+    name: "sw-secrets",
+    view: 16.0,
+    body: r#"<circle cx="5.5" cy="8" r="3" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M8.5 8H14M11.75 8V10.5M13.75 8V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};

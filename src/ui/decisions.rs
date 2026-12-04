@@ -12,6 +12,142 @@ use crate::state::{AppState, MachineDetailTab, Section};
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, field_group, neutral_badge, status_pill};
 
+/// Global inline approval tray mounted below the page header on every section whenever
+/// `swd` awaits a reply — lets the person approve/deny right from Secrets, VPN, Routing, or
+/// Settings without losing their place.
+#[must_use]
+pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
+    if state.section == Section::Operations {
+        return None;
+    }
+    // Prefer decisions triggered from this Desktop session first, then earliest waiting.
+    let first = state
+        .decisions
+        .iter()
+        .find(|d| state.triggered_operations.contains(&d.operation))
+        .or_else(|| state.decisions.first())?;
+    // On VPN, the full MFA card is already mounted at the top of the pane.
+    if first.is_code_entry() && state.section == Section::Vpn && state.decisions.len() == 1 {
+        return None;
+    }
+    let live = state.is_live();
+    let sending = state.pending_decision_answers.contains(&first.operation);
+    let colors = p.warning_colors();
+    let count = state.decisions.len();
+    let title = human_capability_title(&first.action);
+    let headline = if first.is_code_entry() {
+        format!("MFA code required — {}", first.summary)
+    } else if count == 1 {
+        format!("Approval needed — {title}: {}", first.summary)
+    } else {
+        format!(
+            "Approval needed (1 of {count}) — {title}: {}",
+            first.summary
+        )
+    };
+
+    let mut actions = row().items_center().wrap().gap(METRICS.gap_xs);
+    if first.is_code_entry() {
+        actions = actions.child(
+            Button::new("Enter code")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState| s.section = Section::Vpn)
+                .build(p.k)
+                .key("global-approval-enter-code"),
+        );
+    } else if first.interaction.is_none() && !first.replies.is_empty() {
+        let op_id = first.operation.clone();
+        let attempt = first.attempt_key().to_owned();
+        if first.replies.iter().any(|r| r == "once") {
+            let op_once = op_id.clone();
+            let att_once = attempt.clone();
+            actions = actions.child(
+                Button::new(if sending {
+                    "Approving…"
+                } else {
+                    "Allow once"
+                })
+                .variant(ButtonVariant::Contrast)
+                .disabled(!live || sending)
+                .on_press(move |s: &mut AppState| {
+                    s.submit_policy_answer(&op_once, &att_once, "once");
+                })
+                .build(p.k)
+                .key("global-approval-once"),
+            );
+        }
+        if first.replies.iter().any(|r| r == "always") {
+            let op_always = op_id.clone();
+            let att_always = attempt.clone();
+            actions = actions.child(
+                Button::new("Always allow")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!live || sending)
+                    .on_press(move |s: &mut AppState| {
+                        s.submit_policy_answer(&op_always, &att_always, "always");
+                    })
+                    .build(p.k)
+                    .key("global-approval-always"),
+            );
+        }
+        if first.replies.iter().any(|r| r == "reject") {
+            let op_deny = op_id;
+            let att_deny = attempt;
+            actions = actions.child(
+                Button::new("Deny")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!live || sending)
+                    .on_press(move |s: &mut AppState| {
+                        s.submit_policy_answer(&op_deny, &att_deny, "reject");
+                    })
+                    .build(p.k)
+                    .key("global-approval-reject"),
+            );
+        }
+    } else {
+        actions = actions.child(
+            Button::new("Review in Activity")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState| s.section = Section::Operations)
+                .build(p.k)
+                .key("global-approval-review"),
+        );
+    }
+    if count > 1 {
+        actions = actions.child(
+            Button::new(format!("All ({count})"))
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| s.section = Section::Operations)
+                .build(p.k)
+                .key("global-approval-all"),
+        );
+    }
+
+    Some(
+        row()
+            .key("global-approval-tray")
+            .role("status")
+            .w_full()
+            .min_w(0.0)
+            .padding(METRICS.gap_sm)
+            .gap(METRICS.gap_sm)
+            .items_center()
+            .wrap()
+            .radius(p.k.radius.md)
+            .fill(colors.bg)
+            .border(1.0, colors.border)
+            .child(
+                text(headline)
+                    .font(p.k.ty.small_medium)
+                    .color(colors.fg)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(200.0),
+            )
+            .child(actions),
+    )
+}
+
 /// Compact alert bar shown on Overview when any Decision awaits a reply.
 #[must_use]
 pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {

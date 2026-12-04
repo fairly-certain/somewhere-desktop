@@ -62,6 +62,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
+        .wrap()
         .gap(METRICS.gap_sm)
         .child(
             Button::new("Import / Add VPN")
@@ -98,14 +99,6 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
 
     if let Some(strip) = crate::ui::vpn_discover::profile_activity_banner(state, p) {
         box_el = box_el.child(strip);
-    }
-
-    if let Some(disc_panel) = crate::ui::vpn_discover::discovered_panel(state, p) {
-        box_el = box_el.child(disc_panel);
-    }
-
-    if state.vpn_profile_form.open {
-        box_el = box_el.child(crate::ui::vpn_profile_form::profile_form_section(state, p));
     }
 
     if state.vpn_profiles.is_empty() {
@@ -183,7 +176,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         let id_delete = prof.id.clone();
         let prof_for_edit = prof.clone();
 
-        let toggle_btn = if prof.is_connected() || prof.is_connecting() {
+        let toggle_btn = if prof.is_connected() || prof.is_connecting() || prof.needs_code() {
             Button::new("Disconnect")
                 .variant(ButtonVariant::Neutral)
                 .icon(&icons::STOP)
@@ -205,6 +198,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             .w_full()
             .min_w(0.0)
             .items_center()
+            .wrap()
             .gap(METRICS.gap_sm)
             .child(toggle_btn);
 

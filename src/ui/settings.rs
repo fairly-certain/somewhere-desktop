@@ -7,7 +7,7 @@ use crate::format::{format_count, format_status_pill};
 use crate::model::DaemonStatus;
 use crate::platform::DIFFERENCES;
 use crate::prefs::AutoApproveMode;
-use crate::state::{AppState, ConfirmAction};
+use crate::state::{AppState, ConfirmAction, SettingsPane};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::{card, kv_row, neutral_badge, readiness_card, status_pill};
@@ -366,18 +366,61 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         }
     }
 
+    let pane_tabs = row()
+        .key("settings-pane-bar")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .wrap()
+        .gap(METRICS.gap_xs)
+        .children(SettingsPane::ALL.iter().map(|&pane| {
+            let active = state.settings_pane == pane;
+            Button::new(pane.label())
+                .variant(if active {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .on_press(move |s: &mut AppState| s.settings_pane = pane)
+                .build(p.k)
+                .key(pane.key())
+        }));
+
+    let body = match state.settings_pane {
+        SettingsPane::General => col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_md)
+            .child(appearance)
+            .child(cap_card),
+        SettingsPane::Approvals => col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_md)
+            .child(auto_approval)
+            .child(crate::ui::settings_config::saved_approvals_card(state, p)),
+        SettingsPane::Host => col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_md)
+            .child(crate::ui::settings_config::host_config_card(state, p)),
+        SettingsPane::Compute => col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_md)
+            .child(providers_card),
+        SettingsPane::Diagnostics => col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_md)
+            .child(diagnostics_card)
+            .child(daemon_ready),
+    };
+
     col()
         .w_full()
         .min_w(0.0)
         .gap(METRICS.gap_md)
-        .child(appearance)
-        .child(auto_approval)
-        .child(crate::ui::settings_config::saved_approvals_card(state, p))
-        .child(crate::ui::settings_config::host_config_card(state, p))
-        .child(crate::ui::settings_secrets::providers_card(state, p))
-        .child(crate::ui::settings_secrets::bindings_card(state, p))
-        .child(providers_card)
-        .child(diagnostics_card)
-        .child(daemon_ready)
-        .child(cap_card)
+        .child(pane_tabs)
+        .child(body)
 }

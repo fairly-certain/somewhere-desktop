@@ -1,0 +1,188 @@
+//! Intent submission, instant-terminal decoding, and in-flight spinner cleanup for the background worker.
+
+use std::sync::{Arc, mpsc};
+
+use rune::AppHandle;
+use sw_client_core::{Core, Outcome, Subscription};
+
+use crate::backend::listeners::OpListener;
+use crate::backend::{
+    BackendCommand, apply_ingress_operation_update, apply_secrets_operation_update,
+    apply_view_page, apply_vpn_gateway_operation_update, apply_vpn_operation_updates, decode,
+    decode_ingress, probe_and_refresh, push_notice,
+};
+use crate::model::{MAX_OPERATIONS, OperationItem, ProxyStatusView};
+use crate::state::AppState;
+
+#[expect(clippy::too_many_arguments, reason = "internal worker dispatch helper")]
+pub(super) fn handle_submit_intent(
+    core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    worker_tx: &mpsc::Sender<BackendCommand>,
+    op_subs: &mut Vec<Arc<Subscription>>,
+    capability: String,
+    arguments_json: String,
+    summary: String,
+    machine: Option<String>,
+    forward_port: Option<u16>,
+    open_when_ready: bool,
+) {
+    let clear_machine = machine.clone();
+    let is_vpn = capability.starts_with("vpn.");
+    match core.submit(capability.clone(), arguments_json, None) {
+        Ok(sub) => match sub.outcome {
+            Outcome::Accepted => {
+                if let Some(op) = sub.operation {
+                    let (error_info, forward_listen, proxy_update) =
+                        decode::decode_operation_details(&op);
+                    let error = error_info
+                        .map(|(m, r)| crate::errors::format_human_error(&m, r.as_deref()));
+                    let ingress_update = decode_ingress::decode_ingress_operation(&op);
+                    let vpn_profiles_update =
+                        crate::vpn_profiles::decode_vpn_profiles_operation(&op);
+                    let vpn_discover_update =
+                        crate::vpn_discover::decode_vpn_discover_operation(&op);
+                    let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(&op);
+                    let secrets_update = crate::secrets::decode_secrets_operation(&op);
+                    let launch_now = open_when_ready
+                        .then(|| forward_listen.clone())
+                        .flatten()
+                        .filter(|l| l.starts_with("http://"));
+                    let item = OperationItem {
+                        id: op.id.clone(),
+                        capability: capability.clone(),
+                        state: op.state.clone(),
+                        terminal: op.terminal,
+                        cancel_requested: op.cancel_requested,
+                        summary: summary.clone(),
+                        stages: vec![op.state.clone()],
+                        error: error.clone(),
+                        machine: machine.clone(),
+                        forward_port,
+                        forward_listen,
+                        open_when_ready: open_when_ready && launch_now.is_none(),
+                    };
+                    let quiet_op = capability.ends_with(".observe.v1")
+                        || capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS
+                        || capability.starts_with("readiness.check.");
+                    let toast_msg = (!quiet_op).then(|| format!("Submitted {summary}"));
+                    let op_failed_err = if op.terminal
+                        && (op.state.eq_ignore_ascii_case("failed")
+                            || op.state.eq_ignore_ascii_case("faulted"))
+                    {
+                        error
+                    } else {
+                        None
+                    };
+                    let cm = clear_machine.clone();
+                    app.update(move |s, tx| {
+                        if let Some(target) = cm {
+                            s.pending_machine_submits.remove(&target);
+                        }
+                        if is_vpn {
+                            s.pending_vpn_submit = None;
+                        }
+                        let triggered_id = item.id.clone();
+                        s.triggered_operations.insert(triggered_id);
+                        s.operations.insert(0, item);
+                        s.operations.truncate(MAX_OPERATIONS);
+                        s.apply_desktop_auto_approve();
+                        if let Some(url) = launch_now {
+                            if let Some(m) = machine {
+                                s.resolved_preview = Some((
+                                    m,
+                                    forward_port.unwrap_or(0),
+                                    url.clone(),
+                                    "forward".into(),
+                                ));
+                            }
+                            if let Err(err) = tx.open_url(&url) {
+                                s.set_error(format!("Open URL failed: {err}"));
+                            } else {
+                                s.set_toast(format!("Opened {url}"));
+                            }
+                        } else if let Some(err) = op_failed_err {
+                            s.set_error(err);
+                        } else if let Some(msg) = toast_msg {
+                            s.set_toast(msg);
+                        }
+                        if let Some((running, detail)) = proxy_update {
+                            s.proxy_status = ProxyStatusView {
+                                checked: true,
+                                running,
+                                detail,
+                            };
+                        }
+                        apply_vpn_operation_updates(s, vpn_profiles_update, vpn_discover_update);
+                        apply_vpn_gateway_operation_update(s, vpn_gateway_update);
+                        apply_secrets_operation_update(s, secrets_update);
+                        apply_ingress_operation_update(s, ingress_update);
+                    });
+                    if !op.terminal {
+                        let listener = Arc::new(OpListener {
+                            op_id: op.id.clone(),
+                            app: app.clone(),
+                            worker_tx: worker_tx.clone(),
+                        });
+                        op_subs.push(core.events(op.id, op.cursor, listener));
+                        if let Ok(page) = core.view("decisions".into(), None, None, None) {
+                            apply_view_page(app, "decisions", None, page);
+                        }
+                    } else {
+                        probe_and_refresh(core, app);
+                    }
+                } else {
+                    clear_pending_submit(app, clear_machine, &capability);
+                }
+            }
+            Outcome::Refused => {
+                clear_pending_submit(app, clear_machine, &capability);
+                let detail = sub
+                    .refusal
+                    .map(|r| crate::errors::format_human_error(&r.message, r.reason.as_deref()))
+                    .unwrap_or_else(|| "Daemon refused request".into());
+                push_notice(app, detail, true);
+            }
+            other => {
+                clear_pending_submit(app, clear_machine, &capability);
+                push_notice(
+                    app,
+                    format!("{summary}: unexpected outcome ({other:?})"),
+                    true,
+                );
+            }
+        },
+        Err(err) => {
+            clear_pending_submit(app, clear_machine, &capability);
+            push_notice(
+                app,
+                crate::errors::format_human_error(&format!("{summary} failed: {err}"), None),
+                true,
+            );
+        }
+    }
+}
+
+pub(super) fn clear_pending_submit(
+    app: &AppHandle<AppState>,
+    target: Option<String>,
+    capability: &str,
+) {
+    let is_vpn = capability.starts_with("vpn.");
+    let is_secret_items = capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS;
+    let is_vpn_discover = capability == sw_names::VPN_PROFILES_DISCOVER_V1;
+    app.update(move |s, _tx| {
+        if let Some(t) = target {
+            s.pending_machine_submits.remove(&t);
+        }
+        if is_vpn {
+            s.pending_vpn_submit = None;
+        }
+        if is_secret_items {
+            s.secrets.discovery.loading = false;
+        }
+        if is_vpn_discover {
+            s.vpn_discover.scanning = false;
+        }
+    });
+}

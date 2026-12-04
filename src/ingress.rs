@@ -44,10 +44,14 @@ impl IngressEndpointRow {
         if self.source.contains('/') {
             return false;
         }
+        // Local daemon rows (`source: "ingress"` or `"local"`) often set `authority` to the host
+        // display label (e.g. "actuallymaybe-linux") rather than the daemon ID. Only treat a
+        // non-federated row as remote if its authority explicitly names a *different* daemon ID.
         if let Some(self_id) = self_daemon_id
             && !self.authority.is_empty()
             && !self.authority.eq_ignore_ascii_case("local")
             && !self.authority.eq_ignore_ascii_case(self_id)
+            && self.authority.starts_with("dmn_")
         {
             return false;
         }
@@ -278,7 +282,10 @@ fn authority_matches_machine(authority: &str, m: &MachineInfo, self_id: Option<&
     if !m.owner.is_empty() && authority.eq_ignore_ascii_case(&m.owner) {
         return true;
     }
-    if m.owner.eq_ignore_ascii_case("local")
+    if !m.host.is_empty() && authority.eq_ignore_ascii_case(&m.host) {
+        return true;
+    }
+    if m.is_local_owner(self_id)
         && let Some(id) = self_id
         && authority.eq_ignore_ascii_case(id)
     {
@@ -544,5 +551,15 @@ mod tests {
             Some("http://30000--int-9709.linux-dev.sw.localhost:18080/")
         );
         assert_eq!(peer_ep.pinned_url(Some("dmn_mac")), None);
+
+        // Live daemon rows set source="ingress" and authority=<host-label> (not daemon ID).
+        let live_host_ep = sample_ep("actuallymaybe-linux", "ingress");
+        assert!(live_host_ep.is_local_owner(Some("dmn_01M8Q3HAEDKPJBW74TDR9J5YK8")));
+        assert_eq!(
+            live_host_ep
+                .projected_url(Some("dmn_01M8Q3HAEDKPJBW74TDR9J5YK8"), &peers)
+                .as_deref(),
+            Some("http://int-9709.sw.localhost:30000/")
+        );
     }
 }

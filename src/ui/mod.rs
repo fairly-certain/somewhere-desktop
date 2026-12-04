@@ -9,11 +9,14 @@ mod machines;
 mod operations;
 mod overview;
 mod panes;
+mod routing;
+mod secrets_modals;
 mod settings;
 mod settings_config;
 mod settings_secrets;
 mod settings_secrets_forms;
 mod shared;
+mod sharing;
 mod sidebar;
 mod vpn;
 mod vpn_discover;
@@ -47,14 +50,26 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         return true;
     }
     if ev.is_command('3') {
-        state.section = Section::Vpn;
+        state.section = Section::Sharing;
         return true;
     }
     if ev.is_command('4') {
-        state.section = Section::Operations;
+        state.section = Section::Vpn;
         return true;
     }
     if ev.is_command('5') {
+        state.section = Section::Routing;
+        return true;
+    }
+    if ev.is_command('6') {
+        state.section = Section::Operations;
+        return true;
+    }
+    if ev.is_command('7') {
+        state.section = Section::Secrets;
+        return true;
+    }
+    if ev.is_command(',') {
         state.section = Section::Settings;
         return true;
     }
@@ -336,6 +351,11 @@ mod tests {
             "floating error overlay must not shift pane content (before={list_y_before}, after={list_y_with_error})"
         );
         assert!(rt.find("error-banner").is_some());
+        let (err_x, _) = rt.find("error-banner").expect("error-banner");
+        assert!(
+            err_x > METRICS.window_w / 2.0,
+            "error banner must be pinned in the top-right corner, not top-left (x={err_x})"
+        );
         assert_eq!(
             rt.state.toast, None,
             "set_error must clear any older pending toast"
@@ -574,11 +594,15 @@ mod tests {
         assert!(rt.find("offline-banner").is_some());
         assert!(rt.find("offline-repair-daemon").is_some());
 
-        click(&mut rt, "vpn-action-connect");
+        click(&mut rt, "vpn-profile-add-open");
+        assert!(
+            !rt.state.vpn_profile_form.open,
+            "offline add-VPN click must not open mutating form"
+        );
         assert_eq!(
             rt.state.operations.len(),
             before,
-            "offline connect click must not submit an Intent"
+            "offline click must not submit an Intent"
         );
 
         click(&mut rt, "offline-repair-daemon");
@@ -781,7 +805,7 @@ mod tests {
         assert_eq!(state.decisions.len(), 1);
         assert_eq!(state.decisions[0].operation, "op_external_agent");
 
-        // Verify Settings renders saved approvals + host config controls cleanly.
+        // Verify Settings panes (Approvals & Host config) render cleanly.
         let mut rt = Runtime::new(
             state,
             view,
@@ -789,35 +813,34 @@ mod tests {
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
+        click(&mut rt, "settings-pane-approvals");
         assert!(rt.find("settings-saved-approvals-card").is_some());
-        assert!(rt.find("settings-host-config-card").is_some());
         assert!(rt.find("settings-auto-approve-save-always").is_some());
 
         click(&mut rt, "settings-approval-preset-all");
         assert_eq!(rt.state.host_config.saved_approvals.len(), 1);
         assert_eq!(rt.state.host_config.saved_approvals[0].action, "*");
         assert!(rt.state.host_config.restart_recommended);
+
+        click(&mut rt, "settings-pane-host");
+        assert!(rt.find("settings-host-config-card").is_some());
     }
 
     #[test]
     fn settings_secret_providers_discovery_and_bindings_submit_typed_intents() {
-        let mut rt = Runtime::new(
-            AppState::scene_linux_settings(),
-            view,
-            (METRICS.window_w, 2600.0),
-            Env::new(true, 2.0),
-        );
+        let mut state = AppState::scene_linux_settings();
+        state.section = Section::Secrets;
+        let mut rt = Runtime::new(state, view, (METRICS.window_w, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(rt.find("settings-secrets-providers-card").is_some());
         assert!(rt.find("settings-secrets-bindings-card").is_some());
 
-        // Add a secret provider via form -> submits secrets.provider.upsert.v1.
+        // Add a secret provider via modal dialog -> submits secrets.provider.upsert.v1.
         click(&mut rt, "secrets-provider-add-open");
         assert!(rt.state.secrets.provider_form.open);
         rt.update(|s, _tx| {
             s.secrets.provider_form.id_input.text = "team-bw".into();
             s.secrets.provider_form.kind_idx = 1; // bitwarden
-            s.secrets.provider_form.vault_input.text = "Ops".into();
         });
         rt.frame(0.0);
         click(&mut rt, "secrets-provider-form-save");
@@ -827,8 +850,8 @@ mod tests {
             crate::secrets::CAP_SECRETS_PROVIDER_UPSERT
         );
 
-        // Discover items (metadata-only) -> click Bind on item -> opens pre-filled binding form.
-        click(&mut rt, "secrets-provider-discover-0");
+        // Browse items (metadata-only) in modal -> click Use this item -> opens pre-filled binding modal.
+        click(&mut rt, "secrets-provider-browse-0");
         assert!(rt.state.secrets.discovery.open);
         assert_eq!(
             rt.state.operations[0].capability,
@@ -845,7 +868,7 @@ mod tests {
             }];
         });
         rt.frame(0.0);
-        click(&mut rt, "secrets-discovery-bind-0");
+        click(&mut rt, "secrets-discovery-use-0");
         assert!(rt.state.secrets.binding_form.open);
         assert_eq!(rt.state.secrets.binding_form.item_input.text, "Staging VPN");
         assert_eq!(rt.state.secrets.binding_form.provider_input.text, "work-op");
@@ -856,13 +879,13 @@ mod tests {
             crate::secrets::CAP_SECRETS_BIND
         );
 
-        // Test binding -> submits secrets.test.v1; Unbind -> modal -> secrets.unbind.v1.
+        // Verify binding -> submits secrets.test.v1; Unbind -> modal -> secrets.unbind.v1.
         click(&mut rt, "secrets-binding-test-0");
         assert_eq!(
             rt.state.operations[0].capability,
             crate::secrets::CAP_SECRETS_TEST
         );
-        click(&mut rt, "secrets-binding-unbind-0");
+        click(&mut rt, "secrets-binding-delete-0");
         assert_eq!(
             rt.state.confirm_action,
             Some(ConfirmAction::UnbindSecret("work-vpn-otp".into()))
@@ -879,15 +902,16 @@ mod tests {
         let mut rt = Runtime::new(
             AppState::scene_vpn(),
             view,
-            (METRICS.window_w, 2200.0),
+            (METRICS.window_w, 1200.0),
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
         assert!(rt.find("vpn-split-dns-drift-banner").is_some());
-        assert!(rt.find("vpn-split-gateway-card").is_some());
         assert!(rt.find("vpn-packs-card").is_some());
 
-        // Drift banner Reconcile submits vpn.gateway.reconcile.v1; Clear submits clear=true.
+        // Split-Tunnel Gateway now lives cleanly in Routing & DNS.
+        click(&mut rt, "nav-routing");
+        assert!(rt.find("vpn-split-gateway-card").is_some());
         click(&mut rt, "vpn-drift-reconcile");
         assert_eq!(
             rt.state.operations[0].capability,
@@ -899,7 +923,8 @@ mod tests {
             crate::vpn_gateway::CAP_VPN_GATEWAY_RECONCILE
         );
 
-        // Open new VPN profile form, pick OTP binding chip, verify form prefill & save.
+        // Back to VPN: open Add VPN modal, pick OTP binding chip, verify form prefill & cancel.
+        click(&mut rt, "nav-vpn");
         click(&mut rt, "vpn-profile-add-open");
         assert!(rt.find("vpn-form-routing-mode").is_some());
         assert!(rt.find("vpn-form-pick-otp-0").is_some());
@@ -910,9 +935,9 @@ mod tests {
         );
         click(&mut rt, "vpn-form-cancel");
 
-        // Missing pack binding button jumps to Settings with binding form pre-filled.
+        // Missing pack binding opens Save Secret modal RIGHT OVER VPN without switching sections!
         click(&mut rt, "vpn-pack-bind-0-1");
-        assert_eq!(rt.state.section, Section::Settings);
+        assert_eq!(rt.state.section, Section::Vpn);
         assert!(rt.state.secrets.binding_form.open);
         assert_eq!(
             rt.state.secrets.binding_form.name_input.text,
@@ -923,20 +948,47 @@ mod tests {
     #[test]
     fn guided_ux_quick_connect_per_kind_fields_and_toast_suppression_over_modals() {
         let mut state = AppState::scene_linux_settings();
+        state.section = Section::Secrets;
         state.secrets.providers.clear();
-        let mut rt = Runtime::new(state, view, (METRICS.window_w, 2600.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, view, (METRICS.window_w, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
         // 1-click Quick Connect submits secrets.provider.upsert.v1 with zero typing.
         assert!(rt.find("secrets-quick-connect-1password").is_some());
-        assert!(rt.find("secrets-quick-connect-secret-service").is_some());
-        click(&mut rt, "secrets-quick-connect-secret-service");
+        assert!(rt.find("secrets-quick-connect-keyring").is_some());
+        click(&mut rt, "secrets-quick-connect-keyring");
         assert_eq!(
             rt.state.operations[0].capability,
             crate::secrets::CAP_SECRETS_PROVIDER_UPSERT
         );
 
-        // Custom form auto-fills provider ID and hides irrelevant vault/account fields for Keychain.
+        // Pending writes-ask approval renders inline in the Global Approval Tray right on Secrets!
+        rt.update(|s, _tx| {
+            s.decisions.push(DecisionItem {
+                operation: "op_secret_ask".into(),
+                tree_root: "op_secret_ask".into(),
+                action: crate::secrets::CAP_SECRETS_PROVIDER_UPSERT.into(),
+                subject: "secret-provider:default/1password".into(),
+                summary: "Approve connecting 1password?".into(),
+                answer_key: "attempt-1".into(),
+                asked_at: "2026-12-04T10:00:00Z".into(),
+                deadline: "2026-12-04T11:00:00Z".into(),
+                on_expiry: "deny".into(),
+                replies: vec!["once".into(), "always".into(), "reject".into()],
+                save_pattern: None,
+                interaction: None,
+            });
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("global-approval-tray").is_some(),
+            "writes-ask approval must be visible directly on Secrets tab"
+        );
+        assert!(rt.find("global-approval-once").is_some());
+        click(&mut rt, "global-approval-once");
+        assert!(rt.state.decisions.is_empty());
+
+        // Custom modal auto-fills provider ID and hides irrelevant vault/account fields for Keychain.
         click(&mut rt, "secrets-provider-add-open");
         assert_eq!(rt.state.secrets.provider_form.id_input.text, "1password");
         assert!(rt.find("secrets-provider-form-vault").is_some());
@@ -945,6 +997,7 @@ mod tests {
         assert_eq!(rt.state.secrets.provider_form.id_input.text, "keychain");
         assert!(rt.find("secrets-provider-form-vault").is_none());
         assert!(rt.find("secrets-provider-form-account").is_none());
+        rt.update(|s, _tx| s.secrets.provider_form.open = false);
 
         // Non-error toast is suppressed while a confirmation dialog is open.
         rt.update(|s, _tx| {
@@ -955,17 +1008,31 @@ mod tests {
         assert!(rt.find("confirm-cancel").is_some());
         assert!(rt.find("toast-banner").is_none());
 
-        // When Split-Tunnel Gateway is Off, manual IP override is hidden.
+        // When Split-Tunnel Gateway is Off in Routing & DNS, manual IP override is hidden.
         let mut vpn_state = AppState::scene_vpn();
+        vpn_state.section = Section::Routing;
         vpn_state.vpn_gateway.placement = "off".into();
         let mut vpn_rt = Runtime::new(
             vpn_state,
             view,
-            (METRICS.window_w, 1600.0),
+            (METRICS.window_w, 1200.0),
             Env::new(true, 2.0),
         );
         vpn_rt.frame(0.0);
         assert!(vpn_rt.find("vpn-gateway-target-ip").is_none());
+
+        // Dedicated Sharing page renders cleanly.
+        let mut share_state = AppState::scene_machines();
+        share_state.section = Section::Sharing;
+        let mut share_rt = Runtime::new(
+            share_state,
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        share_rt.frame(0.0);
+        assert!(share_rt.find("sharing-shares-card").is_some());
+        assert!(share_rt.find("sharing-grants-card").is_some());
     }
 
     #[test]

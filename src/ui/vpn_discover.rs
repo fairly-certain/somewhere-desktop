@@ -203,3 +203,80 @@ pub(crate) fn profile_activity_banner(state: &AppState, p: Paint) -> Option<El> 
         p,
     ))
 }
+
+/// Mounts the Add/Edit VPN Profile and Discover Existing VPNs forms as centered modal Dialogs.
+pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) {
+    let live = state.is_live();
+    if state.vpn_profile_form.open {
+        let title = if let Some(ref id) = state.vpn_profile_form.editing_id {
+            format!("Edit VPN profile ({id})")
+        } else {
+            "Import or add VPN".to_owned()
+        };
+        let footer = row()
+            .w_full()
+            .justify_end()
+            .gap(METRICS.gap_sm)
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState| s.close_vpn_profile_form())
+                    .build(p.k)
+                    .key("vpn-form-cancel"),
+            )
+            .child(
+                Button::new("Save VPN")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(false))
+                    .build(p.k)
+                    .key("vpn-form-save"),
+            )
+            .child(
+                Button::new("Save & Connect")
+                    .variant(ButtonVariant::Contrast)
+                    .icon(&icons::PLAY)
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(true))
+                    .build(p.k)
+                    .key("vpn-form-save-connect"),
+            );
+        let body = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_sm)
+            .child(
+                crate::ui::shared::scroll_pane(
+                    "vpn-modal-scroll",
+                    "vpn-modal-scroll",
+                    crate::ui::vpn_profile_form::profile_form_section(state, p),
+                    p,
+                )
+                .h(460.0),
+            )
+            .child(Divider::horizontal().build(p.k))
+            .child(footer);
+        rune_kit::Dialog::new("vpn-profile-dialog", title)
+            .open(true)
+            .fit()
+            .width(560.0)
+            .child(body)
+            .on_close(|s: &mut AppState| s.close_vpn_profile_form())
+            .build(p.k, layer);
+    } else if let Some(disc_panel) = discovered_panel(state, p) {
+        let body = crate::ui::shared::scroll_pane(
+            "vpn-discover-scroll",
+            "vpn-discover-scroll",
+            disc_panel,
+            p,
+        )
+        .h(360.0);
+        rune_kit::Dialog::new("vpn-discover-dialog", "Import existing VPNs")
+            .open(true)
+            .fit()
+            .width(560.0)
+            .child(body)
+            .on_close(|s: &mut AppState| s.close_vpn_discover_panel())
+            .build(p.k, layer);
+    }
+}

@@ -17,6 +17,7 @@ pub(crate) struct ViewListener {
     pub(crate) view_name: String,
     pub(crate) core: Arc<Core>,
     pub(crate) app: AppHandle<AppState>,
+    pub(crate) worker_tx: mpsc::Sender<BackendCommand>,
     pub(crate) refresh_guard: Mutex<()>,
 }
 
@@ -44,9 +45,12 @@ impl StreamListener for ViewListener {
         }
         let app = self.app.clone();
         match state {
-            StreamState::Connected { .. } => app.update(|s, _tx| {
-                s.daemon_status = DaemonStatus::Connected;
-            }),
+            StreamState::Connected { .. } => {
+                app.update(|s, _tx| {
+                    s.daemon_status = DaemonStatus::Connected;
+                });
+                drop(self.worker_tx.send(BackendCommand::RefreshAuxiliaryViews));
+            }
             StreamState::Reconnecting { .. } => app.update(|s, _tx| {
                 s.daemon_status = DaemonStatus::Reconnecting;
             }),
@@ -85,12 +89,28 @@ impl StreamListener for OpListener {
                     if let Some(st) = val.get("state").and_then(|v| v.as_str()) {
                         op.state = st.to_owned();
                     }
-                    if let Some(msg) = val
-                        .get("error")
+                    let msg = val
+                        .get("result")
+                        .and_then(|r| r.get("error"))
                         .and_then(|e| e.get("message"))
                         .and_then(|m| m.as_str())
-                    {
-                        op.error = Some(msg.to_owned());
+                        .or_else(|| {
+                            val.get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(|m| m.as_str())
+                        });
+                    let reason = val
+                        .get("result")
+                        .and_then(|r| r.get("error"))
+                        .and_then(|e| e.get("reason"))
+                        .and_then(|m| m.as_str())
+                        .or_else(|| {
+                            val.get("error")
+                                .and_then(|e| e.get("reason"))
+                                .and_then(|m| m.as_str())
+                        });
+                    if let Some(msg) = msg {
+                        op.error = Some(crate::errors::format_human_error(msg, reason));
                     }
                 }
                 if op.stages.last().map(String::as_str) != Some(stage.as_str()) {

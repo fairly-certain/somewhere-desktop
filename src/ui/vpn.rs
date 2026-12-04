@@ -7,9 +7,7 @@ use crate::format::format_status_pill;
 use crate::model::VpnRuleKind;
 use crate::state::{AppState, ConfirmAction};
 use crate::theme::{METRICS, Paint};
-use crate::ui::shared::{
-    activity_strip, card, field_group, kv_row, neutral_badge, readiness_card, status_pill,
-};
+use crate::ui::shared::{activity_strip, card, field_group, kv_row, neutral_badge, status_pill};
 use crate::ui::{decisions, icons};
 
 fn status_card(state: &AppState, p: Paint) -> El {
@@ -198,7 +196,7 @@ fn status_card(state: &AppState, p: Paint) -> El {
     box_el
 }
 
-fn rules_card(state: &AppState, p: Paint) -> El {
+pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
     let filter_q = state.rule_filter_input.text.trim().to_ascii_lowercase();
 
@@ -381,7 +379,7 @@ fn submit_new_rule(s: &mut AppState) {
     );
 }
 
-fn setup_gateway_card(state: &AppState, p: Paint) -> El {
+pub(crate) fn setup_gateway_card(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
     let other_placement = if state.vpn.placement == "cloud" {
         "native"
@@ -550,49 +548,67 @@ fn setup_gateway_card(state: &AppState, p: Paint) -> El {
 }
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
-    let live = state.is_live();
     let mut root = col().w_full().min_w(0.0).gap(METRICS.gap_md);
 
-    // Inline code-entry sheet right at the top when the VPN asks for a fresh MFA code.
+    // Inline code-entry sheet right at the top when a VPN asks for a fresh MFA code.
     if let Some(code_decision) = state.pending_code_decision() {
         root = root.child(decisions::decision_card(state, code_decision, p));
     }
 
-    // High-visibility Split-DNS / full-tunnel drift warning banner when findings exist.
+    // High-visibility Split-DNS drift notice with quick jump to Routing & DNS.
     if let Some(banner) = crate::ui::vpn_gateway::drift_banner(state, p) {
         root = root.child(banner);
     }
 
-    root = root
-        .child(crate::ui::vpn_profiles::profiles_card(state, p))
-        .child(crate::ui::vpn_gateway::split_gateway_card(state, p));
+    root = root.child(crate::ui::vpn_profiles::profiles_card(state, p));
 
     if let Some(packs_card) = crate::ui::vpn_gateway::vpn_packs_card(state, p) {
         root = root.child(packs_card);
     }
 
-    root = root
-        .child(status_card(state, p))
-        .child(rules_card(state, p))
-        .child(setup_gateway_card(state, p))
-        .child(readiness_card(
-            "VPN readiness",
-            &state.vpn_readiness,
-            "Re-check VPN",
-            "vpn-readiness-check",
-            |s: &mut AppState| {
-                s.submit_intent(
-                    sw_names::READINESS_CHECK_VPN_V1,
-                    serde_json::json!({ "subject": "vpn" }).to_string(),
-                    "Check VPN readiness",
-                    None,
-                    None,
-                );
-                s.refresh_readiness("vpn", None);
-            },
-            live,
-            p,
-        ));
+    // Hide the legacy single Work VPN card whenever Multi-VPN profiles exist (tucked under toggle).
+    if state.vpn_profiles.is_empty() {
+        if state.vpn.loaded {
+            root = root.child(status_card(state, p));
+        }
+    } else {
+        root = root.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    Button::new(if state.show_legacy_vpn {
+                        "Hide legacy Work VPN"
+                    } else {
+                        "Show legacy Work VPN"
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .icon(if state.show_legacy_vpn {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    })
+                    .on_press(|s: &mut AppState| s.show_legacy_vpn = !s.show_legacy_vpn)
+                    .build(p.k)
+                    .key("vpn-toggle-legacy"),
+                )
+                .child(
+                    Button::new("Tailscale Split-Tunnel & Hostname Rules →")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| {
+                            s.section = crate::state::Section::Routing;
+                        })
+                        .build(p.k)
+                        .key("vpn-open-routing"),
+                ),
+        );
+        if state.show_legacy_vpn {
+            root = root.child(status_card(state, p));
+        }
+    }
 
     root
 }

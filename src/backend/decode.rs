@@ -494,17 +494,28 @@ pub(crate) fn decode_output_line(frame_json: &str) -> Option<LogLine> {
     })
 }
 
-/// Extracts an optional error message and listen endpoint from an Operation record body.
+/// Decoded error, forward listen URL, and proxy status from an Operation record body.
+pub(crate) type OperationDetails = (
+    Option<(String, Option<String>)>,
+    Option<String>,
+    Option<(bool, String)>,
+);
+
+/// Extracts an optional `(error_message, error_reason)`, listen endpoint, and proxy update from an Operation record body.
 #[must_use]
-pub(crate) fn decode_operation_details(
-    op: &OperationRecord,
-) -> (Option<String>, Option<String>, Option<(bool, String)>) {
+pub(crate) fn decode_operation_details(op: &OperationRecord) -> OperationDetails {
     let Ok(val) = serde_json::from_str::<Value>(&op.body) else {
         return (None, None, None);
     };
-    let error = str_at(&val, &["error", "message"])
+    let error_msg = str_at(&val, &["result", "error", "message"])
+        .or_else(|| str_at(&val, &["error", "message"]))
         .or_else(|| str_at(&val, &["failure", "message"]))
         .map(str::to_owned);
+    let error_reason = str_at(&val, &["result", "error", "reason"])
+        .or_else(|| str_at(&val, &["error", "reason"]))
+        .or_else(|| str_at(&val, &["failure", "reason"]))
+        .map(str::to_owned);
+    let error = error_msg.map(|m| (m, error_reason));
     let forward_listen = match (
         str_at(&val, &["result", "listen_host"]),
         u64_at(&val, &["result", "listen_port"]),

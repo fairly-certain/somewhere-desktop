@@ -1,10 +1,10 @@
 //! Guided VPN profile import/edit form: picker-first secret bindings (OTP & password),
 //! plain-English routing isolation modes, and collapsible advanced transport/CIDR fields.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, FileDialogOptions, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl, TextInput};
 
-use crate::state::{AppState, Section};
+use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::field_group;
@@ -48,29 +48,20 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
         }
     };
 
-    let heading = match &form.editing_id {
-        Some(id) => format!("Edit VPN profile: {id}"),
-        None => "Import or add VPN connection".into(),
-    };
-
     let mut form_col = col()
         .key("vpn-profile-form")
         .w_full()
         .min_w(0.0)
-        .padding(METRICS.pad_card)
         .gap(METRICS.gap_sm)
-        .radius(p.k.radius.sm)
-        .fill(p.bg_shell())
-        .border(1.0, p.border())
         .child(
             row()
                 .w_full()
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text(heading)
-                        .font(p.k.ty.ui_medium)
-                        .color(p.text())
+                    text("Choose driver, config file, and optional auto-2FA secret.")
+                        .font(p.k.ty.small)
+                        .color(p.muted())
                         .grow(1.0)
                         .min_w(0.0),
                 )
@@ -90,13 +81,6 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                     })
                     .build(p.k)
                     .key("vpn-form-default-toggle"),
-                )
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| s.close_vpn_profile_form())
-                        .build(p.k)
-                        .key("vpn-form-cancel"),
                 ),
         )
         .child(Divider::horizontal().build(p.k))
@@ -158,36 +142,54 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
             .w_full(),
         )
         .child(
-            field_group(
-                "Config file (.ovpn / .conf path)",
-                TextInput::new(&form.config_file_input)
-                    .label("VPN config file path")
-                    .placeholder(config_hint)
-                    .width(None)
-                    .disabled(!live)
-                    .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_file_input)
-                    .build(p.k)
-                    .key("vpn-form-config-file")
-                    .w_full(),
-                p,
-            )
-            .w_full(),
-        )
-        .child(
-            field_group(
-                "Or paste raw config content",
-                TextInput::new(&form.config_content_input)
-                    .label("Paste VPN config content")
-                    .placeholder(paste_hint)
-                    .width(None)
-                    .disabled(!live)
-                    .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_content_input)
-                    .build(p.k)
-                    .key("vpn-form-config-content")
-                    .w_full(),
-                p,
-            )
-            .w_full(),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_end()
+                .gap(METRICS.gap_sm)
+                .child(
+                    field_group(
+                        "Config file (.ovpn / .conf path)",
+                        TextInput::new(&form.config_file_input)
+                            .label("VPN config file path")
+                            .placeholder(config_hint)
+                            .width(None)
+                            .disabled(!live)
+                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_file_input)
+                            .build(p.k)
+                            .key("vpn-form-config-file")
+                            .w_full(),
+                        p,
+                    )
+                    .grow(1.0),
+                )
+                .child(
+                    Button::new("Browse…")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!live)
+                        .on_press_tx(|_s: &mut AppState, tx: &mut Tx| {
+                            let opts = FileDialogOptions {
+                                title: "Choose VPN config file".into(),
+                                ..FileDialogOptions::default()
+                            }
+                            .filter("VPN config", &["ovpn", "conf"]);
+                            tx.open_file(opts, |s: &mut AppState, res, _tx| {
+                                if let Ok(Some(path)) = res {
+                                    let p_str = path.to_string_lossy().into_owned();
+                                    if s.vpn_profile_form.id_input.text.trim().is_empty()
+                                        && let Some(stem) =
+                                            path.file_stem().and_then(|st| st.to_str())
+                                    {
+                                        s.vpn_profile_form.id_input.text =
+                                            stem.to_ascii_lowercase();
+                                    }
+                                    s.vpn_profile_form.config_file_input.text = p_str;
+                                }
+                            });
+                        })
+                        .build(p.k)
+                        .key("vpn-form-browse-file"),
+                ),
         )
         .child(
             row()
@@ -273,11 +275,10 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new("Bind OTP in Settings")
+                    Button::new("Bind OTP…")
                         .variant(ButtonVariant::Outline)
                         .disabled(!live)
                         .on_press(|s: &mut AppState| {
-                            s.section = Section::Settings;
                             s.open_secret_binding_form(
                                 Some("work-vpn-otp"),
                                 None,
@@ -293,7 +294,9 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
     } else {
         let mut chips = row()
             .w_full()
+            .min_w(0.0)
             .items_center()
+            .wrap()
             .gap(METRICS.gap_xs)
             .child(
                 text("Auto-2FA OTP binding:")
@@ -430,6 +433,22 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
     if form.show_advanced {
         form_col = form_col
             .child(
+                field_group(
+                    "Or paste raw config content",
+                    TextInput::new(&form.config_content_input)
+                        .label("Paste VPN config content")
+                        .placeholder(paste_hint)
+                        .width(None)
+                        .disabled(!live)
+                        .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.config_content_input)
+                        .build(p.k)
+                        .key("vpn-form-config-content")
+                        .w_full(),
+                    p,
+                )
+                .w_full(),
+            )
+            .child(
                 row()
                     .w_full()
                     .min_w(0.0)
@@ -525,27 +544,5 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
             );
     }
 
-    form_col.child(
-        row()
-            .w_full()
-            .justify_end()
-            .gap(METRICS.gap_sm)
-            .child(
-                Button::new("Save VPN")
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(false))
-                    .build(p.k)
-                    .key("vpn-form-save"),
-            )
-            .child(
-                Button::new("Save & Connect")
-                    .variant(ButtonVariant::Contrast)
-                    .icon(&icons::PLAY)
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(true))
-                    .build(p.k)
-                    .key("vpn-form-save-connect"),
-            ),
-    )
+    form_col
 }

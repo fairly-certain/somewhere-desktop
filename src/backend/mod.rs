@@ -8,6 +8,7 @@ pub(crate) mod decode_ingress;
 mod listeners;
 pub(crate) mod repair;
 mod worker;
+mod worker_submit;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub(crate) enum BackendCommand {
     ProbeAndRefresh,
+    RefreshAuxiliaryViews,
     RepairDaemon,
     RefreshDecisions,
     RefreshReadiness {
@@ -283,24 +285,33 @@ pub(crate) fn apply_view_page_scoped(
 }
 
 pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &OperationRecord) {
-    let (error, forward_listen, proxy_update) = decode::decode_operation_details(record);
+    let (error_info, forward_listen, proxy_update) = decode::decode_operation_details(record);
+    let formatted_error = error_info
+        .as_ref()
+        .map(|(msg, reason)| crate::errors::format_human_error(msg, reason.as_deref()));
     let ingress_update = decode_ingress::decode_ingress_operation(record);
     let vpn_profiles_update = crate::vpn_profiles::decode_vpn_profiles_operation(record);
     let vpn_discover_update = crate::vpn_discover::decode_vpn_discover_operation(record);
     let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(record);
     let secrets_update = crate::secrets::decode_secrets_operation(record);
     let op_id = record.id.clone();
+    let capability = record.capability.clone().unwrap_or_default();
     let state = record.state.clone();
     let terminal = record.terminal;
     let cancel_requested = record.cancel_requested;
     app.update(move |s, tx| {
         let mut launch_url: Option<(String, u16, String)> = None;
+        let was_terminal = s
+            .operations
+            .iter()
+            .find(|o| o.id == op_id)
+            .is_some_and(|o| o.terminal);
         if let Some(op) = s.operations.iter_mut().find(|o| o.id == op_id) {
-            op.state = state;
+            op.state = state.clone();
             op.terminal = terminal;
             op.cancel_requested = cancel_requested;
-            if let Some(err) = error {
-                op.error = Some(err);
+            if let Some(ref err) = formatted_error {
+                op.error = Some(err.clone());
             }
             if let Some(listen) = forward_listen {
                 if op.open_when_ready && listen.starts_with("http://") {
@@ -310,6 +321,22 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
                     }
                 }
                 op.forward_listen = Some(listen);
+            }
+        }
+        // Always release loading spinners when an async read/discovery op settles (even on failure).
+        if terminal {
+            if capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS {
+                s.secrets.discovery.loading = false;
+            } else if capability == sw_names::VPN_PROFILES_DISCOVER_V1 {
+                s.vpn_discover.scanning = false;
+            } else if capability.starts_with("vpn.") {
+                s.pending_vpn_submit = None;
+            }
+            if !was_terminal
+                && (state.eq_ignore_ascii_case("failed") || state.eq_ignore_ascii_case("faulted"))
+                && let Some(err) = formatted_error
+            {
+                s.set_error(err);
             }
         }
         if let Some((machine, port, listen)) = launch_url {

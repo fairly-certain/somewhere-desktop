@@ -26,120 +26,13 @@ use crate::vpn_discover::VpnDiscoverState;
 use crate::vpn_gateway::{VpnGatewaySplitDnsState, VpnPackItem};
 use crate::vpn_profiles::{VpnProfileForm, VpnProfileItem};
 
-/// Top-level navigation sections in the desktop shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Section {
-    Overview,
-    Machines,
-    Vpn,
-    Operations,
-    Settings,
-}
-
-impl Section {
-    pub(crate) const ALL: &[Self] = &[
-        Self::Overview,
-        Self::Machines,
-        Self::Vpn,
-        Self::Operations,
-        Self::Settings,
-    ];
-
-    #[must_use]
-    pub(crate) const fn key(self) -> &'static str {
-        match self {
-            Self::Overview => "nav-overview",
-            Self::Machines => "nav-machines",
-            Self::Vpn => "nav-vpn",
-            Self::Operations => "nav-operations",
-            Self::Settings => "nav-settings",
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Overview => "Overview",
-            Self::Machines => "Machines",
-            Self::Vpn => "VPN",
-            Self::Operations => "Operations",
-            Self::Settings => "Settings",
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn subtitle(self) -> &'static str {
-        match self {
-            Self::Overview => "Quick actions across your machines, work VPN, and pending approvals",
-            Self::Machines => {
-                "Start, stop, open ports, stream logs, and check readiness across your fleet"
-            }
-            Self::Vpn => "Work VPN connection, one-shot MFA codes, and hostname routing rules",
-            Self::Operations => "Pending approvals and live activity history from this session",
-            Self::Settings => {
-                "Appearance, desktop auto-approval, compute providers, and daemon diagnostics"
-            }
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn shortcut_digit(self) -> char {
-        match self {
-            Self::Overview => '1',
-            Self::Machines => '2',
-            Self::Vpn => '3',
-            Self::Operations => '4',
-            Self::Settings => '5',
-        }
-    }
-}
-
-/// Active sub-tab in the Machines detail panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MachineDetailTab {
-    Controls,
-    Access,
-    Logs,
-    Readiness,
-}
-
-impl MachineDetailTab {
-    #[must_use]
-    pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::Controls => 0,
-            Self::Access => 1,
-            Self::Logs => 2,
-            Self::Readiness => 3,
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::Access,
-            2 => Self::Logs,
-            3 => Self::Readiness,
-            _ => Self::Controls,
-        }
-    }
-}
-
-/// Two-step confirmation target for destructive or high-impact actions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConfirmAction {
-    DeleteMachine(String),
-    RemoveRule { action: String, name: String },
-    DeleteVpnProfile(String),
-    DeleteSecretProvider(String),
-    UnbindSecret(String),
-    EnableAllAutoApprove,
-}
+pub(crate) use crate::nav::{ConfirmAction, MachineDetailTab, Section, SettingsPane};
 
 /// Root state for `somewhere-desktop`.
 #[derive(Debug, Clone)]
 pub(crate) struct AppState {
     pub(crate) section: Section,
+    pub(crate) settings_pane: SettingsPane,
     pub(crate) appearance: ColorScheme,
     pub(crate) auto_approve: AutoApproveMode,
     pub(crate) auto_approve_save_always: bool,
@@ -182,6 +75,7 @@ pub(crate) struct AppState {
     pub(crate) secrets: SecretsState,
     pub(crate) rules: Vec<VpnRule>,
     pub(crate) show_advanced_vpn: bool,
+    pub(crate) show_legacy_vpn: bool,
     pub(crate) pending_vpn_submit: Option<String>,
     pub(crate) vpn_readiness: Vec<ReadinessStep>,
     pub(crate) machine_readiness: Vec<ReadinessStep>,
@@ -227,6 +121,7 @@ impl Default for AppState {
         let caps = Capabilities::for_os(HostOs::current());
         Self {
             section: Section::Overview,
+            settings_pane: SettingsPane::General,
             appearance: ColorScheme::System,
             auto_approve: AutoApproveMode::Off,
             auto_approve_save_always: false,
@@ -266,6 +161,7 @@ impl Default for AppState {
             secrets: SecretsState::default(),
             rules: Vec::new(),
             show_advanced_vpn: false,
+            show_legacy_vpn: false,
             pending_vpn_submit: None,
             vpn_readiness: Vec::new(),
             machine_readiness: Vec::new(),

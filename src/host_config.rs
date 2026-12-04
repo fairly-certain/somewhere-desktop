@@ -308,15 +308,15 @@ pub(crate) fn validate_host_config(v: &HostConfigValues) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
-    if !doc.contains_key(name) {
+fn ensure_table<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut Table, String> {
+    if !doc.get(name).is_some_and(Item::is_table) {
         let mut tbl = Table::new();
         tbl.set_implicit(false);
         doc[name] = Item::Table(tbl);
     }
-    doc[name]
-        .as_table_mut()
-        .expect("inserted table must be a TOML table")
+    doc.get_mut(name)
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| format!("config.toml key '{name}' could not be opened as a table"))
 }
 
 fn set_or_remove_str(tbl: &mut Table, key: &str, raw: &str) {
@@ -347,7 +347,7 @@ pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> R
         || !values.machines_mirror_refresh.is_empty()
         || doc.contains_key("machines")
     {
-        let m = ensure_table(&mut doc, "machines");
+        let m = ensure_table(&mut doc, "machines")?;
         set_or_remove_str(m, "idle_timeout", &values.machines_idle_timeout);
         if values.machines_memory_mib.is_empty() {
             m.remove("memory_mib");
@@ -362,7 +362,7 @@ pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> R
         || values.updates_idle_auto_apply
         || doc.contains_key("updates")
     {
-        let u = ensure_table(&mut doc, "updates");
+        let u = ensure_table(&mut doc, "updates")?;
         set_or_remove_str(u, "channel", &values.updates_channel);
         set_or_remove_str(u, "check_interval", &values.updates_check_interval);
         if values.updates_idle_auto_apply {
@@ -380,7 +380,7 @@ pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> R
             .and_then(Item::as_table)
             .is_some_and(|p| p.contains_key("allowance"))
     {
-        let p = ensure_table(&mut doc, "placement");
+        let p = ensure_table(&mut doc, "placement")?;
         if !p.contains_key("allowance") {
             let mut t = Table::new();
             t.set_implicit(false);
@@ -406,7 +406,7 @@ pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> R
     }
 
     if !values.vpn_placement.is_empty() || doc.contains_key("vpn") {
-        let v = ensure_table(&mut doc, "vpn");
+        let v = ensure_table(&mut doc, "vpn")?;
         set_or_remove_str(v, "placement", &values.vpn_placement);
     }
 
@@ -414,7 +414,7 @@ pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> R
         || !values.network_ca_bundle_path.is_empty()
         || doc.contains_key("network")
     {
-        let n = ensure_table(&mut doc, "network");
+        let n = ensure_table(&mut doc, "network")?;
         if values.network_propagate_proxy {
             n["propagate_proxy"] = value(true);
         } else {

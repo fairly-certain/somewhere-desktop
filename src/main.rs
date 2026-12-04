@@ -10,12 +10,14 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod errors;
 mod fixtures;
 mod format;
 mod host_approvals;
 mod host_config;
 mod ingress;
 mod model;
+mod nav;
 mod platform;
 mod prefs;
 mod secrets;

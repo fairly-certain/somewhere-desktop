@@ -1,4 +1,5 @@
-//! Content panel chrome, page header, centered modal dialogs, and floating notification overlay.
+//! Content panel chrome, page header, global inline approvals tray, centered modal dialogs,
+//! and top-right floating notification overlay.
 
 use rune::{El, col, text};
 
@@ -7,7 +8,10 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{
     mount_confirm_dialog, notice_banner, offline_banner, overlay_toast_region, scroll_pane,
 };
-use crate::ui::{machines, operations, overview, settings, vpn};
+use crate::ui::{
+    decisions, machines, operations, overview, routing, secrets_modals, settings, settings_secrets,
+    sharing, vpn, vpn_discover,
+};
 
 pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     let header = col()
@@ -28,25 +32,29 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
                 .w_full(),
         );
 
-    // Mount transient notices and offline alerts in the top-right header corner (zero layout shift,
-    // never covers bottom-right form buttons, and always renders beneath modal dialogs).
+    // Mount transient notices and errors in the ACTUAL top-right header corner (clear of the
+    // sidebar brand and bottom-right form actions, and always beneath modal dialogs).
+    let any_modal_open = state.confirm_action.is_some()
+        || state.vpn_profile_form.open
+        || state.vpn_discover.open
+        || state.secrets.discovery.open
+        || state.secrets.provider_form.open
+        || state.secrets.binding_form.open;
     let mut overlays = Vec::new();
-    if !state.is_live() {
-        overlays.push(offline_banner(state.cached_age_ms(), p));
-    }
     if let Some(err) = &state.last_error {
         overlays.push(notice_banner(err, true, p));
-    } else if state.confirm_action.is_none()
-        && let Some(toast) = &state.toast
-    {
+    } else if !any_modal_open && let Some(toast) = &state.toast {
         overlays.push(notice_banner(toast, false, p));
     }
     if !overlays.is_empty() {
         layer.push(overlay_toast_region(overlays));
     }
 
-    // Mount destructive confirmations last so modal dialogs always sit above every overlay.
-    mount_confirm_dialog(state.confirm_action.as_ref(), p, layer);
+    // Mount feature modals (VPN profile/discover, Secrets vault/bind/browse) above overlays,
+    // and destructive confirmation dialogs on top of everything.
+    vpn_discover::mount_vpn_modals(state, p, layer);
+    secrets_modals::mount_secret_modals(state, p, layer);
+    mount_confirm_dialog(state, p, layer);
 
     // Machines manages its own independent master & detail scroll panes; other sections use a single scrollable body.
     let body = if state.section == Section::Machines {
@@ -54,15 +62,18 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     } else {
         let pane = match state.section {
             Section::Overview => overview::view(state, p),
+            Section::Sharing => sharing::view(state, p),
             Section::Vpn => vpn::view(state, p),
+            Section::Routing => routing::view(state, p),
             Section::Operations => operations::view(state, p),
+            Section::Secrets => settings_secrets::view(state, p),
             Section::Settings => settings::view(state, p),
             Section::Machines => unreachable!(),
         };
         scroll_pane("content-scroll-area", "content-scroll", pane, p)
     };
 
-    col()
+    let mut panel = col()
         .key("content-panel")
         .role("main")
         .label(state.section.label())
@@ -75,6 +86,18 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         .radius(p.k.radius.lg)
         .fill(p.bg_panel())
         .border(1.0, p.border())
-        .child(header)
-        .child(body)
+        .child(header);
+
+    // Offline is a persistent state — render it cleanly in-flow rather than floating over content.
+    if !state.is_live() {
+        panel = panel.child(offline_banner(state.cached_age_ms(), p));
+    }
+
+    // Global inline approval tray ensures writes-ask prompts are always visible and answerable
+    // right from Secrets, VPN, Routing, or Settings without hunting for Operations.
+    if let Some(tray) = decisions::global_approval_tray(state, p) {
+        panel = panel.child(tray);
+    }
+
+    panel.child(body)
 }

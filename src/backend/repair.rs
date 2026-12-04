@@ -93,7 +93,9 @@ fn enriched_path() -> String {
         entries.push(format!("{home}/.local/bin"));
     }
     entries.push("/opt/homebrew/bin".into());
+    entries.push("/opt/homebrew/sbin".into());
     entries.push("/usr/local/bin".into());
+    entries.push("/usr/local/sbin".into());
     entries.push("/usr/bin".into());
     entries.push("/bin".into());
     entries.push("/usr/sbin".into());

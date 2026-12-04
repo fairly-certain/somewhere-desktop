@@ -273,37 +273,38 @@ pub(crate) fn warning_banner(key: impl Into<String>, message: &str, p: Paint) ->
         )
 }
 
-/// Floating bottom-right warning toast for offline / stale coverage (never shifts layout).
+/// In-flow warning strip for offline / stale coverage (never obscures page content).
 #[must_use]
 pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
     let colors = p.warning_colors();
     let msg = if age_ms > 0 {
         format!(
-            "Daemon unreachable — cached views ({}) are read-only.",
+            "Daemon unreachable — showing cached data ({}). Actions are paused until reconnected.",
             format_age_ms(age_ms)
         )
     } else {
-        "Daemon unreachable — cached views are read-only.".into()
+        "Daemon unreachable — showing cached data. Actions are paused until reconnected.".into()
     };
-    let card = row()
+    row()
         .key("offline-banner")
         .role("status")
         .live_region(LiveRegion::Polite)
-        .w(520.0)
-        .max_w(560.0)
+        .w_full()
+        .min_w(0.0)
         .padding(METRICS.gap_sm)
         .gap(METRICS.gap_sm)
         .items_center()
+        .wrap()
         .radius(p.k.radius.md)
         .fill(colors.bg)
         .border(1.0, colors.border)
         .child(
             text(msg)
-                .font(p.k.ty.ui)
+                .font(p.k.ty.small_medium)
                 .color(colors.fg)
                 .wrap()
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(180.0),
         )
         .child(
             Button::new("Start / Repair")
@@ -320,72 +321,116 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
                 .on_press(|s: &mut AppState| s.refresh_all())
                 .build(p.k)
                 .key("offline-retry"),
-        );
-    p.k.elevate(card, &p.k.elevation.floating)
+        )
 }
 
 /// Centered modal confirmation dialog (with focus trap, scrim, and Escape dismissal) for destructive Intents.
-pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, layer: &mut Vec<El>) {
-    let Some(action) = action else {
+pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<El>) {
+    let Some(action) = state.confirm_action.as_ref() else {
         return;
     };
-    let (title, description, confirm_label, confirm_variant, confirm_icon) = match action {
-        ConfirmAction::DeleteMachine(m) => (
-            format!("Delete {m}?"),
-            "This permanently removes the machine and its local disk state. This action cannot be undone.".to_owned(),
-            "Confirm delete",
-            ButtonVariant::Danger,
-            Some(&icons::TRASH),
-        ),
-        ConfirmAction::RemoveRule { name, .. } => (
-            format!("Remove VPN rule {name}?"),
-            "Traffic to this hostname will immediately revert to default routing.".to_owned(),
-            "Confirm remove",
-            ButtonVariant::Danger,
-            Some(&icons::TRASH),
-        ),
-        ConfirmAction::DeleteVpnProfile(id) => (
-            format!("Delete VPN profile {id}?"),
-            "This removes the saved profile, imported config file, and stored credentials from this host.".to_owned(),
-            "Confirm delete",
-            ButtonVariant::Danger,
-            Some(&icons::TRASH),
-        ),
-        ConfirmAction::DeleteSecretProvider(id) => (
-            format!("Remove secret provider {id}?"),
-            "Removes this password-manager provider from ~/.config/somewhere/secrets.toml. Any bindings referencing it must be unbound first.".to_owned(),
-            "Confirm remove",
-            ButtonVariant::Danger,
-            Some(&icons::TRASH),
-        ),
-        ConfirmAction::UnbindSecret(name) => (
-            format!("Unbind secret {name}?"),
-            "Removes the logical pointer from Somewhere. Your underlying password-manager item is never modified or deleted.".to_owned(),
-            "Confirm unbind",
-            ButtonVariant::Danger,
-            Some(&icons::TRASH),
-        ),
-        ConfirmAction::EnableAllAutoApprove => (
-            "Enable All non-MFA auto-approval?".to_owned(),
-            "Future daemon approval prompts—including machine deletions, reverts, and VPN rule changes—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
-            "Enable All non-MFA",
-            ButtonVariant::Danger,
-            None,
-        ),
-    };
+    let (title, description, confirm_label, confirm_variant, confirm_icon, blocked_by_refs) =
+        match action {
+            ConfirmAction::DeleteMachine(m) => {
+                let running = state
+                    .machines
+                    .iter()
+                    .find(|row| row.machine == *m)
+                    .is_some_and(crate::model::MachineInfo::is_running);
+                (
+                    format!("Delete {m}?"),
+                    if running {
+                        "This machine is currently running. Somewhere will stop it first and permanently remove its local disk state. This cannot be undone.".to_owned()
+                    } else {
+                        "This permanently removes the machine and its local disk state. This action cannot be undone.".to_owned()
+                    },
+                    if running { "Stop & delete" } else { "Confirm delete" },
+                    ButtonVariant::Danger,
+                    Some(&icons::TRASH),
+                    false,
+                )
+            }
+            ConfirmAction::RemoveRule { name, .. } => (
+                format!("Remove VPN rule {name}?"),
+                "Traffic to this hostname will immediately revert to default routing.".to_owned(),
+                "Confirm remove",
+                ButtonVariant::Danger,
+                Some(&icons::TRASH),
+                false,
+            ),
+            ConfirmAction::DeleteVpnProfile(id) => (
+                format!("Delete VPN profile {id}?"),
+                "This removes the saved profile, imported config file, and stored credentials from this host.".to_owned(),
+                "Confirm delete",
+                ButtonVariant::Danger,
+                Some(&icons::TRASH),
+                false,
+            ),
+            ConfirmAction::DeleteSecretProvider(id) => {
+                let refs: Vec<&str> = state
+                    .secrets
+                    .bindings
+                    .iter()
+                    .filter(|b| b.provider == *id)
+                    .map(|b| b.name.as_str())
+                    .collect();
+                if refs.is_empty() {
+                    (
+                        format!("Remove vault {id}?"),
+                        "Disconnects this password manager from Somewhere. Your items inside the password manager are never modified or deleted.".to_owned(),
+                        "Confirm remove",
+                        ButtonVariant::Danger,
+                        Some(&icons::TRASH),
+                        false,
+                    )
+                } else {
+                    (
+                        format!("Cannot remove {id} yet"),
+                        format!(
+                            "This vault is still referenced by saved secret(s): {}. Unbind those secrets first, then remove the vault.",
+                            refs.join(", ")
+                        ),
+                        "Confirm remove",
+                        ButtonVariant::Danger,
+                        Some(&icons::TRASH),
+                        true,
+                    )
+                }
+            }
+            ConfirmAction::UnbindSecret(name) => (
+                format!("Unbind secret {name}?"),
+                "Removes the logical pointer from Somewhere. Your underlying password-manager item is never modified or deleted.".to_owned(),
+                "Confirm unbind",
+                ButtonVariant::Danger,
+                Some(&icons::TRASH),
+                false,
+            ),
+            ConfirmAction::EnableAllAutoApprove => (
+                "Enable All non-MFA auto-approval?".to_owned(),
+                "Future daemon approval prompts—including machine deletions, reverts, and VPN rule changes—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
+                "Enable All non-MFA",
+                ButtonVariant::Danger,
+                None,
+                false,
+            ),
+        };
     let action_clone = action.clone();
     let mut confirm_btn = Button::new(confirm_label)
         .variant(confirm_variant)
+        .disabled(blocked_by_refs)
         .on_press(move |s: &mut AppState| {
             s.confirm_action = None;
             match &action_clone {
                 ConfirmAction::DeleteMachine(machine) => {
                     let mut payload = serde_json::json!({ "machine": machine });
-                    if let Some(m) = s.machines.iter().find(|m| m.machine == *machine)
-                        && !m.provider_instance.is_empty()
-                    {
-                        payload["instance"] =
-                            serde_json::Value::String(m.provider_instance.clone());
+                    if let Some(m) = s.machines.iter().find(|m| m.machine == *machine) {
+                        if !m.provider_instance.is_empty() {
+                            payload["instance"] =
+                                serde_json::Value::String(m.provider_instance.clone());
+                        }
+                        if m.is_running() {
+                            payload["stop_first"] = serde_json::Value::Bool(true);
+                        }
                     }
                     s.submit_intent(
                         sw_names::MACHINE_DELETE_V1,
@@ -427,19 +472,21 @@ pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, lay
     if let Some(ic) = confirm_icon {
         confirm_btn = confirm_btn.icon(ic);
     }
-    let footer = row()
+    let mut footer = row()
         .key("confirm-bar")
         .w_full()
         .justify_end()
         .gap(METRICS.gap_sm)
         .child(
-            Button::new("Cancel")
+            Button::new(if blocked_by_refs { "Close" } else { "Cancel" })
                 .variant(ButtonVariant::Neutral)
                 .on_press(|s: &mut AppState| s.confirm_action = None)
                 .build(p.k)
                 .key("confirm-cancel"),
-        )
-        .child(confirm_btn.build(p.k).key("confirm-execute"));
+        );
+    if !blocked_by_refs {
+        footer = footer.child(confirm_btn.build(p.k).key("confirm-execute"));
+    }
 
     Dialog::new("confirm-dialog", title)
         .open(true)
@@ -451,14 +498,14 @@ pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, lay
         .build(p.k, layer);
 }
 
-/// Floating top-right overlay container for notifications and offline notices (clear of form buttons).
+/// Floating top-right overlay container for notifications (pin signature is left, top, right, bottom).
 #[must_use]
 pub(crate) fn overlay_toast_region(items: Vec<El>) -> El {
     col()
         .key("overlay-toast-region")
         .role("region")
         .label("Notifications")
-        .pin(Some(16.0), Some(20.0), None, None)
+        .pin(None, Some(16.0), Some(20.0), None)
         .items_end()
         .gap(METRICS.gap_xs)
         .children(items)

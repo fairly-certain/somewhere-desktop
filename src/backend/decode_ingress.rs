@@ -290,13 +290,16 @@ pub(crate) fn decode_peer_labels(page: &ViewPage) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for row in rows {
         let cur = row.get("current").unwrap_or(row);
-        let state = str_at(cur, &["state"]).unwrap_or("");
+        let peer = cur.get("peer").filter(|v| v.is_object()).unwrap_or(cur);
+        let state = str_at(peer, &["state"]).unwrap_or("");
         if state.eq_ignore_ascii_case("revoked") {
             continue;
         }
-        let daemon_id = str_at(cur, &["daemon"]).unwrap_or("");
-        let node = str_at(cur, &["node"]).unwrap_or("");
-        let display = str_at(cur, &["display_name"]).unwrap_or("");
+        let daemon_id = str_at(peer, &["daemon"])
+            .or_else(|| str_at(cur, &["key"]))
+            .unwrap_or("");
+        let node = str_at(peer, &["node"]).unwrap_or("");
+        let display = str_at(peer, &["display_name"]).unwrap_or("");
         let node_short = node.trim().split('.').next().unwrap_or("");
         let label = [display, node_short, daemon_id]
             .into_iter()

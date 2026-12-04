@@ -42,9 +42,9 @@ pub(crate) const SECRET_BINDING_KINDS: &[(&str, &str)] = &[
 ];
 
 pub(crate) const SECRET_POLICIES: &[(&str, &str)] = &[
-    ("ask", "Ask each time"),
+    ("ask", "Standard"),
     ("allow", "Allow auto"),
-    ("deny", "Block"),
+    ("deny", "Disabled"),
 ];
 
 /// Default provider ID for each secret backend kind so users never have to invent slugs.
@@ -150,6 +150,8 @@ pub(crate) struct SecretBindingForm {
     pub(crate) provider_input: TextEdit,
     pub(crate) item_input: TextEdit,
     pub(crate) field_input: TextEdit,
+    pub(crate) user_field_input: TextEdit,
+    pub(crate) secret_field_input: TextEdit,
     pub(crate) vault_input: TextEdit,
 }
 

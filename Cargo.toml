@@ -37,8 +37,8 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = 
 accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "3a228830da989a984a493e18f78a808dc703b419" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "3a228830da989a984a493e18f78a808dc703b419" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "143d1324c70d784cc8ca44ac605a822fbc35dd9a" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "143d1324c70d784cc8ca44ac605a822fbc35dd9a" }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
@@ -47,7 +47,7 @@ serde_json = "1"
 toml_edit = "0.25"
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "3a228830da989a984a493e18f78a808dc703b419", features = ["fake-daemon"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "143d1324c70d784cc8ca44ac605a822fbc35dd9a", features = ["fake-daemon"] }
 tempfile = "3"
 
 [lints.rust]

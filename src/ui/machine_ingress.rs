@@ -33,7 +33,10 @@ pub(crate) fn ingress_endpoint_row(
     let pinned_url = ep.pinned_url(self_id);
 
     let mut header = row()
+        .w_full()
+        .min_w(0.0)
         .items_center()
+        .wrap()
         .gap(METRICS.gap_sm)
         .child(
             text(format!("{} (:{})", ep.service, ep.port))
@@ -46,6 +49,9 @@ pub(crate) fn ingress_endpoint_row(
             status_pill("Tailnet peer", p.info_colors(), p)
         });
 
+    if !ep.state.is_empty() && !ep.state.eq_ignore_ascii_case("running") {
+        header = header.child(status_pill(&ep.state, p.warning_colors(), p));
+    }
     if ep.pinned_localhost {
         header = header.child(status_pill(
             &format!("Pinned :{}", ep.port),
@@ -81,7 +87,12 @@ pub(crate) fn ingress_endpoint_row(
     }
 
     let open_url = projected.clone();
-    let mut action_bar = row().w_full().min_w(0.0).items_center().gap(METRICS.gap_sm);
+    let mut action_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .wrap()
+        .gap(METRICS.gap_sm);
 
     if local_ep {
         let port = ep.port;
@@ -226,7 +237,10 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             format_deadline_label(&share.expires_at, &share.created_at, live);
 
         let mut badges = row()
+            .w_full()
+            .min_w(0.0)
             .items_center()
+            .wrap()
             .gap(METRICS.gap_sm)
             .child(
                 text(format!("{} (:{})", share.service, share.port))
@@ -249,6 +263,7 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             .min_w(0.0)
             .min_h(METRICS.row_h)
             .items_center()
+            .wrap()
             .gap(METRICS.gap_sm)
             .child(
                 col()
@@ -469,7 +484,10 @@ pub(crate) fn grants_card(state: &AppState, m: &MachineInfo, p: Paint) -> Option
         };
 
         let mut badges = row()
+            .w_full()
+            .min_w(0.0)
             .items_center()
+            .wrap()
             .gap(METRICS.gap_sm)
             .child(
                 text(&grant.agent_principal)
@@ -498,12 +516,15 @@ pub(crate) fn grants_card(state: &AppState, m: &MachineInfo, p: Paint) -> Option
             .min_w(0.0)
             .min_h(METRICS.row_h)
             .items_center()
+            .wrap()
             .gap(METRICS.gap_sm)
             .child(
-                col().grow(1.0).min_w(0.0).gap(2.0).child(badges).child(
+                col().grow(1.0).min_w(180.0).gap(2.0).child(badges).child(
                     text(format!("{} · paths: {paths} · {exp_label}", grant.grant_id))
                         .font(p.k.ty.small)
-                        .color(p.muted()),
+                        .color(p.muted())
+                        .wrap()
+                        .w_full(),
                 ),
             );
 

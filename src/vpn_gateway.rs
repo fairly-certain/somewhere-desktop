@@ -61,14 +61,6 @@ impl Default for VpnGatewaySplitDnsState {
 
 impl VpnGatewaySplitDnsState {
     #[must_use]
-    pub(crate) fn placement_index(&self) -> usize {
-        GATEWAY_PLACEMENTS
-            .iter()
-            .position(|(slug, _)| *slug == self.placement)
-            .unwrap_or(0)
-    }
-
-    #[must_use]
     pub(crate) fn placement_label(&self) -> &str {
         GATEWAY_PLACEMENTS
             .iter()
@@ -374,7 +366,9 @@ impl AppState {
     }
 
     pub(crate) fn submit_vpn_gateway_placement(&mut self, placement: &str) {
-        self.vpn_gateway.placement = placement.to_owned();
+        if self.vpn_gateway.placement == placement {
+            return;
+        }
         let mut payload = serde_json::json!({
             "placement": placement,
         });
