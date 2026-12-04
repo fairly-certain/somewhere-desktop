@@ -1,12 +1,13 @@
 //! Settings cards for pluggable password-manager / secret providers and named secret bindings.
 //!
-//! Renders metadata-only provider health, non-secret item discovery, and binding policy controls.
-//! Raw secret values are never read, displayed, or stored by Somewhere Desktop.
+//! Offers 1-click Quick Connect presets tailored to the host OS (no manual slug entry required),
+//! live provider health, non-secret item discovery, and binding policy controls.
 
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::format::{format_count, format_status_pill};
+use crate::platform::HostOs;
 use crate::secrets::SecretProviderItem;
 use crate::state::{AppState, ConfirmAction};
 use crate::theme::{METRICS, Paint};
@@ -38,6 +39,65 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
         .iter()
         .filter(|pr| pr.is_ready())
         .count();
+    let has_kind = |k: &str| state.secrets.providers.iter().any(|pr| pr.kind == k);
+
+    let mut toolbar = row().w_full().min_w(0.0).items_center().gap(METRICS.gap_sm);
+    if !has_kind("1password") {
+        toolbar = toolbar.child(
+            Button::new(if state.capabilities.os == HostOs::MacOs {
+                "Connect 1Password (Touch ID)"
+            } else {
+                "Connect 1Password"
+            })
+            .variant(ButtonVariant::Contrast)
+            .icon(&icons::PLUS)
+            .disabled(!live)
+            .on_press(|s: &mut AppState| s.quick_connect_secret_provider("1password"))
+            .build(p.k)
+            .key("secrets-quick-connect-1password"),
+        );
+    }
+    if state.capabilities.os == HostOs::MacOs && !has_kind("keychain") {
+        toolbar = toolbar.child(
+            Button::new("Connect macOS Keychain")
+                .variant(ButtonVariant::Neutral)
+                .icon(&icons::PLUS)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.quick_connect_secret_provider("keychain"))
+                .build(p.k)
+                .key("secrets-quick-connect-keychain"),
+        );
+    }
+    if state.capabilities.os == HostOs::Linux && !has_kind("secret-service") {
+        toolbar = toolbar.child(
+            Button::new("Connect System Keyring")
+                .variant(ButtonVariant::Neutral)
+                .icon(&icons::PLUS)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.quick_connect_secret_provider("secret-service"))
+                .build(p.k)
+                .key("secrets-quick-connect-secret-service"),
+        );
+    }
+    toolbar = toolbar
+        .child(
+            Button::new("Add custom…")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLUS)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.open_secret_provider_form())
+                .build(p.k)
+                .key("secrets-provider-add-open"),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.submit_secrets_observe())
+                .build(p.k)
+                .key("secrets-providers-refresh"),
+        );
 
     let mut box_el = card(p)
         .key("settings-secrets-providers-card")
@@ -57,7 +117,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
                                 .color(p.text()),
                         )
                         .child(
-                            text("Connect 1Password, Bitwarden, Keychain, Secret Service, or a 0600 env-file. Values are resolved only inside swd.")
+                            text("Connect a password manager or your OS keychain in one click. Secret values stay in your vault and are only resolved inside swd when needed.")
                                 .font(p.k.ty.small)
                                 .color(p.muted())
                                 .wrap()
@@ -74,30 +134,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
                     p,
                 )),
         )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    Button::new("Add provider")
-                        .variant(ButtonVariant::Contrast)
-                        .icon(&icons::PLUS)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| s.open_secret_provider_form())
-                        .build(p.k)
-                        .key("secrets-provider-add-open"),
-                )
-                .child(
-                    Button::new("Refresh")
-                        .variant(ButtonVariant::Outline)
-                        .icon(&icons::REFRESH)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| s.submit_secrets_observe())
-                        .build(p.k)
-                        .key("secrets-providers-refresh"),
-                ),
-        )
+        .child(toolbar)
         .child(Divider::horizontal().build(p.k));
 
     if state.secrets.provider_form.open {
@@ -109,7 +146,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
 
     if state.secrets.providers.is_empty() {
         return box_el.child(
-            text("No secret providers configured yet. Add 1Password, Bitwarden, OS Keychain, Secret Service, or an env-file to bind OTPs and tokens.")
+            text("No secret providers connected yet. Click a quick-connect button above to use 1Password or your built-in OS keychain with zero manual setup.")
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()
@@ -143,7 +180,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
         let mut actions = row().items_center().gap(METRICS.gap_sm);
         if prov.list_items {
             actions = actions.child(
-                Button::new("Discover items")
+                Button::new("Browse items")
                     .variant(ButtonVariant::Outline)
                     .disabled(!live)
                     .on_press(move |s: &mut AppState| s.submit_secret_provider_items(&id_discover))
@@ -197,6 +234,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
 #[must_use]
 pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
+    let has_providers = !state.secrets.providers.is_empty();
     let mut box_el = card(p)
         .key("settings-secrets-bindings-card")
         .child(
@@ -215,7 +253,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
                                 .color(p.text()),
                         )
                         .child(
-                            text("Logical names consumed by VPN auto-OTP, Tailscale Split-DNS reconciliation, and scrubbed agent runs.")
+                            text("Give vault items a short logical name (like work-vpn-otp) so VPN auto-2FA, Split DNS, and agents can use them safely without seeing secret values.")
                                 .font(p.k.ty.small)
                                 .color(p.muted())
                                 .wrap()
@@ -236,7 +274,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
                     Button::new("Bind secret")
                         .variant(ButtonVariant::Contrast)
                         .icon(&icons::PLUS)
-                        .disabled(!live)
+                        .disabled(!live || !has_providers)
                         .on_press(|s: &mut AppState| {
                             s.open_secret_binding_form(None, None, None, None, None);
                         })
@@ -251,8 +289,13 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
     }
 
     if state.secrets.bindings.is_empty() {
+        let hint = if has_providers {
+            "No bindings yet. Click Bind secret (or Browse items on a provider above) to link an OTP code or token."
+        } else {
+            "Connect a secret provider above first, then bind OTP codes or tokens here."
+        };
         return box_el.child(
-            text("No named secret bindings configured yet. Bind an OTP or token item from any configured provider.")
+            text(hint)
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()
@@ -262,9 +305,9 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
 
     for (idx, binding) in state.secrets.bindings.iter().enumerate() {
         let policy_pill = match binding.policy.as_str() {
-            "allow" => status_pill("Allow", p.success_colors(), p),
-            "deny" => status_pill("Deny", p.danger_colors(), p),
-            _ => status_pill("Ask", p.warning_colors(), p),
+            "allow" => status_pill("Allow auto", p.success_colors(), p),
+            "deny" => status_pill("Blocked", p.danger_colors(), p),
+            _ => status_pill("Ask each time", p.warning_colors(), p),
         };
         let mut badges = row()
             .items_center()
@@ -294,7 +337,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
             .items_center()
             .gap(METRICS.gap_sm)
             .child(
-                Button::new("Test")
+                Button::new("Verify")
                     .variant(ButtonVariant::Neutral)
                     .disabled(!live)
                     .on_press(move |s: &mut AppState| s.submit_secret_test(&name_test))

@@ -19,6 +19,7 @@ mod model;
 mod platform;
 mod prefs;
 mod secrets;
+mod secrets_actions;
 mod state;
 mod state_activity;
 mod theme;

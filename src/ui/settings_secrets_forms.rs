@@ -1,4 +1,7 @@
-//! Interactive forms and metadata-only item discovery drawer for Settings -> Secrets.
+//! Guided, per-backend forms and metadata-only item browser for Settings -> Secrets.
+//!
+//! Only displays fields that actually apply to the chosen backend, auto-fills sensible
+//! defaults, and explains every choice in plain language.
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl, TextInput};
@@ -10,7 +13,28 @@ use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{field_group, neutral_badge, status_pill};
 
-/// Collapsible form for connecting a password-manager / secret provider.
+fn kind_guidance(kind: &str) -> &'static str {
+    match kind {
+        "1password" => {
+            "Connects to your local 1Password app with Touch ID / biometric unlock. Leave Vault blank to search all vaults."
+        }
+        "bitwarden" => {
+            "Connects to your local Bitwarden CLI (bw) session. Leave Folder blank to search all items."
+        }
+        "keychain" => {
+            "Uses your Mac's built-in Keychain directly — no vault, folder, or extra account details needed."
+        }
+        "secret-service" => {
+            "Uses your Linux desktop keyring (GNOME Keyring / KWallet) directly — no extra setup needed."
+        }
+        "env-file" => {
+            "Reads KEY=value entries from a private 0600 file on disk (useful for local dev tokens)."
+        }
+        _ => "Configure how Somewhere connects to this secret store.",
+    }
+}
+
+/// Tailored collapsible form for connecting a password-manager / secret provider.
 #[must_use]
 pub(crate) fn provider_form(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
@@ -36,7 +60,7 @@ pub(crate) fn provider_form(state: &AppState, p: Paint) -> El {
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Connect secret provider")
+                    text("Connect custom secret provider")
                         .font(p.k.ty.ui_medium)
                         .color(p.text())
                         .grow(1.0),
@@ -52,12 +76,12 @@ pub(crate) fn provider_form(state: &AppState, p: Paint) -> El {
         .child(Divider::horizontal().build(p.k))
         .child(
             field_group(
-                "Password manager / backend",
+                "Password manager or keychain",
                 SegmentedControl::new(&kind_labels, Some(form.kind_idx))
                     .label("Secret provider kind")
                     .width(None)
                     .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                        s.secrets.provider_form.kind_idx = idx;
+                        s.select_secret_provider_kind(idx);
                     })
                     .build(p.k)
                     .key("secrets-provider-form-kind"),
@@ -66,96 +90,162 @@ pub(crate) fn provider_form(state: &AppState, p: Paint) -> El {
             .w_full(),
         )
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
+            text(kind_guidance(kind_slug))
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+
+    let id_field = field_group(
+        "Label (auto-filled; used when picking this provider)",
+        TextInput::new(&form.id_input)
+            .label("Secret provider ID")
+            .placeholder("e.g. 1password, work-op, keychain")
+            .width(None)
+            .disabled(!live)
+            .on_edit(|s: &mut AppState| &mut s.secrets.provider_form.id_input)
+            .build(p.k)
+            .key("secrets-provider-form-id")
+            .w_full(),
+        p,
+    );
+
+    match kind_slug {
+        "1password" => {
+            box_el = box_el
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .items_end()
+                        .gap(METRICS.gap_sm)
+                        .child(id_field.grow(1.0))
+                        .child(
+                            field_group(
+                                "Default vault (optional — blank searches all)",
+                                TextInput::new(&form.vault_input)
+                                    .label("1Password vault")
+                                    .placeholder("e.g. Engineering, Personal")
+                                    .width(None)
+                                    .disabled(!live)
+                                    .on_edit(|s: &mut AppState| {
+                                        &mut s.secrets.provider_form.vault_input
+                                    })
+                                    .build(p.k)
+                                    .key("secrets-provider-form-vault")
+                                    .w_full(),
+                                p,
+                            )
+                            .grow(1.0),
+                        ),
+                )
                 .child(
                     field_group(
-                        "Provider ID",
-                        TextInput::new(&form.id_input)
-                            .label("Secret provider ID")
-                            .placeholder("e.g. work-op, personal-bw")
+                        "How to unlock 1Password",
+                        SegmentedControl::new(&auth_labels, Some(form.auth_mode_idx))
+                            .label("Secret provider auth mode")
+                            .width(None)
+                            .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                                s.secrets.provider_form.auth_mode_idx = idx;
+                            })
+                            .build(p.k)
+                            .key("secrets-provider-form-auth-mode"),
+                        p,
+                    )
+                    .w_full(),
+                )
+                .child(
+                    field_group(
+                        "1Password account domain (only needed if you have multiple accounts)",
+                        TextInput::new(&form.account_input)
+                            .label("1Password account")
+                            .placeholder("Leave blank for default, or e.g. my.1password.com")
                             .width(None)
                             .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.secrets.provider_form.id_input)
+                            .on_edit(|s: &mut AppState| &mut s.secrets.provider_form.account_input)
                             .build(p.k)
-                            .key("secrets-provider-form-id")
+                            .key("secrets-provider-form-account")
                             .w_full(),
                         p,
                     )
-                    .grow(1.0),
+                    .w_full(),
+                );
+        }
+        "bitwarden" => {
+            box_el = box_el
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .items_end()
+                        .gap(METRICS.gap_sm)
+                        .child(id_field.grow(1.0))
+                        .child(
+                            field_group(
+                                "Folder filter (optional — blank searches all)",
+                                TextInput::new(&form.vault_input)
+                                    .label("Bitwarden folder")
+                                    .placeholder("e.g. Work")
+                                    .width(None)
+                                    .disabled(!live)
+                                    .on_edit(|s: &mut AppState| {
+                                        &mut s.secrets.provider_form.vault_input
+                                    })
+                                    .build(p.k)
+                                    .key("secrets-provider-form-vault")
+                                    .w_full(),
+                                p,
+                            )
+                            .grow(1.0),
+                        ),
                 )
                 .child(
                     field_group(
-                        if kind_slug == "env-file" {
-                            "Env file path (0600)"
-                        } else {
-                            "Default vault / folder (optional)"
-                        },
-                        TextInput::new(if kind_slug == "env-file" {
-                            &form.path_input
-                        } else {
-                            &form.vault_input
-                        })
-                        .label("Provider vault or path")
-                        .placeholder(if kind_slug == "env-file" {
-                            "~/.config/somewhere/dev.env"
-                        } else {
-                            "e.g. Engineering, Work"
-                        })
-                        .width(None)
-                        .disabled(!live)
-                        .on_edit(move |s: &mut AppState| {
-                            if kind_slug == "env-file" {
-                                &mut s.secrets.provider_form.path_input
-                            } else {
-                                &mut s.secrets.provider_form.vault_input
-                            }
-                        })
-                        .build(p.k)
-                        .key("secrets-provider-form-vault")
-                        .w_full(),
+                        "How to unlock Bitwarden",
+                        SegmentedControl::new(&auth_labels, Some(form.auth_mode_idx))
+                            .label("Secret provider auth mode")
+                            .width(None)
+                            .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                                s.secrets.provider_form.auth_mode_idx = idx;
+                            })
+                            .build(p.k)
+                            .key("secrets-provider-form-auth-mode"),
                         p,
                     )
-                    .grow(1.0),
-                ),
-        );
-
-    if kind_slug == "1password" || kind_slug == "bitwarden" {
-        box_el = box_el
-            .child(
-                field_group(
-                    "Authentication mode",
-                    SegmentedControl::new(&auth_labels, Some(form.auth_mode_idx))
-                        .label("Secret provider auth mode")
-                        .width(None)
-                        .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                            s.secrets.provider_form.auth_mode_idx = idx;
-                        })
-                        .build(p.k)
-                        .key("secrets-provider-form-auth-mode"),
-                    p,
-                )
-                .w_full(),
-            )
-            .child(
-                field_group(
-                    "Account shorthand (optional)",
-                    TextInput::new(&form.account_input)
-                        .label("Provider account")
-                        .placeholder("e.g. my.1password.com")
-                        .width(None)
-                        .disabled(!live)
-                        .on_edit(|s: &mut AppState| &mut s.secrets.provider_form.account_input)
-                        .build(p.k)
-                        .key("secrets-provider-form-account")
-                        .w_full(),
-                    p,
-                )
-                .w_full(),
+                    .w_full(),
+                );
+        }
+        "env-file" => {
+            box_el = box_el.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_end()
+                    .gap(METRICS.gap_sm)
+                    .child(id_field.grow(1.0))
+                    .child(
+                        field_group(
+                            "Private .env file path (must be chmod 0600)",
+                            TextInput::new(&form.path_input)
+                                .label("Env file path")
+                                .placeholder("~/.config/somewhere/dev.env")
+                                .width(None)
+                                .disabled(!live)
+                                .on_edit(|s: &mut AppState| &mut s.secrets.provider_form.path_input)
+                                .build(p.k)
+                                .key("secrets-provider-form-vault")
+                                .w_full(),
+                            p,
+                        )
+                        .grow(1.0),
+                    ),
             );
+        }
+        _ => {
+            // Keychain / Secret Service: zero extra fields needed.
+            box_el = box_el.child(id_field.w_full());
+        }
     }
 
     box_el.child(
@@ -170,7 +260,7 @@ pub(crate) fn provider_form(state: &AppState, p: Paint) -> El {
     )
 }
 
-/// Metadata-only item discovery drawer (titles/vaults/has_otp only — never secret values).
+/// Metadata-only item browser (titles/vaults/has_otp only — never secret values).
 #[must_use]
 pub(crate) fn discovery_drawer(state: &AppState, p: Paint) -> Option<El> {
     let disc = &state.secrets.discovery;
@@ -195,7 +285,7 @@ pub(crate) fn discovery_drawer(state: &AppState, p: Paint) -> Option<El> {
                 .gap(METRICS.gap_sm)
                 .child(
                     text(format!(
-                        "Discover items in {} (metadata only)",
+                        "Browse items in {} (titles only — values stay hidden)",
                         disc.provider
                     ))
                     .font(p.k.ty.ui_medium)
@@ -219,7 +309,7 @@ pub(crate) fn discovery_drawer(state: &AppState, p: Paint) -> Option<El> {
                 .child(
                     TextInput::new(&disc.query_input)
                         .label("Search provider items")
-                        .placeholder("Filter by title (e.g. vpn, oauth)…")
+                        .placeholder("Filter by item title (e.g. vpn, tailscale)…")
                         .width(None)
                         .disabled(!live)
                         .on_edit(|s: &mut AppState| &mut s.secrets.discovery.query_input)
@@ -246,9 +336,9 @@ pub(crate) fn discovery_drawer(state: &AppState, p: Paint) -> Option<El> {
     if disc.items.is_empty() {
         drawer = drawer.child(
             text(if disc.loading {
-                "Querying item titles from provider…"
+                "Reading item titles from provider…"
             } else {
-                "No items matched. Secret values are never fetched during discovery."
+                "No items matched. Secret values are never fetched during browsing."
             })
             .font(p.k.ty.small)
             .color(p.muted())
@@ -271,7 +361,7 @@ pub(crate) fn discovery_drawer(state: &AppState, p: Paint) -> Option<El> {
                 badges = badges.child(neutral_badge(v, p));
             }
             if item.has_otp {
-                badges = badges.child(status_pill("OTP", p.info_colors(), p));
+                badges = badges.child(status_pill("Has 2FA / OTP", p.info_colors(), p));
             }
             drawer = drawer.child(
                 row()
@@ -282,7 +372,7 @@ pub(crate) fn discovery_drawer(state: &AppState, p: Paint) -> Option<El> {
                     .gap(METRICS.gap_sm)
                     .child(badges)
                     .child(
-                        Button::new("Bind")
+                        Button::new("Use this item")
                             .variant(ButtonVariant::Outline)
                             .disabled(!live)
                             .on_press(move |s: &mut AppState| {
@@ -311,13 +401,23 @@ pub(crate) fn discovery_drawer(state: &AppState, p: Paint) -> Option<El> {
     Some(drawer)
 }
 
-/// Collapsible form for creating or updating a named secret binding.
+/// Guided form for creating or updating a named secret binding (picker-first, minimal typing).
 #[must_use]
 pub(crate) fn binding_form(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
     let form = &state.secrets.binding_form;
     let kind_labels: Vec<&str> = SECRET_BINDING_KINDS.iter().map(|(_, l)| *l).collect();
     let policy_labels: Vec<&str> = SECRET_POLICIES.iter().map(|(_, l)| *l).collect();
+    let kind_slug = SECRET_BINDING_KINDS
+        .get(form.kind_idx)
+        .map_or("secret", |(slug, _)| *slug);
+    let selected_provider = form.provider_input.text.trim().to_owned();
+    let selected_can_browse = state
+        .secrets
+        .providers
+        .iter()
+        .find(|pr| pr.id == selected_provider)
+        .is_some_and(|pr| pr.list_items);
 
     let mut box_el = col()
         .key("secrets-binding-form")
@@ -334,7 +434,7 @@ pub(crate) fn binding_form(state: &AppState, p: Paint) -> El {
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Bind named secret (pointer only — values stay in your vault)")
+                    text("Create named secret binding")
                         .font(p.k.ty.ui_medium)
                         .color(p.text())
                         .grow(1.0),
@@ -347,112 +447,92 @@ pub(crate) fn binding_form(state: &AppState, p: Paint) -> El {
                         .key("secrets-binding-form-cancel"),
                 ),
         )
-        .child(Divider::horizontal().build(p.k))
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Binding name",
-                        TextInput::new(&form.name_input)
-                            .label("Secret binding name")
-                            .placeholder("e.g. work-vpn-otp, tailscale-dns-oauth")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.secrets.binding_form.name_input)
-                            .build(p.k)
-                            .key("secrets-binding-form-name")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    field_group(
-                        "Provider ID",
-                        TextInput::new(&form.provider_input)
-                            .label("Secret binding provider")
-                            .placeholder("e.g. work-op")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.secrets.binding_form.provider_input)
-                            .build(p.k)
-                            .key("secrets-binding-form-provider")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                ),
-        );
+        .child(Divider::horizontal().build(p.k));
 
+    // Pick provider via segmented control instead of free-text typing whenever providers exist.
     if !state.secrets.providers.is_empty() {
-        let mut chips = row()
-            .w_full()
-            .items_center()
-            .gap(METRICS.gap_xs)
-            .child(text("Providers:").font(p.k.ty.small).color(p.muted()));
-        for (idx, prov) in state.secrets.providers.iter().enumerate() {
-            let pid = prov.id.clone();
-            chips = chips.child(
-                Button::new(&prov.id)
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!live)
-                    .on_press(move |s: &mut AppState| {
-                        s.secrets.binding_form.provider_input.text = pid.clone();
+        let prov_ids: Vec<String> = state
+            .secrets
+            .providers
+            .iter()
+            .map(|pr| pr.id.clone())
+            .collect();
+        let prov_refs: Vec<&str> = prov_ids.iter().map(String::as_str).collect();
+        let active_idx = prov_ids.iter().position(|id| id == &selected_provider);
+        let ids_for_cb = prov_ids.clone();
+        box_el = box_el.child(
+            field_group(
+                "Secret provider",
+                SegmentedControl::new(&prov_refs, active_idx)
+                    .label("Select secret provider")
+                    .width(None)
+                    .on_pick(move |s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                        if let Some(pid) = ids_for_cb.get(idx) {
+                            s.secrets.binding_form.provider_input.text = pid.clone();
+                        }
                     })
                     .build(p.k)
-                    .key(format!("secrets-binding-pick-provider-{idx}")),
-            );
-        }
-        box_el = box_el.child(chips);
+                    .key("secrets-binding-provider-picker"),
+                p,
+            )
+            .w_full(),
+        );
     }
 
-    box_el
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Vault item title or ID",
-                        TextInput::new(&form.item_input)
-                            .label("Vault item title or ID")
-                            .placeholder("e.g. Corp OpenVPN")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.secrets.binding_form.item_input)
-                            .build(p.k)
-                            .key("secrets-binding-form-item")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    field_group(
-                        "Field (optional)",
-                        TextInput::new(&form.field_input)
-                            .label("Vault item field")
-                            .placeholder("e.g. password, token")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.secrets.binding_form.field_input)
-                            .build(p.k)
-                            .key("secrets-binding-form-field")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                ),
-        )
+    let mut item_row = row()
+        .w_full()
+        .min_w(0.0)
+        .items_end()
+        .gap(METRICS.gap_sm)
         .child(
             field_group(
-                "Secret kind",
+                "Vault item title (or browse from provider)",
+                TextInput::new(&form.item_input)
+                    .label("Vault item title or ID")
+                    .placeholder("e.g. Corp OpenVPN")
+                    .width(None)
+                    .disabled(!live)
+                    .on_edit(|s: &mut AppState| &mut s.secrets.binding_form.item_input)
+                    .build(p.k)
+                    .key("secrets-binding-form-item")
+                    .w_full(),
+                p,
+            )
+            .grow(1.0),
+        );
+    if selected_can_browse {
+        let prov_browse = selected_provider.clone();
+        item_row = item_row.child(
+            Button::new("Browse items")
+                .variant(ButtonVariant::Outline)
+                .disabled(!live)
+                .on_press(move |s: &mut AppState| s.submit_secret_provider_items(&prov_browse))
+                .build(p.k)
+                .key("secrets-binding-browse-items"),
+        );
+    }
+
+    box_el = box_el
+        .child(
+            field_group(
+                "Short binding name (how VPN & tools reference this secret)",
+                TextInput::new(&form.name_input)
+                    .label("Secret binding name")
+                    .placeholder("e.g. work-vpn-otp, tailscale-dns-oauth")
+                    .width(None)
+                    .disabled(!live)
+                    .on_edit(|s: &mut AppState| &mut s.secrets.binding_form.name_input)
+                    .build(p.k)
+                    .key("secrets-binding-form-name")
+                    .w_full(),
+                p,
+            )
+            .w_full(),
+        )
+        .child(item_row)
+        .child(
+            field_group(
+                "What kind of credential is this?",
                 SegmentedControl::new(&kind_labels, Some(form.kind_idx))
                     .label("Secret binding kind")
                     .width(None)
@@ -464,10 +544,37 @@ pub(crate) fn binding_form(state: &AppState, p: Paint) -> El {
                 p,
             )
             .w_full(),
-        )
+        );
+
+    if kind_slug == "secret" || kind_slug == "username_password" {
+        box_el = box_el.child(
+            field_group(
+                "Specific field name (optional — leave blank for default password/token field)",
+                TextInput::new(&form.field_input)
+                    .label("Vault item field")
+                    .placeholder("e.g. credential, token")
+                    .width(None)
+                    .disabled(!live)
+                    .on_edit(|s: &mut AppState| &mut s.secrets.binding_form.field_input)
+                    .build(p.k)
+                    .key("secrets-binding-form-field")
+                    .w_full(),
+                p,
+            )
+            .w_full(),
+        );
+    }
+
+    let policy_note = match form.policy_idx {
+        1 => "Allow auto: swd resolves this secret silently without prompting.",
+        2 => "Block: refuses all uses of this binding until changed.",
+        _ => "Ask each time (Recommended): prompts for your approval before using this secret.",
+    };
+
+    box_el
         .child(
             field_group(
-                "Approval policy (default: Ask)",
+                "Approval policy",
                 SegmentedControl::new(&policy_labels, Some(form.policy_idx))
                     .label("Secret binding policy")
                     .width(None)
@@ -479,6 +586,13 @@ pub(crate) fn binding_form(state: &AppState, p: Paint) -> El {
                 p,
             )
             .w_full(),
+        )
+        .child(
+            text(policy_note)
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
         )
         .child(
             row().w_full().justify_end().gap(METRICS.gap_sm).child(

@@ -39,6 +39,7 @@ pub(crate) struct VpnGatewaySplitDnsState {
     pub(crate) findings: Vec<SplitDnsFindingItem>,
     pub(crate) target_ip_input: TextEdit,
     pub(crate) oauth_binding_input: TextEdit,
+    pub(crate) show_advanced: bool,
 }
 
 impl Default for VpnGatewaySplitDnsState {
@@ -53,6 +54,7 @@ impl Default for VpnGatewaySplitDnsState {
             findings: Vec::new(),
             target_ip_input: TextEdit::default(),
             oauth_binding_input: TextEdit::default(),
+            show_advanced: false,
         }
     }
 }
@@ -174,6 +176,7 @@ fn decode_gateway_row(obj: &Value) -> VpnGatewaySplitDnsState {
         findings: decode_findings(obj.get("findings").and_then(Value::as_array)),
         target_ip_input,
         oauth_binding_input: TextEdit::default(),
+        show_advanced: false,
     }
 }
 
@@ -321,6 +324,7 @@ pub(crate) fn decode_vpn_gateway_operation(op: &OperationRecord) -> VpnGatewayOp
                     findings: decode_findings(audit.get("findings").and_then(Value::as_array)),
                     target_ip_input,
                     oauth_binding_input: TextEdit::default(),
+                    show_advanced: false,
                 });
             }
         }
@@ -457,6 +461,7 @@ pub(crate) fn sample_vpn_gateway_split_dns() -> VpnGatewaySplitDnsState {
         }],
         target_ip_input,
         oauth_binding_input,
+        show_advanced: false,
     }
 }
 

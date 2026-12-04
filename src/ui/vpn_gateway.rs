@@ -1,9 +1,10 @@
-//! Optional Tailscale Split-Tunnel Gateway placement switcher, Split-DNS drift warning banner,
+//! Guided Tailscale Split-Tunnel Gateway card, Split-DNS drift warning banner,
 //! and Context-scoped BP2 VPN pack overview card.
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl, TextInput};
 
+use crate::platform::HostOs;
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
@@ -45,13 +46,13 @@ pub(crate) fn drift_banner(state: &AppState, p: Paint) -> Option<El> {
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Split-Tunnel DNS / route drift detected")
+                    text("Tailscale Split DNS needs attention")
                         .font(p.k.ty.ui_medium)
                         .color(colors.fg)
                         .grow(1.0),
                 )
                 .child(status_pill(
-                    &format!("{} finding(s)", gw.findings.len()),
+                    &format!("{} issue(s)", gw.findings.len()),
                     colors,
                     p,
                 )),
@@ -76,39 +77,78 @@ pub(crate) fn drift_banner(state: &AppState, p: Paint) -> Option<El> {
         );
     }
 
-    banner = banner.child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(METRICS.gap_sm)
-            .child(
-                Button::new("Reconcile Split DNS")
-                    .variant(ButtonVariant::Contrast)
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(false))
-                    .build(p.k)
-                    .key("vpn-drift-reconcile"),
-            )
-            .child(
-                Button::new("Clear stale DNS")
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(true))
-                    .build(p.k)
-                    .key("vpn-drift-clear"),
-            )
-            .child(
-                Button::new("Re-audit")
-                    .variant(ButtonVariant::Outline)
-                    .icon(&icons::REFRESH)
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| s.submit_vpn_gateway_audit())
-                    .build(p.k)
-                    .key("vpn-drift-reaudit"),
-            ),
-    );
+    let mut actions = row().w_full().items_center().gap(METRICS.gap_sm);
+    if gw.placement != "off" {
+        actions = actions.child(
+            Button::new("Reconcile Split DNS")
+                .variant(ButtonVariant::Contrast)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(false))
+                .build(p.k)
+                .key("vpn-drift-reconcile"),
+        );
+    }
+    actions = actions
+        .child(
+            Button::new("Clear stale DNS")
+                .variant(if gw.placement == "off" {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(true))
+                .build(p.k)
+                .key("vpn-drift-clear"),
+        )
+        .child(
+            Button::new("Re-check")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.submit_vpn_gateway_audit())
+                .build(p.k)
+                .key("vpn-drift-reaudit"),
+        );
 
-    Some(banner)
+    Some(banner.child(actions))
+}
+
+fn gateway_status_summary(state: &AppState) -> String {
+    let gw = &state.vpn_gateway;
+    if gw.placement == "off" {
+        if !gw.findings.is_empty() {
+            return "Not enabled, but Tailscale still has stale Split DNS entries pointing to an offline gateway. Click Clear stale DNS to restore normal DNS.".into();
+        }
+        return "Not enabled — your VPN runs on this device only. Turn this on if you want other Tailscale devices (your Mac, Linux box, or phone) to reach work domains through this split-tunnel gateway.".into();
+    }
+    if !gw.findings.is_empty() {
+        return format!(
+            "Configured for {}, but Tailscale Split DNS is out of sync ({} issue(s)). Click Reconcile Split DNS to update your tailnet DNS.",
+            gw.placement_label(),
+            gw.findings.len()
+        );
+    }
+    if !gw.loaded {
+        return format!(
+            "Configured for {} — click Check status to verify gateway reachability and Tailscale Split DNS.",
+            gw.placement_label()
+        );
+    }
+    match (&gw.active_gateway_ip, gw.active_gateway_online) {
+        (Some(ip), true) => format!(
+            "Active on {} ({ip}) — Tailscale devices automatically route work domains through this gateway.",
+            gw.placement_label()
+        ),
+        (Some(ip), false) => format!(
+            "Configured for {} ({ip}), but the gateway peer currently appears offline on Tailscale.",
+            gw.placement_label()
+        ),
+        (None, _) => format!(
+            "Configured for {} — connect your VPN and click Check status once the gateway joins Tailscale.",
+            gw.placement_label()
+        ),
+    }
 }
 
 /// Optional Tailscale Split-Tunnel Gateway placement & Split-DNS reconciliation card.
@@ -116,29 +156,31 @@ pub(crate) fn drift_banner(state: &AppState, p: Paint) -> Option<El> {
 pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
     let gw = &state.vpn_gateway;
-    let labels: Vec<&str> = GATEWAY_PLACEMENTS.iter().map(|(_, l)| *l).collect();
+    let labels: [&str; 4] = match state.capabilities.os {
+        HostOs::MacOs => ["Off", "Linux host", "This Mac", "Remote VM"],
+        HostOs::Linux => ["Off", "This Linux host", "macOS", "Remote VM"],
+        HostOs::Windows => ["Off", "Linux host", "macOS", "Remote VM"],
+    };
 
     let pill = if !live {
         neutral_badge("Cached", p)
     } else if gw.placement == "off" {
-        neutral_badge("Off", p)
+        if !gw.findings.is_empty() {
+            status_pill("Stale DNS", p.warning_colors(), p)
+        } else {
+            neutral_badge("Off", p)
+        }
     } else if !gw.healthy || !gw.findings.is_empty() {
-        status_pill("Drift", p.warning_colors(), p)
+        status_pill("Out of sync", p.warning_colors(), p)
     } else if !gw.loaded {
-        neutral_badge("Not audited", p)
+        neutral_badge("Not checked", p)
     } else if gw.active_gateway_online {
-        status_pill("Healthy", p.success_colors(), p)
+        status_pill("Active", p.success_colors(), p)
     } else {
-        neutral_badge(gw.placement_label(), p)
+        status_pill("Offline", p.warning_colors(), p)
     };
 
-    let active_ip_label = match (&gw.active_gateway_ip, gw.active_gateway_online) {
-        (Some(ip), true) => format!("{ip} (online)"),
-        (Some(ip), false) => format!("{ip} (offline)"),
-        (None, _) => "Not assigned".into(),
-    };
-
-    card(p)
+    let mut box_el = card(p)
         .key("vpn-split-gateway-card")
         .child(
             row()
@@ -156,7 +198,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                                 .color(p.text()),
                         )
                         .child(
-                            text("Run the split-tunnel gateway on Linux (netns), macOS, or a remote VM and keep Tailscale Split DNS in sync.")
+                            text(gateway_status_summary(state))
                                 .font(p.k.ty.small)
                                 .color(p.muted())
                                 .wrap()
@@ -168,14 +210,13 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         .child(Divider::horizontal().build(p.k))
         .child(
             field_group(
-                "Gateway placement",
+                "Where should the split-tunnel gateway run?",
                 SegmentedControl::new(&labels, Some(gw.placement_index()))
                     .label("Tailscale Split-Tunnel Gateway placement")
                     .width(None)
                     .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                        let placement = GATEWAY_PLACEMENTS
-                            .get(idx)
-                            .map_or("off", |(slug, _)| *slug);
+                        let placement =
+                            GATEWAY_PLACEMENTS.get(idx).map_or("off", |(slug, _)| *slug);
                         s.submit_vpn_gateway_placement(placement);
                     })
                     .build(p.k)
@@ -183,86 +224,173 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                 p,
             )
             .w_full(),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Gateway Tailscale IP (optional)",
-                        TextInput::new(&gw.target_ip_input)
-                            .label("Gateway Tailscale IP")
-                            .placeholder("e.g. 100.64.0.42")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_gateway.target_ip_input)
-                            .build(p.k)
-                            .key("vpn-gateway-target-ip")
-                            .w_full(),
-                        p,
+        );
+
+    if gw.placement != "off" {
+        let active_ip_label = match (&gw.active_gateway_ip, gw.active_gateway_online) {
+            (Some(ip), true) => format!("{ip} (online)"),
+            (Some(ip), false) => format!("{ip} (offline)"),
+            (None, _) => "Auto-detected when connected".into(),
+        };
+        box_el = box_el.child(kv_row("Gateway IP", &active_ip_label, p));
+
+        // Guided picker for Tailscale OAuth secret binding (no free-text guessing!).
+        let selected_oauth = gw.oauth_binding_input.text.trim().to_owned();
+        let oauth_candidates: Vec<_> = state
+            .secrets
+            .bindings
+            .iter()
+            .filter(|b| b.kind != "otp")
+            .collect();
+        if oauth_candidates.is_empty() {
+            box_el = box_el.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text("To update Tailscale Split DNS automatically, bind a Tailscale OAuth secret in Settings.")
+                            .font(p.k.ty.small)
+                            .color(p.muted())
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
                     )
-                    .grow(1.0),
-                )
-                .child(
-                    field_group(
-                        "Tailscale OAuth secret binding",
-                        TextInput::new(&gw.oauth_binding_input)
-                            .label("Tailscale OAuth secret binding")
-                            .placeholder("tailscale-dns-oauth")
-                            .width(None)
+                    .child(
+                        Button::new("Bind Tailscale OAuth")
+                            .variant(ButtonVariant::Outline)
                             .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_gateway.oauth_binding_input)
+                            .on_press(|s: &mut AppState| {
+                                s.section = Section::Settings;
+                                s.open_secret_binding_form(
+                                    Some("tailscale-dns-oauth"),
+                                    None,
+                                    None,
+                                    Some("username_password"),
+                                    None,
+                                );
+                            })
                             .build(p.k)
-                            .key("vpn-gateway-oauth-binding")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                ),
-        )
-        .child(kv_row("Active gateway", &active_ip_label, p))
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    Button::new("Audit Split DNS")
-                        .variant(ButtonVariant::Neutral)
-                        .icon(&icons::REFRESH)
+                            .key("vpn-gateway-setup-oauth"),
+                    ),
+            );
+        } else {
+            let mut chips = row().w_full().items_center().gap(METRICS.gap_xs).child(
+                text("Tailscale OAuth secret:")
+                    .font(p.k.ty.small)
+                    .color(p.muted()),
+            );
+            for (idx, b) in oauth_candidates.iter().enumerate() {
+                let active = selected_oauth == b.name;
+                let name = b.name.clone();
+                chips = chips.child(
+                    Button::new(&b.name)
+                        .variant(if active {
+                            ButtonVariant::Neutral
+                        } else {
+                            ButtonVariant::Outline
+                        })
                         .disabled(!live)
-                        .on_press(|s: &mut AppState| s.submit_vpn_gateway_audit())
+                        .on_press(move |s: &mut AppState| {
+                            s.vpn_gateway.oauth_binding_input.text = name.clone();
+                        })
                         .build(p.k)
-                        .key("vpn-gateway-audit"),
+                        .key(format!("vpn-gateway-pick-oauth-{idx}")),
+                );
+            }
+            chips = chips.child(
+                Button::new("Bind new…")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| {
+                        s.section = Section::Settings;
+                        s.open_secret_binding_form(
+                            Some("tailscale-dns-oauth"),
+                            None,
+                            None,
+                            Some("username_password"),
+                            None,
+                        );
+                    })
+                    .build(p.k)
+                    .key("vpn-gateway-setup-oauth"),
+            );
+            box_el = box_el.child(chips);
+        }
+
+        // Collapsible manual IP override (hidden by default since swd auto-detects).
+        box_el = box_el.child(
+            row().w_full().items_center().gap(METRICS.gap_sm).child(
+                Button::new(if gw.show_advanced {
+                    "Hide manual IP override"
+                } else {
+                    "Manual IP override"
+                })
+                .variant(ButtonVariant::Outline)
+                .icon(if gw.show_advanced {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                })
+                .on_press(|s: &mut AppState| {
+                    s.vpn_gateway.show_advanced = !s.vpn_gateway.show_advanced;
+                })
+                .build(p.k)
+                .key("vpn-gateway-advanced-toggle"),
+            ),
+        );
+        if gw.show_advanced {
+            box_el = box_el.child(
+                field_group(
+                    "Gateway Tailscale IP override (leave blank for automatic)",
+                    TextInput::new(&gw.target_ip_input)
+                        .label("Gateway Tailscale IP")
+                        .placeholder("e.g. 100.64.0.42")
+                        .width(None)
+                        .disabled(!live)
+                        .on_edit(|s: &mut AppState| &mut s.vpn_gateway.target_ip_input)
+                        .build(p.k)
+                        .key("vpn-gateway-target-ip")
+                        .w_full(),
+                    p,
                 )
-                .child(
-                    Button::new("Reconcile Split DNS")
-                        .variant(ButtonVariant::Contrast)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(false))
-                        .build(p.k)
-                        .key("vpn-gateway-reconcile"),
-                )
-                .child(
-                    Button::new("Clear stale DNS")
-                        .variant(ButtonVariant::Outline)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(true))
-                        .build(p.k)
-                        .key("vpn-gateway-clear"),
-                )
-                .child(
-                    Button::new("Refresh packs")
-                        .variant(ButtonVariant::Outline)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| s.submit_vpn_packs_observe())
-                        .build(p.k)
-                        .key("vpn-packs-refresh"),
-                ),
-        )
+                .w_full(),
+            );
+        }
+    }
+
+    let mut actions = row().w_full().items_center().gap(METRICS.gap_sm).child(
+        Button::new("Check Tailscale DNS")
+            .variant(ButtonVariant::Neutral)
+            .icon(&icons::REFRESH)
+            .disabled(!live)
+            .on_press(|s: &mut AppState| s.submit_vpn_gateway_audit())
+            .build(p.k)
+            .key("vpn-gateway-audit"),
+    );
+    if gw.placement != "off" {
+        actions = actions.child(
+            Button::new("Reconcile Split DNS")
+                .variant(ButtonVariant::Contrast)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(false))
+                .build(p.k)
+                .key("vpn-gateway-reconcile"),
+        );
+    }
+    if !gw.stale_domains.is_empty() || !gw.findings.is_empty() {
+        actions = actions.child(
+            Button::new("Clear stale DNS")
+                .variant(ButtonVariant::Outline)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| s.submit_vpn_gateway_reconcile(true))
+                .build(p.k)
+                .key("vpn-gateway-clear"),
+        );
+    }
+
+    box_el.child(actions)
 }
 
 /// Renders Context-scoped enrolled BP2 VPN packs when present (omitted cleanly when none are enrolled).
@@ -290,7 +418,7 @@ pub(crate) fn vpn_packs_card(state: &AppState, p: Paint) -> Option<El> {
                                 .color(p.text()),
                         )
                         .child(
-                            text("Context-scoped Bundle Protocol 2 packs providing split-tunnel rules, profile templates, and recommended secret bindings.")
+                            text("Organisation packs supplying split-tunnel domain rules, profile templates, and recommended secret bindings.")
                                 .font(p.k.ty.small)
                                 .color(p.muted())
                                 .wrap()

@@ -121,6 +121,7 @@ pub(crate) struct VpnProfileForm {
     pub(crate) routes_input: TextEdit,
     pub(crate) dns_input: TextEdit,
     pub(crate) make_default: bool,
+    pub(crate) show_advanced: bool,
 }
 
 impl VpnProfileForm {
@@ -531,6 +532,7 @@ impl AppState {
             None,
             None,
         );
+        self.submit_vpn_packs_observe();
     }
 }
 

@@ -174,7 +174,7 @@ pub(crate) fn run_worker(
         op_subs.retain(|sub| sub.is_active());
         match cmd {
             BackendCommand::ScheduleToastExpiry { seq } => {
-                toast_expiry = Some((seq, now_monotonic() + Duration::from_secs(4)));
+                toast_expiry = Some((seq, now_monotonic() + Duration::from_millis(2500)));
             }
             BackendCommand::ScheduleCopiedExpiry { seq } => {
                 copied_expiry = Some((seq, now_monotonic() + Duration::from_millis(1600)));

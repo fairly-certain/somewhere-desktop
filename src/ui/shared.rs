@@ -185,7 +185,7 @@ pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
         .fill(if active { p.accent() } else { p.bg_shell() })
 }
 
-/// Floating bottom-right notification toast (never shifts layout; errors include a Copy button).
+/// Compact top-right notification toast (never shifts layout or covers bottom-right buttons).
 #[must_use]
 pub(crate) fn notice_banner(message: &str, is_error: bool, p: Paint) -> El {
     let colors = if is_error {
@@ -193,6 +193,7 @@ pub(crate) fn notice_banner(message: &str, is_error: bool, p: Paint) -> El {
     } else {
         p.info_colors()
     };
+    let max_width = if is_error { 440.0 } else { 340.0 };
     let mut card = row()
         .key(if is_error {
             "error-banner"
@@ -201,9 +202,10 @@ pub(crate) fn notice_banner(message: &str, is_error: bool, p: Paint) -> El {
         })
         .role("status")
         .live_region(LiveRegion::Polite)
-        .w(400.0)
-        .max_w(460.0)
-        .padding(METRICS.gap_sm)
+        .w_fit()
+        .max_w(max_width)
+        .px(METRICS.gap_md)
+        .py(METRICS.gap_xs)
         .gap(METRICS.gap_sm)
         .items_center()
         .radius(p.k.radius.md)
@@ -211,10 +213,9 @@ pub(crate) fn notice_banner(message: &str, is_error: bool, p: Paint) -> El {
         .border(1.0, colors.border)
         .child(
             text(message)
-                .font(p.k.ty.ui)
+                .font(p.k.ty.small)
                 .color(colors.fg)
                 .wrap()
-                .grow(1.0)
                 .min_w(0.0),
         );
     if is_error {
@@ -450,16 +451,16 @@ pub(crate) fn mount_confirm_dialog(action: Option<&ConfirmAction>, p: Paint, lay
         .build(p.k, layer);
 }
 
-/// Floating bottom-right overlay container for notifications and offline notices.
+/// Floating top-right overlay container for notifications and offline notices (clear of form buttons).
 #[must_use]
 pub(crate) fn overlay_toast_region(items: Vec<El>) -> El {
     col()
         .key("overlay-toast-region")
         .role("region")
         .label("Notifications")
-        .pin(None, None, Some(20.0), Some(20.0))
+        .pin(Some(16.0), Some(20.0), None, None)
         .items_end()
-        .gap(METRICS.gap_sm)
+        .gap(METRICS.gap_xs)
         .children(items)
 }
 

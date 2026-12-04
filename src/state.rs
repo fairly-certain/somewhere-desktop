@@ -469,7 +469,12 @@ impl AppState {
                 forward_port,
                 open_when_ready: false,
             });
-            self.set_toast(format!("Sending {summary}…"));
+            let quiet_read = capability.ends_with(".observe.v1")
+                || capability.starts_with("readiness.check.")
+                || capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS;
+            if !quiet_read {
+                self.set_toast(format!("Sending {summary}…"));
+            }
         } else {
             let id = format!("op_fixture_{}", self.operations.len() + 1);
             self.triggered_operations.insert(id.clone());

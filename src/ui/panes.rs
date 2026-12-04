@@ -28,22 +28,25 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
                 .w_full(),
         );
 
-    // Mount destructive confirmations as a true centered modal Dialog (focus-trapped, Esc-dismissable).
-    mount_confirm_dialog(state.confirm_action.as_ref(), p, layer);
-
-    // Mount transient notices and offline alerts as a floating bottom-right overlay (zero layout shift).
+    // Mount transient notices and offline alerts in the top-right header corner (zero layout shift,
+    // never covers bottom-right form buttons, and always renders beneath modal dialogs).
     let mut overlays = Vec::new();
     if !state.is_live() {
         overlays.push(offline_banner(state.cached_age_ms(), p));
     }
     if let Some(err) = &state.last_error {
         overlays.push(notice_banner(err, true, p));
-    } else if let Some(toast) = &state.toast {
+    } else if state.confirm_action.is_none()
+        && let Some(toast) = &state.toast
+    {
         overlays.push(notice_banner(toast, false, p));
     }
     if !overlays.is_empty() {
         layer.push(overlay_toast_region(overlays));
     }
+
+    // Mount destructive confirmations last so modal dialogs always sit above every overlay.
+    mount_confirm_dialog(state.confirm_action.as_ref(), p, layer);
 
     // Machines manages its own independent master & detail scroll panes; other sections use a single scrollable body.
     let body = if state.section == Section::Machines {

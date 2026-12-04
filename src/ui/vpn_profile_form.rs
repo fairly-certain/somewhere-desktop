@@ -1,10 +1,10 @@
-//! Interactive VPN profile import/edit form (driver, routing mode, `.ovpn`/`.conf`,
-//! 2FA mode, secret bindings for auto-OTP and ephemeral passwords, and split-tunnel domains).
+//! Guided VPN profile import/edit form: picker-first secret bindings (OTP & password),
+//! plain-English routing isolation modes, and collapsible advanced transport/CIDR fields.
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl, TextInput};
 
-use crate::state::AppState;
+use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::field_group;
@@ -38,13 +38,13 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
     };
     let routing_hint = match routing_slug {
         "proxy_only" => {
-            "Zero host kernel route changes (route-nopull); traffic flows via local proxy/gateway only."
+            "Zero host route changes: only tools using the local proxy go through this VPN."
         }
         "full_tunnel" => {
-            "Explicit opt-in: preserves server redirect-gateway routes (may shadow Tailscale)."
+            "Warning: sends all internet traffic through this VPN (may disconnect Tailscale)."
         }
         _ => {
-            "Default safe split-tunnel: strips redirect-gateway and IPv6 default routes so Tailscale stays intact."
+            "Recommended: routes only work traffic through the VPN while keeping Tailscale and regular internet untouched."
         }
     };
 
@@ -102,7 +102,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
         .child(Divider::horizontal().build(p.k))
         .child(
             field_group(
-                "VPN protocol / driver",
+                "VPN protocol",
                 SegmentedControl::new(&driver_labels, Some(form.driver_idx))
                     .label("VPN driver")
                     .width(None)
@@ -117,7 +117,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
         )
         .child(
             field_group(
-                "Routing isolation mode",
+                "Routing mode",
                 SegmentedControl::new(&routing_labels, Some(form.routing_mode_idx))
                     .label("VPN routing mode")
                     .width(None)
@@ -142,47 +142,24 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                 .w_full(),
         )
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Profile name",
-                        TextInput::new(&form.id_input)
-                            .label("VPN profile name")
-                            .placeholder("e.g. work, client-b")
-                            .width(None)
-                            .disabled(!live || is_edit)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.id_input)
-                            .build(p.k)
-                            .key("vpn-form-id")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    field_group(
-                        "Server / endpoint (optional)",
-                        TextInput::new(&form.target_input)
-                            .label("VPN server or endpoint")
-                            .placeholder("Auto-detected from config, or host:port")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.target_input)
-                            .build(p.k)
-                            .key("vpn-form-target")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                ),
+            field_group(
+                "Profile name",
+                TextInput::new(&form.id_input)
+                    .label("VPN profile name")
+                    .placeholder("e.g. work, client-b")
+                    .width(None)
+                    .disabled(!live || is_edit)
+                    .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.id_input)
+                    .build(p.k)
+                    .key("vpn-form-id")
+                    .w_full(),
+                p,
+            )
+            .w_full(),
         )
         .child(
             field_group(
-                "Import config file (.ovpn / .conf path)",
+                "Config file (.ovpn / .conf path)",
                 TextInput::new(&form.config_file_input)
                     .label("VPN config file path")
                     .placeholder(config_hint)
@@ -198,7 +175,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
         )
         .child(
             field_group(
-                "Or paste raw .ovpn / WireGuard .conf content",
+                "Or paste raw config content",
                 TextInput::new(&form.config_content_input)
                     .label("Paste VPN config content")
                     .placeholder(paste_hint)
@@ -269,49 +246,10 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                 p,
             )
             .w_full(),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "OTP secret binding (optional auto-2FA)",
-                        TextInput::new(&form.otp_binding_input)
-                            .label("VPN OTP secret binding")
-                            .placeholder("e.g. work-vpn-otp")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.otp_binding_input)
-                            .build(p.k)
-                            .key("vpn-form-otp-binding")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    field_group(
-                        "Password secret binding (ephemeral)",
-                        TextInput::new(&form.password_binding_input)
-                            .label("VPN password secret binding")
-                            .placeholder("e.g. corp-vpn-password")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| {
-                                &mut s.vpn_profile_form.password_binding_input
-                            })
-                            .build(p.k)
-                            .key("vpn-form-password-binding")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                ),
         );
 
+    // Guided OTP secret binding picker (no free-text guessing!).
+    let selected_otp = form.otp_binding_input.text.trim().to_owned();
     let otp_candidates: Vec<&str> = state
         .secrets
         .bindings
@@ -319,17 +257,73 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
         .filter(|b| b.kind == "otp")
         .map(|b| b.name.as_str())
         .collect();
-    if !otp_candidates.is_empty() {
+    if otp_candidates.is_empty() {
+        form_col = form_col.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Want automatic 2FA codes? Connect 1Password or Bitwarden and bind an OTP item in Settings.")
+                        .font(p.k.ty.small)
+                        .color(p.muted())
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Bind OTP in Settings")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!live)
+                        .on_press(|s: &mut AppState| {
+                            s.section = Section::Settings;
+                            s.open_secret_binding_form(
+                                Some("work-vpn-otp"),
+                                None,
+                                None,
+                                Some("otp"),
+                                None,
+                            );
+                        })
+                        .build(p.k)
+                        .key("vpn-form-setup-otp"),
+                ),
+        );
+    } else {
         let mut chips = row()
             .w_full()
             .items_center()
             .gap(METRICS.gap_xs)
-            .child(text("Use OTP binding:").font(p.k.ty.small).color(p.muted()));
+            .child(
+                text("Auto-2FA OTP binding:")
+                    .font(p.k.ty.small)
+                    .color(p.muted()),
+            )
+            .child(
+                Button::new("Manual prompt")
+                    .variant(if selected_otp.is_empty() {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| {
+                        s.vpn_profile_form.otp_binding_input.text.clear();
+                    })
+                    .build(p.k)
+                    .key("vpn-form-pick-otp-none"),
+            );
         for (idx, binding_name) in otp_candidates.into_iter().enumerate() {
+            let active = selected_otp == binding_name;
             let owned = binding_name.to_owned();
             chips = chips.child(
                 Button::new(binding_name)
-                    .variant(ButtonVariant::Outline)
+                    .variant(if active {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Outline
+                    })
                     .disabled(!live)
                     .on_press(move |s: &mut AppState| {
                         s.vpn_profile_form.otp_binding_input.text = owned.clone();
@@ -341,46 +335,61 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
         form_col = form_col.child(chips);
     }
 
-    form_col
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Key passphrase (optional)",
-                        TextInput::new(&form.passphrase_input)
-                            .label("Private key passphrase")
-                            .placeholder("Optional private key passphrase")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.passphrase_input)
-                            .build(p.k)
-                            .key("vpn-form-passphrase")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    field_group(
-                        "Transport protocol (optional)",
-                        TextInput::new(&form.protocol_input)
-                            .label("VPN transport protocol")
-                            .placeholder("udp, tcp, anyconnect, gp")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.protocol_input)
-                            .build(p.k)
-                            .key("vpn-form-protocol")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                ),
-        )
+    // Guided password secret binding picker when non-OTP secrets exist.
+    let selected_pw = form.password_binding_input.text.trim().to_owned();
+    let pw_candidates: Vec<&str> = state
+        .secrets
+        .bindings
+        .iter()
+        .filter(|b| b.kind == "secret" || b.kind == "username_password")
+        .map(|b| b.name.as_str())
+        .collect();
+    if !pw_candidates.is_empty() {
+        let mut chips = row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_xs)
+            .child(
+                text("Password binding:")
+                    .font(p.k.ty.small)
+                    .color(p.muted()),
+            )
+            .child(
+                Button::new("None")
+                    .variant(if selected_pw.is_empty() {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| {
+                        s.vpn_profile_form.password_binding_input.text.clear();
+                    })
+                    .build(p.k)
+                    .key("vpn-form-pick-pw-none"),
+            );
+        for (idx, binding_name) in pw_candidates.into_iter().enumerate() {
+            let active = selected_pw == binding_name;
+            let owned = binding_name.to_owned();
+            chips = chips.child(
+                Button::new(binding_name)
+                    .variant(if active {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .disabled(!live)
+                    .on_press(move |s: &mut AppState| {
+                        s.vpn_profile_form.password_binding_input.text = owned.clone();
+                    })
+                    .build(p.k)
+                    .key(format!("vpn-form-pick-pw-{idx}")),
+            );
+        }
+        form_col = form_col.child(chips);
+    }
+
+    form_col = form_col
         .child(
             field_group(
                 "Split-tunnel domains (comma-separated)",
@@ -398,65 +407,145 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
             .w_full(),
         )
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Routes / CIDRs",
-                        TextInput::new(&form.routes_input)
-                            .label("VPN CIDR routes")
-                            .placeholder("e.g. 10.0.0.0/8, 172.16.0.0/12")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.routes_input)
-                            .build(p.k)
-                            .key("vpn-form-routes")
-                            .w_full(),
-                        p,
+            row().w_full().items_center().gap(METRICS.gap_sm).child(
+                Button::new(if form.show_advanced {
+                    "Hide advanced options"
+                } else {
+                    "Advanced options (endpoint, protocol, routes, DNS)"
+                })
+                .variant(ButtonVariant::Outline)
+                .icon(if form.show_advanced {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                })
+                .on_press(|s: &mut AppState| {
+                    s.vpn_profile_form.show_advanced = !s.vpn_profile_form.show_advanced;
+                })
+                .build(p.k)
+                .key("vpn-form-advanced-toggle"),
+            ),
+        );
+
+    if form.show_advanced {
+        form_col = form_col
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_end()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        field_group(
+                            "Server / endpoint (optional)",
+                            TextInput::new(&form.target_input)
+                                .label("VPN server or endpoint")
+                                .placeholder("Auto-detected from config, or host:port")
+                                .width(None)
+                                .disabled(!live)
+                                .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.target_input)
+                                .build(p.k)
+                                .key("vpn-form-target")
+                                .w_full(),
+                            p,
+                        )
+                        .grow(1.0),
                     )
-                    .grow(1.0),
+                    .child(
+                        field_group(
+                            "Transport protocol (optional)",
+                            TextInput::new(&form.protocol_input)
+                                .label("VPN transport protocol")
+                                .placeholder("udp, tcp, anyconnect, gp")
+                                .width(None)
+                                .disabled(!live)
+                                .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.protocol_input)
+                                .build(p.k)
+                                .key("vpn-form-protocol")
+                                .w_full(),
+                            p,
+                        )
+                        .grow(1.0),
+                    ),
+            )
+            .child(
+                field_group(
+                    "Private key passphrase (optional)",
+                    TextInput::new(&form.passphrase_input)
+                        .label("Private key passphrase")
+                        .placeholder("Optional private key passphrase")
+                        .width(None)
+                        .disabled(!live)
+                        .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.passphrase_input)
+                        .build(p.k)
+                        .key("vpn-form-passphrase")
+                        .w_full(),
+                    p,
                 )
-                .child(
-                    field_group(
-                        "DNS servers",
-                        TextInput::new(&form.dns_input)
-                            .label("VPN DNS servers")
-                            .placeholder("e.g. 10.0.0.2")
-                            .width(None)
-                            .disabled(!live)
-                            .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.dns_input)
-                            .build(p.k)
-                            .key("vpn-form-dns")
-                            .w_full(),
-                        p,
+                .w_full(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_end()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        field_group(
+                            "Routes / CIDRs",
+                            TextInput::new(&form.routes_input)
+                                .label("VPN CIDR routes")
+                                .placeholder("e.g. 10.0.0.0/8, 172.16.0.0/12")
+                                .width(None)
+                                .disabled(!live)
+                                .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.routes_input)
+                                .build(p.k)
+                                .key("vpn-form-routes")
+                                .w_full(),
+                            p,
+                        )
+                        .grow(1.0),
                     )
-                    .grow(1.0),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    Button::new("Save VPN")
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(false))
-                        .build(p.k)
-                        .key("vpn-form-save"),
-                )
-                .child(
-                    Button::new("Save & Connect")
-                        .variant(ButtonVariant::Contrast)
-                        .icon(&icons::PLAY)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(true))
-                        .build(p.k)
-                        .key("vpn-form-save-connect"),
-                ),
-        )
+                    .child(
+                        field_group(
+                            "DNS servers",
+                            TextInput::new(&form.dns_input)
+                                .label("VPN DNS servers")
+                                .placeholder("e.g. 10.0.0.2")
+                                .width(None)
+                                .disabled(!live)
+                                .on_edit(|s: &mut AppState| &mut s.vpn_profile_form.dns_input)
+                                .build(p.k)
+                                .key("vpn-form-dns")
+                                .w_full(),
+                            p,
+                        )
+                        .grow(1.0),
+                    ),
+            );
+    }
+
+    form_col.child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(METRICS.gap_sm)
+            .child(
+                Button::new("Save VPN")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(false))
+                    .build(p.k)
+                    .key("vpn-form-save"),
+            )
+            .child(
+                Button::new("Save & Connect")
+                    .variant(ButtonVariant::Contrast)
+                    .icon(&icons::PLAY)
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(true))
+                    .build(p.k)
+                    .key("vpn-form-save-connect"),
+            ),
+    )
 }

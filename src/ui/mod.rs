@@ -921,6 +921,54 @@ mod tests {
     }
 
     #[test]
+    fn guided_ux_quick_connect_per_kind_fields_and_toast_suppression_over_modals() {
+        let mut state = AppState::scene_linux_settings();
+        state.secrets.providers.clear();
+        let mut rt = Runtime::new(state, view, (METRICS.window_w, 2600.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // 1-click Quick Connect submits secrets.provider.upsert.v1 with zero typing.
+        assert!(rt.find("secrets-quick-connect-1password").is_some());
+        assert!(rt.find("secrets-quick-connect-secret-service").is_some());
+        click(&mut rt, "secrets-quick-connect-secret-service");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::secrets::CAP_SECRETS_PROVIDER_UPSERT
+        );
+
+        // Custom form auto-fills provider ID and hides irrelevant vault/account fields for Keychain.
+        click(&mut rt, "secrets-provider-add-open");
+        assert_eq!(rt.state.secrets.provider_form.id_input.text, "1password");
+        assert!(rt.find("secrets-provider-form-vault").is_some());
+        rt.update(|s, _tx| s.select_secret_provider_kind(2)); // keychain
+        rt.frame(0.0);
+        assert_eq!(rt.state.secrets.provider_form.id_input.text, "keychain");
+        assert!(rt.find("secrets-provider-form-vault").is_none());
+        assert!(rt.find("secrets-provider-form-account").is_none());
+
+        // Non-error toast is suppressed while a confirmation dialog is open.
+        rt.update(|s, _tx| {
+            s.set_toast("Saved");
+            s.confirm_action = Some(ConfirmAction::DeleteVpnProfile("work".into()));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("confirm-cancel").is_some());
+        assert!(rt.find("toast-banner").is_none());
+
+        // When Split-Tunnel Gateway is Off, manual IP override is hidden.
+        let mut vpn_state = AppState::scene_vpn();
+        vpn_state.vpn_gateway.placement = "off".into();
+        let mut vpn_rt = Runtime::new(
+            vpn_state,
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        vpn_rt.frame(0.0);
+        assert!(vpn_rt.find("vpn-gateway-target-ip").is_none());
+    }
+
+    #[test]
     fn accessibility_all_scenes_expose_labelled_navigation_and_controls() {
         let scenes = [
             AppState::scene_overview(),
