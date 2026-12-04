@@ -145,10 +145,6 @@ impl AppState {
         };
         if let Some(n) = name {
             form.name_input.text = n.to_owned();
-            if n.contains("tailscale") || n.contains("oauth") {
-                form.user_field_input.text = "username".into();
-                form.secret_field_input.text = "credential".into();
-            }
         }
         if let Some(p) = provider {
             form.provider_input.text = p.to_owned();

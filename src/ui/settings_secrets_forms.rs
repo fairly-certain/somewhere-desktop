@@ -402,6 +402,37 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
     if kind_slug == "username_password" && !matches!(selected_kind, "keychain" | "env-file") {
         let is_oauth =
             form.name_input.text.contains("tailscale") || form.name_input.text.contains("oauth");
+        if is_oauth {
+            form_col = form_col.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .wrap()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text("Create a Tailscale OAuth client with DNS: Write scope and save it in your vault (API Credential or Login).")
+                            .font(p.k.ty.small)
+                            .color(p.muted())
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("Tailscale OAuth console ↗")
+                            .variant(ButtonVariant::Outline)
+                            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                                if let Err(err) = tx.open_url(
+                                    crate::ui::vpn_gateway::TAILSCALE_OAUTH_CONSOLE_URL,
+                                ) {
+                                    s.set_error(format!("Could not open browser: {err}"));
+                                }
+                            })
+                            .build(p.k)
+                            .key("secrets-binding-open-tailscale-oauth"),
+                    ),
+            );
+        }
         form_col = form_col.child(
             row()
                 .w_full()
@@ -417,7 +448,7 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
                         },
                         TextInput::new(&form.user_field_input)
                             .label("Username or client ID field")
-                            .placeholder("username")
+                            .placeholder("Auto (username / client_id)")
                             .width(None)
                             .disabled(!live)
                             .on_edit(|s: &mut AppState| {
@@ -439,7 +470,7 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
                         },
                         TextInput::new(&form.secret_field_input)
                             .label("Password or client secret field")
-                            .placeholder("credential")
+                            .placeholder("Auto (credential / password / client_secret)")
                             .width(None)
                             .disabled(!live)
                             .on_edit(|s: &mut AppState| {

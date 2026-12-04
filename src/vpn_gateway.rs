@@ -27,6 +27,15 @@ pub(crate) struct SplitDnsFindingItem {
     pub(crate) message: String,
 }
 
+/// Result of testing a Tailscale OAuth secret binding against the Tailscale API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GatewayOAuthTestItem {
+    pub(crate) ok: bool,
+    pub(crate) binding: String,
+    pub(crate) message: String,
+    pub(crate) split_dns_domains: Option<usize>,
+}
+
 /// Optional Tailscale Split-Tunnel Gateway status and drift audit state.
 #[derive(Debug, Clone)]
 pub(crate) struct VpnGatewaySplitDnsState {
@@ -37,6 +46,11 @@ pub(crate) struct VpnGatewaySplitDnsState {
     pub(crate) active_gateway_online: bool,
     pub(crate) stale_domains: Vec<String>,
     pub(crate) findings: Vec<SplitDnsFindingItem>,
+    pub(crate) bridge_running: bool,
+    pub(crate) bridge_tailnet_ip: Option<String>,
+    pub(crate) bridge_auth_url: Option<String>,
+    pub(crate) bridge_error: Option<String>,
+    pub(crate) oauth_test: Option<GatewayOAuthTestItem>,
     pub(crate) target_ip_input: TextEdit,
     pub(crate) oauth_binding_input: TextEdit,
     pub(crate) show_advanced: bool,
@@ -52,6 +66,11 @@ impl Default for VpnGatewaySplitDnsState {
             active_gateway_online: false,
             stale_domains: Vec::new(),
             findings: Vec::new(),
+            bridge_running: false,
+            bridge_tailnet_ip: None,
+            bridge_auth_url: None,
+            bridge_error: None,
+            oauth_test: None,
             target_ip_input: TextEdit::default(),
             oauth_binding_input: TextEdit::default(),
             show_advanced: false,
@@ -149,10 +168,32 @@ fn decode_findings(arr: Option<&Vec<Value>>) -> Vec<SplitDnsFindingItem> {
     .unwrap_or_default()
 }
 
+fn decode_oauth_test(v: Option<&Value>) -> Option<GatewayOAuthTestItem> {
+    let obj = v?.as_object()?;
+    Some(GatewayOAuthTestItem {
+        ok: obj.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        binding: obj
+            .get("binding")
+            .and_then(Value::as_str)
+            .unwrap_or("tailscale-dns-oauth")
+            .to_owned(),
+        message: obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        split_dns_domains: obj
+            .get("split_dns_domains")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok()),
+    })
+}
+
 fn decode_gateway_row(obj: &Value) -> VpnGatewaySplitDnsState {
     let active_gateway_ip = str_field(obj, "active_gateway_ip");
+    let bridge_tailnet_ip = str_field(obj, "bridge_tailnet_ip");
     let mut target_ip_input = TextEdit::default();
-    if let Some(ref ip) = active_gateway_ip {
+    if let Some(ip) = active_gateway_ip.as_ref().or(bridge_tailnet_ip.as_ref()) {
         target_ip_input.text = ip.clone();
     }
     VpnGatewaySplitDnsState {
@@ -166,6 +207,14 @@ fn decode_gateway_row(obj: &Value) -> VpnGatewaySplitDnsState {
             .unwrap_or(false),
         stale_domains: str_vec_field(obj, "stale_domains"),
         findings: decode_findings(obj.get("findings").and_then(Value::as_array)),
+        bridge_running: obj
+            .get("bridge_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        bridge_tailnet_ip,
+        bridge_auth_url: str_field(obj, "bridge_auth_url"),
+        bridge_error: str_field(obj, "bridge_error"),
+        oauth_test: decode_oauth_test(obj.get("oauth_test")),
         target_ip_input,
         oauth_binding_input: TextEdit::default(),
         show_advanced: false,
@@ -296,8 +345,10 @@ pub(crate) fn decode_vpn_gateway_operation(op: &OperationRecord) -> VpnGatewayOp
             if let Some(audit) = res.get("audit") {
                 let placement = str_field(res, "placement").unwrap_or_else(|| "off".into());
                 let active_gateway_ip = str_field(audit, "active_gateway_ip");
+                let bridge = res.get("bridge");
+                let bridge_tailnet_ip = bridge.and_then(|b| str_field(b, "tailnet_ip"));
                 let mut target_ip_input = TextEdit::default();
-                if let Some(ref ip) = active_gateway_ip {
+                if let Some(ip) = active_gateway_ip.as_ref().or(bridge_tailnet_ip.as_ref()) {
                     target_ip_input.text = ip.clone();
                 }
                 update.gateway_split_dns = Some(VpnGatewaySplitDnsState {
@@ -314,6 +365,14 @@ pub(crate) fn decode_vpn_gateway_operation(op: &OperationRecord) -> VpnGatewayOp
                         .unwrap_or(false),
                     stale_domains: str_vec_field(audit, "stale_domains"),
                     findings: decode_findings(audit.get("findings").and_then(Value::as_array)),
+                    bridge_running: bridge
+                        .and_then(|b| b.get("running"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    bridge_tailnet_ip,
+                    bridge_auth_url: bridge.and_then(|b| str_field(b, "auth_url")),
+                    bridge_error: bridge.and_then(|b| str_field(b, "last_error")),
+                    oauth_test: decode_oauth_test(res.get("oauth_test")),
                     target_ip_input,
                     oauth_binding_input: TextEdit::default(),
                     show_advanced: false,
@@ -348,6 +407,24 @@ impl AppState {
         domains.sort();
         domains.dedup();
         domains
+    }
+
+    pub(crate) fn submit_vpn_gateway_test_oauth(&mut self) {
+        let mut payload = serde_json::json!({
+            "dry_run": true,
+            "test_oauth": true,
+        });
+        let oauth = self.vpn_gateway.oauth_binding_input.text.trim();
+        if !oauth.is_empty() {
+            payload["oauth_binding"] = Value::String(oauth.to_owned());
+        }
+        self.submit_intent(
+            CAP_VPN_GATEWAY_RECONCILE,
+            payload.to_string(),
+            "Test Tailscale OAuth & DNS",
+            None,
+            None,
+        );
     }
 
     pub(crate) fn submit_vpn_gateway_audit(&mut self) {
@@ -456,6 +533,7 @@ pub(crate) fn sample_vpn_gateway_split_dns() -> VpnGatewaySplitDnsState {
         target_ip_input,
         oauth_binding_input,
         show_advanced: false,
+        ..VpnGatewaySplitDnsState::default()
     }
 }
 

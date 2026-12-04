@@ -222,11 +222,7 @@ pub(crate) fn apply_view_page_scoped(
                     s.vpn_profiles = profiles;
                 }
                 if let Some(gw) = crate::vpn_gateway::decode_vpn_gateway_split_dns(&page) {
-                    let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
-                    s.vpn_gateway = gw;
-                    if !prev_oauth.text.trim().is_empty() {
-                        s.vpn_gateway.oauth_binding_input = prev_oauth;
-                    }
+                    merge_vpn_gateway_state(s, gw);
                 }
                 let packs = crate::vpn_gateway::decode_vpn_packs(&page);
                 if !packs.is_empty() || s.vpn_packs.is_empty() {
@@ -377,16 +373,26 @@ pub(crate) fn apply_vpn_operation_updates(
     }
 }
 
+fn merge_vpn_gateway_state(s: &mut AppState, mut gw: crate::vpn_gateway::VpnGatewaySplitDnsState) {
+    let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
+    let prev_test = s.vpn_gateway.oauth_test.clone();
+    let prev_adv = s.vpn_gateway.show_advanced;
+    if !prev_oauth.text.trim().is_empty() {
+        gw.oauth_binding_input = prev_oauth;
+    }
+    if gw.oauth_test.is_none() {
+        gw.oauth_test = prev_test;
+    }
+    gw.show_advanced = prev_adv;
+    s.vpn_gateway = gw;
+}
+
 pub(crate) fn apply_vpn_gateway_operation_update(
     s: &mut AppState,
     update: crate::vpn_gateway::VpnGatewayOperationUpdate,
 ) {
     if let Some(gw) = update.gateway_split_dns {
-        let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
-        s.vpn_gateway = gw;
-        if !prev_oauth.text.trim().is_empty() {
-            s.vpn_gateway.oauth_binding_input = prev_oauth;
-        }
+        merge_vpn_gateway_state(s, gw);
     }
     if let Some(packs) = update.packs {
         s.vpn_packs = packs;
