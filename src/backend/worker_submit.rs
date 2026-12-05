@@ -47,7 +47,7 @@ pub(super) fn handle_submit_intent(
                     let launch_now = open_when_ready
                         .then(|| forward_listen.clone())
                         .flatten()
-                        .filter(|l| l.starts_with("http://"));
+                        .filter(|l| crate::ingress::is_http_or_https_url(l));
                     let item = OperationItem {
                         id: op.id.clone(),
                         capability: capability.clone(),
@@ -103,9 +103,7 @@ pub(super) fn handle_submit_intent(
                                     access: "forward".into(),
                                 });
                             }
-                            if let Err(err) = tx.open_url(&url) {
-                                s.set_error(format!("Open URL failed: {err}"));
-                            } else {
+                            if crate::ingress::open_validated_url(s, tx, &url) {
                                 s.set_toast(format!("Opened {url}"));
                             }
                         } else if let Some(err) = op_failed_err {

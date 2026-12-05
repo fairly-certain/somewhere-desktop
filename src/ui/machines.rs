@@ -9,6 +9,7 @@ use crate::state::{AppState, MachineDetailTab};
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{
     card, field_group, neutral_badge, readiness_card, scroll_pane, selection_bar, status_pill,
+    warning_banner,
 };
 use crate::ui::{decisions, icons, machine_controls, machine_tabs, onboarding};
 
@@ -302,15 +303,23 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             MachineDetailTab::Access => machine_tabs::access_tab(state, m, p),
             MachineDetailTab::Logs => machine_tabs::logs_tab(state, m, p),
             MachineDetailTab::Readiness => {
+                let is_local = m.is_local_owner(state.self_daemon_id());
                 let instance = m.provider_instance.clone();
-                let instance_for_refresh = m.provider_instance.clone();
+                let scoped_key = format!("{}:{}", m.owner, m.provider_instance);
+                let peer_name = state.peer_display_name(&m.owner);
                 let steps = state.readiness_for_machine(m);
-                readiness_card(
+                let card_el = readiness_card(
                     &format!("Host readiness ({})", m.provider_instance),
                     steps,
                     "Run check",
                     "machine-readiness-check",
                     move |s: &mut AppState| {
+                        if !is_local {
+                            s.set_error(format!(
+                                "Readiness checks run locally on {peer_name}; remote host checks cannot be invoked from this host."
+                            ));
+                            return;
+                        }
                         let args = serde_json::json!({ "instance": instance }).to_string();
                         s.submit_intent(
                             sw_names::READINESS_CHECK_MACHINE_V1,
@@ -319,11 +328,25 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                             None,
                             None,
                         );
-                        s.refresh_readiness("machine", Some(instance_for_refresh.clone()));
+                        s.refresh_readiness("machine", Some(scoped_key.clone()));
                     },
-                    live,
+                    live && is_local,
                     p,
-                )
+                );
+                if is_local {
+                    card_el
+                } else {
+                    let msg = format!(
+                        "Host readiness checks run locally on {}. Remote peer readiness cannot be invoked from this host.",
+                        state.peer_display_name(&m.owner)
+                    );
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(METRICS.gap_sm)
+                        .child(warning_banner("machine-readiness-remote-banner", &msg, p))
+                        .child(card_el)
+                }
             }
         };
 

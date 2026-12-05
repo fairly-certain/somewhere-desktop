@@ -9,7 +9,7 @@ use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::format::{format_count, format_deadline_label};
-use crate::ingress::{IngressEndpointRow, is_direct_open_access};
+use crate::ingress::{IngressEndpointRow, is_direct_open_access, open_validated_url};
 use crate::model::{MachineInfo, ResolvedPreview};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
@@ -49,9 +49,7 @@ pub(crate) fn resolved_preview_row(
             .variant(ButtonVariant::Neutral)
             .icon(&icons::EXTERNAL)
             .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                if let Err(err) = tx.open_url(&open_u) {
-                    s.set_error(format!("Open URL failed: {err}"));
-                }
+                open_validated_url(s, tx, &open_u);
             })
             .build(p.k)
             .key("machine-resolved-preview-open")
@@ -244,9 +242,7 @@ pub(crate) fn ingress_endpoint_row(
                 })
                 .icon(&icons::EXTERNAL)
                 .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                    if let Err(err) = tx.open_url(&open_url) {
-                        s.set_error(format!("Open URL failed: {err}"));
-                    }
+                    open_validated_url(s, tx, &open_url);
                 })
                 .build(p.k)
                 .key(format!("machine-url-open-{idx}")),
@@ -398,9 +394,7 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::EXTERNAL)
                     .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Err(err) = tx.open_url(&open_url) {
-                            s.set_error(format!("Open URL failed: {err}"));
-                        }
+                        open_validated_url(s, tx, &open_url);
                     })
                     .build(p.k)
                     .key(format!("ingress-share-open-{idx}")),

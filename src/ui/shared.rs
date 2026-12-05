@@ -332,23 +332,28 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
     let (title, description, confirm_label, confirm_variant, confirm_icon, blocked_by_refs) =
         match action {
             ConfirmAction::DeleteMachine(key) => {
-                let found = state
-                    .machines
-                    .iter()
-                    .find(|row| row.unique_key() == *key || row.machine == *key);
+                let found = state.find_machine_by_key(key);
                 let label = found.map_or(key.as_str(), |row| row.machine.as_str());
                 let running = found.is_some_and(crate::model::MachineInfo::is_running);
+                let ambiguous =
+                    found.is_some_and(|row| state.machine_ambiguous_for_local_intent(row));
+                let desc = if ambiguous {
+                    found.map_or_else(
+                        || "Deleting this remote machine is blocked because another host shares its name.".to_owned(),
+                        |row| state.ambiguous_remote_machine_notice(row),
+                    )
+                } else if running {
+                    "This machine is currently running. Somewhere will stop it first and permanently remove its local disk state. This cannot be undone.".to_owned()
+                } else {
+                    "This permanently removes the machine and its local disk state. This action cannot be undone.".to_owned()
+                };
                 (
                     format!("Delete {label}?"),
-                    if running {
-                        "This machine is currently running. Somewhere will stop it first and permanently remove its local disk state. This cannot be undone.".to_owned()
-                    } else {
-                        "This permanently removes the machine and its local disk state. This action cannot be undone.".to_owned()
-                    },
+                    desc,
                     if running { "Stop & delete" } else { "Confirm delete" },
                     ButtonVariant::Danger,
                     Some(&icons::TRASH),
-                    false,
+                    ambiguous,
                 )
             }
             ConfirmAction::RemoveRule { name, .. } => (
@@ -423,11 +428,13 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
             s.confirm_action = None;
             match &action_clone {
                 ConfirmAction::DeleteMachine(key) => {
-                    let found = s
-                        .machines
-                        .iter()
-                        .find(|m| m.unique_key() == *key || m.machine == *key)
-                        .cloned();
+                    let found = s.find_machine_by_key(key).cloned();
+                    if let Some(ref m) = found
+                        && s.machine_ambiguous_for_local_intent(m)
+                    {
+                        s.set_error(s.ambiguous_remote_machine_notice(m));
+                        return;
+                    }
                     let wire_machine = found
                         .as_ref()
                         .map_or_else(|| key.clone(), |m| m.machine.clone());

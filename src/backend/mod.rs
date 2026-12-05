@@ -75,6 +75,7 @@ pub(crate) enum BackendCommand {
         operation: String,
     },
     StartLogs {
+        machine_key: String,
         machine: String,
         components: Vec<String>,
         filter: Option<String>,
@@ -281,7 +282,13 @@ pub(crate) fn apply_view_page_scoped(
                     Some("vpn") => s.vpn_readiness = steps,
                     Some("machine") => {
                         if let Some(key) = inst {
-                            s.machine_readiness_by_instance.insert(key, steps);
+                            let scoped_key = if key.contains(':') {
+                                key
+                            } else {
+                                let owner = s.self_daemon_id().unwrap_or("local");
+                                format!("{owner}:{key}")
+                            };
+                            s.machine_readiness_by_instance.insert(scoped_key, steps);
                         } else {
                             s.machine_readiness = steps;
                         }
@@ -325,7 +332,7 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
                 op.error = Some(err.clone());
             }
             if let Some(listen) = forward_listen {
-                if op.open_when_ready && listen.starts_with("http://") {
+                if op.open_when_ready && crate::ingress::is_http_or_https_url(&listen) {
                     op.open_when_ready = false;
                     if let Some(machine) = op.machine.clone() {
                         launch_url = Some((machine, op.forward_port.unwrap_or(0), listen.clone()));
@@ -364,9 +371,7 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
                 url: listen.clone(),
                 access: "forward".into(),
             });
-            if let Err(err) = tx.open_url(&listen) {
-                s.set_error(format!("Open URL failed: {err}"));
-            } else {
+            if crate::ingress::open_validated_url(s, tx, &listen) {
                 s.set_toast(format!("Opened {listen}"));
             }
         }

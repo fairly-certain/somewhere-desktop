@@ -8,6 +8,27 @@ use crate::model::{DecisionItem, MachineActivity, MachineInfo, ReadinessStep, Vp
 use crate::prefs::AutoApproveMode;
 use crate::state::AppState;
 
+/// Matches an operation or pending-submit target string against `m` without cross-peer leaks.
+///
+/// Exact composite `owner:machine` keys match across all owners; unprefixed targets (such as
+/// `<instance>/<name>` or bare `<name>` from `machine.create.v1`) match only local-owned machines.
+#[must_use]
+pub(crate) fn op_target_matches_machine(target: &str, m: &MachineInfo, is_local: bool) -> bool {
+    if target == m.unique_key() {
+        return true;
+    }
+    if !is_local || target.contains(':') {
+        return false;
+    }
+    if target == m.machine || target == m.name {
+        return true;
+    }
+    if let Some((prefix, bare_name)) = target.split_once('/') {
+        return bare_name == m.name && (prefix == m.provider_instance || prefix == m.provider);
+    }
+    false
+}
+
 impl AppState {
     /// Builds a concise plain-text diagnostics bundle for one-click copy in Settings.
     #[must_use]
@@ -116,14 +137,54 @@ impl AppState {
         self.confirm_action = None;
     }
 
-    /// Returns readiness steps scoped to `m.provider_instance` (falling back to global only when
-    /// no instance-scoped checks have been recorded yet).
+    /// Finds a machine by exact composite `owner:machine` key (falling back to bare `machine` only
+    /// when `key` carries no `:` owner prefix).
+    #[must_use]
+    pub(crate) fn find_machine_by_key(&self, key: &str) -> Option<&MachineInfo> {
+        self.machines
+            .iter()
+            .find(|row| row.unique_key() == key)
+            .or_else(|| {
+                (!key.contains(':'))
+                    .then(|| self.machines.iter().find(|row| row.machine == key))
+                    .flatten()
+            })
+    }
+
+    /// True when `m` is owned by a remote peer and at least one other machine in the federated
+    /// fleet shares `m.machine` (such as a local machine with the same wire target), so local
+    /// target-only Intents, preview resolution, or log streams could act on the wrong host.
+    #[must_use]
+    pub(crate) fn machine_ambiguous_for_local_intent(&self, m: &MachineInfo) -> bool {
+        if m.is_local_owner(self.self_daemon_id()) {
+            return false;
+        }
+        let unique_key = m.unique_key();
+        self.machines
+            .iter()
+            .any(|other| other.machine == m.machine && other.unique_key() != unique_key)
+    }
+
+    /// Human-readable notice explaining why local actions are blocked on a colliding remote machine.
+    #[must_use]
+    pub(crate) fn ambiguous_remote_machine_notice(&self, m: &MachineInfo) -> String {
+        let peer_name = self.peer_display_name(&m.owner);
+        format!(
+            "Another host also has a machine named {}. Actions for this copy on {peer_name} are disabled here to avoid affecting the wrong machine — manage it directly on {peer_name}.",
+            m.machine
+        )
+    }
+
+    /// Returns readiness steps scoped to `(m.owner, m.provider_instance)` (falling back to global
+    /// local readiness only for local machines when no scoped checks have been recorded yet).
     #[must_use]
     pub(crate) fn readiness_for_machine(&self, m: &MachineInfo) -> &[ReadinessStep] {
-        if let Some(scoped) = self.machine_readiness_by_instance.get(&m.provider_instance) {
+        let scoped_key = format!("{}:{}", m.owner, m.provider_instance);
+        if let Some(scoped) = self.machine_readiness_by_instance.get(&scoped_key) {
             return scoped.as_slice();
         }
-        if self.machine_readiness_by_instance.is_empty() {
+        if m.is_local_owner(self.self_daemon_id()) && self.machine_readiness_by_instance.is_empty()
+        {
             return self.machine_readiness.as_slice();
         }
         &[]
@@ -147,14 +208,16 @@ impl AppState {
                 if d.is_code_entry() {
                     return false;
                 }
-                let op_matches = self.operations.iter().any(|op| {
-                    op.id == d.operation
-                        && (op.machine.as_deref() == Some(unique_key.as_str())
-                            || (!duplicate_machine
-                                && op.machine.as_deref() == Some(m.machine.as_str())))
-                });
-                if op_matches {
-                    return true;
+                if let Some(op) = self.operations.iter().find(|op| op.id == d.operation)
+                    && let Some(op_machine) = op.machine.as_deref()
+                {
+                    if op_machine == unique_key {
+                        return true;
+                    }
+                    if op_machine.contains(':') {
+                        return false;
+                    }
+                    return op_target_matches_machine(op_machine, m, is_local);
                 }
                 if d.subject == unique_key || d.subject == m.key {
                     return true;
@@ -171,12 +234,14 @@ impl AppState {
     #[must_use]
     pub(crate) fn machine_activity(&self, m: &MachineInfo) -> Option<MachineActivity> {
         let unique_key = m.unique_key();
+        let is_local = m.is_local_owner(self.self_daemon_id());
         let matching_op = self.operations.iter().find(|op| {
             !op.terminal
                 && op.capability != sw_names::MACHINE_FORWARD_V1
-                && (op.machine.as_deref() == Some(unique_key.as_str())
-                    || (op.machine.as_deref() == Some(m.machine.as_str())
-                        && m.is_local_owner(self.self_daemon_id())))
+                && op
+                    .machine
+                    .as_deref()
+                    .is_some_and(|target| op_target_matches_machine(target, m, is_local))
         });
 
         if let Some(dec) = self.decisions_for_machine(m).first().copied() {
@@ -225,7 +290,13 @@ impl AppState {
             });
         }
 
-        if let Some(cap) = self.pending_machine_submits.get(&unique_key) {
+        let pending_cap = self.pending_machine_submits.get(&unique_key).or_else(|| {
+            self.pending_machine_submits
+                .iter()
+                .find(|(k, _)| op_target_matches_machine(k, m, is_local))
+                .map(|(_, cap)| cap)
+        });
+        if let Some(cap) = pending_cap {
             let (short_pill, gerund) = machine_transition_verb(cap);
             return Some(MachineActivity {
                 pill: short_pill.into(),

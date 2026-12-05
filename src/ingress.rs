@@ -275,6 +275,58 @@ fn sw_peer_localhost_domain(machine: &str, peer_label: &str, realm: Option<&str>
     }
 }
 
+/// Returns `true` only when `url` is an `http://` or `https://` URL (ASCII case-insensitive)
+/// with a non-empty authority (host) and no ASCII whitespace or control characters.
+#[must_use]
+pub(crate) fn is_http_or_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() || hostport.starts_with(':') {
+        return false;
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        return after_open
+            .split_once(']')
+            .is_some_and(|(inner, _)| !inner.is_empty());
+    }
+    true
+}
+
+/// Validates that `url` uses an `http://` or `https://` scheme with a non-empty authority before
+/// delegating to `tx.open_url`. Records a user-visible error on `state` and returns `false` on failure.
+pub(crate) fn open_validated_url(state: &mut AppState, tx: &mut rune::Tx, url: &str) -> bool {
+    let trimmed = url.trim();
+    if !is_http_or_https_url(trimmed) {
+        state.set_error(format!(
+            "Refused to open URL with unsupported scheme (only http:// and https:// are allowed): {trimmed}"
+        ));
+        return false;
+    }
+    if let Err(err) = tx.open_url(trimmed) {
+        state.set_error(format!("Open URL failed: {err}"));
+        return false;
+    }
+    true
+}
+
 /// Returns true when an endpoint access mode can be opened directly in the browser without
 /// calling `POST /v1/preview/url` first.
 #[must_use]
@@ -301,6 +353,16 @@ fn endpoint_matches_machine(
     if !ep_local {
         let ep_peer = source_peer_prefix(&ep.source);
         let m_peer = source_peer_prefix(&m.source);
+        if let Some(p) = ep_peer {
+            if !m.owner.is_empty() && !p.eq_ignore_ascii_case(&m.owner) {
+                return false;
+            }
+            if let Some(mp) = m_peer
+                && !p.eq_ignore_ascii_case(mp)
+            {
+                return false;
+            }
+        }
         let peer_ok = (!m.owner.is_empty() && ep.authority.eq_ignore_ascii_case(&m.owner))
             || ep_peer.is_some_and(|p| p.eq_ignore_ascii_case(&m.owner))
             || (ep_peer.is_some() && ep_peer == m_peer)
@@ -733,5 +795,52 @@ mod tests {
         assert!(is_direct_open_access("tailnet_ingress_mux"));
         assert!(!is_direct_open_access("resolve"));
         assert!(!is_direct_open_access("token_url"));
+
+        // Contradicting ep_peer must immediately reject even if ep.authority == m.host.
+        let mut wrong_peer_ep = sample_ep("mac", "dmn_03other/endpoints");
+        wrong_peer_ep.machine = "app".into();
+        assert!(
+            !endpoint_matches_machine(&wrong_peer_ep, &mac_local, Some("dmn_01linux")),
+            "endpoint from dmn_03other must never match machine owned by dmn_02mac"
+        );
+    }
+
+    #[test]
+    fn http_or_https_url_validation_accepts_only_valid_http_and_https_urls() {
+        for valid in [
+            "http://localhost:3000/",
+            "https://app.example.com/path?a=1#frag",
+            "  HTTPS://Example.COM:8443/  ",
+            "HTTP://int-9313.sw.localhost:30000/",
+            "http://[::1]:8080/",
+            "https://127.0.0.1:5173",
+        ] {
+            assert!(is_http_or_https_url(valid), "expected valid URL: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "http://",
+            "https://",
+            "http:///path",
+            "https://:8080",
+            "http://[]/",
+            "http://user@/",
+            "mailto:alice@example.com",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<h1>hi</h1>",
+            "ftp://example.com/file",
+            "http://example.com/with space",
+            "http://example.com/\nnewline",
+            "//example.com",
+            "example.com",
+        ] {
+            assert!(
+                !is_http_or_https_url(invalid),
+                "expected invalid URL: {invalid:?}"
+            );
+        }
     }
 }

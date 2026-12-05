@@ -422,11 +422,11 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
                         Button::new("Tailscale OAuth console ↗")
                             .variant(ButtonVariant::Outline)
                             .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                                if let Err(err) = tx.open_url(
+                                crate::ingress::open_validated_url(
+                                    s,
+                                    tx,
                                     crate::ui::vpn_gateway::TAILSCALE_OAUTH_CONSOLE_URL,
-                                ) {
-                                    s.set_error(format!("Could not open browser: {err}"));
-                                }
+                                );
                             })
                             .build(p.k)
                             .key("secrets-binding-open-tailscale-oauth"),

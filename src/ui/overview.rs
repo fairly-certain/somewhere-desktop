@@ -4,7 +4,7 @@ use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::format::{format_count, format_status_pill};
-use crate::ingress::is_direct_open_access;
+use crate::ingress::{is_direct_open_access, open_validated_url};
 use crate::model::MachineInfo;
 use crate::state::{AppState, MachineDetailTab, Section};
 use crate::theme::{METRICS, Paint};
@@ -38,7 +38,8 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
     let target_toggle = m.machine.clone();
     let instance_toggle = m.provider_instance.clone();
     let is_running = m.is_running();
-    let actionable = live && reachable && !busy;
+    let ambiguous = state.machine_ambiguous_for_local_intent(m);
+    let actionable = live && reachable && !busy && !ambiguous;
     let is_local = m.is_local_owner(state.self_daemon_id());
     let host_label = if is_local {
         m.host.clone()
@@ -59,7 +60,7 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                 Button::new(ep_label)
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::EXTERNAL)
-                    .disabled(!live || !reachable)
+                    .disabled(!live || !reachable || ambiguous)
                     .on_press(move |s: &mut AppState| {
                         s.resolve_preview_url(
                             mk_res.clone(),
@@ -77,9 +78,7 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                     .icon(&icons::EXTERNAL)
                     .disabled(!live || !reachable)
                     .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Err(err) = tx.open_url(&ep_url) {
-                            s.set_error(format!("Open URL failed: {err}"));
-                        }
+                        open_validated_url(s, tx, &ep_url);
                     })
                     .build(p.k)
                     .key(format!("overview-machine-url-{unique_key}"))

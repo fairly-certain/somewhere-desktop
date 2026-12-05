@@ -349,6 +349,18 @@ pub(crate) fn handle_resolve_preview(
                 let clean = preview.url.clone();
                 let access = preview.access.clone();
                 let target_open = preview.launch_url.unwrap_or_else(|| clean.clone());
+                if !crate::ingress::is_http_or_https_url(&target_open)
+                    || (!clean.is_empty() && !crate::ingress::is_http_or_https_url(&clean))
+                {
+                    push_notice(
+                        app,
+                        format!(
+                            "Refused preview URL with unsupported scheme for {machine}:{port} (only http:// and https:// are allowed)"
+                        ),
+                        true,
+                    );
+                    return;
+                }
                 let mk_clone = machine_key;
                 let m_clone = machine;
                 let inst_clone = instance;
@@ -362,9 +374,7 @@ pub(crate) fn handle_resolve_preview(
                         access,
                     });
                     if open_in_browser {
-                        if let Err(err) = tx.open_url(&target_open) {
-                            s.set_error(format!("Open URL failed: {err}"));
-                        } else {
+                        if crate::ingress::open_validated_url(s, tx, &target_open) {
                             s.set_toast(format!("Opened {clean}"));
                         }
                     } else {

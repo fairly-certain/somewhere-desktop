@@ -21,15 +21,20 @@ fn submit_create_machine(s: &mut AppState) {
     let instance = s.create_machine_provider.text.trim().to_owned();
     let mut payload = serde_json::json!({ "machine": name });
     if !instance.is_empty() {
-        payload["instance"] = serde_json::Value::String(instance);
+        payload["instance"] = serde_json::Value::String(instance.clone());
     }
+    let track_target = if !name.contains('/') && !instance.is_empty() {
+        format!("{instance}/{name}")
+    } else {
+        name.clone()
+    };
     s.create_machine_name = rune::TextEdit::default();
     s.show_create_machine = false;
     s.submit_intent(
         sw_names::MACHINE_CREATE_V1,
         payload.to_string(),
         format!("Create {name}"),
-        Some(name),
+        Some(track_target),
         None,
     );
 }
@@ -91,6 +96,7 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
 
     if !state.providers.is_empty() {
         let self_id = state.self_daemon_id();
+        let mut has_remote_provider = false;
         let mut chips = row()
             .w_full()
             .min_w(0.0)
@@ -100,14 +106,15 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
             .child(text("Quick pick:").font(p.k.ty.small).color(p.muted()));
         for prov in state.providers.iter().take(8) {
             let inst = prov.instance.clone();
-            let active = state.create_machine_provider.text.trim() == inst;
             let reachable = state.is_peer_reachable(&prov.owner, prov.reachable);
             let is_local = prov.is_local_owner(self_id);
+            let active = is_local && state.create_machine_provider.text.trim() == inst;
             let mut label = if is_local {
                 format!("{} ({} · {})", prov.instance, prov.kind, prov.cost_label)
             } else {
+                has_remote_provider = true;
                 format!(
-                    "{} · {} ({})",
+                    "{} · {} ({} · remote host)",
                     prov.instance,
                     state.peer_display_name(&prov.owner),
                     prov.kind
@@ -123,15 +130,26 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
                     } else {
                         ButtonVariant::Outline
                     })
-                    .disabled(!reachable)
+                    .disabled(!is_local || !reachable)
                     .on_press(move |s: &mut AppState| {
-                        s.create_machine_provider.text = inst.clone();
+                        if is_local {
+                            s.create_machine_provider.text = inst.clone();
+                        }
                     })
                     .build(p.k)
                     .key(format!("create-provider-chip-{}", prov.key)),
             );
         }
         box_el = box_el.child(chips);
+        if has_remote_provider {
+            box_el = box_el.child(
+                text("Remote host providers are read-only here — create machines directly on that host.")
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            );
+        }
     }
 
     box_el
@@ -222,7 +240,8 @@ pub(crate) fn controls_tab(
 ) -> El {
     let live = state.is_live();
     let reachable = state.is_peer_reachable(&m.owner, m.reachable);
-    let actionable = live && reachable;
+    let ambiguous = state.machine_ambiguous_for_local_intent(m);
+    let actionable = live && reachable && !ambiguous;
     let busy = activity.is_some();
     let is_starting = activity.is_some_and(|a| a.capability == sw_names::MACHINE_START_V1);
     let is_stopping = activity.is_some_and(|a| a.capability == sw_names::MACHINE_STOP_V1);
@@ -402,6 +421,9 @@ pub(crate) fn controls_tab(
             )
         };
         controls_card = controls_card.child(warning_banner("machine-unreachable-banner", &msg, p));
+    } else if ambiguous {
+        let msg = state.ambiguous_remote_machine_notice(m);
+        controls_card = controls_card.child(warning_banner("machine-ambiguous-banner", &msg, p));
     }
 
     controls_card = controls_card.child(primary_row).child(secondary_row);

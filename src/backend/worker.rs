@@ -397,6 +397,7 @@ pub(crate) fn run_worker(
                 }
             }
             BackendCommand::StartLogs {
+                machine_key,
                 machine,
                 components,
                 filter,
@@ -410,9 +411,9 @@ pub(crate) fn run_worker(
                 if let Some(prev) = active_logs.take() {
                     prev.cancel();
                 }
-                let m = machine.clone();
+                let mk = machine_key.clone();
                 app.update(move |s, _tx| {
-                    s.logs.machine = Some(m);
+                    s.logs.machine = Some(mk);
                     s.logs.active = true;
                     s.logs.follow = follow;
                     s.logs.lines.clear();
@@ -427,7 +428,7 @@ pub(crate) fn run_worker(
                     delegation: None,
                 };
                 let listener = Arc::new(RawLogListener {
-                    machine: machine.clone(),
+                    machine_key,
                     app: app.clone(),
                 });
                 match core.output(machine, query, listener) {

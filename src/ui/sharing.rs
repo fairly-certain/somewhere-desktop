@@ -126,9 +126,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                             .variant(ButtonVariant::Outline)
                             .icon(&icons::EXTERNAL)
                             .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                                if let Err(err) = tx.open_url(&open_url) {
-                                    s.set_error(format!("Could not open URL: {err}"));
-                                }
+                                crate::ingress::open_validated_url(s, tx, &open_url);
                             })
                             .build(p.k)
                             .key(format!("sharing-share-open-{idx}")),

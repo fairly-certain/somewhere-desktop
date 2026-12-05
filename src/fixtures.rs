@@ -428,7 +428,7 @@ impl AppState {
                 },
             ],
             logs: LogStreamState {
-                machine: Some("apple/int-9313".into()),
+                machine: Some("dmn_01mac:apple/int-9313".into()),
                 active: true,
                 follow: true,
                 status_note: "Streaming mis, fe".into(),

@@ -26,6 +26,10 @@ pub(crate) fn read_full_view(
 }
 
 /// Reads all pages of `view_name` with an optional row/byte page budget, merging rows and coverage.
+///
+/// On live reads (`!first.cached`), any failure on continuation pages `2..N` or exhaustion of
+/// `MAX_CURSOR_RESTARTS` returns `Err` instead of a truncated partial snapshot so callers never
+/// overwrite complete View state with a partial page.
 pub(crate) fn read_full_view_paged(
     core: &Core,
     view_name: &str,
@@ -33,7 +37,6 @@ pub(crate) fn read_full_view_paged(
     rows_per_page: Option<u32>,
     bytes_per_page: Option<u32>,
 ) -> Result<ViewPage, Box<CoreError>> {
-    let mut last_merged: Option<ViewPage> = None;
     for attempt in 0..=MAX_CURSOR_RESTARTS {
         let first = fetch_single_page(
             core,
@@ -43,6 +46,7 @@ pub(crate) fn read_full_view_paged(
             rows_per_page,
             bytes_per_page,
         )?;
+        let first_cached = first.cached;
         let (merged, moved) = collect_remaining_pages(
             core,
             view_name,
@@ -50,41 +54,50 @@ pub(crate) fn read_full_view_paged(
             first,
             rows_per_page,
             bytes_per_page,
-        );
-        if !moved || attempt == MAX_CURSOR_RESTARTS {
+        )?;
+        if !moved {
             return Ok(merged);
         }
-        last_merged = Some(merged);
+        if attempt == MAX_CURSOR_RESTARTS {
+            if !first_cached {
+                return Err(Box::new(CoreError::Protocol {
+                    detail: format!(
+                        "view {view_name} cursor moved across {MAX_CURSOR_RESTARTS} restart(s); refusing truncated partial snapshot"
+                    ),
+                }));
+            }
+            return Ok(merged);
+        }
     }
-    match last_merged {
-        Some(page) => Ok(page),
-        None => fetch_single_page(
-            core,
-            view_name,
-            subject,
-            None,
-            rows_per_page,
-            bytes_per_page,
-        ),
-    }
+    Err(Box::new(CoreError::Protocol {
+        detail: format!("view {view_name} pagination exhausted without a consistent snapshot"),
+    }))
 }
 
 /// Completes a `ViewPage` delivered by `StreamListener::on_snapshot` when `continuation` is set.
-#[must_use]
+///
+/// On live snapshots, returns `Err` if continuation pagination fails or exhausts restarts so the
+/// caller skips applying a truncated partial page.
 pub(crate) fn complete_view_page(
     core: &Core,
     view_name: &str,
     subject: Option<&str>,
     first_page: ViewPage,
-) -> ViewPage {
+) -> Result<ViewPage, Box<CoreError>> {
     if first_page.continuation.is_none() {
-        return first_page;
+        return Ok(first_page);
     }
-    let (merged, moved) = collect_remaining_pages(core, view_name, subject, first_page, None, None);
+    let first_cached = first_page.cached;
+    let (merged, moved) =
+        collect_remaining_pages(core, view_name, subject, first_page, None, None)?;
     if moved {
-        read_full_view(core, view_name, subject).unwrap_or(merged)
+        match read_full_view(core, view_name, subject) {
+            Ok(full) => Ok(full),
+            Err(err) if !first_cached => Err(err),
+            Err(_) => Ok(merged),
+        }
     } else {
-        merged
+        Ok(merged)
     }
 }
 
@@ -113,9 +126,9 @@ fn collect_remaining_pages(
     first: ViewPage,
     rows_per_page: Option<u32>,
     bytes_per_page: Option<u32>,
-) -> (ViewPage, bool) {
+) -> Result<(ViewPage, bool), Box<CoreError>> {
     if first.continuation.is_none() {
-        return (first, false);
+        return Ok((first, false));
     }
     let expected_cursor = first.cursor.clone();
     let expected_fold = first.fold.clone();
@@ -132,15 +145,21 @@ fn collect_remaining_pages(
         {
             break;
         }
-        let Ok(page) = fetch_single_page(
+        let page = match fetch_single_page(
             core,
             view_name,
             subject,
             Some(cursor),
             rows_per_page,
             bytes_per_page,
-        ) else {
-            break;
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                if !first_cached {
+                    return Err(err);
+                }
+                break;
+            }
         };
         if !first_cached && (page.cached || page.cursor != expected_cursor) {
             cursor_moved = true;
@@ -161,7 +180,7 @@ fn collect_remaining_pages(
         pages.push(page);
     }
 
-    (merge_view_pages(pages), cursor_moved)
+    Ok((merge_view_pages(pages), cursor_moved))
 }
 
 fn page_row_count(page: &ViewPage) -> usize {
@@ -483,5 +502,179 @@ mod tests {
         let default_full =
             read_full_view(&core, "providers", None).expect("default read_full_view");
         assert_eq!(decode::decode_providers(&default_full).len(), 103);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test proxy thread injects deterministic page-2 faults in front of FakeDaemon and is joined before exit"
+    )]
+    fn live_page_two_failure_and_cursor_exhaustion_return_err_not_partial_page() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixture_path = fixture_root.join("client-s1.yaml");
+        let fixture = load_client_fixture(fixture_path.display().to_string())
+            .expect("load client-s1 fixture");
+        let dir = tempfile::Builder::new()
+            .prefix("sw-p2err-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let real_sock = dir.path().join("real.sock");
+        let proxy_sock = dir.path().join("proxy.sock");
+        let store = dir.path().join("desktop-core.db");
+        let fake = FakeDaemon::start(
+            real_sock.display().to_string(),
+            fixture_root.display().to_string(),
+            fixture.setup,
+            Arc::new(SystemClock),
+        )
+        .expect("start fake daemon");
+
+        let providers_body = json!({
+            "contract_version": 9,
+            "view": "providers",
+            "cursor": "dmn_01linux:1:100",
+            "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000010",
+            "arguments": {},
+            "budget": { "bytes": 16384, "rows": 2 },
+            "contradictions": [],
+            "coverage": [],
+            "rows": [
+                provider_row("dmn_01linux", "providers", "local", "firecracker", Some("local")),
+                provider_row("dmn_02mac", "dmn_02mac/providers", "local", "apple", Some("local")),
+                provider_row("dmn_01linux", "providers", "boat-us", "boat", Some("us")),
+                provider_row("dmn_01linux", "providers", "daytona-eu", "daytona", Some("eu"))
+            ],
+            "omissions": { "rows": 0 }
+        });
+        fake.serve_view("providers".into(), None, providers_body.to_string())
+            .expect("serve providers");
+
+        // mode 0 = fail page 2 (HTTP 500); mode 1 = advance journal before every page 2.
+        let mode = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = UnixListener::bind(&proxy_sock).expect("bind proxy socket");
+        let proxy_real = real_sock.clone();
+        let proxy_fake = fake.clone();
+        let proxy_mode = mode.clone();
+        let proxy_stop = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("views-page2-fault-proxy".into())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if proxy_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut client) = incoming else { break };
+                    let mut req_bytes = Vec::new();
+                    let mut reader = BufReader::new(&client);
+                    let mut first_line = String::new();
+                    if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    req_bytes.extend_from_slice(first_line.as_bytes());
+                    let mut content_len: usize = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                        req_bytes.extend_from_slice(line.as_bytes());
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                    }
+                    if content_len > 0 {
+                        use std::io::Read;
+                        let mut body = vec![0u8; content_len];
+                        if reader.read_exact(&mut body).is_ok() {
+                            req_bytes.extend_from_slice(&body);
+                        }
+                    }
+                    drop(reader);
+
+                    let is_page2 = first_line.contains("/v1/views/providers")
+                        && first_line.contains("cursor=");
+                    if is_page2 && proxy_mode.load(Ordering::Acquire) == 0 {
+                        let err_body = json!({
+                            "contract_version": 9,
+                            "error": {
+                                "code": "failed",
+                                "reason": "SW_PAGE_FAIL",
+                                "message": "simulated page 2 failure"
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        drop(client.write_all(resp.as_bytes()));
+                        continue;
+                    }
+                    if is_page2 && proxy_mode.load(Ordering::Acquire) == 1 {
+                        proxy_fake.advance_journal(1);
+                    }
+                    if let Ok(mut upstream) = UnixStream::connect(&proxy_real) {
+                        drop(upstream.write_all(&req_bytes));
+                        drop(std::io::copy(&mut upstream, &mut client));
+                    }
+                }
+            })
+            .expect("spawn fault proxy");
+
+        let cfg = make_core_config(proxy_sock.display().to_string(), &store);
+        let core = Core::new(cfg).expect("open core");
+
+        // 1) Page-2 fetch error on a live read MUST return Err instead of partial page 1.
+        let err = read_full_view_paged(&core, "providers", None, Some(2), None)
+            .expect_err("page-2 failure must return Err");
+        assert!(
+            matches!(*err, CoreError::Refused { .. }),
+            "expected Refused error from page-2 failure, got {err:?}"
+        );
+
+        // 2) Exhausting MAX_CURSOR_RESTARTS on a live read MUST return Err instead of partial page 1.
+        // Seed one operation so FakeDaemon::advance_journal increments the daemon cursor sequence.
+        core.submit(
+            sw_names::MACHINE_START_V1.into(),
+            json!({ "machine": "apple/int-9299" }).to_string(),
+            None,
+        )
+        .expect("seed operation for advance_journal");
+        mode.store(1, Ordering::Release);
+        let err = read_full_view_paged(&core, "providers", None, Some(2), None)
+            .expect_err("exhausted cursor restarts must return Err");
+        assert!(
+            matches!(*err, CoreError::Protocol { .. }),
+            "expected Protocol error after cursor restart exhaustion, got {err:?}"
+        );
+
+        // 3) complete_view_page on a live page 1 when the daemon drops before page 2 MUST return Err.
+        let page1 = core
+            .view("providers".into(), None, Some(2), None)
+            .expect("live page 1");
+        assert!(!page1.cached && page1.continuation.is_some());
+        stop.store(true, Ordering::Release);
+        drop(UnixStream::connect(&proxy_sock));
+        handle.join().expect("join fault proxy");
+        drop(std::fs::remove_file(&proxy_sock));
+        fake.stop();
+        let err = complete_view_page(&core, "providers", None, page1)
+            .expect_err("complete_view_page must return Err when page 2 fails on a live snapshot");
+        assert!(
+            matches!(*err, CoreError::Unreachable { .. }),
+            "expected Unreachable error on dropped page 2, got {err:?}"
+        );
     }
 }

@@ -88,9 +88,7 @@ pub(crate) fn decode_endpoints(page: &ViewPage) -> Vec<IngressEndpointRow> {
             key,
             source: str_at(row, &["source"]).unwrap_or("local").to_owned(),
             authority,
-            provider_instance: str_at(cur, &["provider_instance"])
-                .unwrap_or("local")
-                .to_owned(),
+            provider_instance: str_at(cur, &["provider_instance"]).unwrap_or("").to_owned(),
             machine,
             machine_generation: str_at(cur, &["machine_generation"])
                 .filter(|s| !s.is_empty())
@@ -520,7 +518,29 @@ mod tests {
         let endpoints = decode_endpoints(&ep_page);
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].service, "frontend");
+        assert_eq!(endpoints[0].provider_instance, "local");
         assert!(endpoints[0].pinned_localhost);
+
+        // Missing provider_instance must default to "" (never fabricate "local").
+        let missing_inst_page = page(
+            "endpoints",
+            serde_json::json!({
+                "rows": [{
+                    "key": "dmn_1/app/web",
+                    "source": "ingress",
+                    "owner": "dmn_1",
+                    "current": {
+                        "authority": "dmn_1",
+                        "machine": "app",
+                        "service": "web",
+                        "port": 3000
+                    }
+                }]
+            }),
+        );
+        let decoded_missing = decode_endpoints(&missing_inst_page);
+        assert_eq!(decoded_missing.len(), 1);
+        assert_eq!(decoded_missing[0].provider_instance, "");
 
         let shares_page = page(
             "shares",

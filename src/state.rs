@@ -526,9 +526,19 @@ impl AppState {
         self.set_toast("Undo requested");
     }
 
-    pub(crate) fn start_logs(&mut self, machine: String, follow: bool) {
+    pub(crate) fn start_logs(&mut self, machine_key: String, machine: String, follow: bool) {
         if !self.is_live() {
             self.set_error("Daemon is offline; live log streaming unavailable.");
+            return;
+        }
+        if let Some(m) = self
+            .machines
+            .iter()
+            .find(|row| row.unique_key() == machine_key)
+            .cloned()
+            && self.machine_ambiguous_for_local_intent(&m)
+        {
+            self.set_error(self.ambiguous_remote_machine_notice(&m));
             return;
         }
         let components: Vec<String> = self
@@ -548,13 +558,14 @@ impl AppState {
         };
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::StartLogs {
+                machine_key,
                 machine,
                 components,
                 filter,
                 follow,
             });
         } else {
-            self.logs.machine = Some(machine);
+            self.logs.machine = Some(machine_key);
             self.logs.active = true;
             self.logs.follow = follow;
             self.logs.status_note = "Streaming live output".into();
@@ -603,6 +614,16 @@ impl AppState {
     ) {
         if !self.is_live() {
             self.set_error("Daemon is offline; cannot open port.");
+            return;
+        }
+        if let Some(m) = self
+            .machines
+            .iter()
+            .find(|row| row.unique_key() == machine_key)
+            .cloned()
+            && self.machine_ambiguous_for_local_intent(&m)
+        {
+            self.set_error(self.ambiguous_remote_machine_notice(&m));
             return;
         }
         if let Some(backend) = &self.backend {

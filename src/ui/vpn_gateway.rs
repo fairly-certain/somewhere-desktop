@@ -17,9 +17,7 @@ pub(crate) const TAILSCALE_DNS_CONSOLE_URL: &str = "https://login.tailscale.com/
 pub(crate) use crate::ui::routing::vpn_packs_card;
 
 fn open_console_url(s: &mut AppState, tx: &mut Tx, url: &str) {
-    if let Err(err) = tx.open_url(url) {
-        s.set_error(format!("Could not open browser: {err}"));
-    }
+    crate::ingress::open_validated_url(s, tx, url);
 }
 
 /// High-visibility Split-DNS drift banner shown at the top of the VPN pane whenever

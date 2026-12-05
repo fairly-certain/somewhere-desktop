@@ -1107,6 +1107,230 @@ mod tests {
     }
 
     #[test]
+    fn federated_peer_safety_colliding_machines_remote_chips_create_activity_and_url_scheme_guard()
+    {
+        let mut state = AppState::scene_federated_mesh();
+        let mut mac_boat = state.machines[2].clone();
+        mac_boat.key = "res_mac_boat_web-us".into();
+        mac_boat.owner = "dmn_02mac".into();
+        mac_boat.source = "dmn_02mac/boat-us".into();
+        state.machines.push(mac_boat);
+        state.show_create_machine = true;
+        // Seed local-only preview, forward, logs, readiness, and an op-bound remote decision.
+        state.resolved_preview = Some(crate::model::ResolvedPreview {
+            machine_key: "dmn_01linux:boat/web-us".into(),
+            machine: "boat/web-us".into(),
+            instance: Some("boat-us".into()),
+            port: 3000,
+            url: "https://web-us-3000.boat.dev".into(),
+            access: "direct".into(),
+        });
+        state.operations.insert(
+            0,
+            crate::model::OperationItem {
+                id: "op_local_fwd".into(),
+                capability: sw_names::MACHINE_FORWARD_V1.into(),
+                state: "running".into(),
+                terminal: false,
+                cancel_requested: false,
+                summary: "Forward boat/web-us :3000".into(),
+                stages: vec!["running".into()],
+                error: None,
+                machine: Some("dmn_01linux:boat/web-us".into()),
+                forward_port: Some(3000),
+                forward_listen: Some("http://127.0.0.1:41234/".into()),
+                open_when_ready: false,
+            },
+        );
+        state.operations.insert(
+            0,
+            crate::model::OperationItem {
+                id: "op_remote_stop".into(),
+                capability: sw_names::MACHINE_STOP_V1.into(),
+                state: "waiting".into(),
+                terminal: false,
+                cancel_requested: false,
+                summary: "Stop boat/web-us".into(),
+                stages: vec!["waiting".into()],
+                error: None,
+                machine: Some("dmn_02mac:boat/web-us".into()),
+                forward_port: None,
+                forward_listen: None,
+                open_when_ready: false,
+            },
+        );
+        state.decisions = vec![DecisionItem {
+            operation: "op_remote_stop".into(),
+            tree_root: "op_remote_stop".into(),
+            action: sw_names::MACHINE_STOP_V1.into(),
+            subject: "boat/web-us".into(),
+            summary: "Approve stopping remote boat/web-us?".into(),
+            answer_key: "attempt-1".into(),
+            asked_at: "2026-12-05T15:30:00Z".into(),
+            deadline: "2026-12-05T15:35:00Z".into(),
+            on_expiry: "deny".into(),
+            replies: vec!["once".into(), "reject".into()],
+            save_pattern: None,
+            interaction: None,
+        }];
+        state.logs.machine = Some("dmn_01linux:boat/web-us".into());
+        state.logs.active = true;
+        state.logs.lines = vec![crate::model::LogLine {
+            component: "web".into(),
+            timestamp: "15:30:00Z".into(),
+            text: "local web-us log line".into(),
+        }];
+        state.machine_readiness_by_instance.insert(
+            "dmn_01linux:boat-us".into(),
+            vec![crate::model::ReadinessStep {
+                step: "boat-api".into(),
+                subject: "machine".into(),
+                holds: true,
+                detail: "local boat token ok".into(),
+                freshness: "current".into(),
+                checked_at: "2026-12-05T15:30:00Z".into(),
+                fix: None,
+            }],
+        );
+
+        let local_boat = state.machines[2].clone();
+        let remote_boat = state.machines[4].clone();
+        assert!(!state.machine_ambiguous_for_local_intent(&local_boat));
+        assert!(state.machine_ambiguous_for_local_intent(&remote_boat));
+        assert!(
+            state.decisions_for_machine(&local_boat).is_empty(),
+            "decision bound to op_remote_stop (dmn_02mac) must not leak to local boat/web-us"
+        );
+        assert_eq!(state.decisions_for_machine(&remote_boat).len(), 1);
+        assert_eq!(state.readiness_for_machine(&local_boat).len(), 1);
+        assert!(
+            state.readiness_for_machine(&remote_boat).is_empty(),
+            "remote peer readiness must not inherit local instance readiness"
+        );
+
+        let mut rt = Runtime::new(state, view, (METRICS.window_w, 1280.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // 1) Remote provider chip is disabled; clicking it must NOT populate create_machine_provider.
+        click(&mut rt, "create-provider-chip-dmn_02mac:local");
+        assert!(
+            rt.state.create_machine_provider.text.is_empty(),
+            "remote peer provider chip must be disabled"
+        );
+        click(&mut rt, "create-provider-chip-dmn_01linux:boat-us");
+        assert_eq!(rt.state.create_machine_provider.text, "boat-us");
+
+        // 2) Creating a local machine records `<instance>/<name>` and matches newly appearing local machine.
+        rt.update(|s, _tx| s.create_machine_name.text = "fresh-api".into());
+        rt.frame(0.0);
+        click(&mut rt, "create-machine-submit");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::MACHINE_CREATE_V1
+        );
+        assert_eq!(
+            rt.state.operations[0].machine.as_deref(),
+            Some("boat-us/fresh-api")
+        );
+        let mut new_local = local_boat.clone();
+        new_local.key = "res_boat_fresh_api".into();
+        new_local.machine = "boat/fresh-api".into();
+        new_local.name = "fresh-api".into();
+        let mut new_remote = new_local.clone();
+        new_remote.owner = "dmn_02mac".into();
+        new_remote.source = "dmn_02mac/boat-us".into();
+        assert!(
+            rt.state.machine_activity(&new_local).is_some(),
+            "newly appearing local machine must match in-flight machine.create.v1"
+        );
+        assert!(
+            rt.state.machine_activity(&new_remote).is_none(),
+            "local machine.create.v1 must not match a remote peer machine"
+        );
+
+        // 3) Select colliding remote `dmn_02mac:boat/web-us` -> Access hides local preview & forwards,
+        //    Controls blocks lifecycle & delete, Logs hides local log lines & blocks streaming,
+        //    Readiness blocks remote readiness check.
+        click(&mut rt, "machine-row-dmn_02mac:boat/web-us");
+        assert!(rt.find("machine-access-ambiguous-banner").is_some());
+        assert!(
+            rt.find("machine-resolved-preview-row").is_none(),
+            "local resolved_preview must not leak onto remote peer machine"
+        );
+        assert!(
+            rt.find("fwd-stop-op_local_fwd").is_none(),
+            "local port forward must not leak onto remote peer machine"
+        );
+
+        let ops_before = rt.state.operations.len();
+        rt.update(|s, _tx| s.machine_tab = MachineDetailTab::Controls);
+        rt.frame(0.0);
+        assert!(rt.find("machine-ambiguous-banner").is_some());
+        click(&mut rt, "machine-action-stop");
+        click(&mut rt, "machine-action-delete");
+        assert_eq!(rt.state.operations.len(), ops_before);
+        assert_eq!(rt.state.confirm_action, None);
+
+        // Even if DeleteMachine dialog is opened programmatically for colliding remote machine, execute is blocked.
+        rt.update(|s, _tx| {
+            s.confirm_action = Some(ConfirmAction::DeleteMachine("dmn_02mac:boat/web-us".into()));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("confirm-execute").is_none());
+        click(&mut rt, "confirm-cancel");
+
+        // Logs tab isolates by unique_key() and disables Stream logs for colliding remote machine.
+        rt.update(|s, _tx| s.machine_tab = MachineDetailTab::Logs);
+        rt.frame(0.0);
+        assert!(rt.find("machine-logs-ambiguous-banner").is_some());
+        assert!(
+            rt.find("log-copy-btn").is_none(),
+            "local web-us log lines must not appear on remote web-us Logs tab"
+        );
+        click(&mut rt, "log-start-btn");
+        assert_eq!(
+            rt.state.logs.machine.as_deref(),
+            Some("dmn_01linux:boat/web-us")
+        );
+
+        // Readiness tab disables Run check for remote peer machines.
+        rt.update(|s, _tx| s.machine_tab = MachineDetailTab::Readiness);
+        rt.frame(0.0);
+        assert!(rt.find("machine-readiness-remote-banner").is_some());
+        click(&mut rt, "machine-readiness-check");
+        assert_eq!(rt.state.operations.len(), ops_before);
+
+        // 4) Non-http(s) URL schemes are rejected at Open buttons with an error and zero open_url requests.
+        rt.update(|s, _tx| {
+            s.selected_machine = Some("dmn_01linux:boat/web-us".into());
+            s.machine_tab = MachineDetailTab::Access;
+            s.resolved_preview = Some(crate::model::ResolvedPreview {
+                machine_key: "dmn_01linux:boat/web-us".into(),
+                machine: "boat/web-us".into(),
+                instance: Some("boat-us".into()),
+                port: 3000,
+                url: "javascript:alert(1)".into(),
+                access: "direct".into(),
+            });
+            s.last_error = None;
+        });
+        rt.frame(0.0);
+        click(&mut rt, "machine-resolved-preview-open");
+        assert!(
+            rt.take_url_requests().is_empty(),
+            "javascript: URL must never reach tx.open_url"
+        );
+        assert!(
+            rt.state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unsupported scheme")),
+            "expected unsupported-scheme error toast, got {:?}",
+            rt.state.last_error
+        );
+    }
+
+    #[test]
     fn fresh_host_zero_provider_onboarding_enables_local_runtime() {
         // macOS fresh host on Overview offers Apple + Docker 1-click bootstrap.
         let mut mac_state = AppState::scene_overview();

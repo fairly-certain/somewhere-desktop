@@ -3,13 +3,13 @@
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, TextInput};
 
-use crate::ingress::is_direct_open_access;
+use crate::ingress::{is_direct_open_access, is_http_or_https_url, open_validated_url};
 use crate::model::MachineInfo;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::machine_ingress;
-use crate::ui::shared::{card, copy_button, field_group, kv_row};
+use crate::ui::shared::{card, copy_button, field_group, kv_row, warning_banner};
 
 fn submit_preview_port(
     s: &mut AppState,
@@ -34,6 +34,12 @@ fn submit_preview_port(
 }
 
 fn submit_forward_port(s: &mut AppState, machine_key: &str, machine: &str, instance: &str) {
+    if let Some(m) = s.find_machine_by_key(machine_key).cloned()
+        && s.machine_ambiguous_for_local_intent(&m)
+    {
+        s.set_error(s.ambiguous_remote_machine_notice(&m));
+        return;
+    }
     let port: u16 = match s.forward_port_input.text.trim().parse() {
         Ok(p) if p > 0 => p,
         _ => {
@@ -60,7 +66,9 @@ fn submit_forward_port(s: &mut AppState, machine_key: &str, machine: &str, insta
 
 pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let live = state.is_live();
-    let actionable = live && m.reachable && m.is_running();
+    let reachable = state.is_peer_reachable(&m.owner, m.reachable);
+    let ambiguous = state.machine_ambiguous_for_local_intent(m);
+    let actionable = live && reachable && m.is_running() && !ambiguous;
     let is_local = m.is_local_owner(state.self_daemon_id());
     let ingress_eps = state.ingress_endpoints_for(m);
     let legacy_endpoints: Vec<_> = m
@@ -92,6 +100,13 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             ),
     );
     url_card = url_card.child(Divider::horizontal().build(p.k));
+    if ambiguous {
+        url_card = url_card.child(warning_banner(
+            "machine-access-ambiguous-banner",
+            &state.ambiguous_remote_machine_notice(m),
+            p,
+        ));
+    }
 
     if state.proxy_status.checked && !m.preview_capable {
         url_card = url_card.child(kv_row(
@@ -168,9 +183,15 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         );
 
     if let Some(res) = &state.resolved_preview
-        && (res.machine_key == unique_key || res.machine == m.machine)
+        && (res.machine_key == unique_key
+            || (is_local && !res.machine_key.contains(':') && res.machine == m.machine))
     {
-        url_card = url_card.child(machine_ingress::resolved_preview_row(state, res, live, p));
+        url_card = url_card.child(machine_ingress::resolved_preview_row(
+            state,
+            res,
+            live && !ambiguous,
+            p,
+        ));
     }
 
     if !has_any_endpoints {
@@ -217,15 +238,17 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             let ep_port = ep.port;
             let access_pill = machine_ingress::preview_access_pill(&ep.access, p);
 
+            let btn_variant = if idx == 0 {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            };
+            let base_btn = Button::new("Open")
+                .variant(btn_variant)
+                .icon(&icons::EXTERNAL);
             let open_btn = if needs_resolve {
-                Button::new("Open")
-                    .variant(if idx == 0 {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .icon(&icons::EXTERNAL)
-                    .disabled(!live)
+                base_btn
+                    .disabled(!live || !reachable || ambiguous)
                     .on_press(move |s: &mut AppState| {
                         s.resolve_preview_url(
                             res_mk.clone(),
@@ -238,17 +261,9 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .build(p.k)
                     .key(format!("machine-url-open-{idx}"))
             } else {
-                Button::new("Open")
-                    .variant(if idx == 0 {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .icon(&icons::EXTERNAL)
+                base_btn
                     .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Err(err) = tx.open_url(&open_u) {
-                            s.set_error(format!("Open URL failed: {err}"));
-                        }
+                        open_validated_url(s, tx, &open_u);
                     })
                     .build(p.k)
                     .key(format!("machine-url-open-{idx}"))
@@ -301,8 +316,9 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .filter(|o| {
             o.capability == sw_names::MACHINE_FORWARD_V1
                 && !o.terminal
-                && (o.machine.as_deref() == Some(unique_key.as_str())
-                    || o.machine.as_deref() == Some(m.machine.as_str()))
+                && o.machine.as_deref().is_some_and(|om| {
+                    om == unique_key || (is_local && !om.contains(':') && om == m.machine)
+                })
         })
         .collect();
     let fwd_expanded = state.show_advanced_forward || !active_fwds.is_empty();
@@ -408,15 +424,13 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 );
-            if open_listen.starts_with("http://") {
+            if is_http_or_https_url(&open_listen) {
                 r = r.child(
                     Button::new("Open")
                         .variant(ButtonVariant::Neutral)
                         .icon(&icons::EXTERNAL)
                         .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                            if let Err(err) = tx.open_url(&open_listen) {
-                                s.set_error(format!("Open URL failed: {err}"));
-                            }
+                            open_validated_url(s, tx, &open_listen);
                         })
                         .build(p.k)
                         .key(format!("fwd-open-{}", op.id)),
@@ -451,10 +465,17 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
 
 pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let live = state.is_live();
+    let reachable = state.is_peer_reachable(&m.owner, m.reachable);
+    let ambiguous = state.machine_ambiguous_for_local_intent(m);
+    let can_stream = live && reachable && !ambiguous;
+    let unique_key = m.unique_key();
+    let key_for_comp = unique_key.clone();
+    let key_for_filter = unique_key.clone();
+    let key_for_btn = unique_key.clone();
     let machine_name = m.machine.clone();
     let machine_for_comp = m.machine.clone();
     let machine_for_filter = m.machine.clone();
-    let same_machine = state.logs.machine.as_deref() == Some(m.machine.as_str());
+    let same_machine = state.logs.machine.as_deref() == Some(unique_key.as_str());
     let streaming = same_machine && state.logs.active;
     let has_lines = same_machine && !state.logs.lines.is_empty();
 
@@ -469,10 +490,10 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 .label("Log components")
                 .placeholder("e.g. web,api")
                 .width(Some(156.0))
-                .disabled(!live)
+                .disabled(!can_stream)
                 .on_edit(|s: &mut AppState| &mut s.log_components_input)
                 .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                    s.start_logs(machine_for_comp.clone(), true);
+                    s.start_logs(key_for_comp.clone(), machine_for_comp.clone(), true);
                 })
                 .build(p.k)
                 .key("log-components-input"),
@@ -485,10 +506,10 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .label("Log filter")
                     .placeholder("Substring filter…")
                     .width(None)
-                    .disabled(!live)
+                    .disabled(!can_stream)
                     .on_edit(|s: &mut AppState| &mut s.log_filter_input)
                     .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                        s.start_logs(machine_for_filter.clone(), true);
+                        s.start_logs(key_for_filter.clone(), machine_for_filter.clone(), true);
                     })
                     .build(p.k)
                     .key("log-filter-input")
@@ -508,8 +529,10 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             Button::new("Stream logs")
                 .variant(ButtonVariant::Contrast)
                 .icon(&icons::TERMINAL)
-                .disabled(!live)
-                .on_press(move |s: &mut AppState| s.start_logs(machine_name.clone(), true))
+                .disabled(!can_stream)
+                .on_press(move |s: &mut AppState| {
+                    s.start_logs(key_for_btn.clone(), machine_name.clone(), true);
+                })
                 .build(p.k)
                 .key("log-start-btn")
         });
@@ -592,5 +615,13 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .w_full()
         .h(METRICS.log_h);
 
-    card(p).child(header_row).child(controls).child(log_area)
+    let mut box_el = card(p).child(header_row);
+    if ambiguous {
+        box_el = box_el.child(warning_banner(
+            "machine-logs-ambiguous-banner",
+            &state.ambiguous_remote_machine_notice(m),
+            p,
+        ));
+    }
+    box_el.child(controls).child(log_area)
 }

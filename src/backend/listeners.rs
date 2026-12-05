@@ -35,8 +35,9 @@ impl StreamListener for ViewListener {
     }
 
     fn on_snapshot(&self, page: ViewPage) {
-        let full = views::complete_view_page(&self.core, &self.view_name, None, page);
-        apply_view_page(&self.app, &self.view_name, None, full);
+        if let Ok(full) = views::complete_view_page(&self.core, &self.view_name, None, page) {
+            apply_view_page(&self.app, &self.view_name, None, full);
+        }
     }
 
     fn on_operation(&self, _operation: OperationRecord) {}
@@ -177,7 +178,7 @@ impl StreamListener for OpListener {
 }
 
 pub(crate) struct RawLogListener {
-    pub(crate) machine: String,
+    pub(crate) machine_key: String,
     pub(crate) app: AppHandle<AppState>,
 }
 
@@ -186,18 +187,18 @@ impl OutputListener for RawLogListener {
         match kind.as_str() {
             "line" => {
                 if let Some(line) = decode::decode_output_line(&frame) {
-                    let machine = self.machine.clone();
+                    let machine_key = self.machine_key.clone();
                     self.app.update(move |s, _tx| {
-                        if s.logs.machine.as_deref() == Some(machine.as_str()) {
+                        if s.logs.machine.as_deref() == Some(machine_key.as_str()) {
                             s.logs.push_line(line);
                         }
                     });
                 }
             }
             "behind" => {
-                let machine = self.machine.clone();
+                let machine_key = self.machine_key.clone();
                 self.app.update(move |s, _tx| {
-                    if s.logs.machine.as_deref() == Some(machine.as_str()) {
+                    if s.logs.machine.as_deref() == Some(machine_key.as_str()) {
                         s.logs.status_note = "Catching up from newest cursor…".into();
                     }
                 });
@@ -207,7 +208,7 @@ impl OutputListener for RawLogListener {
     }
 
     fn on_end(&self, end: OutputEnd) {
-        let machine = self.machine.clone();
+        let machine_key = self.machine_key.clone();
         let note = match end {
             OutputEnd::Finished => "Stream finished".into(),
             OutputEnd::Cancelled => "Stream stopped".into(),
@@ -217,7 +218,7 @@ impl OutputListener for RawLogListener {
             OutputEnd::Malformed { detail } => format!("Malformed frame: {detail}"),
         };
         self.app.update(move |s, _tx| {
-            if s.logs.machine.as_deref() == Some(machine.as_str()) {
+            if s.logs.machine.as_deref() == Some(machine_key.as_str()) {
                 s.logs.active = false;
                 s.logs.status_note = note;
             }

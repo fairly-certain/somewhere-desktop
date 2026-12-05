@@ -16,6 +16,9 @@ use crate::state::AppState;
 pub(crate) const UPDATE_CHANNELS: &[&str] = &["stable", "beta", "canary", "local"];
 pub(crate) const VPN_PLACEMENTS: &[(&str, &str)] =
     &[("", "Unset"), ("remote", "Remote"), ("native", "Native")];
+/// Default Docker workspace image matching `DefaultDockerWorkspaceImage` in the `somewhere` CLI.
+pub(crate) const DEFAULT_DOCKER_WORKSPACE_IMAGE: &str =
+    "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac";
 
 /// Typed snapshot of common user-editable Somewhere host settings from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -354,10 +357,18 @@ fn set_or_remove_str(tbl: &mut Table, key: &str, raw: &str) {
     }
 }
 
+fn read_optional_toml(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(format!("read {}: {err}", path.display())),
+    }
+}
+
 /// Applies `values` to `config.toml` while preserving all comments and unrelated tables.
 pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> Result<(), String> {
     validate_host_config(values)?;
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let existing = read_optional_toml(path)?;
     let mut doc: DocumentMut = existing
         .parse()
         .map_err(|e| format!("parse {}: {e}", path.display()))?;
@@ -456,13 +467,31 @@ pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> R
 /// to `config.toml` while preserving all comments and existing sections.
 ///
 /// Never clobbers an existing `[firecracker]`, `[apple]`, `backend`, or existing `[[instances]]`
-/// entry. Returns `Ok(true)` when a new `[[instances]]` entry was written, or `Ok(false)` when a
-/// local runtime is already configured so nothing was overwritten.
+/// entry, and refuses to create `config.toml` when a sibling `config.yaml`/`config.yml` exists
+/// so it can never shadow an existing YAML config. Returns `Ok(true)` when a new `[[instances]]`
+/// entry was written, or `Ok(false)` when a local runtime is already configured.
 pub(crate) fn enable_local_runtime_toml(path: &Path, kind: &str) -> Result<bool, String> {
     if !matches!(kind, "apple" | "docker") {
         return Err(format!("unsupported local runtime kind: {kind}"));
     }
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let path_missing = matches!(
+        std::fs::symlink_metadata(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    );
+    if path_missing && let Some(parent) = path.parent() {
+        for legacy in ["config.yaml", "config.yml"] {
+            let legacy_path = parent.join(legacy);
+            if std::fs::symlink_metadata(&legacy_path).is_ok() {
+                return Err(format!(
+                    "refusing to create {} because {} already exists; migrate or edit {} directly so it is not shadowed",
+                    path.display(),
+                    legacy_path.display(),
+                    legacy
+                ));
+            }
+        }
+    }
+    let existing = read_optional_toml(path)?;
     let mut doc: DocumentMut = existing
         .parse()
         .map_err(|e| format!("parse {}: {e}", path.display()))?;
@@ -480,6 +509,11 @@ pub(crate) fn enable_local_runtime_toml(path: &Path, kind: &str) -> Result<bool,
     let mut entry = Table::new();
     entry["id"] = value("local");
     entry["kind"] = value(kind);
+    if kind == "docker" {
+        let mut cfg = Table::new();
+        cfg["image"] = value(DEFAULT_DOCKER_WORKSPACE_IMAGE);
+        entry["configuration"] = Item::Table(cfg);
+    }
     let mut arr = ArrayOfTables::new();
     arr.push(entry);
     doc["instances"] = Item::ArrayOfTables(arr);
@@ -760,6 +794,42 @@ accounts_namespace = "work"
             );
             assert_eq!(std::fs::read_to_string(&p).expect("read legacy"), content);
         }
+        // Docker bootstrap seeds configuration.image matching DefaultDockerWorkspaceImage.
+        let docker_cfg = dir.path().join("docker.toml");
+        assert!(enable_local_runtime_toml(&docker_cfg, "docker").expect("enable docker"));
+        let docker_raw = std::fs::read_to_string(&docker_cfg).expect("read docker cfg");
+        let docker_doc: DocumentMut = docker_raw.parse().expect("parse docker cfg");
+        let instances = docker_doc["instances"]
+            .as_array_of_tables()
+            .expect("instances array");
+        assert_eq!(instances.len(), 1);
+        let first = instances.get(0).expect("first instance");
+        assert_eq!(first["id"].as_str(), Some("local"));
+        assert_eq!(first["kind"].as_str(), Some("docker"));
+        assert_eq!(
+            first["configuration"]["image"].as_str(),
+            Some(DEFAULT_DOCKER_WORKSPACE_IMAGE)
+        );
+
+        // Existing config.yaml / config.yml without config.toml must be refused so YAML is not shadowed.
+        for yaml_name in ["config.yaml", "config.yml"] {
+            let yaml_dir = tempfile::Builder::new()
+                .prefix("sw-yaml-")
+                .tempdir_in("/tmp")
+                .expect("yaml tempdir");
+            write_private_atomic(&yaml_dir.path().join(yaml_name), b"backend: firecracker\n")
+                .expect("write yaml");
+            let toml_path = yaml_dir.path().join("config.toml");
+            let err = enable_local_runtime_toml(&toml_path, "docker")
+                .expect_err("must refuse creating config.toml beside config.yaml/yml");
+            assert!(err.contains(yaml_name), "unexpected error: {err}");
+            assert!(!toml_path.exists(), "config.toml must not be created");
+        }
+
+        // Non-NotFound read errors (e.g. target path is a directory) must propagate instead of overwriting.
+        let err = enable_local_runtime_toml(dir.path(), "docker")
+            .expect_err("reading a directory path must return an error");
+        assert!(err.contains("read "), "unexpected error: {err}");
     }
 
     #[test]

@@ -1,7 +1,12 @@
 //! Daemon saved-approvals (`~/.config/somewhere/saved-approvals.yaml`) parser, writer, and atomic file helper.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One entry in `~/.config/somewhere/saved-approvals.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,32 +144,78 @@ pub(crate) fn write_saved_approvals(
     reason = "desktop client writes user config files atomically via 0600 temp file + sync_all + rename"
 )]
 pub(crate) fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to overwrite symlink {}", path.display()));
     }
-    let tmp = path.with_extension("tmp");
-    let write_res = (|| -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let pid = std::process::id();
+    let mut opened: Option<(std::path::PathBuf, std::fs::File)> = None;
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = RandomState::new().build_hasher().finish();
+        let tmp = parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{nonce:016x}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
-        let mut f = {
+        {
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?
-        };
-        #[cfg(not(unix))]
-        let mut f = std::fs::File::create(&tmp)?;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                opened = Some((tmp, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(format!("write {}: {err}", path.display())),
+        }
+    }
+    let (tmp, mut f) = opened.ok_or_else(|| {
+        format!(
+            "write {}: {}",
+            path.display(),
+            last_err.map_or_else(
+                || "could not create unique temporary file".into(),
+                |e| e.to_string()
+            )
+        )
+    })?;
+    let write_res = (|| -> std::io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         Ok(())
     })();
+    drop(f);
     if let Err(err) = write_res {
         drop(std::fs::remove_file(&tmp));
         return Err(format!("write {}: {err}", path.display()));
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        drop(std::fs::remove_file(&tmp));
+        return Err(format!("refusing to overwrite symlink {}", path.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        drop(std::fs::remove_file(&tmp));
+        return Err(format!("rename {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -198,5 +249,43 @@ mod tests {
         let raw = std::fs::read_to_string(&path).expect("read");
         let loaded = parse_saved_approvals(&raw);
         assert_eq!(loaded, rules);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_atomic_refuses_symlink_target_and_ignores_planted_tmp() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sw-atomic-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let victim = dir.path().join("victim.txt");
+        write_private_atomic(&victim, b"untouched").expect("seed victim");
+
+        // Refuses writing when destination path is a symlink.
+        let link = dir.path().join("config.toml");
+        symlink(&victim, &link).expect("create target symlink");
+        let err = write_private_atomic(&link, b"overwritten")
+            .expect_err("must refuse overwriting symlink");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "untouched"
+        );
+
+        // Pre-existing `.tmp` symlink next to a normal target is never followed.
+        let real_cfg = dir.path().join("real.toml");
+        let planted_tmp = real_cfg.with_extension("tmp");
+        symlink(&victim, &planted_tmp).expect("plant .tmp symlink");
+        write_private_atomic(&real_cfg, b"ok = true\n").expect("atomic write succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&real_cfg).expect("read real_cfg"),
+            "ok = true\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim untouched"),
+            "untouched"
+        );
     }
 }
