@@ -10,6 +10,7 @@ use crate::prefs::AutoApproveMode;
 use crate::state::{AppState, ConfirmAction, SettingsPane};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
+use crate::ui::onboarding;
 use crate::ui::shared::{card, kv_row, neutral_badge, readiness_card, status_pill};
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
@@ -146,43 +147,59 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 ),
         );
 
-    let mut providers_card = card(p)
-        .child(
-            text("Compute providers")
-                .font(p.card_title())
-                .color(p.text()),
-        )
-        .child(Divider::horizontal().build(p.k));
-
-    if state.providers.is_empty() {
-        providers_card = providers_card.child(
-            text("No compute providers reported yet.")
-                .font(p.k.ty.ui)
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        );
+    let providers_card = if state.providers.is_empty() && live && !state.initial_load_pending {
+        onboarding::zero_provider_bootstrap_card(state, "settings", p)
     } else {
-        for prov in &state.providers {
-            let health_pill = if prov.health.eq_ignore_ascii_case("ok") {
-                status_pill("OK", p.success_colors(), p)
-            } else {
-                status_pill(&format_status_pill(&prov.health), p.warning_colors(), p)
-            };
-            providers_card = providers_card.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .min_h(METRICS.row_h)
+        let mut pc = card(p)
+            .child(
+                text("Compute providers")
+                    .font(p.card_title())
+                    .color(p.text()),
+            )
+            .child(Divider::horizontal().build(p.k));
+
+        if state.providers.is_empty() {
+            pc = pc.child(
+                text("No compute providers reported yet.")
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            );
+        } else {
+            let self_id = state.self_daemon_id();
+            for prov in &state.providers {
+                let reachable = state.is_peer_reachable(&prov.owner, prov.reachable);
+                let is_local = prov.is_local_owner(self_id);
+                let health_pill = if !reachable {
+                    status_pill("Unreachable", p.danger_colors(), p)
+                } else if prov.is_healthy() {
+                    status_pill("OK", p.success_colors(), p)
+                } else {
+                    status_pill(&format_status_pill(&prov.health), p.warning_colors(), p)
+                };
+                let mut title_row = row()
                     .items_center()
-                    .gap(METRICS.gap_sm)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(text(&prov.instance).font(p.k.ty.mono).color(p.text()))
-                            .child(
+                    .wrap()
+                    .gap(METRICS.gap_xs)
+                    .child(text(&prov.instance).font(p.k.ty.mono).color(p.text()));
+                if !is_local {
+                    title_row =
+                        title_row.child(neutral_badge(&state.peer_display_name(&prov.owner), p));
+                }
+                if let Some(loc) = &prov.locality {
+                    title_row = title_row.child(neutral_badge(loc, p));
+                }
+                pc = pc.child(
+                    row()
+                        .key(format!("settings-provider-row-{}", prov.key))
+                        .w_full()
+                        .min_w(0.0)
+                        .min_h(METRICS.row_h)
+                        .items_center()
+                        .gap(METRICS.gap_sm)
+                        .child(
+                            col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
                                 text(format!(
                                     "{} · {} · {}",
                                     prov.kind,
@@ -192,12 +209,14 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                                 .font(p.k.ty.small)
                                 .color(p.muted()),
                             ),
-                    )
-                    .child(neutral_badge(&prov.cost_label, p))
-                    .child(health_pill),
-            );
+                        )
+                        .child(neutral_badge(&prov.cost_label, p))
+                        .child(health_pill),
+                );
+            }
         }
-    }
+        pc
+    };
 
     let pill_colors = match state.daemon_status {
         DaemonStatus::Connected => p.success_colors(),

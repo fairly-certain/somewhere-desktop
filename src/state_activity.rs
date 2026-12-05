@@ -51,6 +51,7 @@ impl AppState {
             b.is_running()
                 .cmp(&a.is_running())
                 .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.owner.cmp(&b.owner))
         });
         items
     }
@@ -69,10 +70,13 @@ impl AppState {
                 if query.is_empty() {
                     return true;
                 }
+                let peer = self.peer_display_name(&m.owner).to_ascii_lowercase();
                 m.name.to_ascii_lowercase().contains(&query)
                     || m.machine.to_ascii_lowercase().contains(&query)
                     || m.host.to_ascii_lowercase().contains(&query)
+                    || peer.contains(&query)
                     || m.provider.to_ascii_lowercase().contains(&query)
+                    || m.provider_instance.to_ascii_lowercase().contains(&query)
                     || m.ticket
                         .as_deref()
                         .is_some_and(|t| t.to_ascii_lowercase().contains(&query))
@@ -82,6 +86,7 @@ impl AppState {
             b.is_running()
                 .cmp(&a.is_running())
                 .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.owner.cmp(&b.owner))
         });
         items
     }
@@ -91,7 +96,7 @@ impl AppState {
         let targets: Vec<String> = self
             .filtered_machines()
             .into_iter()
-            .map(|m| m.machine.clone())
+            .map(MachineInfo::unique_key)
             .collect();
         if targets.is_empty() {
             return;
@@ -124,24 +129,40 @@ impl AppState {
         &[]
     }
 
-    /// Returns all pending Decisions targeting `m` (by subject or by a tracked Operation on `m`).
+    /// Returns all pending Decisions targeting `m` (by unique key, subject, or tracked Operation).
     #[must_use]
     pub(crate) fn decisions_for_machine(&self, m: &MachineInfo) -> Vec<&DecisionItem> {
+        let unique_key = m.unique_key();
         let suffix = format!("/{}", m.name);
+        let duplicate_machine = self
+            .machines
+            .iter()
+            .filter(|other| other.machine == m.machine)
+            .count()
+            > 1;
+        let is_local = m.is_local_owner(self.self_daemon_id());
         self.decisions
             .iter()
             .filter(|d| {
                 if d.is_code_entry() {
                     return false;
                 }
-                let subject_matches = d.subject == m.machine
-                    || d.subject == m.name
-                    || d.subject == m.key
-                    || d.subject.ends_with(&suffix);
                 let op_matches = self.operations.iter().any(|op| {
-                    op.id == d.operation && op.machine.as_deref() == Some(m.machine.as_str())
+                    op.id == d.operation
+                        && (op.machine.as_deref() == Some(unique_key.as_str())
+                            || (!duplicate_machine
+                                && op.machine.as_deref() == Some(m.machine.as_str())))
                 });
-                subject_matches || op_matches
+                if op_matches {
+                    return true;
+                }
+                if d.subject == unique_key || d.subject == m.key {
+                    return true;
+                }
+                if duplicate_machine && !is_local {
+                    return false;
+                }
+                d.subject == m.machine || d.subject == m.name || d.subject.ends_with(&suffix)
             })
             .collect()
     }
@@ -149,10 +170,13 @@ impl AppState {
     /// Computes live transitional activity for `m` so buttons and row pills react immediately.
     #[must_use]
     pub(crate) fn machine_activity(&self, m: &MachineInfo) -> Option<MachineActivity> {
+        let unique_key = m.unique_key();
         let matching_op = self.operations.iter().find(|op| {
             !op.terminal
                 && op.capability != sw_names::MACHINE_FORWARD_V1
-                && op.machine.as_deref() == Some(m.machine.as_str())
+                && (op.machine.as_deref() == Some(unique_key.as_str())
+                    || (op.machine.as_deref() == Some(m.machine.as_str())
+                        && m.is_local_owner(self.self_daemon_id())))
         });
 
         if let Some(dec) = self.decisions_for_machine(m).first().copied() {
@@ -201,7 +225,7 @@ impl AppState {
             });
         }
 
-        if let Some(cap) = self.pending_machine_submits.get(&m.machine) {
+        if let Some(cap) = self.pending_machine_submits.get(&unique_key) {
             let (short_pill, gerund) = machine_transition_verb(cap);
             return Some(MachineActivity {
                 pill: short_pill.into(),

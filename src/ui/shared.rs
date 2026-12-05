@@ -331,14 +331,15 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
     };
     let (title, description, confirm_label, confirm_variant, confirm_icon, blocked_by_refs) =
         match action {
-            ConfirmAction::DeleteMachine(m) => {
-                let running = state
+            ConfirmAction::DeleteMachine(key) => {
+                let found = state
                     .machines
                     .iter()
-                    .find(|row| row.machine == *m)
-                    .is_some_and(crate::model::MachineInfo::is_running);
+                    .find(|row| row.unique_key() == *key || row.machine == *key);
+                let label = found.map_or(key.as_str(), |row| row.machine.as_str());
+                let running = found.is_some_and(crate::model::MachineInfo::is_running);
                 (
-                    format!("Delete {m}?"),
+                    format!("Delete {label}?"),
                     if running {
                         "This machine is currently running. Somewhere will stop it first and permanently remove its local disk state. This cannot be undone.".to_owned()
                     } else {
@@ -421,9 +422,20 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
         .on_press(move |s: &mut AppState| {
             s.confirm_action = None;
             match &action_clone {
-                ConfirmAction::DeleteMachine(machine) => {
-                    let mut payload = serde_json::json!({ "machine": machine });
-                    if let Some(m) = s.machines.iter().find(|m| m.machine == *machine) {
+                ConfirmAction::DeleteMachine(key) => {
+                    let found = s
+                        .machines
+                        .iter()
+                        .find(|m| m.unique_key() == *key || m.machine == *key)
+                        .cloned();
+                    let wire_machine = found
+                        .as_ref()
+                        .map_or_else(|| key.clone(), |m| m.machine.clone());
+                    let track_key = found
+                        .as_ref()
+                        .map_or_else(|| key.clone(), crate::model::MachineInfo::unique_key);
+                    let mut payload = serde_json::json!({ "machine": wire_machine });
+                    if let Some(m) = found {
                         if !m.provider_instance.is_empty() {
                             payload["instance"] =
                                 serde_json::Value::String(m.provider_instance.clone());
@@ -435,8 +447,8 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                     s.submit_intent(
                         sw_names::MACHINE_DELETE_V1,
                         payload.to_string(),
-                        format!("Delete {machine}"),
-                        Some(machine.clone()),
+                        format!("Delete {wire_machine}"),
+                        Some(track_key),
                         None,
                     );
                 }

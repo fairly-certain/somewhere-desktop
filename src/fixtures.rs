@@ -106,7 +106,7 @@ impl AppState {
             section: Section::Overview,
             appearance: ColorScheme::System,
             capabilities: Capabilities::for_os(HostOs::MacOs),
-            context_name: "personal".into(),
+            context_name: "default".into(),
             socket_path: "~/.local/state/somewhere/sw-api.sock".into(),
             daemon_status: DaemonStatus::Connected,
             daemon_info: Some(DaemonInfoView {
@@ -118,7 +118,7 @@ impl AppState {
                 cached: false,
                 age_ms: 0,
             }),
-            selected_machine: Some("apple/int-9313".into()),
+            selected_machine: Some("dmn_01mac:apple/int-9313".into()),
             machines,
             vpn: VpnView {
                 loaded: true,
@@ -232,6 +232,11 @@ impl AppState {
             }],
             providers: vec![
                 ProviderItem {
+                    key: "dmn_01mac:local".into(),
+                    owner: "dmn_01mac".into(),
+                    source: "providers".into(),
+                    reachable: true,
+                    locality: Some("local".into()),
                     instance: "local".into(),
                     kind: "apple".into(),
                     health: "ok".into(),
@@ -241,6 +246,11 @@ impl AppState {
                     cost_label: "local".into(),
                 },
                 ProviderItem {
+                    key: "dmn_01mac:boat-forge-dev".into(),
+                    owner: "dmn_01mac".into(),
+                    source: "providers".into(),
+                    reachable: true,
+                    locality: Some("US".into()),
                     instance: "boat-forge-dev".into(),
                     kind: "boat".into(),
                     health: "ok".into(),
@@ -260,7 +270,7 @@ impl AppState {
                     summary: "Forward apple/int-9313 :3000".into(),
                     stages: vec!["accepted".into(), "running".into()],
                     error: None,
-                    machine: Some("apple/int-9313".into()),
+                    machine: Some("dmn_01mac:apple/int-9313".into()),
                     forward_port: Some(3000),
                     forward_listen: Some("http://127.0.0.1:13000/".into()),
                     open_when_ready: false,
@@ -293,6 +303,14 @@ impl AppState {
                 conflict_count: 0,
             },
             peer_labels: BTreeMap::from([("dmn_02linux".into(), "linux-dev".into())]),
+            peer_names: BTreeMap::from([
+                ("dmn_01mac".into(), "michels-macbook-pro".into()),
+                ("dmn_02linux".into(), "linux-dev".into()),
+            ]),
+            peer_reachable: BTreeMap::from([
+                ("dmn_01mac".into(), true),
+                ("dmn_02linux".into(), true),
+            ]),
             ingress_endpoints: vec![
                 IngressEndpointRow {
                     key: "dmn_01mac/int-9313/frontend".into(),
@@ -539,7 +557,7 @@ impl AppState {
                 summary: "Start apple/int-9313".into(),
                 stages: vec!["accepted".into(), "waiting".into()],
                 error: None,
-                machine: Some("apple/int-9313".into()),
+                machine: Some("dmn_01mac:apple/int-9313".into()),
                 forward_port: None,
                 forward_listen: None,
                 open_when_ready: false,

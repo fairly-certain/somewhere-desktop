@@ -10,7 +10,7 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{
     activity_strip, card, field_group, kv_row, neutral_badge, status_pill, warning_banner,
 };
-use crate::ui::{decisions, icons};
+use crate::ui::{decisions, icons, onboarding};
 
 fn submit_create_machine(s: &mut AppState) {
     let name = s.create_machine_name.text.trim().to_owned();
@@ -36,6 +36,9 @@ fn submit_create_machine(s: &mut AppState) {
 
 pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
+    if live && !state.initial_load_pending && state.providers.is_empty() {
+        return onboarding::zero_provider_bootstrap_card(state, "create-drawer", p);
+    }
     let mut box_el = card(p)
         .key("create-machine-form")
         .child(text("Create machine").font(p.card_title()).color(p.text()))
@@ -87,16 +90,32 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
         );
 
     if !state.providers.is_empty() {
+        let self_id = state.self_daemon_id();
         let mut chips = row()
             .w_full()
             .min_w(0.0)
             .items_center()
+            .wrap()
             .gap(METRICS.gap_xs)
             .child(text("Quick pick:").font(p.k.ty.small).color(p.muted()));
-        for prov in state.providers.iter().take(4) {
+        for prov in state.providers.iter().take(8) {
             let inst = prov.instance.clone();
             let active = state.create_machine_provider.text.trim() == inst;
-            let label = format!("{} ({})", prov.instance, prov.cost_label);
+            let reachable = state.is_peer_reachable(&prov.owner, prov.reachable);
+            let is_local = prov.is_local_owner(self_id);
+            let mut label = if is_local {
+                format!("{} ({} · {})", prov.instance, prov.kind, prov.cost_label)
+            } else {
+                format!(
+                    "{} · {} ({})",
+                    prov.instance,
+                    state.peer_display_name(&prov.owner),
+                    prov.kind
+                )
+            };
+            if !reachable {
+                label.push_str(" · offline");
+            }
             chips = chips.child(
                 Button::new(label)
                     .variant(if active {
@@ -104,11 +123,12 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
                     } else {
                         ButtonVariant::Outline
                     })
+                    .disabled(!reachable)
                     .on_press(move |s: &mut AppState| {
                         s.create_machine_provider.text = inst.clone();
                     })
                     .build(p.k)
-                    .key(format!("create-provider-chip-{}", prov.instance)),
+                    .key(format!("create-provider-chip-{}", prov.key)),
             );
         }
         box_el = box_el.child(chips);
@@ -129,13 +149,24 @@ fn machine_args_json(m: &MachineInfo, include_generation: bool) -> String {
 }
 
 pub(crate) fn selected_machine_header(
+    state: &AppState,
     m: &MachineInfo,
     activity: Option<&MachineActivity>,
     live: bool,
     p: Paint,
 ) -> El {
+    let reachable = state.is_peer_reachable(&m.owner, m.reachable);
+    let is_local = m.is_local_owner(state.self_daemon_id());
+    let peer_name = state.peer_display_name(&m.owner);
+    let host_label = if is_local {
+        m.host.as_str()
+    } else {
+        peer_name.as_str()
+    };
     let pill = if !live {
         neutral_badge("Cached", p)
+    } else if !reachable {
+        status_pill("Unreachable", p.warning_colors(), p)
     } else if let Some(act) = activity {
         let colors = if act.needs_approval {
             p.warning_colors()
@@ -167,12 +198,15 @@ pub(crate) fn selected_machine_header(
                         .level(2),
                 )
                 .child(
-                    text(format!("{} · {} · {}", m.provider, m.host, m.platform))
+                    text(format!("{} · {} · {}", m.provider, host_label, m.platform))
                         .font(p.k.ty.small)
                         .color(p.muted()),
                 ),
         );
 
+    if !is_local {
+        header = header.child(neutral_badge(&peer_name, p));
+    }
     if let Some(ticket) = &m.ticket {
         header = header.child(neutral_badge(ticket, p));
     }
@@ -187,23 +221,31 @@ pub(crate) fn controls_tab(
     p: Paint,
 ) -> El {
     let live = state.is_live();
-    let actionable = live && m.reachable;
+    let reachable = state.is_peer_reachable(&m.owner, m.reachable);
+    let actionable = live && reachable;
     let busy = activity.is_some();
     let is_starting = activity.is_some_and(|a| a.capability == sw_names::MACHINE_START_V1);
     let is_stopping = activity.is_some_and(|a| a.capability == sw_names::MACHINE_STOP_V1);
+    let unique_key = m.unique_key();
+    let key_start = unique_key.clone();
     let target_start = m.machine.clone();
     let start_args = machine_args_json(m, false);
+    let key_stop = unique_key.clone();
     let target_stop = m.machine.clone();
     let stop_args = machine_args_json(m, true);
+    let key_refresh = unique_key.clone();
     let target_refresh = m.machine.clone();
     let refresh_args = machine_args_json(m, false);
+    let key_prov = unique_key.clone();
     let target_prov = m.machine.clone();
     let prov_args = machine_args_json(m, false);
+    let key_ckpt = unique_key.clone();
     let target_ckpt = m.machine.clone();
     let ckpt_args = machine_args_json(m, false);
+    let key_rev = unique_key.clone();
     let target_rev = m.machine.clone();
     let rev_args = machine_args_json(m, false);
-    let target_del = m.machine.clone();
+    let key_del = unique_key;
 
     let primary_row = row()
         .w_full()
@@ -223,7 +265,7 @@ pub(crate) fn controls_tab(
                         sw_names::MACHINE_START_V1,
                         start_args.clone(),
                         format!("Start {target_start}"),
-                        Some(target_start.clone()),
+                        Some(key_start.clone()),
                         None,
                     );
                 })
@@ -244,7 +286,7 @@ pub(crate) fn controls_tab(
                         sw_names::MACHINE_STOP_V1,
                         stop_args.clone(),
                         format!("Stop {target_stop}"),
-                        Some(target_stop.clone()),
+                        Some(key_stop.clone()),
                         None,
                     );
                 })
@@ -261,7 +303,7 @@ pub(crate) fn controls_tab(
                         sw_names::MACHINE_REFRESH_V1,
                         refresh_args.clone(),
                         format!("Refresh {target_refresh}"),
-                        Some(target_refresh.clone()),
+                        Some(key_refresh.clone()),
                         None,
                     );
                 })
@@ -277,7 +319,7 @@ pub(crate) fn controls_tab(
                         sw_names::MACHINE_PROVISION_V1,
                         prov_args.clone(),
                         format!("Provision {target_prov}"),
-                        Some(target_prov.clone()),
+                        Some(key_prov.clone()),
                         None,
                     );
                 })
@@ -298,7 +340,7 @@ pub(crate) fn controls_tab(
                         sw_names::MACHINE_CHECKPOINT_V1,
                         ckpt_args.clone(),
                         format!("Checkpoint {target_ckpt}"),
-                        Some(target_ckpt.clone()),
+                        Some(key_ckpt.clone()),
                         None,
                     );
                 })
@@ -318,7 +360,7 @@ pub(crate) fn controls_tab(
                         sw_names::MACHINE_REVERT_V1,
                         rev_args.clone(),
                         format!("Revert {target_rev}"),
-                        Some(target_rev.clone()),
+                        Some(key_rev.clone()),
                         None,
                     );
                 })
@@ -332,7 +374,7 @@ pub(crate) fn controls_tab(
                 .icon(&icons::TRASH)
                 .disabled(!actionable || busy)
                 .on_press(move |s: &mut AppState| {
-                    s.confirm_action = Some(ConfirmAction::DeleteMachine(target_del.clone()));
+                    s.confirm_action = Some(ConfirmAction::DeleteMachine(key_del.clone()));
                 })
                 .build(p.k)
                 .key("machine-action-delete"),
@@ -346,16 +388,17 @@ pub(crate) fn controls_tab(
         )
         .child(Divider::horizontal().build(p.k));
 
-    if !m.reachable {
+    let peer_name = state.peer_display_name(&m.owner);
+    if !reachable {
         let msg = if let Some(warn) = state.coverage_warning_for(m) {
             format!(
-                "Host {} ({}) is {}: {} Controls are disabled until this peer reconnects.",
-                m.host, m.owner, warn.status, warn.detail
+                "Peer {peer_name} ({}) is {}: {} Controls are disabled until this peer reconnects.",
+                m.host, warn.status, warn.detail
             )
         } else {
             format!(
-                "Host {} ({}) is currently unreachable (freshness: {}). Showing last known row; controls are disabled until this peer reconnects.",
-                m.host, m.owner, m.owner_freshness
+                "Peer {peer_name} ({}) is currently unreachable (freshness: {}). Showing last known row; controls are disabled until this peer reconnects.",
+                m.host, m.owner_freshness
             )
         };
         controls_card = controls_card.child(warning_banner("machine-unreachable-banner", &msg, p));
@@ -398,7 +441,7 @@ pub(crate) fn controls_tab(
         ))
         .child(kv_row(
             "Owner / freshness",
-            &format!("{} · {}", m.owner, m.owner_freshness),
+            &format!("{peer_name} · {}", m.owner_freshness),
             p,
         ))
         .child(kv_row("Generation", &format!("gen {}", m.generation), p));

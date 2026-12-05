@@ -4,17 +4,21 @@ use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::format::{format_count, format_status_pill};
+use crate::ingress::is_direct_open_access;
 use crate::model::MachineInfo;
 use crate::state::{AppState, MachineDetailTab, Section};
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, neutral_badge, status_pill};
-use crate::ui::{decisions, icons};
+use crate::ui::{decisions, icons, onboarding};
 
 fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) -> El {
     let activity = state.machine_activity(m);
     let busy = activity.is_some();
+    let reachable = state.is_peer_reachable(&m.owner, m.reachable);
     let pill = if !live {
         neutral_badge("Cached", p)
+    } else if !reachable {
+        status_pill("Unreachable", p.warning_colors(), p)
     } else if let Some(act) = &activity {
         let colors = if act.needs_approval {
             p.warning_colors()
@@ -28,45 +32,60 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
         neutral_badge(&format_status_pill(&m.observed), p)
     };
 
-    let target_open = m.machine.clone();
+    let unique_key = m.unique_key();
+    let target_open = unique_key.clone();
+    let key_toggle = unique_key.clone();
     let target_toggle = m.machine.clone();
     let instance_toggle = m.provider_instance.clone();
     let is_running = m.is_running();
-    let actionable = live && m.reachable && !busy;
+    let actionable = live && reachable && !busy;
+    let is_local = m.is_local_owner(state.self_daemon_id());
+    let host_label = if is_local {
+        m.host.clone()
+    } else {
+        state.peer_display_name(&m.owner)
+    };
 
     let quick_btn = if is_running {
         if let Some(ep) = state.primary_open_endpoint(m) {
-            let needs_resolve = ep.access != "direct";
+            let needs_resolve = !is_direct_open_access(&ep.access);
             let ep_label = format!("Open {}", ep.label);
             let ep_url = ep.url;
             let ep_port = ep.port;
+            let mk_res = unique_key.clone();
             let m_res = m.machine.clone();
             let inst_res = Some(m.provider_instance.clone());
             if needs_resolve {
                 Button::new(ep_label)
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::EXTERNAL)
-                    .disabled(!live)
+                    .disabled(!live || !reachable)
                     .on_press(move |s: &mut AppState| {
-                        s.resolve_preview_url(m_res.clone(), ep_port, inst_res.clone(), true);
+                        s.resolve_preview_url(
+                            mk_res.clone(),
+                            m_res.clone(),
+                            ep_port,
+                            inst_res.clone(),
+                            true,
+                        );
                     })
                     .build(p.k)
-                    .key(format!("overview-machine-url-{}", m.name))
+                    .key(format!("overview-machine-url-{unique_key}"))
             } else {
                 Button::new(ep_label)
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::EXTERNAL)
-                    .disabled(!live)
+                    .disabled(!live || !reachable)
                     .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
                         if let Err(err) = tx.open_url(&ep_url) {
                             s.set_error(format!("Open URL failed: {err}"));
                         }
                     })
                     .build(p.k)
-                    .key(format!("overview-machine-url-{}", m.name))
+                    .key(format!("overview-machine-url-{unique_key}"))
             }
         } else {
-            let m_ports = m.machine.clone();
+            let m_ports = unique_key.clone();
             Button::new("Ports")
                 .variant(ButtonVariant::Neutral)
                 .icon(&icons::EXTERNAL)
@@ -76,7 +95,7 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                     s.section = Section::Machines;
                 })
                 .build(p.k)
-                .key(format!("overview-machine-ports-{}", m.name))
+                .key(format!("overview-machine-ports-{unique_key}"))
         }
     } else {
         Button::new("Start")
@@ -92,15 +111,15 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                     sw_names::MACHINE_START_V1,
                     payload.to_string(),
                     format!("Start {target_toggle}"),
-                    Some(target_toggle.clone()),
+                    Some(key_toggle.clone()),
                     None,
                 );
             })
             .build(p.k)
-            .key(format!("overview-machine-start-{}", m.name))
+            .key(format!("overview-machine-start-{unique_key}"))
     };
 
-    row()
+    let mut row_el = row()
         .w_full()
         .min_w(0.0)
         .min_h(METRICS.row_h)
@@ -113,24 +132,25 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                 .gap(2.0)
                 .child(text(&m.name).font(p.k.ty.mono).color(p.text()))
                 .child(
-                    text(format!("{} · {}", m.provider, m.host))
+                    text(format!("{} · {}", m.provider, host_label))
                         .font(p.k.ty.small)
                         .color(p.muted()),
                 ),
-        )
-        .child(pill)
-        .child(quick_btn)
-        .child(
-            Button::new("Manage")
-                .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut AppState| {
-                    s.selected_machine = Some(target_open.clone());
-                    s.machine_tab = MachineDetailTab::Controls;
-                    s.section = Section::Machines;
-                })
-                .build(p.k)
-                .key(format!("overview-machine-manage-{}", m.name)),
-        )
+        );
+    if !is_local {
+        row_el = row_el.child(neutral_badge(&host_label, p));
+    }
+    row_el.child(pill).child(quick_btn).child(
+        Button::new("Manage")
+            .variant(ButtonVariant::Outline)
+            .on_press(move |s: &mut AppState| {
+                s.selected_machine = Some(target_open.clone());
+                s.machine_tab = MachineDetailTab::Controls;
+                s.section = Section::Machines;
+            })
+            .build(p.k)
+            .key(format!("overview-machine-manage-{unique_key}")),
+    )
 }
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
@@ -195,6 +215,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .font(p.k.ty.ui)
                 .color(p.muted()),
         );
+    } else if state.machines.is_empty() && state.providers.is_empty() && live {
+        machines_card = machines_card.child(onboarding::zero_provider_bootstrap_card(
+            state, "overview", p,
+        ));
     } else if state.machines.is_empty() {
         machines_card = machines_card.child(
             row()

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use rune::TextEdit;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::backend::BackendCommand;
 pub(crate) use crate::host_approvals::{
@@ -44,6 +44,7 @@ pub(crate) struct HostConfigSnapshot {
     pub(crate) approvals_path: PathBuf,
     pub(crate) policy_exists: bool,
     pub(crate) default_principal: String,
+    pub(crate) active_context: String,
     pub(crate) values: HostConfigValues,
     pub(crate) saved_approvals: Vec<SavedApprovalRule>,
 }
@@ -151,6 +152,29 @@ pub(crate) fn resolve_config_dir() -> PathBuf {
     PathBuf::from(".config").join("somewhere")
 }
 
+/// Resolves the active workspace context from `SOMEWHERE_CONTEXT`, `<dir>/active-context`,
+/// `default_context` in `config.toml`, or `"default"`.
+#[must_use]
+pub(crate) fn resolve_active_context(dir: &Path, default_context: &str) -> String {
+    if let Ok(env_ctx) = std::env::var("SOMEWHERE_CONTEXT") {
+        let trimmed = env_ctx.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(dir.join("active-context")) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let trimmed_default = default_context.trim();
+    if !trimmed_default.is_empty() {
+        return trimmed_default.to_owned();
+    }
+    "default".into()
+}
+
 /// Loads `~/.config/somewhere/config.toml` and `saved-approvals.yaml`.
 #[must_use]
 pub(crate) fn load_host_config_dir(dir: &Path) -> HostConfigSnapshot {
@@ -162,6 +186,7 @@ pub(crate) fn load_host_config_dir(dir: &Path) -> HostConfigSnapshot {
         .ok()
         .and_then(|raw| parse_host_config_toml(&raw).ok())
         .unwrap_or_default();
+    let active_context = resolve_active_context(dir, &values.default_context);
     let saved_approvals = std::fs::read_to_string(&approvals_path)
         .ok()
         .map(|raw| parse_saved_approvals(&raw))
@@ -178,6 +203,7 @@ pub(crate) fn load_host_config_dir(dir: &Path) -> HostConfigSnapshot {
         approvals_path,
         policy_exists,
         default_principal,
+        active_context,
         values,
         saved_approvals,
     }
@@ -426,7 +452,82 @@ pub(crate) fn save_host_config_toml(path: &Path, values: &HostConfigValues) -> R
     write_private_atomic(path, doc.to_string().as_bytes())
 }
 
+/// Atomically appends a local compute provider (`[[instances]] id = "local" kind = "apple"|"docker"`)
+/// to `config.toml` while preserving all comments and existing sections.
+///
+/// Never clobbers an existing `[firecracker]`, `[apple]`, `backend`, or existing `[[instances]]`
+/// entry. Returns `Ok(true)` when a new `[[instances]]` entry was written, or `Ok(false)` when a
+/// local runtime is already configured so nothing was overwritten.
+pub(crate) fn enable_local_runtime_toml(path: &Path, kind: &str) -> Result<bool, String> {
+    if !matches!(kind, "apple" | "docker") {
+        return Err(format!("unsupported local runtime kind: {kind}"));
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut doc: DocumentMut = existing
+        .parse()
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+
+    // Never clobber or shadow an existing `[firecracker]`, `[apple]`, `backend`, or `[[instances]]`
+    // section (`sw-config` gives `[[instances]]` precedence over legacy backend tables).
+    if doc.contains_key("firecracker")
+        || doc.contains_key("apple")
+        || doc.contains_key("backend")
+        || doc.contains_key("instances")
+    {
+        return Ok(false);
+    }
+
+    let mut entry = Table::new();
+    entry["id"] = value("local");
+    entry["kind"] = value(kind);
+    let mut arr = ArrayOfTables::new();
+    arr.push(entry);
+    doc["instances"] = Item::ArrayOfTables(arr);
+
+    write_private_atomic(path, doc.to_string().as_bytes())?;
+    Ok(true)
+}
+
 impl AppState {
+    /// Enables a local compute runtime (`"apple"` or `"docker"`) in `config.toml` and reloads `swd`.
+    pub(crate) fn enable_local_runtime(&mut self, kind: &str) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; reconnect before enabling a local runtime.");
+            return;
+        }
+        if let Some(backend) = &self.backend {
+            self.enabling_runtime = Some(kind.to_owned());
+            backend.send(BackendCommand::EnableLocalRuntime {
+                kind: kind.to_owned(),
+            });
+            self.set_toast(format!(
+                "Enabling local {kind} runtime and reloading daemon…"
+            ));
+        } else {
+            let owner = self.self_daemon_id().unwrap_or("local").to_owned();
+            if !self
+                .providers
+                .iter()
+                .any(|p| p.instance == "local" && p.owner == owner)
+            {
+                self.providers.push(crate::model::ProviderItem {
+                    key: format!("{owner}:local"),
+                    owner,
+                    source: "providers".into(),
+                    reachable: true,
+                    locality: Some("local".into()),
+                    instance: "local".into(),
+                    kind: kind.to_owned(),
+                    health: "ok".into(),
+                    primary: true,
+                    resources: 0,
+                    memory_label: "host managed".into(),
+                    cost_label: "local".into(),
+                });
+            }
+            self.set_toast(format!("Enabled local {kind} runtime"));
+        }
+    }
     pub(crate) fn reload_host_config(&mut self) {
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::LoadHostConfig);
@@ -617,5 +718,66 @@ accounts_namespace = "work"
             ..HostConfigValues::default()
         };
         assert!(validate_host_config(&low_mem).is_err());
+    }
+
+    #[test]
+    fn enable_local_runtime_writes_fresh_and_never_clobbers_existing_backends() {
+        let dir = tempfile::Builder::new()
+            .prefix("sw-onboard-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+
+        // Fresh host with comments only -> appends [[instances]] preserving comments.
+        let fresh = dir.path().join("fresh.toml");
+        write_private_atomic(
+            &fresh,
+            b"# Fresh host config\n[updates]\nchannel = \"stable\"\n",
+        )
+        .expect("write fresh");
+        assert!(enable_local_runtime_toml(&fresh, "apple").expect("enable apple"));
+        let out = std::fs::read_to_string(&fresh).expect("read fresh");
+        assert!(out.contains("# Fresh host config"));
+        assert!(out.contains("[updates]"));
+        assert!(out.contains("[[instances]]"));
+        assert!(out.contains("id = \"local\""));
+        assert!(out.contains("kind = \"apple\""));
+
+        // Re-running on already-configured [[instances]] is a safe no-op.
+        assert!(!enable_local_runtime_toml(&fresh, "docker").expect("noop instances"));
+        assert_eq!(std::fs::read_to_string(&fresh).expect("unchanged"), out);
+
+        // Existing [firecracker], [apple], or backend must NEVER be clobbered or shadowed.
+        for (name, content) in [
+            ("fc.toml", "[firecracker]\nsocket = \"/run/fc.sock\"\n"),
+            ("apple.toml", "[apple]\nimage = \"local/base\"\n"),
+            ("backend.toml", "backend = \"firecracker\"\n"),
+        ] {
+            let p = dir.path().join(name);
+            write_private_atomic(&p, content.as_bytes()).expect("write legacy");
+            assert!(
+                !enable_local_runtime_toml(&p, "docker").expect("preserve legacy"),
+                "must not clobber {name}"
+            );
+            assert_eq!(std::fs::read_to_string(&p).expect("read legacy"), content);
+        }
+    }
+
+    #[test]
+    fn active_context_resolves_active_file_then_default_context_then_default() {
+        let dir = tempfile::Builder::new()
+            .prefix("sw-ctx-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        // Only assert file/default fallback when SOMEWHERE_CONTEXT env isn't set.
+        if std::env::var("SOMEWHERE_CONTEXT")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            assert_eq!(resolve_active_context(dir.path(), ""), "default");
+            assert_eq!(resolve_active_context(dir.path(), "work"), "work");
+            write_private_atomic(&dir.path().join("active-context"), b"client-a\n")
+                .expect("write active-context");
+            assert_eq!(resolve_active_context(dir.path(), "work"), "client-a");
+        }
     }
 }

@@ -7,6 +7,7 @@ pub(crate) mod decode;
 pub(crate) mod decode_ingress;
 mod listeners;
 pub(crate) mod repair;
+pub(crate) mod views;
 mod worker;
 mod worker_submit;
 
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use rune::AppHandle;
 use sw_client_core::{Core, CoreConfig, OperationRecord, ViewPage, default_config};
 
-use crate::model::{DaemonStatus, ProxyStatusView};
+use crate::model::{DaemonStatus, ProxyStatusView, ResolvedPreview};
 use crate::prefs::DesktopPrefs;
 use crate::state::AppState;
 
@@ -50,6 +51,9 @@ pub(crate) enum BackendCommand {
     SaveApprovals {
         rules: Vec<crate::host_config::SavedApprovalRule>,
     },
+    EnableLocalRuntime {
+        kind: String,
+    },
     SubmitIntent {
         capability: String,
         arguments_json: String,
@@ -78,6 +82,7 @@ pub(crate) enum BackendCommand {
     },
     StopLogs,
     ResolvePreviewUrl {
+        machine_key: String,
         machine: String,
         port: u16,
         instance: Option<String>,
@@ -206,9 +211,10 @@ pub(crate) fn apply_view_page_scoped(
                 let keep_selected = s
                     .selected_machine
                     .as_deref()
-                    .is_some_and(|sel| machines.iter().any(|m| m.machine == sel));
+                    .is_some_and(|sel| machines.iter().any(|m| m.unique_key() == sel));
                 if !keep_selected {
-                    s.selected_machine = machines.first().map(|m| m.machine.clone());
+                    s.selected_machine =
+                        machines.first().map(crate::model::MachineInfo::unique_key);
                 }
                 s.machines = machines;
                 s.machines_coverage_warnings = warnings;
@@ -259,6 +265,15 @@ pub(crate) fn apply_view_page_scoped(
             }
             "peers" => {
                 s.peer_labels = decode_ingress::decode_peer_labels(&page);
+                let peers = decode_ingress::decode_peers(&page);
+                s.peer_names = decode_ingress::peer_names_map(&peers);
+                s.peer_reachable = decode_ingress::peer_reachable_map(&peers);
+            }
+            "contexts" => {
+                if let Some(active) = decode::decode_active_context(&page) {
+                    s.context_name = active;
+                    s.context_from_view = true;
+                }
             }
             "readiness" => {
                 let steps = decode::decode_readiness(&page);
@@ -335,8 +350,20 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
                 s.set_error(err);
             }
         }
-        if let Some((machine, port, listen)) = launch_url {
-            s.resolved_preview = Some((machine, port, listen.clone(), "forward".into()));
+        if let Some((machine_key, port, listen)) = launch_url {
+            let wire_machine = s
+                .machines
+                .iter()
+                .find(|m| m.unique_key() == machine_key)
+                .map_or_else(|| machine_key.clone(), |m| m.machine.clone());
+            s.resolved_preview = Some(ResolvedPreview {
+                machine_key,
+                machine: wire_machine,
+                instance: None,
+                port,
+                url: listen.clone(),
+                access: "forward".into(),
+            });
             if let Err(err) = tx.open_url(&listen) {
                 s.set_error(format!("Open URL failed: {err}"));
             } else {
@@ -446,7 +473,7 @@ pub(crate) fn apply_ingress_operation_update(
 
 fn refresh_readiness_all(core: &Core, app: &AppHandle<AppState>) {
     for subject in ["vpn", "machine", "daemon"] {
-        if let Ok(page) = core.view_of("readiness".into(), subject.into(), None, None, None) {
+        if let Ok(page) = views::read_full_view(core, "readiness", Some(subject)) {
             apply_view_page(app, "readiness", Some(subject), page);
         }
     }
@@ -487,20 +514,21 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
     }
     for view_name in [
         "daemon",
+        "contexts",
+        "peers",
+        "providers",
         "machines",
         "vpn",
         "rules",
         "decisions",
-        "providers",
         "endpoints",
         "shares",
         "grants",
         "personas",
-        "peers",
         "secrets_providers",
         "secrets_bindings",
     ] {
-        if let Ok(page) = core.view(view_name.into(), None, None, None) {
+        if let Ok(page) = views::read_full_view(core, view_name, None) {
             apply_view_page(app, view_name, None, page);
         }
     }

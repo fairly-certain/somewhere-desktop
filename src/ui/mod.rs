@@ -6,6 +6,7 @@ mod machine_controls;
 mod machine_ingress;
 mod machine_tabs;
 mod machines;
+mod onboarding;
 mod operations;
 mod overview;
 mod panes;
@@ -175,10 +176,10 @@ mod tests {
         click(&mut rt, "nav-machines");
         assert_eq!(rt.state.section, Section::Machines);
 
-        click(&mut rt, "machine-row-boat-sandbox-04");
+        click(&mut rt, "machine-row-dmn_01mac:boat/boat-sandbox-04");
         assert_eq!(
             rt.state.selected_machine.as_deref(),
-            Some("boat/boat-sandbox-04")
+            Some("dmn_01mac:boat/boat-sandbox-04")
         );
 
         click(&mut rt, "nav-vpn");
@@ -240,7 +241,7 @@ mod tests {
         );
 
         // Select remote Boat sandbox and trigger server-side preview URL resolution.
-        click(&mut rt, "machine-row-boat-sandbox-04");
+        click(&mut rt, "machine-row-dmn_01mac:boat/boat-sandbox-04");
         click(&mut rt, "machine-url-open-0");
         assert!(
             rt.state.resolved_preview.is_some(),
@@ -248,14 +249,16 @@ mod tests {
         );
 
         rt.update(|s, _tx| {
-            s.selected_machine = Some("apple/int-9313".into());
+            s.selected_machine = Some("dmn_01mac:apple/int-9313".into());
             s.machine_tab = MachineDetailTab::Controls;
         });
         rt.frame(0.0);
         click(&mut rt, "machine-action-delete");
         assert_eq!(
             rt.state.confirm_action,
-            Some(ConfirmAction::DeleteMachine("apple/int-9313".into()))
+            Some(ConfirmAction::DeleteMachine(
+                "dmn_01mac:apple/int-9313".into()
+            ))
         );
         assert!(
             rt.find("confirm-cancel").is_some(),
@@ -320,7 +323,10 @@ mod tests {
         );
 
         // Selecting remote Tailnet peer machine projects <machine>.<peer>.sw.localhost URL.
-        click(&mut rt, "machine-row-linux-builder-01");
+        click(
+            &mut rt,
+            "machine-row-dmn_02linux:firecracker/linux-builder-01",
+        );
         click(&mut rt, "machine-url-open-0");
         let opened = rt.take_url_requests();
         assert_eq!(
@@ -575,8 +581,11 @@ mod tests {
         });
         rt.frame(0.0);
         assert_eq!(rt.state.filtered_machines().len(), 1);
-        assert!(rt.find("machine-row-boat-sandbox-04").is_some());
-        assert!(rt.find("machine-row-int-9313").is_none());
+        assert!(
+            rt.find("machine-row-dmn_01mac:boat/boat-sandbox-04")
+                .is_some()
+        );
+        assert!(rt.find("machine-row-dmn_01mac:apple/int-9313").is_none());
     }
 
     #[test]
@@ -1036,36 +1045,206 @@ mod tests {
     }
 
     #[test]
+    fn federated_mesh_duplicate_owners_and_preview_open_copy_have_no_key_collisions() {
+        let mut state = AppState::scene_federated_mesh();
+        // Add a second `boat/web-us` owned by the remote Mac peer to prove zero key/selection/activity collision.
+        let mut mac_boat = state.machines[2].clone();
+        mac_boat.key = "res_mac_boat_web-us".into();
+        mac_boat.owner = "dmn_02mac".into();
+        mac_boat.source = "dmn_02mac/boat-us".into();
+        state.machines.push(mac_boat);
+        state.show_create_machine = true;
+
+        let mut rt = Runtime::new(state, view, (METRICS.window_w, 1280.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+
+        // Both federated `local` provider chips exist simultaneously without Rune key collisions.
+        assert!(rt.find("create-provider-chip-dmn_01linux:local").is_some());
+        assert!(rt.find("create-provider-chip-dmn_02mac:local").is_some());
+        assert!(
+            rt.find("create-provider-chip-dmn_01linux:boat-us")
+                .is_some()
+        );
+        assert!(
+            rt.find("create-provider-chip-dmn_01linux:daytona-eu")
+                .is_some()
+        );
+
+        // Resolved cloud preview URL exposes both Copy and Open buttons and opens directly.
+        assert!(rt.find("machine-resolved-preview-copy").is_some());
+        assert!(rt.find("machine-resolved-preview-open").is_some());
+        click(&mut rt, "machine-resolved-preview-open");
+        assert_eq!(
+            rt.take_url_requests(),
+            vec!["http://eu-sandbox.sw.localhost:5173/".to_owned()]
+        );
+
+        // Both identically named `boat/web-us` machines have distinct keys and independent selection.
+        assert!(rt.find("machine-row-dmn_01linux:boat/web-us").is_some());
+        assert!(rt.find("machine-row-dmn_02mac:boat/web-us").is_some());
+        click(&mut rt, "machine-row-dmn_02mac:boat/web-us");
+        assert_eq!(
+            rt.state.selected_machine.as_deref(),
+            Some("dmn_02mac:boat/web-us")
+        );
+
+        // Settings -> Compute renders all 4 federated providers with unique keys.
+        rt.update(|s, _tx| {
+            s.section = Section::Settings;
+            s.settings_pane = crate::state::SettingsPane::Compute;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("settings-provider-row-dmn_01linux:local").is_some());
+        assert!(rt.find("settings-provider-row-dmn_02mac:local").is_some());
+        assert!(
+            rt.find("settings-provider-row-dmn_01linux:boat-us")
+                .is_some()
+        );
+        assert!(
+            rt.find("settings-provider-row-dmn_01linux:daytona-eu")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn fresh_host_zero_provider_onboarding_enables_local_runtime() {
+        // macOS fresh host on Overview offers Apple + Docker 1-click bootstrap.
+        let mut mac_state = AppState::scene_overview();
+        mac_state.capabilities =
+            crate::platform::Capabilities::for_os(crate::platform::HostOs::MacOs);
+        mac_state.machines.clear();
+        mac_state.providers.clear();
+        let mut mac_rt = Runtime::new(
+            mac_state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        mac_rt.frame(0.0);
+        assert!(mac_rt.find("overview-bootstrap-card").is_some());
+        assert!(mac_rt.find("overview-enable-apple").is_some());
+        assert!(mac_rt.find("overview-enable-docker").is_some());
+        click(&mut mac_rt, "overview-enable-apple");
+        assert_eq!(mac_rt.state.providers.len(), 1);
+        assert_eq!(mac_rt.state.providers[0].kind, "apple");
+
+        // Linux fresh host on Settings -> Compute offers Docker 1-click bootstrap (not Apple).
+        let mut linux_state = AppState::scene_linux_settings();
+        linux_state.settings_pane = crate::state::SettingsPane::Compute;
+        linux_state.providers.clear();
+        let mut linux_rt = Runtime::new(
+            linux_state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        linux_rt.frame(0.0);
+        assert!(linux_rt.find("settings-bootstrap-card").is_some());
+        assert!(linux_rt.find("settings-enable-apple").is_none());
+        assert!(linux_rt.find("settings-enable-docker").is_some());
+        click(&mut linux_rt, "settings-enable-docker");
+        assert_eq!(linux_rt.state.providers.len(), 1);
+        assert_eq!(linux_rt.state.providers[0].kind, "docker");
+    }
+
+    #[test]
     fn accessibility_all_scenes_expose_labelled_navigation_and_controls() {
-        let scenes = [
-            AppState::scene_overview(),
-            AppState::scene_machines(),
-            AppState::scene_vpn(),
-            AppState::scene_vpn_code_entry(),
-            AppState::scene_operations(),
-            AppState::scene_linux_settings(),
-            AppState::scene_windows_settings(),
-            AppState::scene_offline(),
+        let make_vpn_form = || {
+            let mut st = AppState::scene_vpn();
+            st.open_new_vpn_profile_form();
+            st
+        };
+        let make_vpn_discover = || {
+            let mut st = AppState::scene_vpn();
+            st.vpn_discover.open = true;
+            st.vpn_discover.items = crate::vpn_discover::sample_discovered_vpns();
+            st
+        };
+
+        type SceneFactory = (&'static str, fn() -> AppState);
+        let scenes: [SceneFactory; 12] = [
+            ("overview", AppState::scene_overview),
+            ("machines", AppState::scene_machines),
+            ("machines-controls", AppState::scene_machines_controls),
+            ("federated-mesh", AppState::scene_federated_mesh),
+            ("vpn", AppState::scene_vpn),
+            ("vpn-form", make_vpn_form),
+            ("vpn-discover", make_vpn_discover),
+            ("vpn-code-entry", AppState::scene_vpn_code_entry),
+            ("operations", AppState::scene_operations),
+            ("linux-settings", AppState::scene_linux_settings),
+            ("windows-settings", AppState::scene_windows_settings),
+            ("offline", AppState::scene_offline),
         ];
-        for scene in scenes {
+        for (scene_name, make_scene) in scenes {
             for dark in [true, false] {
+                let scene = make_scene();
+                let active_label = scene.section.label();
                 let mut rt = Runtime::new(
-                    scene.clone(),
+                    scene,
                     view,
                     (METRICS.window_w, METRICS.window_h),
                     Env::new(dark, 2.0),
                 );
                 rt.frame(0.0);
                 let tree = rt.accessibility_tree();
-                for section in Section::ALL {
-                    let found = tree
-                        .nodes
-                        .iter()
-                        .any(|(_, node)| node.label() == Some(section.label()));
+                let is_modal = matches!(scene_name, "vpn-form" | "vpn-discover");
+                if is_modal {
+                    let has_dialog = tree.nodes.iter().any(|(_, node)| {
+                        node.role() == rune::accesskit::Role::Dialog
+                            && node.label().is_some_and(|l| !l.trim().is_empty())
+                    });
                     assert!(
-                        found,
-                        "missing AccessKit label for section {:?}",
-                        section.label()
+                        has_dialog,
+                        "modal scene {scene_name} (dark={dark}): missing labelled Dialog node"
+                    );
+                } else {
+                    for section in Section::ALL {
+                        let found = tree
+                            .nodes
+                            .iter()
+                            .any(|(_, node)| node.label() == Some(section.label()));
+                        assert!(
+                            found,
+                            "scene {scene_name} (dark={dark}): missing AccessKit label for section {:?}",
+                            section.label()
+                        );
+                    }
+                    let has_main = tree.nodes.iter().any(|(_, node)| {
+                        node.role() == rune::accesskit::Role::Main
+                            && node.label() == Some(active_label)
+                    });
+                    assert!(
+                        has_main,
+                        "scene {scene_name} (dark={dark}): missing Main landmark for {:?}",
+                        active_label
+                    );
+                }
+                for (_, node) in &tree.nodes {
+                    if matches!(
+                        node.role(),
+                        rune::accesskit::Role::Button | rune::accesskit::Role::TextInput
+                    ) {
+                        let has_name = node.label().is_some_and(|l| !l.trim().is_empty());
+                        assert!(
+                            has_name,
+                            "scene {scene_name} (dark={dark}): unlabelled interactive {:?} node",
+                            node.role()
+                        );
+                    }
+                }
+                if scene_name == "offline" {
+                    assert!(
+                        rt.find("offline-banner").is_some(),
+                        "offline scene must render offline-banner"
+                    );
+                    let routing_drift = tree.nodes.iter().any(|(_, node)| {
+                        node.label() == Some("Routing & DNS")
+                            && node.description() == Some("Status: split DNS drift")
+                    });
+                    assert!(
+                        !routing_drift,
+                        "offline scene must not advertise live split DNS drift badge"
                     );
                 }
             }

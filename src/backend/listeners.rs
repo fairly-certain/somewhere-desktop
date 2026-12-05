@@ -1,5 +1,6 @@
 //! `forge-client-core` stream and raw-output listener bridges into Rune's `AppHandle`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rune::AppHandle;
@@ -7,7 +8,7 @@ use sw_client_core::{
     Core, Frame, OperationRecord, OutputEnd, OutputListener, StreamListener, StreamState, ViewPage,
 };
 
-use crate::backend::{BackendCommand, apply_view_page, update_operation_record};
+use crate::backend::{BackendCommand, apply_view_page, update_operation_record, views};
 use crate::model::DaemonStatus;
 use crate::state::AppState;
 
@@ -23,18 +24,19 @@ pub(crate) struct ViewListener {
 
 impl StreamListener for ViewListener {
     fn on_frame(&self, _frame: Frame) {
-        // Re-read the server-folded View snapshot on journal updates so the client never
-        // duplicates daemon projection logic.
+        // Re-read the full server-folded View snapshot (following continuation pages) on journal
+        // updates so the client never duplicates daemon projection logic or truncates at 16 KiB.
         let Ok(_guard) = self.refresh_guard.try_lock() else {
             return;
         };
-        if let Ok(page) = self.core.view(self.view_name.clone(), None, None, None) {
+        if let Ok(page) = views::read_full_view(&self.core, &self.view_name, None) {
             apply_view_page(&self.app, &self.view_name, None, page);
         }
     }
 
     fn on_snapshot(&self, page: ViewPage) {
-        apply_view_page(&self.app, &self.view_name, None, page);
+        let full = views::complete_view_page(&self.core, &self.view_name, None, page);
+        apply_view_page(&self.app, &self.view_name, None, full);
     }
 
     fn on_operation(&self, _operation: OperationRecord) {}
@@ -65,6 +67,32 @@ pub(crate) struct OpListener {
     pub(crate) op_id: String,
     pub(crate) app: AppHandle<AppState>,
     pub(crate) worker_tx: mpsc::Sender<BackendCommand>,
+    pub(crate) refreshed_on_settle: AtomicBool,
+}
+
+fn send_settled_refresh_once(latch: &AtomicBool, worker_tx: &mpsc::Sender<BackendCommand>) {
+    if !latch.swap(true, Ordering::AcqRel) {
+        drop(worker_tx.send(BackendCommand::ProbeAndRefresh));
+    }
+}
+
+impl OpListener {
+    pub(crate) fn new(
+        op_id: String,
+        app: AppHandle<AppState>,
+        worker_tx: mpsc::Sender<BackendCommand>,
+    ) -> Self {
+        Self {
+            op_id,
+            app,
+            worker_tx,
+            refreshed_on_settle: AtomicBool::new(false),
+        }
+    }
+
+    fn trigger_settled_refresh(&self) {
+        send_settled_refresh_once(&self.refreshed_on_settle, &self.worker_tx);
+    }
 }
 
 impl StreamListener for OpListener {
@@ -125,7 +153,7 @@ impl StreamListener for OpListener {
             drop(self.worker_tx.send(BackendCommand::RefreshDecisions));
         }
         if terminal_hint {
-            drop(self.worker_tx.send(BackendCommand::ProbeAndRefresh));
+            self.trigger_settled_refresh();
         }
     }
 
@@ -137,13 +165,13 @@ impl StreamListener for OpListener {
             drop(self.worker_tx.send(BackendCommand::RefreshDecisions));
         }
         if record.terminal {
-            drop(self.worker_tx.send(BackendCommand::ProbeAndRefresh));
+            self.trigger_settled_refresh();
         }
     }
 
     fn on_state(&self, state: StreamState) {
         if matches!(state, StreamState::Ended { .. }) {
-            drop(self.worker_tx.send(BackendCommand::ProbeAndRefresh));
+            self.trigger_settled_refresh();
         }
     }
 }
@@ -194,5 +222,28 @@ impl OutputListener for RawLogListener {
                 s.logs.status_note = note;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_listener_deduplicates_settled_probe_and_refresh_bursts() {
+        let (tx, rx) = mpsc::channel();
+        let latch = AtomicBool::new(false);
+        // Simulate on_frame("settled"), on_operation(terminal=true), and on_state(Ended).
+        send_settled_refresh_once(&latch, &tx);
+        send_settled_refresh_once(&latch, &tx);
+        send_settled_refresh_once(&latch, &tx);
+        drop(tx);
+        let cmds: Vec<BackendCommand> = rx.into_iter().collect();
+        assert_eq!(
+            cmds.len(),
+            1,
+            "a single settled operation must emit exactly one ProbeAndRefresh"
+        );
+        assert!(matches!(cmds[0], BackendCommand::ProbeAndRefresh));
     }
 }

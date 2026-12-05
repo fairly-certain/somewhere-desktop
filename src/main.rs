@@ -12,6 +12,7 @@
 mod backend;
 mod errors;
 mod fixtures;
+mod fixtures_mesh;
 mod format;
 mod host_approvals;
 mod host_config;
@@ -70,6 +71,7 @@ fn main() {
         ("machines-controls", |s| {
             *s = AppState::scene_machines_controls()
         }),
+        ("federated-mesh", |s| *s = AppState::scene_federated_mesh()),
         ("vpn", |s| *s = AppState::scene_vpn()),
         ("vpn-form", |s| {
             let mut st = AppState::scene_vpn();

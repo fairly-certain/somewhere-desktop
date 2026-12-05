@@ -212,7 +212,7 @@ pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
                                     || subject_for_jump.ends_with(&format!("/{}", m.name))
                                     || m.machine.ends_with(&suffix)
                             }) {
-                                s.selected_machine = Some(found.machine.clone());
+                                s.selected_machine = Some(found.unique_key());
                             }
                             s.machine_tab = MachineDetailTab::Controls;
                         }

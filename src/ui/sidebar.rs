@@ -134,10 +134,19 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
             Some((el, desc)) => (Some(el), Some(desc)),
             None => (None, None),
         },
-        Section::Routing if !state.vpn_gateway.findings.is_empty() => (
-            Some(nav_pill("Drift".into(), Some(p.warning_colors()), p)),
-            Some("split DNS drift"),
-        ),
+        Section::Routing if !state.vpn_gateway.findings.is_empty() => {
+            if state.is_live() {
+                (
+                    Some(nav_pill("Drift".into(), Some(p.warning_colors()), p)),
+                    Some("split DNS drift"),
+                )
+            } else {
+                (
+                    Some(nav_pill("Cached".into(), None, p)),
+                    Some("cached routing state"),
+                )
+            }
+        }
         Section::Operations if !state.decisions.is_empty() => (
             Some(nav_pill(
                 state.decisions.len().to_string(),

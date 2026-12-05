@@ -174,6 +174,12 @@ fn infer_url_port(raw: &str, default_port: u16) -> u16 {
 }
 
 impl MachineInfo {
+    /// Unique federated composite key distinguishing identical machine names across peers.
+    #[must_use]
+    pub(crate) fn unique_key(&self) -> String {
+        format!("{}:{}", self.owner, self.machine)
+    }
+
     #[must_use]
     pub(crate) fn is_running(&self) -> bool {
         self.observed.eq_ignore_ascii_case("running")
@@ -410,6 +416,12 @@ pub(crate) struct ReadinessStep {
 /// One compute provider instance from the `providers` View.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProviderItem {
+    /// Unique federated composite key (`format!("{owner}:{instance}")`).
+    pub(crate) key: String,
+    pub(crate) owner: String,
+    pub(crate) source: String,
+    pub(crate) reachable: bool,
+    pub(crate) locality: Option<String>,
     pub(crate) instance: String,
     pub(crate) kind: String,
     pub(crate) health: String,
@@ -417,6 +429,50 @@ pub(crate) struct ProviderItem {
     pub(crate) resources: u64,
     pub(crate) memory_label: String,
     pub(crate) cost_label: String,
+}
+
+impl ProviderItem {
+    /// True when this provider instance is owned by the local daemon.
+    #[must_use]
+    pub(crate) fn is_local_owner(&self, self_daemon_id: Option<&str>) -> bool {
+        if self.source.contains('/') {
+            return false;
+        }
+        if let Some(self_id) = self_daemon_id
+            && !self.owner.is_empty()
+            && self.owner != "local"
+            && self.owner != self_id
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns true only when both the provider row is reachable and reports `"ok"` health.
+    #[must_use]
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.reachable && self.health.eq_ignore_ascii_case("ok")
+    }
+}
+
+/// Decoded peer summary from the `peers` View.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerSummary {
+    pub(crate) daemon: String,
+    pub(crate) display_name: String,
+    pub(crate) is_self: bool,
+    pub(crate) reachable: bool,
+}
+
+/// Most recently resolved preview URL for a specific federated machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedPreview {
+    pub(crate) machine_key: String,
+    pub(crate) machine: String,
+    pub(crate) instance: Option<String>,
+    pub(crate) port: u16,
+    pub(crate) url: String,
+    pub(crate) access: String,
 }
 
 /// One tracked Operation submitted or observed by this client.

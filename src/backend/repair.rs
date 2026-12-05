@@ -7,12 +7,12 @@ use std::sync::Arc;
 use rune::AppHandle;
 use sw_client_core::{Core, CoreConfig};
 
-use crate::backend::{BackendCommand, push_notice};
+use crate::backend::{BackendCommand, probe_and_refresh, push_notice};
 use crate::host_config::{
-    HostConfigValues, SavedApprovalRule, load_host_config_dir, resolve_config_dir,
-    save_host_config_toml, write_saved_approvals,
+    HostConfigValues, SavedApprovalRule, enable_local_runtime_toml, load_host_config_dir,
+    resolve_config_dir, save_host_config_toml, write_saved_approvals,
 };
-use crate::model::DaemonStatus;
+use crate::model::{DaemonStatus, ResolvedPreview};
 use crate::state::AppState;
 
 /// Returns true when a `Core::new` error indicates a legacy/foreign client cache DB
@@ -166,6 +166,9 @@ pub(crate) fn load_host_config_into(app: &AppHandle<AppState>) {
     let dir = resolve_config_dir();
     let snap = load_host_config_dir(&dir);
     app.update(move |s, _tx| {
+        if !s.context_from_view && !snap.active_context.is_empty() {
+            s.context_name = snap.active_context.clone();
+        }
         s.host_config.apply_snapshot(snap);
     });
 }
@@ -182,6 +185,9 @@ pub(crate) fn save_host_config_from_worker(
         Ok(()) => {
             let snap = load_host_config_dir(&dir);
             app.update(move |s, _tx| {
+                if !snap.active_context.is_empty() {
+                    s.context_name = snap.active_context.clone();
+                }
                 s.host_config.apply_snapshot(snap);
                 s.host_config.error = None;
                 s.host_config.restart_recommended = !restart_daemon;
@@ -203,6 +209,65 @@ pub(crate) fn save_host_config_from_worker(
                 s.host_config.error = Some(inline);
             });
             push_notice(app, err, true);
+        }
+    }
+}
+
+/// Atomically appends a local compute runtime to `config.toml` and asks `swd` to reload
+/// via `kernel.operation.give-way.v1` so socket activation picks up the new provider.
+pub(crate) fn enable_local_runtime_from_worker(
+    core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    kind: &str,
+    worker_tx: &std::sync::mpsc::Sender<BackendCommand>,
+) {
+    let dir = resolve_config_dir();
+    let path = dir.join("config.toml");
+    let wrote = match enable_local_runtime_toml(&path, kind) {
+        Ok(wrote) => wrote,
+        Err(err) => {
+            app.update(|s, _tx| s.enabling_runtime = None);
+            push_notice(app, format!("Could not update config.toml: {err}"), true);
+            return;
+        }
+    };
+    let snap = load_host_config_dir(&dir);
+    app.update(move |s, _tx| {
+        s.host_config.apply_snapshot(snap);
+        s.host_config.error = None;
+    });
+    if !wrote {
+        app.update(|s, _tx| s.enabling_runtime = None);
+        push_notice(
+            app,
+            "config.toml already declares a compute backend or [[instances]]; preserved existing configuration and refreshing daemon…".into(),
+            false,
+        );
+        probe_and_refresh(core, app);
+        return;
+    }
+    match core.give_way() {
+        Ok(_) => {
+            app.update(|s, _tx| s.enabling_runtime = None);
+            push_notice(
+                app,
+                format!("Enabled local {kind} runtime — reloading Somewhere daemon…"),
+                false,
+            );
+            drop(worker_tx.send(BackendCommand::ProbeAndRefresh));
+        }
+        Err(err) => {
+            app.update(|s, _tx| {
+                s.enabling_runtime = None;
+                s.host_config.restart_recommended = true;
+            });
+            push_notice(
+                app,
+                format!(
+                    "Wrote local {kind} runtime to config.toml, but daemon reload failed ({err}). Use Start / Repair daemon in Settings."
+                ),
+                true,
+            );
         }
     }
 }
@@ -232,10 +297,15 @@ pub(crate) fn save_approvals_from_worker(app: &AppHandle<AppState>, rules: &[Sav
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal worker preview resolution helper"
+)]
 pub(crate) fn handle_resolve_preview(
     core: &Arc<Core>,
     app: &AppHandle<AppState>,
     worker_tx: &std::sync::mpsc::Sender<BackendCommand>,
+    machine_key: String,
     machine: String,
     port: u16,
     instance: Option<String>,
@@ -249,20 +319,29 @@ pub(crate) fn handle_resolve_preview(
                     "guest_port": port,
                     "listen_port": 0,
                 });
-                if let Some(inst) = instance {
-                    fwd_args["instance"] = serde_json::Value::String(inst);
+                if let Some(ref inst) = instance {
+                    fwd_args["instance"] = serde_json::Value::String(inst.clone());
                 }
                 let clean = preview.url.clone();
+                let mk_clone = machine_key.clone();
                 let m_clone = machine.clone();
+                let inst_clone = instance.clone();
                 app.update(move |s, _tx| {
-                    s.resolved_preview = Some((m_clone, port, clean, "forward".into()));
+                    s.resolved_preview = Some(ResolvedPreview {
+                        machine_key: mk_clone,
+                        machine: m_clone,
+                        instance: inst_clone,
+                        port,
+                        url: clean,
+                        access: "forward".into(),
+                    });
                     s.set_toast(format!("Starting loopback proxy for :{port}…"));
                 });
                 drop(worker_tx.send(BackendCommand::SubmitIntent {
                     capability: sw_names::MACHINE_FORWARD_V1.into(),
                     arguments_json: fwd_args.to_string(),
                     summary: format!("Forward {machine} :{port}"),
-                    machine: Some(machine),
+                    machine: Some(machine_key),
                     forward_port: Some(port),
                     open_when_ready: open_in_browser,
                 }));
@@ -270,9 +349,18 @@ pub(crate) fn handle_resolve_preview(
                 let clean = preview.url.clone();
                 let access = preview.access.clone();
                 let target_open = preview.launch_url.unwrap_or_else(|| clean.clone());
-                let m_clone = machine.clone();
+                let mk_clone = machine_key;
+                let m_clone = machine;
+                let inst_clone = instance;
                 app.update(move |s, tx| {
-                    s.resolved_preview = Some((m_clone, port, clean.clone(), access));
+                    s.resolved_preview = Some(ResolvedPreview {
+                        machine_key: mk_clone,
+                        machine: m_clone,
+                        instance: inst_clone,
+                        port,
+                        url: clean.clone(),
+                        access,
+                    });
                     if open_in_browser {
                         if let Err(err) = tx.open_url(&target_open) {
                             s.set_error(format!("Open URL failed: {err}"));

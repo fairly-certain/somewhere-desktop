@@ -275,6 +275,56 @@ fn sw_peer_localhost_domain(machine: &str, peer_label: &str, realm: Option<&str>
     }
 }
 
+/// Returns true when an endpoint access mode can be opened directly in the browser without
+/// calling `POST /v1/preview/url` first.
+#[must_use]
+pub(crate) fn is_direct_open_access(access: &str) -> bool {
+    access == "direct"
+        || access.starts_with("local_cloud_ingress")
+        || access.starts_with("tailnet_ingress")
+}
+
+fn source_peer_prefix(source: &str) -> Option<&str> {
+    source.split_once('/').map(|(peer, _)| peer)
+}
+
+fn endpoint_matches_machine(
+    ep: &IngressEndpointRow,
+    m: &MachineInfo,
+    self_id: Option<&str>,
+) -> bool {
+    let ep_local = ep.is_local_owner(self_id);
+    let m_local = m.is_local_owner(self_id);
+    if ep_local != m_local {
+        return false;
+    }
+    if !ep_local {
+        let ep_peer = source_peer_prefix(&ep.source);
+        let m_peer = source_peer_prefix(&m.source);
+        let peer_ok = (!m.owner.is_empty() && ep.authority.eq_ignore_ascii_case(&m.owner))
+            || ep_peer.is_some_and(|p| p.eq_ignore_ascii_case(&m.owner))
+            || (ep_peer.is_some() && ep_peer == m_peer)
+            || (!m.host.is_empty() && ep.authority.eq_ignore_ascii_case(&m.host));
+        if !peer_ok {
+            return false;
+        }
+    }
+    if ep.machine == m.machine {
+        return true;
+    }
+    if ep.machine != m.name {
+        return false;
+    }
+    // Bare machine names (e.g. "app") must also match provider_instance so a local VM endpoint
+    // never shadows a cloud sandbox preview endpoint with the same bare name.
+    if !ep.provider_instance.is_empty() && !m.provider_instance.is_empty() {
+        return ep
+            .provider_instance
+            .eq_ignore_ascii_case(&m.provider_instance);
+    }
+    !m.preview_capable
+}
+
 fn authority_matches_machine(authority: &str, m: &MachineInfo, self_id: Option<&str>) -> bool {
     if authority.is_empty() || authority.eq_ignore_ascii_case("local") {
         return m.is_local_owner(self_id);
@@ -301,10 +351,7 @@ impl AppState {
         let self_id = self.self_daemon_id();
         self.ingress_endpoints
             .iter()
-            .filter(|ep| {
-                (ep.machine == m.name || ep.machine == m.machine)
-                    && authority_matches_machine(&ep.authority, m, self_id)
-            })
+            .filter(|ep| endpoint_matches_machine(ep, m, self_id))
             .collect()
     }
 
@@ -561,5 +608,130 @@ mod tests {
                 .as_deref(),
             Some("http://int-9709.sw.localhost:30000/")
         );
+    }
+
+    #[test]
+    fn primary_open_endpoint_matches_owner_and_instance_without_shadowing_cloud_previews() {
+        let state = AppState {
+            daemon_info: Some(crate::model::DaemonInfoView {
+                id: "dmn_01linux".into(),
+                build: "dev".into(),
+                epoch: 1,
+                api_min: 9,
+                api_max: 9,
+                cached: false,
+                age_ms: 0,
+            }),
+            peer_labels: BTreeMap::from([("dmn_02mac".into(), "michels-macbook-pro".into())]),
+            // Local VM endpoint for bare name "app" on provider_instance="local".
+            ingress_endpoints: vec![
+                IngressEndpointRow {
+                    key: "dmn_01linux/app/web".into(),
+                    source: "ingress".into(),
+                    authority: "actuallymaybe-linux".into(),
+                    provider_instance: "local".into(),
+                    machine: "app".into(),
+                    machine_generation: None,
+                    realm: None,
+                    service: "web".into(),
+                    port: 3000,
+                    protocol: "http".into(),
+                    host_rewrite: "preserve".into(),
+                    state: "running".into(),
+                    pinned_localhost: false,
+                    exposure: "local-only".into(),
+                },
+                IngressEndpointRow {
+                    key: "dmn_02mac/app/web".into(),
+                    source: "dmn_02mac/endpoints".into(),
+                    authority: "dmn_02mac".into(),
+                    provider_instance: "local".into(),
+                    machine: "app".into(),
+                    machine_generation: None,
+                    realm: None,
+                    service: "web".into(),
+                    port: 3001,
+                    protocol: "http".into(),
+                    host_rewrite: "preserve".into(),
+                    state: "running".into(),
+                    pinned_localhost: false,
+                    exposure: "tailnet".into(),
+                },
+            ],
+            ..AppState::default()
+        };
+
+        let boat_cloud = MachineInfo {
+            key: "res_boat_app".into(),
+            source: "boat-us".into(),
+            machine: "boat/app".into(),
+            name: "app".into(),
+            provider: "boat".into(),
+            provider_instance: "boat-us".into(),
+            host: "cloud".into(),
+            platform: "linux-amd64".into(),
+            observed: "running".into(),
+            owner: "dmn_01linux".into(),
+            owner_freshness: "current".into(),
+            reachable: true,
+            last_seen: "-".into(),
+            generation: 1,
+            can_wake: false,
+            can_sleep: true,
+            ticket: None,
+            frontend_url: None,
+            mis_url: None,
+            endpoints: vec![MachineEndpointInfo {
+                label: "preview".into(),
+                port: 3000,
+                url: "https://app-3000.boat.dev".into(),
+                access: "resolve".into(),
+            }],
+            preview_capable: true,
+        };
+        let mac_local = MachineInfo {
+            key: "res_apple_app".into(),
+            source: "dmn_02mac/local".into(),
+            machine: "apple/app".into(),
+            name: "app".into(),
+            provider: "apple".into(),
+            provider_instance: "local".into(),
+            host: "mac".into(),
+            platform: "linux-arm64".into(),
+            observed: "running".into(),
+            owner: "dmn_02mac".into(),
+            owner_freshness: "current".into(),
+            reachable: true,
+            last_seen: "-".into(),
+            generation: 1,
+            can_wake: false,
+            can_sleep: true,
+            ticket: None,
+            frontend_url: None,
+            mis_url: None,
+            endpoints: Vec::new(),
+            preview_capable: false,
+        };
+
+        let boat_ep = state
+            .primary_open_endpoint(&boat_cloud)
+            .expect("boat preview endpoint");
+        assert_eq!(boat_ep.url, "https://app-3000.boat.dev");
+        assert_eq!(boat_ep.access, "resolve");
+
+        let mac_ep = state
+            .primary_open_endpoint(&mac_local)
+            .expect("mac peer endpoint");
+        assert_eq!(
+            mac_ep.url,
+            "http://app.michels-macbook-pro.sw.localhost:3001/"
+        );
+
+        assert!(is_direct_open_access("local_cloud_ingress"));
+        assert!(is_direct_open_access("local_cloud_ingress_mux"));
+        assert!(is_direct_open_access("tailnet_ingress"));
+        assert!(is_direct_open_access("tailnet_ingress_mux"));
+        assert!(!is_direct_open_access("resolve"));
+        assert!(!is_direct_open_access("token_url"));
     }
 }

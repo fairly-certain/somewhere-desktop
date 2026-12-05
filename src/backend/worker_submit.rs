@@ -9,9 +9,9 @@ use crate::backend::listeners::OpListener;
 use crate::backend::{
     BackendCommand, apply_ingress_operation_update, apply_secrets_operation_update,
     apply_view_page, apply_vpn_gateway_operation_update, apply_vpn_operation_updates, decode,
-    decode_ingress, probe_and_refresh, push_notice,
+    decode_ingress, probe_and_refresh, push_notice, views,
 };
-use crate::model::{MAX_OPERATIONS, OperationItem, ProxyStatusView};
+use crate::model::{MAX_OPERATIONS, OperationItem, ProxyStatusView, ResolvedPreview};
 use crate::state::AppState;
 
 #[expect(clippy::too_many_arguments, reason = "internal worker dispatch helper")]
@@ -88,13 +88,20 @@ pub(super) fn handle_submit_intent(
                         s.operations.truncate(MAX_OPERATIONS);
                         s.apply_desktop_auto_approve();
                         if let Some(url) = launch_now {
-                            if let Some(m) = machine {
-                                s.resolved_preview = Some((
-                                    m,
-                                    forward_port.unwrap_or(0),
-                                    url.clone(),
-                                    "forward".into(),
-                                ));
+                            if let Some(m_key) = machine {
+                                let wire_machine = s
+                                    .machines
+                                    .iter()
+                                    .find(|row| row.unique_key() == m_key)
+                                    .map_or_else(|| m_key.clone(), |row| row.machine.clone());
+                                s.resolved_preview = Some(ResolvedPreview {
+                                    machine_key: m_key,
+                                    machine: wire_machine,
+                                    instance: None,
+                                    port: forward_port.unwrap_or(0),
+                                    url: url.clone(),
+                                    access: "forward".into(),
+                                });
                             }
                             if let Err(err) = tx.open_url(&url) {
                                 s.set_error(format!("Open URL failed: {err}"));
@@ -119,13 +126,13 @@ pub(super) fn handle_submit_intent(
                         apply_ingress_operation_update(s, ingress_update);
                     });
                     if !op.terminal {
-                        let listener = Arc::new(OpListener {
-                            op_id: op.id.clone(),
-                            app: app.clone(),
-                            worker_tx: worker_tx.clone(),
-                        });
+                        let listener = Arc::new(OpListener::new(
+                            op.id.clone(),
+                            app.clone(),
+                            worker_tx.clone(),
+                        ));
                         op_subs.push(core.events(op.id, op.cursor, listener));
-                        if let Ok(page) = core.view("decisions".into(), None, None, None) {
+                        if let Ok(page) = views::read_full_view(core, "decisions", None) {
                             apply_view_page(app, "decisions", None, page);
                         }
                     } else {

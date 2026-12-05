@@ -10,6 +10,7 @@ use crate::ingress::{
     IngressEndpointRow, IngressGrantRow, IngressPersonaBinding, IngressPersonaSpec,
     IngressRuntimeInfo, IngressShareRow, sanitize_dns_label,
 };
+use crate::model::PeerSummary;
 
 fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut cur = val;
@@ -277,6 +278,91 @@ pub(crate) fn decode_personas(page: &ViewPage) -> Vec<IngressPersonaBinding> {
     out
 }
 
+/// Decodes the `peers` View into structured `PeerSummary` rows (daemon ULID -> friendly
+/// `display_name` / short host label, `self`, and `reachable`), skipping revoked/quarantined peers.
+#[must_use]
+pub(crate) fn decode_peers(page: &ViewPage) -> Vec<PeerSummary> {
+    let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
+        return Vec::new();
+    };
+    let Some(rows) = root.get("rows").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let cur = row.get("current").unwrap_or(row);
+        let peer = cur.get("peer").filter(|v| v.is_object()).unwrap_or(cur);
+        if peer.get("quarantined").is_some_and(|v| !v.is_null())
+            || peer.get("revoked_at").is_some_and(|v| !v.is_null())
+            || str_at(peer, &["state"]).is_some_and(|s| s.eq_ignore_ascii_case("revoked"))
+        {
+            continue;
+        }
+        let daemon = str_at(peer, &["daemon"])
+            .or_else(|| str_at(cur, &["key"]))
+            .or_else(|| str_at(row, &["key"]))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if daemon.is_empty() {
+            continue;
+        }
+        let display = str_at(peer, &["display_name"]).unwrap_or("").trim();
+        let address_short = str_at(peer, &["address"])
+            .unwrap_or("")
+            .trim()
+            .split('.')
+            .next()
+            .unwrap_or("");
+        let node_short = str_at(peer, &["node"])
+            .unwrap_or("")
+            .trim()
+            .split('.')
+            .next()
+            .unwrap_or("");
+        let display_name = [display, address_short, node_short, daemon.as_str()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or(&daemon)
+            .to_owned();
+        let is_self = bool_at(peer, &["self"]).unwrap_or(false);
+        let freshness = str_at(row, &["owner_freshness"])
+            .or_else(|| str_at(row, &["freshness"]))
+            .unwrap_or("current");
+        let reachable = is_self
+            || (bool_at(row, &["reachable"])
+                .or_else(|| bool_at(peer, &["reachable"]))
+                .unwrap_or(true)
+                && !freshness.eq_ignore_ascii_case("unavailable")
+                && !freshness.eq_ignore_ascii_case("unreachable"));
+        out.push(PeerSummary {
+            daemon,
+            display_name,
+            is_self,
+            reachable,
+        });
+    }
+    out
+}
+
+/// Maps peer daemon ULIDs to friendly display names from `decode_peers`.
+#[must_use]
+pub(crate) fn peer_names_map(peers: &[PeerSummary]) -> BTreeMap<String, String> {
+    peers
+        .iter()
+        .map(|p| (p.daemon.clone(), p.display_name.clone()))
+        .collect()
+}
+
+/// Maps peer daemon ULIDs to reachability from `decode_peers`.
+#[must_use]
+pub(crate) fn peer_reachable_map(peers: &[PeerSummary]) -> BTreeMap<String, bool> {
+    peers
+        .iter()
+        .map(|p| (p.daemon.clone(), p.reachable))
+        .collect()
+}
+
 /// Decodes the `peers` View into an authority/node-alias -> normalized DNS label lookup table
 /// for Phase 2 cross-peer `<machine>.<peer>.sw.localhost` projection.
 #[must_use]
@@ -299,16 +385,26 @@ pub(crate) fn decode_peer_labels(page: &ViewPage) -> BTreeMap<String, String> {
             .or_else(|| str_at(cur, &["key"]))
             .unwrap_or("");
         let node = str_at(peer, &["node"]).unwrap_or("");
+        let address = str_at(peer, &["address"]).unwrap_or("");
         let display = str_at(peer, &["display_name"]).unwrap_or("");
+        let address_short = address.trim().split('.').next().unwrap_or("");
         let node_short = node.trim().split('.').next().unwrap_or("");
-        let label = [display, node_short, daemon_id]
+        let label = [display, address_short, node_short, daemon_id]
             .into_iter()
             .map(sanitize_dns_label)
             .find(|s| !s.is_empty());
         let Some(label) = label else {
             continue;
         };
-        for alias in [daemon_id, node, node_short, display, label.as_str()] {
+        for alias in [
+            daemon_id,
+            address,
+            address_short,
+            node,
+            node_short,
+            display,
+            label.as_str(),
+        ] {
             let key = alias.trim().to_ascii_lowercase();
             if !key.is_empty() {
                 out.insert(key, label.clone());
@@ -506,20 +602,48 @@ mod tests {
         let peers_page = page(
             "peers",
             serde_json::json!({
-                "rows": [{
-                    "current": {
-                        "daemon": "dmn_linux",
-                        "node": "actuallymaybe-linux.taile1200.ts.net",
-                        "display_name": "Linux Dev",
-                        "state": "enrolled"
+                "rows": [
+                    {
+                        "reachable": true,
+                        "current": {
+                            "daemon": "dmn_linux",
+                            "node": "actuallymaybe-linux.taile1200.ts.net",
+                            "display_name": "Linux Dev",
+                            "self": true,
+                            "state": "enrolled"
+                        }
+                    },
+                    {
+                        "reachable": false,
+                        "owner_freshness": "unavailable",
+                        "current": {
+                            "key": "dmn_mac",
+                            "peer": {
+                                "daemon": "dmn_mac",
+                                "node": "n_1234",
+                                "address": "michels-macbook-pro.taile1200.ts.net",
+                                "display_name": "michels-macbook-pro"
+                            }
+                        }
                     }
-                }]
+                ]
             }),
         );
         let labels = decode_peer_labels(&peers_page);
         assert_eq!(
             labels.get("dmn_linux").map(String::as_str),
             Some("linux-dev")
+        );
+        let peers = decode_peers(&peers_page);
+        assert_eq!(peers.len(), 2);
+        assert!(peers[0].is_self);
+        assert!(peers[0].reachable);
+        assert_eq!(peers[1].display_name, "michels-macbook-pro");
+        assert!(!peers[1].reachable);
+        let names = peer_names_map(&peers);
+        assert_eq!(
+            names.get("dmn_mac").map(String::as_str),
+            Some("michels-macbook-pro")
         );
     }
 }

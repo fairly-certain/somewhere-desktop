@@ -10,9 +10,10 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{
     card, field_group, neutral_badge, readiness_card, scroll_pane, selection_bar, status_pill,
 };
-use crate::ui::{decisions, icons, machine_controls, machine_tabs};
+use crate::ui::{decisions, icons, machine_controls, machine_tabs, onboarding};
 
 fn machine_list_row(
+    state: &AppState,
     m: &MachineInfo,
     activity: Option<&MachineActivity>,
     selected: bool,
@@ -29,8 +30,11 @@ fn machine_list_row(
     } else {
         p.border()
     };
+    let reachable = state.is_peer_reachable(&m.owner, m.reachable);
     let state_pill = if !live {
         neutral_badge("Cached", p)
+    } else if !reachable {
+        status_pill("Unreachable", p.warning_colors(), p)
     } else if let Some(act) = activity {
         let colors = if act.needs_approval {
             p.warning_colors()
@@ -43,16 +47,25 @@ fn machine_list_row(
     } else {
         neutral_badge(&format_status_pill(&m.observed), p)
     };
-    let target = m.machine.clone();
-    let mut meta = format!("{} · {}", m.provider, m.host);
-    if m.is_stale() {
+    let unique_key = m.unique_key();
+    let target = unique_key.clone();
+    let is_local = m.is_local_owner(state.self_daemon_id());
+    let host_label = if is_local {
+        m.host.clone()
+    } else {
+        state.peer_display_name(&m.owner)
+    };
+    let mut meta = format!("{} · {}", m.provider, host_label);
+    if !reachable {
+        meta.push_str(" · unreachable");
+    } else if m.is_stale() {
         meta.push_str(" · stale");
     }
 
     row()
-        .key(format!("machine-row-{}", m.name))
+        .key(format!("machine-row-{unique_key}"))
         .role("button")
-        .label(format!("Select machine {}", m.name))
+        .label(format!("Select machine {} on {}", m.name, host_label))
         .focusable(true)
         .focus_selected(selected)
         .focus_ring(2.0, 1.0, p.focus_ring())
@@ -184,15 +197,26 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         );
 
     let filtered = state.filtered_machines();
-    let selected_in_filtered = state
-        .selected_machine
-        .as_deref()
-        .is_some_and(|sel| filtered.iter().any(|m| m.machine == sel));
+    let selected_in_filtered = state.selected_machine.as_deref().is_some_and(|sel| {
+        filtered
+            .iter()
+            .any(|m| m.unique_key() == sel || m.machine == sel)
+    });
     let mut rows_col = col().key("machines-list").w_full().gap(METRICS.gap_xs);
     if state.initial_load_pending && state.machines.is_empty() {
         rows_col = rows_col.child(
             card(p).child(
                 text("Loading machines from daemon…")
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            ),
+        );
+    } else if state.machines.is_empty() && state.providers.is_empty() && live {
+        rows_col = rows_col.child(
+            card(p).child(
+                text("No compute runtime enabled yet. Enable a local runtime on the right to start creating machines.")
                     .font(p.k.ty.ui)
                     .color(p.muted())
                     .wrap()
@@ -234,9 +258,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         );
     } else {
         for m in filtered {
-            let selected = state.selected_machine.as_deref() == Some(m.machine.as_str());
+            let unique_key = m.unique_key();
+            let selected = state.selected_machine.as_deref() == Some(unique_key.as_str())
+                || state.selected_machine.as_deref() == Some(m.machine.as_str());
             let act = state.machine_activity(m);
-            rows_col = rows_col.child(machine_list_row(m, act.as_ref(), selected, live, p));
+            rows_col = rows_col.child(machine_list_row(state, m, act.as_ref(), selected, live, p));
         }
     }
 
@@ -317,6 +343,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .min_h(0.0)
             .gap(METRICS.gap_sm)
             .child(machine_controls::selected_machine_header(
+                state,
                 m,
                 activity.as_ref(),
                 live,
@@ -365,6 +392,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             scroll_inner,
             p,
         ))
+    } else if state.providers.is_empty() && live && !state.initial_load_pending {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(onboarding::zero_provider_bootstrap_card(
+                state, "machines", p,
+            ))
     } else {
         col().grow(1.0).min_w(0.0).child(
             card(p).child(

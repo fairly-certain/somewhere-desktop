@@ -3,14 +3,20 @@
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, TextInput};
 
+use crate::ingress::is_direct_open_access;
 use crate::model::MachineInfo;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::machine_ingress;
-use crate::ui::shared::{card, copy_button, field_group, kv_row, neutral_badge, status_pill};
+use crate::ui::shared::{card, copy_button, field_group, kv_row};
 
-fn submit_preview_port(s: &mut AppState, machine: &str, instance: Option<String>) {
+fn submit_preview_port(
+    s: &mut AppState,
+    machine_key: &str,
+    machine: &str,
+    instance: Option<String>,
+) {
     let port: u16 = match s.preview_port_input.text.trim().parse() {
         Ok(p) if p > 0 => p,
         _ => {
@@ -18,10 +24,16 @@ fn submit_preview_port(s: &mut AppState, machine: &str, instance: Option<String>
             return;
         }
     };
-    s.resolve_preview_url(machine.to_owned(), port, instance, true);
+    s.resolve_preview_url(
+        machine_key.to_owned(),
+        machine.to_owned(),
+        port,
+        instance,
+        true,
+    );
 }
 
-fn submit_forward_port(s: &mut AppState, machine: &str, instance: &str) {
+fn submit_forward_port(s: &mut AppState, machine_key: &str, machine: &str, instance: &str) {
     let port: u16 = match s.forward_port_input.text.trim().parse() {
         Ok(p) if p > 0 => p,
         _ => {
@@ -41,7 +53,7 @@ fn submit_forward_port(s: &mut AppState, machine: &str, instance: &str) {
         sw_names::MACHINE_FORWARD_V1,
         payload.to_string(),
         format!("Forward {machine} :{port}"),
-        Some(machine.to_owned()),
+        Some(machine_key.to_owned()),
         Some(port),
     );
 }
@@ -97,8 +109,11 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         ));
     }
 
+    let unique_key = m.unique_key();
+    let mk_submit = unique_key.clone();
     let m_submit = m.machine.clone();
     let i_submit = Some(m.provider_instance.clone());
+    let mk_btn = unique_key.clone();
     let m_btn = m.machine.clone();
     let i_btn = Some(m.provider_instance.clone());
 
@@ -126,7 +141,7 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                             .disabled(!actionable)
                             .on_edit(|s: &mut AppState| &mut s.preview_port_input)
                             .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                                submit_preview_port(s, &m_submit, i_submit.clone());
+                                submit_preview_port(s, &mk_submit, &m_submit, i_submit.clone());
                             })
                             .build(p.k)
                             .key("machine-preview-port-input")
@@ -145,35 +160,30 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                         .icon(&icons::EXTERNAL)
                         .disabled(!actionable)
                         .on_press(move |s: &mut AppState| {
-                            submit_preview_port(s, &m_btn, i_btn.clone());
+                            submit_preview_port(s, &mk_btn, &m_btn, i_btn.clone());
                         })
                         .build(p.k)
                         .key("machine-preview-resolve-open"),
                 ),
         );
 
-    if let Some((res_m, res_port, res_url, res_access)) = &state.resolved_preview
-        && res_m == &m.machine
+    if let Some(res) = &state.resolved_preview
+        && (res.machine_key == unique_key || res.machine == m.machine)
     {
-        url_card = url_card.child(kv_row(
-            &format!("Last opened (:{res_port} · {res_access})"),
-            res_url,
-            p,
-        ));
+        url_card = url_card.child(machine_ingress::resolved_preview_row(state, res, live, p));
     }
 
     if !has_any_endpoints {
+        let peer_name = state.peer_display_name(&m.owner);
         let empty_msg = if !m.reachable {
             format!(
-                "Host {} is currently unreachable — reconnect this peer before opening ports.",
-                m.host
+                "Host {peer_name} is currently unreachable — reconnect this peer before opening ports."
             )
         } else if !m.is_running() {
             "Start this machine to advertise endpoints or open a port.".into()
         } else if !is_local && !m.preview_capable {
             format!(
-                "This machine runs on {}. Enter a port above and press Enter or Resolve & open to tunnel straight into it over your Tailnet.",
-                m.host
+                "This machine runs on {peer_name}. Enter a port above and press Enter or Resolve & open to tunnel straight into it over your Tailnet."
             )
         } else {
             "No endpoints advertised yet. Enter any port above and press Enter to open it in your browser.".into()
@@ -200,16 +210,12 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             row_idx += 1;
             let copy_u = ep.url.clone();
             let open_u = ep.url.clone();
-            let needs_resolve = ep.access != "direct";
+            let needs_resolve = !is_direct_open_access(&ep.access);
+            let res_mk = unique_key.clone();
             let res_machine = m.machine.clone();
             let res_inst = Some(m.provider_instance.clone());
             let ep_port = ep.port;
-            let access_pill = match ep.access.as_str() {
-                "resolve" | "token_url" => status_pill("Token preview", p.info_colors(), p),
-                "tailnet_tunnel" => status_pill("Tailnet tunnel", p.info_colors(), p),
-                "forward" => status_pill("Loopback proxy", p.warning_colors(), p),
-                _ => neutral_badge("Direct", p),
-            };
+            let access_pill = machine_ingress::preview_access_pill(&ep.access, p);
 
             let open_btn = if needs_resolve {
                 Button::new("Open")
@@ -221,7 +227,13 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .icon(&icons::EXTERNAL)
                     .disabled(!live)
                     .on_press(move |s: &mut AppState| {
-                        s.resolve_preview_url(res_machine.clone(), ep_port, res_inst.clone(), true);
+                        s.resolve_preview_url(
+                            res_mk.clone(),
+                            res_machine.clone(),
+                            ep_port,
+                            res_inst.clone(),
+                            true,
+                        );
                     })
                     .build(p.k)
                     .key(format!("machine-url-open-{idx}"))
@@ -289,7 +301,8 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .filter(|o| {
             o.capability == sw_names::MACHINE_FORWARD_V1
                 && !o.terminal
-                && o.machine.as_deref() == Some(m.machine.as_str())
+                && (o.machine.as_deref() == Some(unique_key.as_str())
+                    || o.machine.as_deref() == Some(m.machine.as_str()))
         })
         .collect();
     let fwd_expanded = state.show_advanced_forward || !active_fwds.is_empty();
@@ -334,8 +347,10 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     );
 
     if fwd_expanded {
+        let mk_fwd_submit = unique_key.clone();
         let m_fwd_submit = m.machine.clone();
         let i_fwd_submit = m.provider_instance.clone();
+        let mk_fwd_btn = unique_key;
         let m_fwd_btn = m.machine.clone();
         let i_fwd_btn = m.provider_instance.clone();
 
@@ -354,7 +369,7 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                         .disabled(!actionable)
                         .on_edit(|s: &mut AppState| &mut s.forward_port_input)
                         .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                            submit_forward_port(s, &m_fwd_submit, &i_fwd_submit);
+                            submit_forward_port(s, &mk_fwd_submit, &m_fwd_submit, &i_fwd_submit);
                         })
                         .build(p.k)
                         .key("machine-forward-port-input"),
@@ -365,7 +380,7 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                         .variant(ButtonVariant::Neutral)
                         .disabled(!actionable)
                         .on_press(move |s: &mut AppState| {
-                            submit_forward_port(s, &m_fwd_btn, &i_fwd_btn);
+                            submit_forward_port(s, &mk_fwd_btn, &m_fwd_btn, &i_fwd_btn);
                         })
                         .build(p.k)
                         .key("machine-forward-start"),

@@ -17,7 +17,8 @@ use crate::ingress::{
 };
 use crate::model::{
     DaemonInfoView, DaemonStatus, DecisionItem, LogStreamState, MachineCoverageWarning,
-    MachineInfo, OperationItem, ProviderItem, ProxyStatusView, ReadinessStep, VpnRule, VpnView,
+    MachineInfo, OperationItem, ProviderItem, ProxyStatusView, ReadinessStep, ResolvedPreview,
+    VpnRule, VpnView,
 };
 use crate::platform::{Capabilities, HostOs};
 use crate::prefs::{AutoApproveMode, DesktopPrefs, load_prefs, save_prefs};
@@ -46,6 +47,7 @@ pub(crate) struct AppState {
 
     pub(crate) capabilities: Capabilities,
     pub(crate) context_name: String,
+    pub(crate) context_from_view: bool,
     pub(crate) socket_path: String,
     pub(crate) daemon_status: DaemonStatus,
     pub(crate) daemon_info: Option<DaemonInfoView>,
@@ -84,8 +86,9 @@ pub(crate) struct AppState {
 
     pub(crate) decisions: Vec<DecisionItem>,
     pub(crate) providers: Vec<ProviderItem>,
+    pub(crate) enabling_runtime: Option<String>,
     pub(crate) operations: Vec<OperationItem>,
-    /// Optimistic in-flight machine submissions (machine target -> capability) before `forged`
+    /// Optimistic in-flight machine submissions (machine unique key -> capability) before `forged`
     /// returns `202 Accepted`, ensuring zero-lag `"Starting…"` / `"Stopping…"` feedback.
     pub(crate) pending_machine_submits: BTreeMap<String, String>,
     pub(crate) proxy_status: ProxyStatusView,
@@ -96,6 +99,10 @@ pub(crate) struct AppState {
     pub(crate) ingress_persona_catalog: Vec<IngressPersonaSpec>,
     pub(crate) ingress_runtime: IngressRuntimeInfo,
     pub(crate) peer_labels: BTreeMap<String, String>,
+    /// Friendly peer display names keyed by daemon ULID, folded from the `peers` View.
+    pub(crate) peer_names: BTreeMap<String, String>,
+    /// Peer reachability keyed by daemon ULID, folded from the `peers` View.
+    pub(crate) peer_reachable: BTreeMap<String, bool>,
     pub(crate) logs: LogStreamState,
 
     // Interactive form buffers (empty by default so placeholders and visible labels stay crisp).
@@ -108,7 +115,7 @@ pub(crate) struct AppState {
     pub(crate) show_create_machine: bool,
     pub(crate) forward_port_input: TextEdit,
     pub(crate) preview_port_input: TextEdit,
-    pub(crate) resolved_preview: Option<(String, u16, String, String)>,
+    pub(crate) resolved_preview: Option<ResolvedPreview>,
     pub(crate) log_components_input: TextEdit,
     pub(crate) log_filter_input: TextEdit,
     pub(crate) confirm_action: Option<ConfirmAction>,
@@ -133,7 +140,8 @@ impl Default for AppState {
             decision_errors: BTreeMap::new(),
             host_config: HostConfigState::default(),
             capabilities: caps,
-            context_name: "personal".into(),
+            context_name: "default".into(),
+            context_from_view: false,
             socket_path: caps.os.default_socket_hint().into(),
             daemon_status: DaemonStatus::Reconnecting,
             daemon_info: None,
@@ -169,6 +177,7 @@ impl Default for AppState {
             daemon_readiness: Vec::new(),
             decisions: Vec::new(),
             providers: Vec::new(),
+            enabling_runtime: None,
             operations: Vec::new(),
             pending_machine_submits: BTreeMap::new(),
             proxy_status: ProxyStatusView::default(),
@@ -179,6 +188,8 @@ impl Default for AppState {
             ingress_persona_catalog: Vec::new(),
             ingress_runtime: IngressRuntimeInfo::default(),
             peer_labels: BTreeMap::new(),
+            peer_names: BTreeMap::new(),
+            peer_reachable: BTreeMap::new(),
             logs: LogStreamState::default(),
             code_input: TextEdit::default(),
             rule_name_input: TextEdit::default(),
@@ -266,12 +277,59 @@ impl AppState {
     #[must_use]
     pub(crate) fn current_machine(&self) -> Option<&MachineInfo> {
         let sel = self.selected_machine.as_deref()?;
-        self.machines.iter().find(|m| m.machine == sel)
+        self.machines
+            .iter()
+            .find(|m| m.unique_key() == sel)
+            .or_else(|| self.machines.iter().find(|m| m.machine == sel))
     }
 
     #[must_use]
     pub(crate) fn self_daemon_id(&self) -> Option<&str> {
         self.daemon_info.as_ref().map(|d| d.id.as_str())
+    }
+
+    /// Resolves a daemon ULID or owner string into a friendly host display name from `peers` View.
+    #[must_use]
+    pub(crate) fn peer_display_name(&self, owner: &str) -> String {
+        if owner.is_empty() || owner == "local" {
+            return "local".into();
+        }
+        if let Some(name) = self.peer_names.get(owner)
+            && !name.is_empty()
+        {
+            return name.clone();
+        }
+        let lowered = owner.trim().to_ascii_lowercase();
+        if let Some(label) = self.peer_labels.get(&lowered)
+            && !label.is_empty()
+        {
+            return label.clone();
+        }
+        if self.self_daemon_id() == Some(owner) {
+            return "this host".into();
+        }
+        if owner.starts_with("dmn_") && owner.len() > 14 {
+            return format!("{}…", &owner[..12]);
+        }
+        owner.to_owned()
+    }
+
+    /// True when both the row itself and its owning peer (if known in `peers` / `coverage`) are reachable.
+    #[must_use]
+    pub(crate) fn is_peer_reachable(&self, owner: &str, row_reachable: bool) -> bool {
+        if !row_reachable {
+            return false;
+        }
+        if let Some(&peer_ok) = self.peer_reachable.get(owner)
+            && !peer_ok
+        {
+            return false;
+        }
+        !self.machines_coverage_warnings.iter().any(|w| {
+            (w.source == owner || w.source.starts_with(&format!("{owner}/")))
+                && (w.status.eq_ignore_ascii_case("unavailable")
+                    || w.freshness.eq_ignore_ascii_case("unavailable"))
+        })
     }
 
     #[must_use]
@@ -537,6 +595,7 @@ impl AppState {
     /// Resolves a machine's server-side preview URL (`POST /v1/preview/url`) off the UI thread.
     pub(crate) fn resolve_preview_url(
         &mut self,
+        machine_key: String,
         machine: String,
         port: u16,
         instance: Option<String>,
@@ -548,6 +607,7 @@ impl AppState {
         }
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::ResolvePreviewUrl {
+                machine_key,
                 machine: machine.clone(),
                 port,
                 instance,
@@ -556,7 +616,14 @@ impl AppState {
             self.set_toast(format!("Opening {machine} :{port}…"));
         } else {
             let clean = format!("https://{}-{port}.boat.dev", machine.replace('/', "-"));
-            self.resolved_preview = Some((machine, port, clean.clone(), "token_url".into()));
+            self.resolved_preview = Some(ResolvedPreview {
+                machine_key,
+                machine,
+                instance,
+                port,
+                url: clean.clone(),
+                access: "token_url".into(),
+            });
             self.set_toast(format!("Opened {clean}"));
         }
     }

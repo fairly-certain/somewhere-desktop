@@ -11,7 +11,7 @@ use crate::backend::repair;
 use crate::backend::worker_submit::{clear_pending_submit, handle_submit_intent};
 use crate::backend::{
     BackendCommand, apply_view_page, apply_view_page_scoped, probe_and_refresh, push_notice,
-    update_operation_record,
+    update_operation_record, views,
 };
 use crate::model::DaemonStatus;
 use crate::state::AppState;
@@ -54,16 +54,17 @@ fn attach_view_subs(
     }
     for view_name in [
         "daemon",
+        "contexts",
+        "peers",
+        "providers",
         "machines",
         "vpn",
         "rules",
         "decisions",
-        "providers",
         "endpoints",
         "shares",
         "grants",
         "personas",
-        "peers",
         "secrets_providers",
         "secrets_bindings",
     ] {
@@ -203,6 +204,15 @@ pub(crate) fn run_worker(
             BackendCommand::SaveApprovals { rules } => {
                 repair::save_approvals_from_worker(&app, &rules);
             }
+            BackendCommand::EnableLocalRuntime { kind } => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    repair::enable_local_runtime_from_worker(&core, &app, &kind, &worker_tx);
+                } else {
+                    app.update(|s, _tx| s.enabling_runtime = None);
+                }
+            }
             BackendCommand::ProbeAndRefresh => {
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
@@ -245,7 +255,7 @@ pub(crate) fn run_worker(
             BackendCommand::RefreshDecisions => {
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
-                    && let Ok(page) = core.view("decisions".into(), None, None, None)
+                    && let Ok(page) = views::read_full_view(&core, "decisions", None)
                 {
                     apply_view_page(&app, "decisions", None, page);
                 }
@@ -253,8 +263,7 @@ pub(crate) fn run_worker(
             BackendCommand::RefreshReadiness { subject, instance } => {
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
-                    && let Ok(page) =
-                        core.view_of("readiness".into(), subject.clone(), None, None, None)
+                    && let Ok(page) = views::read_full_view(&core, "readiness", Some(&subject))
                 {
                     apply_view_page_scoped(
                         &app,
@@ -329,7 +338,7 @@ pub(crate) fn run_worker(
                                 s.auto_in_flight_ops.remove(&op_fail);
                                 s.decision_errors.insert(op_fail, msg_inline);
                             });
-                            if let Ok(page) = core.view("decisions".into(), None, None, None) {
+                            if let Ok(page) = views::read_full_view(&core, "decisions", None) {
                                 apply_view_page(&app, "decisions", None, page);
                             }
                             push_notice(&app, msg, true);
@@ -344,7 +353,7 @@ pub(crate) fn run_worker(
                             s.auto_in_flight_ops.remove(&op_fail);
                             s.decision_errors.insert(op_fail, msg_inline);
                         });
-                        if let Ok(page) = core.view("decisions".into(), None, None, None) {
+                        if let Ok(page) = views::read_full_view(&core, "decisions", None) {
                             apply_view_page(&app, "decisions", None, page);
                         }
                         push_notice(&app, msg, true);
@@ -442,6 +451,7 @@ pub(crate) fn run_worker(
                 });
             }
             BackendCommand::ResolvePreviewUrl {
+                machine_key,
                 machine,
                 port,
                 instance,
@@ -454,6 +464,7 @@ pub(crate) fn run_worker(
                         &core,
                         &app,
                         &worker_tx,
+                        machine_key,
                         machine,
                         port,
                         instance,

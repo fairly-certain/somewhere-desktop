@@ -168,7 +168,12 @@ pub(crate) fn decode_machines(page: &ViewPage) -> Vec<MachineInfo> {
             preview_capable: bool_at(current, &["preview_capable"]).unwrap_or(false),
         });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.machine.cmp(&b.machine)));
+    out.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.machine.cmp(&b.machine))
+            .then_with(|| a.owner.cmp(&b.owner))
+    });
     out
 }
 
@@ -425,7 +430,42 @@ pub(crate) fn decode_readiness(page: &ViewPage) -> Vec<ReadinessStep> {
     out
 }
 
-/// Decodes a `providers` View page.
+fn format_data_locality(current: &Value) -> Option<String> {
+    let loc = current
+        .get("data_locality")
+        .or_else(|| {
+            current
+                .get("economics")
+                .and_then(|e| e.get("data_locality"))
+        })
+        .filter(|v| v.is_object())?;
+    let residency = str_at(loc, &["residency"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let region = str_at(loc, &["region"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jurisdiction = str_at(loc, &["jurisdiction"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let norm = |s: &str| {
+        if s.len() <= 2 && s.chars().all(|c| c.is_ascii_alphabetic()) {
+            s.to_ascii_uppercase()
+        } else {
+            s.to_owned()
+        }
+    };
+    match (residency, region) {
+        (Some(res), Some(reg)) if !res.eq_ignore_ascii_case(reg) => {
+            Some(format!("{} · {}", norm(res), reg))
+        }
+        (Some(res), _) => Some(norm(res)),
+        (None, Some(reg)) => Some(reg.to_owned()),
+        (None, None) => jurisdiction.map(norm),
+    }
+}
+
+/// Decodes a `providers` View page, preserving federated owner, source, reachability, and locality.
 #[must_use]
 pub(crate) fn decode_providers(page: &ViewPage) -> Vec<ProviderItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
@@ -446,6 +486,23 @@ pub(crate) fn decode_providers(page: &ViewPage) -> Vec<ProviderItem> {
         if instance.is_empty() {
             continue;
         }
+        let owner = str_at(row, &["owner"])
+            .or_else(|| str_at(row, &["origin"]))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local")
+            .to_owned();
+        let source = str_at(row, &["source"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or("providers")
+            .to_owned();
+        let owner_freshness = str_at(row, &["owner_freshness"])
+            .or_else(|| str_at(row, &["freshness"]))
+            .unwrap_or("current");
+        let reachable = bool_at(row, &["reachable"]).unwrap_or(true)
+            && !owner_freshness.eq_ignore_ascii_case("unavailable")
+            && !owner_freshness.eq_ignore_ascii_case("unreachable");
+        let locality = format_data_locality(current);
+        let key = format!("{owner}:{instance}");
         let cap_known = bool_at(current, &["capacity", "known"]).unwrap_or(false);
         let mem = u64_at(current, &["capacity", "memory_mib"]).unwrap_or(0);
         let res = u64_at(current, &["capacity", "reserved_mib"]).unwrap_or(0);
@@ -462,6 +519,11 @@ pub(crate) fn decode_providers(page: &ViewPage) -> Vec<ProviderItem> {
             "local".into()
         };
         out.push(ProviderItem {
+            key,
+            owner,
+            source,
+            reachable,
+            locality,
             instance,
             kind: str_at(current, &["kind"]).unwrap_or("unknown").to_owned(),
             health: str_at(current, &["health"]).unwrap_or("unknown").to_owned(),
@@ -472,6 +534,29 @@ pub(crate) fn decode_providers(page: &ViewPage) -> Vec<ProviderItem> {
         });
     }
     out
+}
+
+/// Decodes the active workspace context name from a `contexts` View page.
+#[must_use]
+pub(crate) fn decode_active_context(page: &ViewPage) -> Option<String> {
+    let root: Value = serde_json::from_str(&page.body).ok()?;
+    if let Some(rows) = root.get("rows").and_then(Value::as_array) {
+        for row in rows {
+            let cur = row.get("current").unwrap_or(row);
+            if bool_at(cur, &["active"]).unwrap_or(false)
+                && let Some(name) = str_at(cur, &["name"])
+                    .or_else(|| str_at(row, &["key"]))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    str_at(&root, &["active"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Decodes a `line` frame from `GET /v1/output/{machine}`.
@@ -691,7 +776,80 @@ mod tests {
         let providers = decode_providers(&sample_page("providers", "kernel-view-providers.json"));
         assert_eq!(providers.len(), 2);
         assert!(providers[0].primary);
+        assert_eq!(providers[0].key, "dmn_00000000000000000000000001:local");
+        assert!(providers[0].reachable);
         assert_eq!(providers[1].cost_label, "EUR 0.120/h");
+
+        // Federated providers with same instance name ("local") across two peers stay distinct
+        // and unreachable peer providers never report healthy.
+        let fed_providers = ViewPage {
+            name: "providers".into(),
+            body: serde_json::json!({
+                "rows": [
+                    {
+                        "key": "local",
+                        "owner": "dmn_01linux",
+                        "source": "providers",
+                        "reachable": true,
+                        "current": {
+                            "instance": "local",
+                            "kind": "firecracker",
+                            "health": "ok",
+                            "primary": true,
+                            "resources": 2,
+                            "data_locality": { "residency": "local" }
+                        }
+                    },
+                    {
+                        "key": "local",
+                        "owner": "dmn_02mac",
+                        "source": "dmn_02mac/providers",
+                        "reachable": false,
+                        "owner_freshness": "unavailable",
+                        "current": {
+                            "instance": "local",
+                            "kind": "apple",
+                            "health": "ok",
+                            "primary": false,
+                            "resources": 1,
+                            "data_locality": { "residency": "eu", "region": "fra" }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+            cursor: None,
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        };
+        let fed = decode_providers(&fed_providers);
+        assert_eq!(fed.len(), 2);
+        assert_eq!(fed[0].key, "dmn_01linux:local");
+        assert_eq!(fed[1].key, "dmn_02mac:local");
+        assert!(fed[0].is_healthy());
+        assert!(!fed[1].reachable);
+        assert!(!fed[1].is_healthy());
+        assert_eq!(fed[1].locality.as_deref(), Some("EU · fra"));
+
+        // Active workspace context decoding from `contexts` View.
+        let ctx_page = ViewPage {
+            name: "contexts".into(),
+            body: serde_json::json!({
+                "rows": [
+                    { "key": "default", "current": { "name": "default", "active": false } },
+                    { "key": "work", "current": { "name": "work", "active": true } }
+                ]
+            })
+            .to_string(),
+            cursor: None,
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        };
+        assert_eq!(decode_active_context(&ctx_page).as_deref(), Some("work"));
     }
 
     #[test]

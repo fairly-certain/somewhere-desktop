@@ -1,6 +1,6 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check fmt clippy test pins tokens snap snap-all install install-dev open clean
+.PHONY: run build check fmt clippy test pins tokens path-deps snap snap-all install install-dev open clean
 
 CARGO ?= cargo
 SCENE ?= overview
@@ -29,14 +29,17 @@ pins:
 tokens:
 	python3 scripts/check-design-tokens.py
 
-check: pins tokens fmt clippy test
+path-deps:
+	python3 scripts/check-path-deps.py
+
+check: pins tokens path-deps fmt clippy test
 
 snap:
 	$(CARGO) run -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"
 
 snap-all:
 	@mkdir -p /tmp/somewhere-desktop-snaps
-	@for scene in overview machines vpn vpn-code-entry operations linux-settings windows-settings offline; do \
+	@for scene in overview machines machines-controls federated-mesh vpn vpn-form vpn-discover vpn-code-entry operations linux-settings windows-settings offline; do \
 		for theme in dark light; do \
 			$(CARGO) run -- --snap "/tmp/somewhere-desktop-snaps/$$scene-$$theme.png" --scene "$$scene" --theme "$$theme"; \
 		done; \
