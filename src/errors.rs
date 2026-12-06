@@ -78,6 +78,33 @@ pub(crate) fn format_human_error(raw: &str, reason: Option<&str>) -> String {
     if lower.contains("stop it first, or delete it with force") {
         return "This machine is still running. Stop it first or confirm Stop & Delete.".into();
     }
+    if reason == Some("SW_VPN_HELPER_UPGRADE_REQUIRED")
+        || lower.contains("sw_vpn_helper_upgrade_required")
+    {
+        return "Your privileged VPN helper needs a one-time upgrade to v2. Run in Terminal: sudo sw admin vpn multi-helper install".into();
+    }
+    if reason == Some("SW_VPN_SPLIT_DNS_CONFLICT") {
+        return format!(
+            "Tailscale Split DNS conflict: {clean}. Inspect Tailscale DNS or explicitly adopt the domain before overwriting."
+        );
+    }
+    if reason == Some("SW_VPN_BRIDGE_NOT_READY") {
+        return "The local Split-Tunnel Gateway bridge doesn't have a Tailscale IP yet. Finish Tailscale OAuth setup (or wait a few seconds) and retry.".into();
+    }
+    if reason == Some("SW_VPN_INVALID_DOMAIN") {
+        return format!("Invalid Split DNS domain: {clean}");
+    }
+    if reason == Some("SW_VPN_ROUTE_UNAPPROVED") {
+        return "The gateway's synthetic subnet (198.18.0.0/16) isn't approved in Tailscale yet. Add the 2-line ACL snippet or approve the route in Tailscale Admin.".into();
+    }
+    if lower.contains("sw_vpn_ovpn_directive_denied") {
+        return format!(
+            "This .ovpn file contains a directive blocked by the root VPN helper allowlist: {clean}"
+        );
+    }
+    if reason == Some("SW_INTERACTIVE_ONLY") {
+        return "Storing a secret requires a direct interactive action from you in Somewhere Desktop or `sw secrets store`.".into();
+    }
     if reason == Some("SW_INGRESS_PORT_PINNED") {
         return "Another machine already holds that localhost port. Unpin the other machine first or use the *.sw.localhost URL.".into();
     }
@@ -114,5 +141,14 @@ mod tests {
         );
         assert!(op_err.contains("Integrate with 1Password CLI"));
         assert!(!op_err.contains("[ERROR]"));
+
+        let helper_err = format_human_error(
+            "SW_VPN_HELPER_UPGRADE_REQUIRED: legacy v1",
+            Some("SW_VPN_HELPER_UPGRADE_REQUIRED"),
+        );
+        assert!(helper_err.contains("sudo sw admin vpn multi-helper install"));
+
+        let bridge_err = format_human_error("no ip", Some("SW_VPN_BRIDGE_NOT_READY"));
+        assert!(bridge_err.contains("Tailscale IP"));
     }
 }

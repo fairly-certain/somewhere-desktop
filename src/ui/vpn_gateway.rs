@@ -9,6 +9,9 @@ use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::{card, field_group, kv_row, neutral_badge, status_pill};
+use crate::ui::vpn_gateway_wizard::{
+    oauth_setup_wizard, verify_capabilities_section, vpn_dropped_banner,
+};
 
 pub(crate) const TAILSCALE_OAUTH_CONSOLE_URL: &str =
     "https://login.tailscale.com/admin/settings/oauth";
@@ -179,10 +182,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
             ["off", "local-linux", "remote"],
         ),
     };
-    let current_idx = slugs
-        .iter()
-        .position(|s| *s == gw.placement)
-        .unwrap_or(if gw.placement == "off" { 0 } else { 1 });
+    let current_idx = slugs.iter().position(|s| *s == gw.placement);
 
     let pill = if !live {
         neutral_badge("Cached", p)
@@ -202,8 +202,19 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         status_pill("Offline", p.warning_colors(), p)
     };
 
-    let has_vpn_profile = !state.vpn_profiles.is_empty() || state.vpn.loaded;
-    let has_oauth = state.secrets.bindings.iter().any(|b| b.kind != "otp");
+    let has_vpn_profile = !state.vpn_profiles.is_empty();
+    let selected_oauth_name = {
+        let typed = gw.oauth_binding_input.text.trim();
+        if typed.is_empty() {
+            "tailscale-dns-oauth"
+        } else {
+            typed
+        }
+    };
+    let has_oauth = state.secrets.bindings.iter().any(|b| {
+        b.name == selected_oauth_name
+            || (b.kind != "otp" && (b.name.contains("tailscale") || b.name.contains("oauth")))
+    });
     let prereqs = row()
         .w_full()
         .min_w(0.0)
@@ -285,7 +296,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         .child(
             field_group(
                 "Where should the split-tunnel gateway run?",
-                SegmentedControl::new(&labels, Some(current_idx))
+                SegmentedControl::new(&labels, current_idx)
                     .label("Tailscale Split-Tunnel Gateway placement")
                     .width(None)
                     .on_pick(move |s: &mut AppState, idx: usize, _tx: &mut Tx| {
@@ -298,6 +309,10 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
             )
             .w_full(),
         );
+
+    if let Some(dropped) = vpn_dropped_banner(state, p) {
+        box_el = box_el.child(dropped);
+    }
 
     if gw.placement != "off" {
         let active_ip_label = match (
@@ -370,8 +385,8 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         );
     }
 
-    // Guided Tailscale OAuth setup + 1-click test strip (always visible so users can
-    // bind & verify OAuth before enabling or clearing stale Split DNS).
+    // Sequential 2-step Tailscale OAuth setup wizard (shown automatically when OAuth is
+    // not yet bound, or when toggled open) + 1-click Verify strip when OAuth is ready.
     let selected_oauth = gw.oauth_binding_input.text.trim().to_owned();
     let oauth_candidates: Vec<_> = state
         .secrets
@@ -379,65 +394,17 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         .iter()
         .filter(|b| b.kind != "otp")
         .collect();
-    if oauth_candidates.is_empty() {
-        box_el = box_el.child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(METRICS.gap_xs)
-                .child(
-                    text("Tailscale OAuth (for automatic Split DNS updates & cleanup): create an OAuth client with DNS: Write scope, save it in 1Password or Keychain, and bind it here.")
-                        .font(p.k.ty.small)
-                        .color(p.muted())
-                        .wrap()
-                        .w_full(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .items_center()
-                        .wrap()
-                        .gap(METRICS.gap_sm)
-                        .child(
-                            Button::new("Open Tailscale OAuth console ↗")
-                                .variant(ButtonVariant::Outline)
-                                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                                    open_console_url(s, tx, TAILSCALE_OAUTH_CONSOLE_URL);
-                                })
-                                .build(p.k)
-                                .key("vpn-gateway-open-oauth-console"),
-                        )
-                        .child(
-                            Button::new("Bind Tailscale OAuth…")
-                                .variant(ButtonVariant::Neutral)
-                                .disabled(!live)
-                                .on_press(|s: &mut AppState| {
-                                    s.open_secret_binding_form(
-                                        Some("tailscale-dns-oauth"),
-                                        None,
-                                        None,
-                                        Some("username_password"),
-                                        None,
-                                    );
-                                })
-                                .build(p.k)
-                                .key("vpn-gateway-setup-oauth"),
-                        ),
-                ),
-        );
-    } else {
+    if !has_oauth || gw.setup.wizard_open {
+        box_el = box_el.child(oauth_setup_wizard(state, p));
+    }
+    if has_oauth {
         let mut chips = row()
             .w_full()
             .min_w(0.0)
             .items_center()
             .wrap()
             .gap(METRICS.gap_xs)
-            .child(
-                text("Tailscale OAuth secret:")
-                    .font(p.k.ty.small)
-                    .color(p.muted()),
-            );
+            .child(text("Tailscale OAuth:").font(p.k.ty.small).color(p.muted()));
         for (idx, b) in oauth_candidates.iter().enumerate() {
             let active = if selected_oauth.is_empty() {
                 b.name == "tailscale-dns-oauth"
@@ -462,6 +429,14 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         }
         chips = chips
             .child(
+                Button::new("Verify gateway")
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(!live)
+                    .on_press(|s: &mut AppState| s.submit_vpn_gateway_verify())
+                    .build(p.k)
+                    .key("vpn-gateway-verify"),
+            )
+            .child(
                 Button::new("Test OAuth & DNS")
                     .variant(ButtonVariant::Neutral)
                     .disabled(!live)
@@ -470,31 +445,24 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                     .key("vpn-gateway-test-oauth"),
             )
             .child(
-                Button::new("Bind new…")
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| {
-                        s.open_secret_binding_form(
-                            Some("tailscale-dns-oauth"),
-                            None,
-                            None,
-                            Some("username_password"),
-                            None,
-                        );
-                    })
-                    .build(p.k)
-                    .key("vpn-gateway-setup-oauth"),
-            )
-            .child(
-                Button::new("OAuth console ↗")
-                    .variant(ButtonVariant::Outline)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                        open_console_url(s, tx, TAILSCALE_OAUTH_CONSOLE_URL);
-                    })
-                    .build(p.k)
-                    .key("vpn-gateway-open-oauth-console"),
+                Button::new(if gw.setup.wizard_open {
+                    "Hide setup wizard"
+                } else {
+                    "Update OAuth / ACL…"
+                })
+                .variant(ButtonVariant::Outline)
+                .disabled(!live)
+                .on_press(|s: &mut AppState| {
+                    s.vpn_gateway.setup.wizard_open = !s.vpn_gateway.setup.wizard_open;
+                })
+                .build(p.k)
+                .key("vpn-gateway-setup-oauth"),
             );
         box_el = box_el.child(chips);
+    }
+
+    if let Some(verify_el) = verify_capabilities_section(state, p) {
+        box_el = box_el.child(verify_el);
     }
 
     if let Some(ref test) = gw.oauth_test {

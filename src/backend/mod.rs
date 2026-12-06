@@ -247,6 +247,7 @@ pub(crate) fn apply_view_page_scoped(
             }
             "decisions" => {
                 s.decisions = decode::decode_decisions(&page);
+                s.deliver_pending_oauth_secret();
                 s.apply_desktop_auto_approve();
             }
             "providers" => {
@@ -345,6 +346,10 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
         if terminal {
             if capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS {
                 s.secrets.discovery.loading = false;
+            } else if capability == crate::vpn_gateway_setup::CAP_SECRETS_STORE
+                && !state.eq_ignore_ascii_case("succeeded")
+            {
+                s.vpn_gateway.setup.clear_pending_store();
             } else if capability == sw_names::VPN_PROFILES_DISCOVER_V1 {
                 s.vpn_discover.scanning = false;
             } else if capability.starts_with("vpn.") {
@@ -409,6 +414,7 @@ fn merge_vpn_gateway_state(s: &mut AppState, mut gw: crate::vpn_gateway::VpnGate
     let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
     let prev_test = s.vpn_gateway.oauth_test.clone();
     let prev_adv = s.vpn_gateway.show_advanced;
+    let prev_setup = s.vpn_gateway.setup.clone();
     if !prev_oauth.text.trim().is_empty() {
         gw.oauth_binding_input = prev_oauth;
     }
@@ -416,6 +422,7 @@ fn merge_vpn_gateway_state(s: &mut AppState, mut gw: crate::vpn_gateway::VpnGate
         gw.oauth_test = prev_test;
     }
     gw.show_advanced = prev_adv;
+    gw.setup = prev_setup;
     s.vpn_gateway = gw;
 }
 
@@ -428,6 +435,14 @@ pub(crate) fn apply_vpn_gateway_operation_update(
     }
     if let Some(packs) = update.packs {
         s.vpn_packs = packs;
+    }
+    if let Some(report) = update.verify_report {
+        s.vpn_gateway.setup.verify_report = Some(report);
+    }
+    if update.oauth_secret_stored && s.vpn_gateway.setup.verify_after_store {
+        s.vpn_gateway.setup.clear_pending_store();
+        s.vpn_gateway.setup.wizard_open = false;
+        s.submit_vpn_gateway_verify();
     }
 }
 

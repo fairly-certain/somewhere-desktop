@@ -6,6 +6,10 @@ use serde_json::Value;
 use sw_client_core::{OperationRecord, ViewPage};
 
 use crate::state::AppState;
+use crate::vpn_gateway_setup::{
+    CAP_SECRETS_STORE, CAP_VPN_GATEWAY_VERIFY, GatewayVerifyReportItem, VpnGatewaySetupState,
+    decode_gateway_verify_result,
+};
 
 /// Canonical capability names re-exported from `sw-names`.
 pub(crate) const CAP_VPN_GATEWAY_RECONCILE: &str = sw_names::VPN_GATEWAY_RECONCILE_V1;
@@ -54,6 +58,7 @@ pub(crate) struct VpnGatewaySplitDnsState {
     pub(crate) target_ip_input: TextEdit,
     pub(crate) oauth_binding_input: TextEdit,
     pub(crate) show_advanced: bool,
+    pub(crate) setup: VpnGatewaySetupState,
 }
 
 impl Default for VpnGatewaySplitDnsState {
@@ -74,6 +79,7 @@ impl Default for VpnGatewaySplitDnsState {
             target_ip_input: TextEdit::default(),
             oauth_binding_input: TextEdit::default(),
             show_advanced: false,
+            setup: VpnGatewaySetupState::default(),
         }
     }
 }
@@ -131,6 +137,8 @@ pub(crate) struct VpnPackItem {
 pub(crate) struct VpnGatewayOperationUpdate {
     pub(crate) gateway_split_dns: Option<VpnGatewaySplitDnsState>,
     pub(crate) packs: Option<Vec<VpnPackItem>>,
+    pub(crate) verify_report: Option<GatewayVerifyReportItem>,
+    pub(crate) oauth_secret_stored: bool,
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -218,6 +226,7 @@ fn decode_gateway_row(obj: &Value) -> VpnGatewaySplitDnsState {
         target_ip_input,
         oauth_binding_input: TextEdit::default(),
         show_advanced: false,
+        setup: VpnGatewaySetupState::default(),
     }
 }
 
@@ -376,8 +385,15 @@ pub(crate) fn decode_vpn_gateway_operation(op: &OperationRecord) -> VpnGatewayOp
                     target_ip_input,
                     oauth_binding_input: TextEdit::default(),
                     show_advanced: false,
+                    setup: VpnGatewaySetupState::default(),
                 });
             }
+        }
+        CAP_VPN_GATEWAY_VERIFY => {
+            update.verify_report = decode_gateway_verify_result(res);
+        }
+        CAP_SECRETS_STORE => {
+            update.oauth_secret_stored = true;
         }
         CAP_VPN_PACKS_OBSERVE => {
             if let Some(arr) = res.get("packs").and_then(Value::as_array) {

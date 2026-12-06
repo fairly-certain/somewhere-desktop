@@ -83,9 +83,19 @@ pub(super) fn handle_submit_intent(
                             s.pending_vpn_submit = None;
                         }
                         let triggered_id = item.id.clone();
+                        let is_secrets_store =
+                            capability == crate::vpn_gateway_setup::CAP_SECRETS_STORE;
+                        if is_secrets_store && s.vpn_gateway.setup.pending_oauth_secret.is_some() {
+                            s.vpn_gateway.setup.pending_store_op_id = Some(triggered_id.clone());
+                        }
                         s.triggered_operations.insert(triggered_id);
                         s.operations.insert(0, item);
                         s.operations.truncate(MAX_OPERATIONS);
+                        if is_secrets_store && op_failed_err.is_some() {
+                            s.vpn_gateway.setup.clear_pending_store();
+                        } else if is_secrets_store {
+                            s.deliver_pending_oauth_secret();
+                        }
                         s.apply_desktop_auto_approve();
                         if let Some(url) = launch_now {
                             if let Some(m_key) = machine {

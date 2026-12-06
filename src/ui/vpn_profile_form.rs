@@ -218,6 +218,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                         "Password (stored 0600, cleared on save)",
                         TextInput::new(&form.password_input)
                             .label("VPN password")
+                            .secure()
                             .placeholder(if is_edit {
                                 "Leave blank to keep saved password"
                             } else {
@@ -492,6 +493,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                     "Private key passphrase (optional)",
                     TextInput::new(&form.passphrase_input)
                         .label("Private key passphrase")
+                        .secure()
                         .placeholder("Optional private key passphrase")
                         .width(None)
                         .disabled(!live)

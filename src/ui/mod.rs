@@ -22,6 +22,7 @@ mod sidebar;
 mod vpn;
 mod vpn_discover;
 mod vpn_gateway;
+mod vpn_gateway_wizard;
 mod vpn_profile_form;
 mod vpn_profiles;
 

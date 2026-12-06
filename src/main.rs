@@ -29,6 +29,7 @@ mod theme;
 mod ui;
 mod vpn_discover;
 mod vpn_gateway;
+mod vpn_gateway_setup;
 mod vpn_profiles;
 
 use rune::{App, AppSpec};
