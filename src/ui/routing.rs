@@ -20,7 +20,6 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     root = root
         .child(vpn_gateway::split_gateway_card(state, p))
         .child(vpn::rules_card(state, p))
-        .child(vpn::setup_gateway_card(state, p))
         .child(readiness_card(
             "DNS & routing health",
             &state.vpn_readiness,

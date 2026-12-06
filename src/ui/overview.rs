@@ -260,42 +260,43 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         }
     }
 
-    // Hero 2: Side-by-side Work VPN quick toggle + Operations / Activity card.
+    // Hero 2: Side-by-side Multi-VPN quick toggle + Operations / Activity card.
     let vpn_busy = state.vpn_activity().is_some();
     let connected_profiles = state
         .vpn_profiles
         .iter()
         .filter(|pr| pr.is_connected())
         .count();
+    let primary_profile = state
+        .vpn_profiles
+        .iter()
+        .find(|pr| pr.default)
+        .or_else(|| state.vpn_profiles.first());
     let vpn_pill = if !live {
         neutral_badge("Cached", p)
     } else if state.pending_code_decision().is_some() {
         status_pill("Needs code", p.warning_colors(), p)
-    } else if (state.vpn.is_connected() && state.vpn.health_ok) || connected_profiles > 0 {
+    } else if connected_profiles > 0 {
         status_pill("Connected", p.success_colors(), p)
-    } else if state.vpn.is_connected() {
-        status_pill("Degraded", p.warning_colors(), p)
     } else {
         neutral_badge("Off", p)
     };
 
     let vpn_summary = if !state.vpn_profiles.is_empty() {
+        let gw_note = if state.vpn_gateway.placement == "off" {
+            "Tailscale sharing off"
+        } else if state.vpn_gateway.healthy {
+            "Tailscale sharing healthy"
+        } else {
+            "Tailscale sharing needs attention"
+        };
         format!(
-            "{}/{} VPN connections active · {} routing rules configured",
+            "{}/{} VPN connections active · {gw_note}",
             connected_profiles,
             state.vpn_profiles.len(),
-            state.rules.len()
         )
     } else {
-        format!(
-            "Placement: {} · {} routing rules configured",
-            if state.vpn.placement.is_empty() {
-                "-"
-            } else {
-                &state.vpn.placement
-            },
-            state.rules.len()
-        )
+        "No VPN profiles configured yet. Import an OpenVPN or WireGuard config in VPN.".into()
     };
 
     let vpn_action_btn = if state.pending_code_decision().is_some() {
@@ -304,40 +305,33 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .on_press(|s: &mut AppState| s.section = Section::Vpn)
             .build(p.k)
             .key("overview-vpn-code")
-    } else if state.vpn.is_connected() {
-        Button::new(if vpn_busy { "Working…" } else { "Disconnect" })
-            .variant(ButtonVariant::Neutral)
-            .disabled(!live || vpn_busy)
-            .on_press(|s: &mut AppState| {
-                s.submit_intent(
-                    sw_names::VPN_DISCONNECT_V1,
-                    "{}".into(),
-                    "Disconnect work VPN",
-                    None,
-                    None,
-                );
-            })
-            .build(p.k)
-            .key("overview-vpn-disconnect")
-    } else {
-        Button::new(if vpn_busy {
-            "Connecting…"
+    } else if let Some(prof) = primary_profile {
+        let id = prof.id.clone();
+        if prof.is_connected() {
+            Button::new(if vpn_busy { "Working…" } else { "Disconnect" })
+                .variant(ButtonVariant::Neutral)
+                .disabled(!live || vpn_busy)
+                .on_press(move |s: &mut AppState| s.submit_vpn_profile_disconnect(&id))
+                .build(p.k)
+                .key("overview-vpn-disconnect")
         } else {
-            "Connect VPN"
-        })
-        .variant(ButtonVariant::Contrast)
-        .disabled(!live || vpn_busy)
-        .on_press(|s: &mut AppState| {
-            s.submit_intent(
-                sw_names::VPN_CONNECT_V1,
-                "{}".into(),
-                "Connect work VPN",
-                None,
-                None,
-            );
-        })
-        .build(p.k)
-        .key("overview-vpn-connect")
+            Button::new(if vpn_busy {
+                "Connecting…"
+            } else {
+                "Connect VPN"
+            })
+            .variant(ButtonVariant::Contrast)
+            .disabled(!live || vpn_busy)
+            .on_press(move |s: &mut AppState| s.submit_vpn_profile_connect(&id))
+            .build(p.k)
+            .key("overview-vpn-connect")
+        }
+    } else {
+        Button::new("Import VPN")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut AppState| s.section = Section::Vpn)
+            .build(p.k)
+            .key("overview-vpn-import")
     };
 
     let vpn_card = card(p)
@@ -346,12 +340,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .items_center()
                 .gap(METRICS.gap_sm)
-                .child(
-                    text("Work VPN")
-                        .font(p.card_title())
-                        .color(p.text())
-                        .grow(1.0),
-                )
+                .child(text("VPN").font(p.card_title()).color(p.text()).grow(1.0))
                 .child(vpn_pill),
         )
         .child(Divider::horizontal().build(p.k))

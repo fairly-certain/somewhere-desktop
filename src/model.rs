@@ -271,11 +271,6 @@ impl VpnView {
     pub(crate) fn is_connected(&self) -> bool {
         self.state.eq_ignore_ascii_case("connected")
     }
-
-    #[must_use]
-    pub(crate) fn is_off(&self) -> bool {
-        self.state.eq_ignore_ascii_case("off")
-    }
 }
 
 /// Kind of row in the `rules` View.
