@@ -88,6 +88,9 @@ pub(super) fn handle_submit_intent(
                         if is_secrets_store && s.vpn_gateway.setup.pending_oauth_secret.is_some() {
                             s.vpn_gateway.setup.pending_store_op_id = Some(triggered_id.clone());
                         }
+                        if capability == crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY {
+                            s.vpn_gateway.setup.bind_verify_op(triggered_id.clone());
+                        }
                         s.triggered_operations.insert(triggered_id);
                         s.operations.insert(0, item);
                         s.operations.truncate(MAX_OPERATIONS);
@@ -186,12 +189,16 @@ pub(super) fn clear_pending_submit(
     let is_vpn = capability.starts_with("vpn.");
     let is_secret_items = capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS;
     let is_vpn_discover = capability == sw_names::VPN_PROFILES_DISCOVER_V1;
+    let is_vpn_verify = capability == crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY;
     app.update(move |s, _tx| {
         if let Some(t) = target {
             s.pending_machine_submits.remove(&t);
         }
         if is_vpn {
             s.pending_vpn_submit = None;
+        }
+        if is_vpn_verify {
+            s.vpn_gateway.setup.drop_queued_verify_request();
         }
         if is_secret_items {
             s.secrets.discovery.loading = false;

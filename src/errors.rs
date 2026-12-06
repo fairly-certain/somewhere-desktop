@@ -97,6 +97,22 @@ pub(crate) fn format_human_error(raw: &str, reason: Option<&str>) -> String {
     if reason == Some("SW_VPN_ROUTE_UNAPPROVED") {
         return "The gateway's synthetic subnet (198.18.0.0/16) isn't approved in Tailscale yet. Add the 2-line ACL snippet or approve the route in Tailscale Admin.".into();
     }
+    if reason == Some("SW_VPN_OS_DNS_HIJACKED") || lower.contains("sw_vpn_os_dns_hijacked") {
+        return "Your OS DNS resolver has a higher-priority non-Tailscale entry overriding Tailscale Split DNS. Remove the conflicting DNS resolver or VPN override, then re-run Verify.".into();
+    }
+    if reason == Some("SW_VPN_DNS_BYPASSED") || lower.contains("sw_vpn_dns_bypassed") {
+        return "Native OS DNS resolved a work domain to a public IP instead of the gateway's synthetic prefix (198.18.0.0/16). Reconcile Split DNS and ensure Tailscale DNS is enabled.".into();
+    }
+    if reason == Some("SW_VPN_TUNNEL_BLACKHOLE") || lower.contains("sw_vpn_tunnel_blackhole") {
+        return "The work domain resolved to the gateway, but the TLS connection through the VPN tunnel timed out. Reconnect the work VPN profile and re-run Verify.".into();
+    }
+    if reason == Some("SW_VPN_UNBOUND_EGRESS") || lower.contains("sw_vpn_unbound_egress") {
+        return "The VPN is connected, but its tunnel interface or scoped route is missing. Protected traffic was refused to prevent a leak — reconnect the VPN profile and retry.".into();
+    }
+    if reason == Some("SW_VPN_PROFILE_UNAVAILABLE") || lower.contains("sw_vpn_profile_unavailable")
+    {
+        return "The VPN profile owning that work domain is disconnected. Somewhere refused to fail over to another profile — reconnect that VPN profile and retry.".into();
+    }
     if lower.contains("sw_vpn_ovpn_directive_denied") {
         return format!(
             "This .ovpn file contains a directive blocked by the root VPN helper allowlist: {clean}"
@@ -150,5 +166,20 @@ mod tests {
 
         let bridge_err = format_human_error("no ip", Some("SW_VPN_BRIDGE_NOT_READY"));
         assert!(bridge_err.contains("Tailscale IP"));
+
+        let hijacked = format_human_error("dns order", Some("SW_VPN_OS_DNS_HIJACKED"));
+        assert!(hijacked.contains("non-Tailscale"));
+
+        let bypassed = format_human_error("public ip", Some("SW_VPN_DNS_BYPASSED"));
+        assert!(bypassed.contains("public IP"));
+
+        let blackhole = format_human_error("tls timeout", Some("SW_VPN_TUNNEL_BLACKHOLE"));
+        assert!(blackhole.contains("TLS connection"));
+
+        let unbound = format_human_error("no utun", Some("SW_VPN_UNBOUND_EGRESS"));
+        assert!(unbound.contains("prevent a leak"));
+
+        let unavailable = format_human_error("down", Some("SW_VPN_PROFILE_UNAVAILABLE"));
+        assert!(unavailable.contains("fail over"));
     }
 }

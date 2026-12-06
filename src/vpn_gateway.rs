@@ -137,6 +137,7 @@ pub(crate) struct VpnPackItem {
 pub(crate) struct VpnGatewayOperationUpdate {
     pub(crate) gateway_split_dns: Option<VpnGatewaySplitDnsState>,
     pub(crate) packs: Option<Vec<VpnPackItem>>,
+    pub(crate) verify_op_id: Option<String>,
     pub(crate) verify_report: Option<GatewayVerifyReportItem>,
     pub(crate) oauth_secret_stored: bool,
 }
@@ -390,6 +391,7 @@ pub(crate) fn decode_vpn_gateway_operation(op: &OperationRecord) -> VpnGatewayOp
             }
         }
         CAP_VPN_GATEWAY_VERIFY => {
+            update.verify_op_id = Some(op.id.clone());
             update.verify_report = decode_gateway_verify_result(res);
         }
         CAP_SECRETS_STORE => {

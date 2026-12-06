@@ -1,6 +1,7 @@
 //! Single-paste Tailscale OAuth setup state (`secrets.store.v1`), live capability
 //! verification (`vpn.gateway.verify.v1`), and tagged gateway re-authentication.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use rune::TextEdit;
@@ -58,6 +59,11 @@ pub(crate) struct GatewayVerifyReportItem {
     pub(crate) helper_warning: Option<String>,
     pub(crate) gateway_ip: Option<String>,
     pub(crate) advertised_prefix: Option<String>,
+    pub(crate) vantage_point: Option<String>,
+    pub(crate) checked_at: Option<String>,
+    pub(crate) setup_verdict: String,
+    pub(crate) local_reachability: String,
+    pub(crate) peer_reachability: String,
     pub(crate) capabilities: Vec<GatewayCapabilityCheckItem>,
     pub(crate) next_action: Option<String>,
 }
@@ -74,6 +80,12 @@ pub(crate) struct VpnGatewaySetupState {
     pub(crate) pending_store_op_id: Option<String>,
     pub(crate) pending_store_binding: Option<String>,
     pub(crate) verify_after_store: bool,
+    pub(crate) identity_epoch: u64,
+    pub(crate) verify_seq: u64,
+    pub(crate) latest_verify_seq: u64,
+    pub(crate) queued_verify_requests: VecDeque<(u64, u64)>,
+    pub(crate) verify_op_meta: HashMap<String, (u64, u64)>,
+    pub(crate) latest_verify_op_id: Option<String>,
     pub(crate) verify_report: Option<GatewayVerifyReportItem>,
 }
 
@@ -84,6 +96,73 @@ impl VpnGatewaySetupState {
         self.pending_store_op_id = None;
         self.pending_store_binding = None;
         self.verify_after_store = false;
+    }
+
+    /// Invalidates any displayed or in-flight Verify report when gateway identity changes.
+    pub(crate) fn on_gateway_identity_changed(&mut self) {
+        self.identity_epoch = self.identity_epoch.wrapping_add(1);
+        self.verify_seq = self.verify_seq.wrapping_add(1);
+        self.latest_verify_seq = self.verify_seq;
+        self.verify_report = None;
+        self.latest_verify_op_id = None;
+    }
+
+    /// Captures a new monotonic Verify sequence and current gateway identity epoch when
+    /// enqueueing a Verify operation, immediately superseding any earlier in-flight Verify.
+    pub(crate) fn begin_verify_request(&mut self) {
+        self.verify_seq = self.verify_seq.wrapping_add(1);
+        self.latest_verify_seq = self.verify_seq;
+        self.latest_verify_op_id = None;
+        self.queued_verify_requests
+            .push_back((self.verify_seq, self.identity_epoch));
+    }
+
+    /// Binds a newly submitted `vpn.gateway.verify.v1` operation ID to the sequence and
+    /// gateway identity epoch captured when the user triggered Verify.
+    pub(crate) fn bind_verify_op(&mut self, op_id: String) {
+        let Some((seq, epoch)) = self.queued_verify_requests.pop_front() else {
+            return;
+        };
+        self.verify_op_meta.insert(op_id.clone(), (seq, epoch));
+        if seq == self.latest_verify_seq && epoch == self.identity_epoch {
+            self.latest_verify_op_id = Some(op_id);
+        }
+    }
+
+    /// Drops a queued verify request if submission failed before creating a daemon operation.
+    pub(crate) fn drop_queued_verify_request(&mut self) {
+        let _ = self.queued_verify_requests.pop_front();
+    }
+
+    /// Applies a completed Verify report only if its originating operation is the latest
+    /// bound Verify request for the current gateway identity epoch and IP.
+    pub(crate) fn apply_verify_report(
+        &mut self,
+        op_id: Option<&str>,
+        placement: &str,
+        current_gateway_ip: Option<&str>,
+        report: GatewayVerifyReportItem,
+    ) {
+        let Some(id) = op_id else {
+            return;
+        };
+        let Some((seq, recorded_epoch)) = self.verify_op_meta.remove(id) else {
+            return;
+        };
+        if seq != self.latest_verify_seq
+            || recorded_epoch != self.identity_epoch
+            || self.latest_verify_op_id.as_deref() != Some(id)
+        {
+            return;
+        }
+        let ip_mismatch = report
+            .gateway_ip
+            .as_deref()
+            .is_some_and(|rip| placement == "off" || current_gateway_ip != Some(rip));
+        if ip_mismatch {
+            return;
+        }
+        self.verify_report = Some(report);
     }
 }
 
@@ -137,6 +216,7 @@ pub(crate) fn decode_gateway_verify_result(res: &Value) -> Option<GatewayVerifyR
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let capabilities = res
         .get("capabilities")
         .and_then(Value::as_array)
@@ -154,7 +234,7 @@ pub(crate) fn decode_gateway_verify_result(res: &Value) -> Option<GatewayVerifyR
         })
         .unwrap_or_default();
     Some(GatewayVerifyReportItem {
-        ok: res.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        ok,
         helper_protocol: res
             .get("helper_protocol")
             .and_then(Value::as_u64)
@@ -163,6 +243,13 @@ pub(crate) fn decode_gateway_verify_result(res: &Value) -> Option<GatewayVerifyR
         helper_warning: str_opt(res, "helper_warning"),
         gateway_ip: str_opt(res, "gateway_ip"),
         advertised_prefix: str_opt(res, "advertised_prefix"),
+        vantage_point: str_opt(res, "vantage_point"),
+        checked_at: str_opt(res, "checked_at"),
+        setup_verdict: str_opt(res, "setup_verdict")
+            .unwrap_or_else(|| if ok { "ok" } else { "fail" }.into()),
+        local_reachability: str_opt(res, "local_reachability")
+            .unwrap_or_else(|| "unverified".into()),
+        peer_reachability: str_opt(res, "peer_reachability").unwrap_or_else(|| "unverified".into()),
         capabilities,
         next_action: str_opt(res, "next_action"),
     })
@@ -170,6 +257,9 @@ pub(crate) fn decode_gateway_verify_result(res: &Value) -> Option<GatewayVerifyR
 
 impl AppState {
     pub(crate) fn submit_vpn_gateway_verify(&mut self) {
+        if self.is_live() && self.backend.is_some() {
+            self.vpn_gateway.setup.begin_verify_request();
+        }
         let mut payload = serde_json::json!({});
         let oauth = self.vpn_gateway.oauth_binding_input.text.trim();
         if !oauth.is_empty() {
@@ -325,5 +415,240 @@ mod tests {
         let dbg = format!("{sec:?}");
         assert!(!dbg.contains("top-secret-value"));
         assert!(dbg.contains("REDACTED"));
+    }
+
+    #[test]
+    fn decodes_typed_verdicts_and_legacy_verify_payloads() {
+        let full = serde_json::json!({
+            "ok": false,
+            "helper_protocol": 2,
+            "gateway_ip": "100.64.0.42",
+            "advertised_prefix": "198.18.0.0/16",
+            "vantage_point": "local-macos",
+            "checked_at": "2026-12-06T18:30:00Z",
+            "setup_verdict": "ok",
+            "local_reachability": "fail",
+            "peer_reachability": "unverified",
+            "capabilities": [
+                {
+                    "capability": "os_dns_resolution",
+                    "state": "fail",
+                    "detail": "Resolved corp.example to public IP",
+                    "fix": "Reconcile Split DNS"
+                }
+            ]
+        });
+        let report = decode_gateway_verify_result(&full).expect("full verify report");
+        assert!(!report.ok);
+        assert_eq!(report.helper_protocol, 2);
+        assert_eq!(report.vantage_point.as_deref(), Some("local-macos"));
+        assert_eq!(report.checked_at.as_deref(), Some("2026-12-06T18:30:00Z"));
+        assert_eq!(report.setup_verdict, "ok");
+        assert_eq!(report.local_reachability, "fail");
+        assert_eq!(report.peer_reachability, "unverified");
+        assert_eq!(report.capabilities.len(), 1);
+
+        let legacy_ok = serde_json::json!({
+            "ok": true,
+            "helper_protocol": 2,
+            "capabilities": []
+        });
+        let legacy_ok_report =
+            decode_gateway_verify_result(&legacy_ok).expect("legacy ok verify report");
+        assert_eq!(legacy_ok_report.setup_verdict, "ok");
+        assert_eq!(legacy_ok_report.local_reachability, "unverified");
+        assert_eq!(legacy_ok_report.peer_reachability, "unverified");
+        assert_eq!(legacy_ok_report.vantage_point, None);
+        assert_eq!(legacy_ok_report.checked_at, None);
+
+        let legacy_fail = serde_json::json!({
+            "ok": false,
+            "helper_protocol": 1,
+            "capabilities": []
+        });
+        let legacy_fail_report =
+            decode_gateway_verify_result(&legacy_fail).expect("legacy fail verify report");
+        assert_eq!(legacy_fail_report.setup_verdict, "fail");
+        assert_eq!(legacy_fail_report.local_reachability, "unverified");
+        assert_eq!(legacy_fail_report.peer_reachability, "unverified");
+        assert_eq!(legacy_fail_report.vantage_point, None);
+        assert_eq!(legacy_fail_report.checked_at, None);
+    }
+
+    #[test]
+    fn discards_late_or_mismatched_verify_reports_after_identity_change() {
+        let mut state = crate::state::AppState::default();
+        state.vpn_gateway.placement = "local-macos".into();
+        state.vpn_gateway.active_gateway_ip = Some("100.64.0.10".into());
+
+        // Start Verify op-1 against 100.64.0.10, then switch placement to remote (sharing the
+        // same IP or changing IP) AND start Verify op-2 before op-1 finishes.
+        state.vpn_gateway.setup.begin_verify_request();
+        state.vpn_gateway.setup.bind_verify_op("op-1".into());
+
+        let mut next = state.vpn_gateway.clone();
+        next.placement = "remote".into();
+        next.active_gateway_ip = Some("100.64.0.10".into());
+        crate::backend::apply_vpn_gateway_operation_update(
+            &mut state,
+            crate::vpn_gateway::VpnGatewayOperationUpdate {
+                gateway_split_dns: Some(next),
+                ..Default::default()
+            },
+        );
+
+        state.vpn_gateway.setup.begin_verify_request();
+        state.vpn_gateway.setup.bind_verify_op("op-2".into());
+
+        // Late completion of op-1 (even with matching IP or gateway_ip: None) must be discarded.
+        let stale_report = GatewayVerifyReportItem {
+            ok: true,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: Some("100.64.0.10".into()),
+            advertised_prefix: Some("198.18.0.0/20".into()),
+            vantage_point: Some("local-macos".into()),
+            checked_at: Some("2026-12-06T18:30:00Z".into()),
+            setup_verdict: "ok".into(),
+            local_reachability: "ok".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: Vec::new(),
+            next_action: None,
+        };
+        crate::backend::apply_vpn_gateway_operation_update(
+            &mut state,
+            crate::vpn_gateway::VpnGatewayOperationUpdate {
+                verify_op_id: Some("op-1".into()),
+                verify_report: Some(stale_report),
+                ..Default::default()
+            },
+        );
+        assert!(
+            state.vpn_gateway.setup.verify_report.is_none(),
+            "late op-1 report must be discarded even after op-2 was submitted"
+        );
+
+        // Fresh completion of op-2 matching the new epoch and identity is accepted.
+        let fresh_report = GatewayVerifyReportItem {
+            ok: true,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: Some("100.64.0.10".into()),
+            advertised_prefix: Some("198.18.16.0/20".into()),
+            vantage_point: Some("remote".into()),
+            checked_at: Some("2026-12-06T18:32:00Z".into()),
+            setup_verdict: "ok".into(),
+            local_reachability: "unverified".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: Vec::new(),
+            next_action: None,
+        };
+        crate::backend::apply_vpn_gateway_operation_update(
+            &mut state,
+            crate::vpn_gateway::VpnGatewayOperationUpdate {
+                verify_op_id: Some("op-2".into()),
+                verify_report: Some(fresh_report),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state
+                .vpn_gateway
+                .setup
+                .verify_report
+                .as_ref()
+                .and_then(|r| r.vantage_point.as_deref()),
+            Some("remote")
+        );
+
+        // Same gateway identity: queuing Verify B immediately supersedes A before B even gets its op ID.
+        state.vpn_gateway.setup.begin_verify_request();
+        state.vpn_gateway.setup.bind_verify_op("op-a".into());
+        state.vpn_gateway.setup.begin_verify_request(); // Verify B queued (not yet bound)
+
+        let report_a = GatewayVerifyReportItem {
+            ok: true,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: Some("100.64.0.10".into()),
+            advertised_prefix: Some("198.18.16.0/20".into()),
+            vantage_point: Some("stale-a".into()),
+            checked_at: Some("2026-12-06T18:33:00Z".into()),
+            setup_verdict: "ok".into(),
+            local_reachability: "unverified".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: Vec::new(),
+            next_action: None,
+        };
+        crate::backend::apply_vpn_gateway_operation_update(
+            &mut state,
+            crate::vpn_gateway::VpnGatewayOperationUpdate {
+                verify_op_id: Some("op-a".into()),
+                verify_report: Some(report_a.clone()),
+                ..Default::default()
+            },
+        );
+        assert_ne!(
+            state
+                .vpn_gateway
+                .setup
+                .verify_report
+                .as_ref()
+                .and_then(|r| r.vantage_point.as_deref()),
+            Some("stale-a"),
+            "op-a must be rejected once Verify B is queued even before B receives an op ID"
+        );
+
+        // Bind and complete B, then replay A after both settled: B must NOT be overwritten.
+        state.vpn_gateway.setup.bind_verify_op("op-b".into());
+        let report_b = GatewayVerifyReportItem {
+            vantage_point: Some("fresh-b".into()),
+            ..report_a.clone()
+        };
+        crate::backend::apply_vpn_gateway_operation_update(
+            &mut state,
+            crate::vpn_gateway::VpnGatewayOperationUpdate {
+                verify_op_id: Some("op-b".into()),
+                verify_report: Some(report_b),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state
+                .vpn_gateway
+                .setup
+                .verify_report
+                .as_ref()
+                .and_then(|r| r.vantage_point.as_deref()),
+            Some("fresh-b")
+        );
+        crate::backend::apply_vpn_gateway_operation_update(
+            &mut state,
+            crate::vpn_gateway::VpnGatewayOperationUpdate {
+                verify_op_id: Some("op-a".into()),
+                verify_report: Some(report_a),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state
+                .vpn_gateway
+                .setup
+                .verify_report
+                .as_ref()
+                .and_then(|r| r.vantage_point.as_deref()),
+            Some("fresh-b"),
+            "replay of settled op-a must never overwrite op-b"
+        );
+
+        // Offline submit_vpn_gateway_verify must NOT leave an orphaned entry in
+        // queued_verify_requests that would later poison the next live Verify.
+        let queued_before = state.vpn_gateway.setup.queued_verify_requests.len();
+        state.submit_vpn_gateway_verify();
+        assert_eq!(
+            state.vpn_gateway.setup.queued_verify_requests.len(),
+            queued_before,
+            "offline verify submission must not enqueue a stale sequence entry"
+        );
     }
 }

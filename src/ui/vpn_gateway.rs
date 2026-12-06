@@ -10,7 +10,8 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::{card, field_group, kv_row, neutral_badge, status_pill};
 use crate::ui::vpn_gateway_wizard::{
-    oauth_setup_wizard, verify_capabilities_section, vpn_dropped_banner,
+    SummaryTone, gateway_status_pill, gateway_status_summary, oauth_setup_wizard,
+    verify_capabilities_section, vpn_dropped_banner,
 };
 
 pub(crate) const TAILSCALE_OAUTH_CONSOLE_URL: &str =
@@ -126,43 +127,6 @@ pub(crate) fn drift_banner(state: &AppState, p: Paint) -> Option<El> {
     Some(banner.child(actions))
 }
 
-fn gateway_status_summary(state: &AppState) -> String {
-    let gw = &state.vpn_gateway;
-    if gw.placement == "off" {
-        if !gw.findings.is_empty() {
-            return "Not enabled, but Tailscale still has stale Split DNS entries pointing to an offline gateway. Click Clear stale DNS to restore normal DNS.".into();
-        }
-        return "Not enabled — your VPN runs on this device only. Turn this on if you want other Tailscale devices (your Mac, Linux box, or phone) to reach work domains through this split-tunnel gateway.".into();
-    }
-    if !gw.findings.is_empty() {
-        return format!(
-            "Configured for {}, but Tailscale Split DNS is out of sync ({} issue(s)). Click Reconcile Split DNS to update your tailnet DNS.",
-            gw.placement_label(),
-            gw.findings.len()
-        );
-    }
-    if !gw.loaded {
-        return format!(
-            "Configured for {} — click Check status to verify gateway reachability and Tailscale Split DNS.",
-            gw.placement_label()
-        );
-    }
-    match (&gw.active_gateway_ip, gw.active_gateway_online) {
-        (Some(ip), true) => format!(
-            "Active on {} ({ip}) — Tailscale devices automatically route work domains through this gateway.",
-            gw.placement_label()
-        ),
-        (Some(ip), false) => format!(
-            "Configured for {} ({ip}), but the gateway peer currently appears offline on Tailscale.",
-            gw.placement_label()
-        ),
-        (None, _) => format!(
-            "Configured for {} — connect your VPN and click Check status once the gateway joins Tailscale.",
-            gw.placement_label()
-        ),
-    }
-}
-
 /// Optional Tailscale Split-Tunnel Gateway placement & Split-DNS reconciliation card.
 #[must_use]
 pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
@@ -184,23 +148,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
     };
     let current_idx = slugs.iter().position(|s| *s == gw.placement);
 
-    let pill = if !live {
-        neutral_badge("Cached", p)
-    } else if gw.placement == "off" {
-        if !gw.findings.is_empty() {
-            status_pill("Stale DNS", p.warning_colors(), p)
-        } else {
-            neutral_badge("Off", p)
-        }
-    } else if !gw.healthy || !gw.findings.is_empty() {
-        status_pill("Out of sync", p.warning_colors(), p)
-    } else if !gw.loaded {
-        neutral_badge("Not checked", p)
-    } else if gw.active_gateway_online {
-        status_pill("Active", p.success_colors(), p)
-    } else {
-        status_pill("Offline", p.warning_colors(), p)
-    };
+    let pill = gateway_status_pill(state, live, p);
 
     let has_vpn_profile = !state.vpn_profiles.is_empty();
     let selected_oauth_name = {
@@ -264,6 +212,12 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
             p,
         ));
 
+    let (summary_text, summary_tone) = gateway_status_summary(state);
+    let summary_color = match summary_tone {
+        SummaryTone::Muted => p.muted(),
+        SummaryTone::Warning => p.warning_colors().fg,
+        SummaryTone::Danger => p.danger_colors().fg,
+    };
     let mut box_el = card(p)
         .key("vpn-split-gateway-card")
         .child(
@@ -282,9 +236,9 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                                 .color(p.text()),
                         )
                         .child(
-                            text(gateway_status_summary(state))
+                            text(summary_text)
                                 .font(p.k.ty.small)
-                                .color(p.muted())
+                                .color(summary_color)
                                 .wrap()
                                 .w_full(),
                         ),

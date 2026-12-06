@@ -414,7 +414,24 @@ fn merge_vpn_gateway_state(s: &mut AppState, mut gw: crate::vpn_gateway::VpnGate
     let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
     let prev_test = s.vpn_gateway.oauth_test.clone();
     let prev_adv = s.vpn_gateway.show_advanced;
-    let prev_setup = s.vpn_gateway.setup.clone();
+    let mut prev_setup = s.vpn_gateway.setup.clone();
+    let identity_changed = s.vpn_gateway.placement != gw.placement
+        || s.vpn_gateway.active_gateway_ip != gw.active_gateway_ip
+        || s.vpn_gateway.bridge_tailnet_ip != gw.bridge_tailnet_ip;
+    let current_gateway_ip = gw
+        .active_gateway_ip
+        .as_deref()
+        .or(gw.bridge_tailnet_ip.as_deref());
+    let report_ip_mismatch = prev_setup
+        .verify_report
+        .as_ref()
+        .and_then(|r| r.gateway_ip.as_deref())
+        .is_some_and(|report_ip| current_gateway_ip != Some(report_ip));
+    if identity_changed {
+        prev_setup.on_gateway_identity_changed();
+    } else if report_ip_mismatch {
+        prev_setup.verify_report = None;
+    }
     if !prev_oauth.text.trim().is_empty() {
         gw.oauth_binding_input = prev_oauth;
     }
@@ -437,7 +454,19 @@ pub(crate) fn apply_vpn_gateway_operation_update(
         s.vpn_packs = packs;
     }
     if let Some(report) = update.verify_report {
-        s.vpn_gateway.setup.verify_report = Some(report);
+        let current_gateway_ip = s
+            .vpn_gateway
+            .active_gateway_ip
+            .as_deref()
+            .or(s.vpn_gateway.bridge_tailnet_ip.as_deref())
+            .map(str::to_owned);
+        let placement = s.vpn_gateway.placement.clone();
+        s.vpn_gateway.setup.apply_verify_report(
+            update.verify_op_id.as_deref(),
+            &placement,
+            current_gateway_ip.as_deref(),
+            report,
+        );
     }
     if update.oauth_secret_stored && s.vpn_gateway.setup.verify_after_store {
         s.vpn_gateway.setup.clear_pending_store();
@@ -565,6 +594,99 @@ mod tests {
     use sw_client_core::SystemClock;
     use sw_client_core::fake::FakeDaemon;
     use sw_client_core::fixture::load_client_fixture;
+
+    #[test]
+    fn merge_vpn_gateway_state_invalidates_stale_verify_report_on_identity_change() {
+        use crate::vpn_gateway::VpnGatewaySplitDnsState;
+        use crate::vpn_gateway_setup::GatewayVerifyReportItem;
+
+        let make_report = |ip: Option<&str>| GatewayVerifyReportItem {
+            ok: true,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: ip.map(str::to_owned),
+            advertised_prefix: Some("198.18.0.0/16".into()),
+            vantage_point: Some("local-macos".into()),
+            checked_at: Some("2026-12-06T18:30:00Z".into()),
+            setup_verdict: "ok".into(),
+            local_reachability: "ok".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: Vec::new(),
+            next_action: None,
+        };
+
+        let make_gw = |placement: &str, active_ip: Option<&str>, bridge_ip: Option<&str>| {
+            VpnGatewaySplitDnsState {
+                loaded: true,
+                placement: placement.into(),
+                healthy: true,
+                active_gateway_ip: active_ip.map(str::to_owned),
+                active_gateway_online: active_ip.is_some(),
+                bridge_running: bridge_ip.is_some(),
+                bridge_tailnet_ip: bridge_ip.map(str::to_owned),
+                ..VpnGatewaySplitDnsState::default()
+            }
+        };
+
+        // Preserves verify_report when placement, active_gateway_ip, and bridge_tailnet_ip are unchanged.
+        let mut state = AppState::scene_vpn();
+        state.vpn_gateway = make_gw("local-macos", Some("100.64.0.42"), Some("100.64.0.42"));
+        state.vpn_gateway.setup.verify_report = Some(make_report(Some("100.64.0.42")));
+        merge_vpn_gateway_state(
+            &mut state,
+            make_gw("local-macos", Some("100.64.0.42"), Some("100.64.0.42")),
+        );
+        assert!(
+            state.vpn_gateway.setup.verify_report.is_some(),
+            "unchanged gateway identity should preserve verify_report"
+        );
+
+        // Invalidates verify_report when placement changes.
+        merge_vpn_gateway_state(
+            &mut state,
+            make_gw("remote", Some("100.64.0.42"), Some("100.64.0.42")),
+        );
+        assert!(
+            state.vpn_gateway.setup.verify_report.is_none(),
+            "placement change must invalidate stale verify_report"
+        );
+
+        // Invalidates verify_report when active_gateway_ip changes.
+        state.vpn_gateway = make_gw("local-macos", Some("100.64.0.42"), Some("100.64.0.42"));
+        state.vpn_gateway.setup.verify_report = Some(make_report(Some("100.64.0.42")));
+        merge_vpn_gateway_state(
+            &mut state,
+            make_gw("local-macos", Some("100.64.0.99"), Some("100.64.0.42")),
+        );
+        assert!(
+            state.vpn_gateway.setup.verify_report.is_none(),
+            "active_gateway_ip change must invalidate stale verify_report"
+        );
+
+        // Invalidates verify_report when bridge_tailnet_ip changes.
+        state.vpn_gateway = make_gw("local-macos", Some("100.64.0.42"), Some("100.64.0.42"));
+        state.vpn_gateway.setup.verify_report = Some(make_report(Some("100.64.0.42")));
+        merge_vpn_gateway_state(
+            &mut state,
+            make_gw("local-macos", Some("100.64.0.42"), Some("100.64.0.77")),
+        );
+        assert!(
+            state.vpn_gateway.setup.verify_report.is_none(),
+            "bridge_tailnet_ip change must invalidate stale verify_report"
+        );
+
+        // Invalidates verify_report when report.gateway_ip no longer matches current gateway IP.
+        state.vpn_gateway = make_gw("local-macos", Some("100.64.0.42"), Some("100.64.0.42"));
+        state.vpn_gateway.setup.verify_report = Some(make_report(Some("100.64.0.10")));
+        merge_vpn_gateway_state(
+            &mut state,
+            make_gw("local-macos", Some("100.64.0.42"), Some("100.64.0.42")),
+        );
+        assert!(
+            state.vpn_gateway.setup.verify_report.is_none(),
+            "mismatched verify_report.gateway_ip must invalidate stale verify_report"
+        );
+    }
 
     #[test]
     fn fake_daemon_views_machine_start_and_code_entry_round_trip() {
