@@ -66,7 +66,8 @@ fn nav_pill(label: String, colors: Option<rune_kit::StateColors>, p: Paint) -> E
 fn vpn_status_badge(state: &AppState, p: Paint) -> Option<(El, &'static str)> {
     let any_profile_connected = state.vpn_profiles.iter().any(|pr| pr.is_connected());
     let any_profile_needs_code = state.vpn_profiles.iter().any(|pr| pr.needs_code());
-    if !state.vpn.loaded && state.vpn_profiles.is_empty() {
+    let any_profile_problem = state.vpn_profiles.iter().any(|pr| pr.problem.is_some());
+    if state.vpn_profiles.is_empty() && !state.vpn_gateway.loaded {
         return None;
     }
     if !state.is_live() {
@@ -78,16 +79,16 @@ fn vpn_status_badge(state: &AppState, p: Paint) -> Option<(El, &'static str)> {
             "needs verification code",
         ));
     }
-    if (state.vpn.is_connected() && state.vpn.health_ok) || any_profile_connected {
+    if any_profile_connected {
         return Some((
             nav_pill("On".into(), Some(p.success_colors()), p),
             "connected",
         ));
     }
-    if state.vpn.is_connected() {
+    if any_profile_problem {
         return Some((
-            nav_pill("Degraded".into(), Some(p.warning_colors()), p),
-            "degraded",
+            nav_pill("Issue".into(), Some(p.warning_colors()), p),
+            "needs attention",
         ));
     }
     Some((nav_pill("Off".into(), None, p), "off"))

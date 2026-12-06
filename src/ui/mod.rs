@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn vpn_code_entry_validates_format_before_clearing_and_clears_on_valid_submit() {
         let mut state = AppState::scene_vpn_code_entry();
-        state.code_input.text = "12ab".into();
+        state.code_input.text = "12".into();
         let mut rt = Runtime::new(
             state,
             view,
@@ -208,7 +208,7 @@ mod tests {
 
         // Malformed entry must stay in the field and show an inline error instead of wiping input.
         click(&mut rt, "vpn-code-submit");
-        assert_eq!(rt.state.code_input.text, "12ab");
+        assert_eq!(rt.state.code_input.text, "12");
         assert_eq!(rt.state.decisions.len(), 1);
         assert!(!rt.state.decision_errors.is_empty());
 
@@ -492,8 +492,8 @@ mod tests {
         ));
         state.decisions.push(make_decision(
             "op_new_mfa",
-            sw_names::VPN_CONNECT_V1,
-            "work-vpn",
+            sw_names::VPN_PROFILE_CONNECT_V1,
+            "vpn:work",
             true,
         ));
         state.apply_desktop_auto_approve();
@@ -919,9 +919,34 @@ mod tests {
         assert!(rt.find("vpn-split-dns-drift-banner").is_some());
         assert!(rt.find("vpn-packs-card").is_some());
 
-        // Split-Tunnel Gateway now lives cleanly in Routing & DNS.
+        // Split-Tunnel Gateway and Managed Domains & Routes live cleanly in Routing & DNS.
         click(&mut rt, "nav-routing");
         assert!(rt.find("vpn-split-gateway-card").is_some());
+        assert!(rt.find("vpn-managed-routes-card").is_some());
+        assert!(rt.find("vpn-managed-route-0").is_some());
+        assert!(rt.find("vpn-rules-edit-profiles").is_some());
+        assert!(rt.find("vpn-rules-reconcile").is_some());
+
+        // Filter managed routes across profiles/packs/CIDRs.
+        rt.update(|s, _tx| s.rule_filter_input.text = "10.50.0.0/16".into());
+        rt.frame(0.0);
+        assert!(rt.find("vpn-managed-route-0").is_some());
+        assert!(rt.find("vpn-managed-route-1").is_none());
+        rt.update(|s, _tx| s.rule_filter_input.text.clear());
+        rt.frame(0.0);
+
+        // Managed Domains & Routes "Reconcile Split DNS" submits vpn.gateway.reconcile.v1.
+        click(&mut rt, "vpn-rules-reconcile");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            crate::vpn_gateway::CAP_VPN_GATEWAY_RECONCILE
+        );
+
+        // "Edit Profiles →" switches back to VPN section.
+        click(&mut rt, "vpn-rules-edit-profiles");
+        assert_eq!(rt.state.section, Section::Vpn);
+
+        click(&mut rt, "nav-routing");
         click(&mut rt, "vpn-drift-reconcile");
         assert_eq!(
             rt.state.operations[0].capability,

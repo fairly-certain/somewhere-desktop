@@ -42,24 +42,22 @@ impl AppState {
             .daemon_info
             .as_ref()
             .map_or_else(|| "pending".into(), |d| d.contract_label());
+        let connected_profiles = self
+            .vpn_profiles
+            .iter()
+            .filter(|pr| pr.is_connected())
+            .count();
         format!(
-            "Somewhere Desktop diagnostics\nOS: {}\nContext: {}\nDaemon status: {}\nDaemon ID: {daemon_id}\nBuild: {build}\nContract: {contract}\nSocket: {}\nMachines: {}/{} running\nVPN: {} ({})\nDesktop auto-approve: {}",
+            "Somewhere Desktop diagnostics\nOS: {}\nContext: {}\nDaemon status: {}\nDaemon ID: {daemon_id}\nBuild: {build}\nContract: {contract}\nSocket: {}\nMachines: {}/{} running\nVPN: {}/{} profiles connected (gateway: {})\nDesktop auto-approve: {}",
             self.capabilities.os.label(),
             self.context_name,
             self.daemon_status.label(),
             self.socket_path,
             self.running_machine_count(),
             self.machines.len(),
-            if self.vpn.state.is_empty() {
-                "unknown"
-            } else {
-                &self.vpn.state
-            },
-            if self.vpn.placement.is_empty() {
-                "-"
-            } else {
-                &self.vpn.placement
-            },
+            connected_profiles,
+            self.vpn_profiles.len(),
+            self.vpn_gateway.placement,
             self.auto_approve.badge_label(),
         )
     }

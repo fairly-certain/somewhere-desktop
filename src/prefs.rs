@@ -70,10 +70,10 @@ impl AutoApproveMode {
                 "Auto-accepts policy and confirmation prompts for operations you trigger directly from Somewhere Desktop (including child steps). External agent/CLI prompts and 2FA codes still ask."
             }
             Self::Safe => {
-                "Applies to future prompts only: auto-approves non-destructive actions (machine lifecycle, VPN profile connect/disconnect, port forward, readiness). Existing queued prompts, deletions, reverts, rule changes, and MFA still ask."
+                "Applies to future prompts only: auto-approves non-destructive actions (machine lifecycle, VPN profile connect/disconnect, Split-DNS reconcile, port forward, readiness). Existing queued prompts, deletions, reverts, and MFA still ask."
             }
             Self::All => {
-                "Applies to future prompts only: auto-approves all policy and confirmation prompts (including deletions and rule changes) while Desktop is open. Existing queued prompts and one-shot MFA codes still require manual action."
+                "Applies to future prompts only: auto-approves all policy and confirmation prompts (including deletions and reverts) while Desktop is open. Existing queued prompts and one-shot MFA codes still require manual action."
             }
         }
     }
@@ -92,8 +92,7 @@ impl AutoApproveMode {
     /// - `Unknown`, `Browser`, and `OsPrompt` interactions are NEVER auto-approved.
     /// - `Off` never auto-approves.
     /// - `Triggered` auto-approves only operations submitted by Somewhere Desktop (`triggered_by_desktop == true`).
-    /// - `Safe` refuses destructive capabilities (`*.delete.*`, `*.revert.*`, `*.revoke.*`,
-    ///   `vpn.rule.change.*`, `vpn.use.*`, `vpn.setup.*`).
+    /// - `Safe` refuses destructive capabilities (`*.delete.*`, `*.revert.*`, `*.revoke.*`).
     #[must_use]
     pub(crate) fn auto_answer_json_for(
         self,
@@ -156,21 +155,17 @@ fn is_safe_auto_approve_action(action: &str) -> bool {
             | sw_names::INGRESS_PERSONA_SET_V1
             | sw_names::INGRESS_PERSONA_CLEAR_V1
             | sw_names::INVENTORY_OBSERVE_V1
-            | sw_names::VPN_OBSERVE_V1
-            | sw_names::VPN_CONNECT_V1
-            | sw_names::VPN_DISCONNECT_V1
-            | sw_names::VPN_ON_V1
-            | sw_names::VPN_OFF_V1
             | sw_names::VPN_PROFILES_OBSERVE_V1
             | sw_names::VPN_PROFILES_DISCOVER_V1
             | sw_names::VPN_PROFILE_UPSERT_V1
             | sw_names::VPN_PROFILE_CONNECT_V1
             | sw_names::VPN_PROFILE_DISCONNECT_V1
             | sw_names::VPN_PROFILE_SWITCH_DEFAULT_V1
-            | sw_names::VPN_GATEWAY_STATUS_V1
+            | sw_names::VPN_PACKS_OBSERVE_V1
+            | sw_names::VPN_GATEWAY_RECONCILE_V1
+            | crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY
             | sw_names::READINESS_CHECK_DAEMON_V1
             | sw_names::READINESS_CHECK_MACHINE_V1
-            | sw_names::READINESS_CHECK_VPN_V1
     )
 }
 
@@ -299,7 +294,7 @@ mod tests {
 
     #[test]
     fn auto_approve_never_approves_mfa_or_unknown_interactions() {
-        let mut mfa = policy_decision(sw_names::VPN_CONNECT_V1);
+        let mut mfa = policy_decision(sw_names::VPN_PROFILE_CONNECT_V1);
         mfa.interaction = Some(DecisionInteraction {
             kind: InteractionKindView::CodeEntry,
             place: "app".into(),
@@ -335,6 +330,7 @@ mod tests {
     fn safe_mode_allows_start_but_blocks_delete_while_all_mode_allows_both() {
         let start = policy_decision(sw_names::MACHINE_START_V1);
         let vpn_connect = policy_decision(sw_names::VPN_PROFILE_CONNECT_V1);
+        let gw_reconcile = policy_decision(sw_names::VPN_GATEWAY_RECONCILE_V1);
         let delete = policy_decision(sw_names::MACHINE_DELETE_V1);
 
         assert_eq!(AutoApproveMode::Off.auto_answer_json(&start), None);
@@ -342,6 +338,11 @@ mod tests {
         assert!(
             AutoApproveMode::Safe
                 .auto_answer_json(&vpn_connect)
+                .is_some()
+        );
+        assert!(
+            AutoApproveMode::Safe
+                .auto_answer_json(&gw_reconcile)
                 .is_some()
         );
         assert_eq!(AutoApproveMode::Safe.auto_answer_json(&delete), None);

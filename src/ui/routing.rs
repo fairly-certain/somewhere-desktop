@@ -26,13 +26,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             "Re-check routing",
             "vpn-readiness-check",
             |s: &mut AppState| {
-                s.submit_intent(
-                    sw_names::READINESS_CHECK_VPN_V1,
-                    serde_json::json!({ "subject": "vpn" }).to_string(),
-                    "Check VPN readiness",
-                    None,
-                    None,
-                );
+                s.submit_vpn_gateway_verify();
                 s.refresh_readiness("vpn", None);
             },
             live,

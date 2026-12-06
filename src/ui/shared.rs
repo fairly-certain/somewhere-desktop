@@ -356,14 +356,6 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                     ambiguous,
                 )
             }
-            ConfirmAction::RemoveRule { name, .. } => (
-                format!("Remove VPN rule {name}?"),
-                "Traffic to this hostname will immediately revert to default routing.".to_owned(),
-                "Confirm remove",
-                ButtonVariant::Danger,
-                Some(&icons::TRASH),
-                false,
-            ),
             ConfirmAction::DeleteVpnProfile(id) => (
                 format!("Delete VPN profile {id}?"),
                 "This removes the saved profile, imported config file, and stored credentials from this host.".to_owned(),
@@ -413,7 +405,7 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
             ),
             ConfirmAction::EnableAllAutoApprove => (
                 "Enable All non-MFA auto-approval?".to_owned(),
-                "Future daemon approval prompts—including machine deletions, reverts, and VPN rule changes—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
+                "Future daemon approval prompts—including machine deletions, reverts, and VPN profile deletions—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
                 "Enable All non-MFA",
                 ButtonVariant::Danger,
                 None,
@@ -456,20 +448,6 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                         payload.to_string(),
                         format!("Delete {wire_machine}"),
                         Some(track_key),
-                        None,
-                    );
-                }
-                ConfirmAction::RemoveRule { action, name } => {
-                    let args = serde_json::json!({
-                        "action": action,
-                        "name": name,
-                    })
-                    .to_string();
-                    s.submit_intent(
-                        sw_names::VPN_RULE_CHANGE_V1,
-                        args,
-                        format!("Remove rule {name}"),
-                        None,
                         None,
                     );
                 }

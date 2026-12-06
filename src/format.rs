@@ -20,7 +20,6 @@ pub(crate) fn machine_transition_verb(capability: &str) -> (&'static str, &'stat
 #[must_use]
 pub(crate) fn vpn_transition_verb(capability: &str) -> (&'static str, &'static str) {
     match capability {
-        sw_names::VPN_CONNECT_V1 => ("Connecting…", "Connecting to work VPN"),
         sw_names::VPN_PROFILE_CONNECT_V1 => ("Connecting…", "Connecting VPN profile"),
         sw_names::VPN_PROFILE_DISCONNECT_V1 => ("Disconnecting…", "Disconnecting VPN profile"),
         sw_names::VPN_PROFILE_UPSERT_V1 => ("Saving…", "Saving VPN profile"),
@@ -28,15 +27,11 @@ pub(crate) fn vpn_transition_verb(capability: &str) -> (&'static str, &'static s
         sw_names::VPN_PROFILE_SWITCH_DEFAULT_V1 => ("Switching…", "Switching default VPN"),
         sw_names::VPN_PROFILES_OBSERVE_V1 => ("Refreshing…", "Refreshing VPN profiles"),
         sw_names::VPN_PROFILES_DISCOVER_V1 => ("Scanning…", "Scanning existing VPN configs"),
-        sw_names::VPN_DISCONNECT_V1 => ("Disconnecting…", "Disconnecting work VPN"),
-        sw_names::VPN_ON_V1 => ("Enabling…", "Enabling host VPN routing"),
-        sw_names::VPN_OFF_V1 => ("Pausing…", "Pausing host VPN routing"),
-        sw_names::VPN_OBSERVE_V1 => ("Refreshing…", "Checking VPN status"),
-        sw_names::VPN_SETUP_V1 => ("Setting up…", "Running VPN setup"),
-        sw_names::VPN_GATEWAY_STATUS_V1 => ("Checking…", "Checking gateway status"),
-        sw_names::VPN_USE_V1 => ("Switching…", "Switching VPN placement"),
-        sw_names::VPN_CLIENT_GUARD_V1 => ("Verifying…", "Verifying host resolver guard"),
-        sw_names::VPN_RULE_CHANGE_V1 => ("Updating…", "Updating VPN rule"),
+        sw_names::VPN_GATEWAY_RECONCILE_V1 => ("Reconciling…", "Reconciling Tailscale Split DNS"),
+        crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY => {
+            ("Verifying…", "Verifying Split-Tunnel Gateway")
+        }
+        sw_names::VPN_PACKS_OBSERVE_V1 => ("Refreshing…", "Refreshing VPN packs"),
         _ => ("Working…", "Running VPN action"),
     }
 }
@@ -67,7 +62,6 @@ pub(crate) fn human_capability_title(capability: &str) -> &'static str {
         sw_names::INGRESS_PERSONA_SET_V1 => "Set dev SSO persona",
         sw_names::INGRESS_PERSONA_CLEAR_V1 => "Clear dev SSO persona",
         sw_names::INVENTORY_OBSERVE_V1 => "Refresh fleet inventory",
-        sw_names::VPN_CONNECT_V1 => "Connect work VPN",
         sw_names::VPN_PROFILE_CONNECT_V1 => "Connect VPN profile",
         sw_names::VPN_PROFILE_DISCONNECT_V1 => "Disconnect VPN profile",
         sw_names::VPN_PROFILE_UPSERT_V1 => "Save VPN profile",
@@ -75,18 +69,11 @@ pub(crate) fn human_capability_title(capability: &str) -> &'static str {
         sw_names::VPN_PROFILE_SWITCH_DEFAULT_V1 => "Switch default VPN",
         sw_names::VPN_PROFILES_OBSERVE_V1 => "Refresh VPN profiles",
         sw_names::VPN_PROFILES_DISCOVER_V1 => "Scan existing VPN configs",
-        sw_names::VPN_DISCONNECT_V1 => "Disconnect work VPN",
-        sw_names::VPN_ON_V1 => "Enable host VPN routing",
-        sw_names::VPN_OFF_V1 => "Pause host VPN routing",
-        sw_names::VPN_OBSERVE_V1 => "Refresh VPN status",
-        sw_names::VPN_RULE_CHANGE_V1 => "Update VPN hostname rule",
-        sw_names::VPN_SETUP_V1 => "Run VPN setup",
-        sw_names::VPN_GATEWAY_STATUS_V1 => "Check VPN gateway",
-        sw_names::VPN_USE_V1 => "Switch VPN placement",
-        sw_names::VPN_CLIENT_GUARD_V1 => "Verify host resolver",
+        sw_names::VPN_GATEWAY_RECONCILE_V1 => "Reconcile Split DNS",
+        crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY => "Verify Split-Tunnel Gateway",
+        sw_names::VPN_PACKS_OBSERVE_V1 => "Refresh VPN packs",
         sw_names::READINESS_CHECK_DAEMON_V1 => "Check daemon readiness",
         sw_names::READINESS_CHECK_MACHINE_V1 => "Check machine readiness",
-        sw_names::READINESS_CHECK_VPN_V1 => "Check VPN readiness",
         _ => "Daemon action",
     }
 }
@@ -104,12 +91,7 @@ pub(crate) fn is_destructive_capability(capability: &str) -> bool {
 pub(crate) fn is_undoable_capability(capability: &str) -> bool {
     matches!(
         capability,
-        sw_names::VPN_RULE_CHANGE_V1
-            | sw_names::VPN_ON_V1
-            | sw_names::VPN_OFF_V1
-            | sw_names::VPN_USE_V1
-            | sw_names::MACHINE_START_V1
-            | sw_names::MACHINE_STOP_V1
+        sw_names::MACHINE_START_V1 | sw_names::MACHINE_STOP_V1
     )
 }
 

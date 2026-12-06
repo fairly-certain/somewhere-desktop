@@ -222,28 +222,12 @@ pub(crate) fn apply_view_page_scoped(
                 s.machines_cached = page.cached;
                 s.machines_age_ms = page.age_ms;
             }
-            "vpn" => {
-                s.vpn = decode::decode_vpn(&page);
-                let profiles = crate::vpn_profiles::decode_vpn_profiles(&page);
-                if !profiles.is_empty() || s.vpn_profiles.is_empty() {
-                    s.vpn_profiles = profiles;
-                }
-                if let Some(gw) = crate::vpn_gateway::decode_vpn_gateway_split_dns(&page) {
-                    merge_vpn_gateway_state(s, gw);
-                }
-                let packs = crate::vpn_gateway::decode_vpn_packs(&page);
-                if !packs.is_empty() || s.vpn_packs.is_empty() {
-                    s.vpn_packs = packs;
-                }
-            }
+            "vpn" => apply_vpn_view_snapshot(s, &page),
             "secrets_providers" => {
                 s.secrets.providers = crate::secrets::decode_secret_providers(&page);
             }
             "secrets_bindings" => {
                 s.secrets.bindings = crate::secrets::decode_secret_bindings(&page);
-            }
-            "rules" => {
-                s.rules = decode::decode_rules(&page);
             }
             "decisions" => {
                 s.decisions = decode::decode_decisions(&page);
@@ -568,7 +552,6 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
         "providers",
         "machines",
         "vpn",
-        "rules",
         "decisions",
         "endpoints",
         "shares",
@@ -587,9 +570,84 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
     });
 }
 
+fn apply_vpn_view_snapshot(s: &mut AppState, page: &ViewPage) {
+    s.vpn_age_ms = page.age_ms;
+    s.vpn_profiles = crate::vpn_profiles::decode_vpn_profiles(page);
+    if let Some(gw) = crate::vpn_gateway::decode_vpn_gateway_split_dns(page) {
+        merge_vpn_gateway_state(s, gw);
+    }
+    s.vpn_packs = crate::vpn_gateway::decode_vpn_packs(page);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_vpn_view_snapshot_clears_deleted_profiles_and_packs() {
+        let mut state = AppState::default();
+        let populated = ViewPage {
+            name: "vpn".into(),
+            cursor: Some("c1".into()),
+            cached: false,
+            age_ms: 0,
+            fold: None,
+            continuation: None,
+            body: serde_json::json!({
+                "rows": [
+                    {
+                        "current": {
+                            "kind": "profile:work",
+                            "profile": {
+                                "id": "work",
+                                "driver": "openvpn",
+                                "state": "connected",
+                                "enabled": true,
+                                "default": true,
+                                "domains": ["corp.example"]
+                            }
+                        }
+                    },
+                    {
+                        "current": {
+                            "kind": "vpn_pack:corp-vpn",
+                            "vpn_pack": {
+                                "bundle": "corp-vpn",
+                                "rules": [{"pattern": "corp.example", "mode": "vpn", "kind": "domain"}]
+                            }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        };
+        apply_vpn_view_snapshot(&mut state, &populated);
+        assert_eq!(state.vpn_profiles.len(), 1);
+        assert_eq!(state.vpn_packs.len(), 1);
+
+        let cleared = ViewPage {
+            name: "vpn".into(),
+            cursor: Some("c2".into()),
+            cached: false,
+            age_ms: 0,
+            fold: None,
+            continuation: None,
+            body: serde_json::json!({
+                "rows": [
+                    {
+                        "current": {
+                            "kind": "placement",
+                            "placement": {"mode": "managed", "profiles_count": 0}
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        };
+        apply_vpn_view_snapshot(&mut state, &cleared);
+        assert!(state.vpn_profiles.is_empty());
+        assert!(state.vpn_packs.is_empty());
+    }
     use sw_client_core::Outcome;
     use sw_client_core::SystemClock;
     use sw_client_core::fake::FakeDaemon;
@@ -709,16 +767,52 @@ mod tests {
         )
         .expect("start fake daemon");
 
-        let vpn_sample =
-            std::fs::read_to_string(fixture_root.join("contract/samples/kernel-view-vpn.json"))
-                .expect("vpn sample");
+        let vpn_sample = serde_json::json!({
+            "contract_version": 9,
+            "view": "vpn",
+            "cursor": "dmn_01mac:1:100",
+            "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000020",
+            "arguments": {},
+            "budget": { "bytes": 16384, "rows": 10 },
+            "contradictions": [],
+            "coverage": [],
+            "rows": [
+                {
+                    "key": "profile:work",
+                    "current": {
+                        "kind": "profile:work",
+                        "profile": {
+                            "id": "work",
+                            "driver": "openvpn",
+                            "placement": "userspace",
+                            "default": true,
+                            "state": "connected",
+                            "domains": ["corp.example"],
+                            "routes": ["10.0.0.0/8"],
+                            "has_config_file": true
+                        }
+                    }
+                },
+                {
+                    "key": "gateway_split_dns",
+                    "current": {
+                        "kind": "gateway_split_dns",
+                        "gateway_split_dns": {
+                            "placement": "local-linux",
+                            "healthy": true,
+                            "active_gateway_ip": "100.64.0.42",
+                            "active_gateway_online": true,
+                            "stale_domains": [],
+                            "findings": []
+                        }
+                    }
+                }
+            ],
+            "omissions": { "rows": 0 }
+        })
+        .to_string();
         fake.serve_view("vpn".into(), None, vpn_sample)
             .expect("serve vpn view");
-        let rules_sample =
-            std::fs::read_to_string(fixture_root.join("contract/samples/kernel-view-rules.json"))
-                .expect("rules sample");
-        fake.serve_view("rules".into(), None, rules_sample)
-            .expect("serve rules view");
 
         let cfg = make_core_config(sock.display().to_string(), &store);
         let core = Core::new(cfg).expect("open core");
@@ -733,15 +827,12 @@ mod tests {
         let vpn_page = core
             .view("vpn".into(), None, None, None)
             .expect("read vpn view");
-        let vpn = decode::decode_vpn(&vpn_page);
-        assert!(vpn.is_connected());
-        assert_eq!(vpn.placement, "native");
-
-        let rules_page = core
-            .view("rules".into(), None, None, None)
-            .expect("read rules view");
-        let rules = decode::decode_rules(&rules_page);
-        assert_eq!(rules.len(), 5);
+        let profiles = crate::vpn_profiles::decode_vpn_profiles(&vpn_page);
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].is_connected());
+        let gw = crate::vpn_gateway::decode_vpn_gateway_split_dns(&vpn_page)
+            .expect("decode gateway_split_dns");
+        assert_eq!(gw.placement, "local-linux");
 
         let sub = core
             .submit(
@@ -756,17 +847,17 @@ mod tests {
         let code_row = serde_json::json!({
             "operation": op.id,
             "tree_root": op.id,
-            "subject": "work-vpn",
+            "subject": "vpn:work",
             "summary": "Enter VPN MFA code",
             "asked_at": "2026-11-27T15:30:00Z",
             "deadline": "2026-11-27T15:35:00Z",
             "answer_key": "attempt-1",
-            "action": sw_names::VPN_CONNECT_V1,
+            "action": sw_names::VPN_PROFILE_CONNECT_V1,
             "replies": [],
             "on_expiry": "fail",
             "interaction": {
                 "kind": "code_entry",
-                "subject": "work-vpn",
+                "subject": "vpn:work",
                 "account": "vpn",
                 "purpose": "Enter MFA code",
                 "attempt": "attempt-1",
@@ -847,14 +938,14 @@ mod tests {
                 _ => {}
             }
         }
-        for optional in ["vpn", "rules", "peers"] {
+        for optional in ["vpn", "peers"] {
             if let Ok(page) = core.view(optional.into(), None, None, None) {
                 match optional {
                     "vpn" => {
-                        drop(decode::decode_vpn(&page));
                         drop(crate::vpn_profiles::decode_vpn_profiles(&page));
+                        drop(crate::vpn_gateway::decode_vpn_gateway_split_dns(&page));
+                        drop(crate::vpn_gateway::decode_vpn_packs(&page));
                     }
-                    "rules" => drop(decode::decode_rules(&page)),
                     "peers" => drop(decode_ingress::decode_peer_labels(&page)),
                     _ => {}
                 }

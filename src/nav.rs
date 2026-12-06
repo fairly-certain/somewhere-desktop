@@ -66,7 +66,7 @@ impl Section {
             }
             Self::Vpn => "Manage VPN connections, import configs, and enter verification codes",
             Self::Routing => {
-                "Share work domains over Tailscale, manage hostname rules, and check DNS health"
+                "Share work domains over Tailscale, inspect managed domains & routes, and check DNS health"
             }
             Self::Operations => "Pending approvals, running actions, and recent daemon activity",
             Self::Secrets => {
@@ -170,7 +170,6 @@ impl MachineDetailTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfirmAction {
     DeleteMachine(String),
-    RemoveRule { action: String, name: String },
     DeleteVpnProfile(String),
     DeleteSecretProvider(String),
     UnbindSecret(String),

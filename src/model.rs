@@ -3,8 +3,6 @@
 //! Every wire enum preserves unknown values gracefully rather than guessing or dropping them,
 //! matching the Forge thin-client contract (`docs/proposals/clients/README.md`).
 
-use std::collections::BTreeMap;
-
 /// Maximum log lines retained in the in-memory raw-output ring buffer.
 pub(crate) const MAX_LOG_LINES: usize = 300;
 
@@ -247,74 +245,6 @@ impl MachineInfo {
         }
         out
     }
-}
-
-/// Decoded `vpn` View summary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct VpnView {
-    pub(crate) loaded: bool,
-    pub(crate) placement: String,
-    pub(crate) gateway_running: bool,
-    pub(crate) state: String,
-    pub(crate) desired_connected: bool,
-    pub(crate) health_ok: bool,
-    pub(crate) vpn_dns: String,
-    pub(crate) problems: Vec<String>,
-    pub(crate) services: BTreeMap<String, String>,
-    pub(crate) freshness: String,
-    pub(crate) cached: bool,
-    pub(crate) age_ms: u64,
-}
-
-impl VpnView {
-    #[must_use]
-    pub(crate) fn is_connected(&self) -> bool {
-        self.state.eq_ignore_ascii_case("connected")
-    }
-}
-
-/// Kind of row in the `rules` View.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VpnRuleKind {
-    Rule,
-    Exception,
-    Route,
-    Gateway,
-    Other(String),
-}
-
-impl VpnRuleKind {
-    #[must_use]
-    pub(crate) fn from_wire(raw: &str) -> Self {
-        match raw {
-            "rule" => Self::Rule,
-            "exception" => Self::Exception,
-            "route" => Self::Route,
-            "gateway" => Self::Gateway,
-            other => Self::Other(other.to_owned()),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn label(&self) -> &str {
-        match self {
-            Self::Rule => "rule",
-            Self::Exception => "exception",
-            Self::Route => "route",
-            Self::Gateway => "gateway",
-            Self::Other(s) => s.as_str(),
-        }
-    }
-}
-
-/// One row from the `rules` View.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VpnRule {
-    pub(crate) key: String,
-    pub(crate) kind: VpnRuleKind,
-    pub(crate) name: String,
-    pub(crate) detail: Option<String>,
-    pub(crate) freshness: String,
 }
 
 /// Interaction kind in a `decisions` row; unknown kinds are preserved and never answerable.

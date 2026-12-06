@@ -3,15 +3,13 @@
 //! Decoders read contract fields defensively so forward-compatible fields added by newer
 //! daemon builds never break decoding and unknown interaction kinds stay safely read-only.
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
 use sw_client_core::{OperationRecord, ViewPage};
 
 use crate::model::{
     DaemonInfoView, DecisionInteraction, DecisionItem, InteractionKindView, LogLine,
     MachineCoverageWarning, MachineEndpointInfo, MachineInfo, ProviderItem, ReadinessFix,
-    ReadinessStep, VpnRule, VpnRuleKind, VpnView,
+    ReadinessStep,
 };
 
 fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -209,120 +207,6 @@ pub(crate) fn decode_machines_coverage(page: &ViewPage) -> Vec<MachineCoverageWa
         });
     }
     warnings
-}
-
-/// Decodes a `vpn` View page.
-#[must_use]
-pub(crate) fn decode_vpn(page: &ViewPage) -> VpnView {
-    let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
-        return VpnView::default();
-    };
-    let Some(rows) = root.get("rows").and_then(Value::as_array) else {
-        return VpnView::default();
-    };
-    let Some(row) = rows
-        .iter()
-        .find(|r| str_at(r, &["current", "kind"]) == Some("placement"))
-        .or_else(|| rows.first())
-    else {
-        return VpnView {
-            loaded: true,
-            placement: "unconfigured".into(),
-            state: "unconfigured".into(),
-            freshness: "current".into(),
-            cached: page.cached,
-            age_ms: page.age_ms,
-            ..VpnView::default()
-        };
-    };
-
-    let placement = row
-        .get("current")
-        .and_then(|c| c.get("placement"))
-        .unwrap_or(&Value::Null);
-    let problems = placement
-        .get("health")
-        .and_then(|h| h.get("problems"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut services = BTreeMap::new();
-    if let Some(obj) = placement
-        .get("health")
-        .and_then(|h| h.get("services"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                services.insert(k.clone(), s.to_owned());
-            }
-        }
-    }
-
-    VpnView {
-        loaded: true,
-        placement: str_at(placement, &["placement"])
-            .unwrap_or("unknown")
-            .to_owned(),
-        gateway_running: bool_at(placement, &["gateway_running"]).unwrap_or(false),
-        state: str_at(placement, &["vpn", "state"])
-            .unwrap_or("unknown")
-            .to_owned(),
-        desired_connected: bool_at(placement, &["vpn", "desired_connected"]).unwrap_or(false),
-        health_ok: bool_at(placement, &["health", "ok"]).unwrap_or(false),
-        vpn_dns: str_at(placement, &["health", "vpn_dns"])
-            .unwrap_or("-")
-            .to_owned(),
-        problems,
-        services,
-        freshness: str_at(row, &["freshness"]).unwrap_or("unknown").to_owned(),
-        cached: page.cached,
-        age_ms: page.age_ms,
-    }
-}
-
-/// Decodes a `rules` View page.
-#[must_use]
-pub(crate) fn decode_rules(page: &ViewPage) -> Vec<VpnRule> {
-    let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
-        return Vec::new();
-    };
-    let Some(rows) = root.get("rows").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut rules = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(current) = row.get("current") else {
-            continue;
-        };
-        let kind = VpnRuleKind::from_wire(str_at(current, &["kind"]).unwrap_or("other"));
-        let name = str_at(current, &["name"])
-            .or_else(|| str_at(row, &["key"]))
-            .unwrap_or_default()
-            .to_owned();
-        if name.is_empty() {
-            continue;
-        }
-        let detail = if kind == VpnRuleKind::Gateway {
-            let dns = str_at(current, &["dns_address"]).unwrap_or("-");
-            let prefix = str_at(current, &["synthetic_prefix"]).unwrap_or("-");
-            Some(format!("DNS {dns} · prefix {prefix}"))
-        } else {
-            None
-        };
-        rules.push(VpnRule {
-            key: str_at(row, &["key"]).unwrap_or(&name).to_owned(),
-            kind,
-            name,
-            detail,
-            freshness: str_at(row, &["freshness"]).unwrap_or("current").to_owned(),
-        });
-    }
-    rules
 }
 
 /// Decodes a `decisions` View page, sorted by deadline (most urgent first).
@@ -750,17 +634,6 @@ mod tests {
                 .is_empty(),
             "off-host .localhost links must be stripped and never fabricated"
         );
-
-        let vpn = decode_vpn(&sample_page("vpn", "kernel-view-vpn.json"));
-        assert!(vpn.loaded);
-        assert!(vpn.is_connected());
-        assert!(vpn.health_ok);
-        assert_eq!(vpn.placement, "native");
-
-        let rules = decode_rules(&sample_page("rules", "kernel-view-rules.json"));
-        assert_eq!(rules.len(), 5);
-        assert_eq!(rules[0].kind, VpnRuleKind::Rule);
-        assert_eq!(rules[2].kind, VpnRuleKind::Exception);
 
         let decisions = decode_decisions(&sample_page("decisions", "kernel-view-decisions.json"));
         assert_eq!(decisions.len(), 1);

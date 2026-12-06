@@ -11,7 +11,7 @@ use crate::ingress::{
 use crate::model::{
     DaemonInfoView, DaemonStatus, DecisionInteraction, DecisionItem, InteractionKindView, LogLine,
     LogStreamState, MachineEndpointInfo, MachineInfo, OperationItem, ProviderItem, ProxyStatusView,
-    ReadinessFix, ReadinessStep, VpnRule, VpnRuleKind, VpnView,
+    ReadinessFix, ReadinessStep,
 };
 use crate::platform::{Capabilities, HostOs};
 use crate::secrets::sample_secrets_state;
@@ -21,10 +21,6 @@ use crate::vpn_profiles::sample_vpn_profiles;
 
 impl AppState {
     fn sample_base() -> Self {
-        let mut services = BTreeMap::new();
-        services.insert("forge-vpn-dns".into(), "active".into());
-        services.insert("sw-vpnd".into(), "active".into());
-
         let machines = vec![
             MachineInfo {
                 key: "res_apple_int-9313".into(),
@@ -120,54 +116,10 @@ impl AppState {
             }),
             selected_machine: Some("dmn_01mac:apple/int-9313".into()),
             machines,
-            vpn: VpnView {
-                loaded: true,
-                placement: "native".into(),
-                gateway_running: true,
-                state: "connected".into(),
-                desired_connected: true,
-                health_ok: true,
-                vpn_dns: "ok".into(),
-                problems: Vec::new(),
-                services,
-                freshness: "current".into(),
-                cached: false,
-                age_ms: 0,
-            },
             vpn_profiles: sample_vpn_profiles(),
             vpn_gateway: sample_vpn_gateway_split_dns(),
             vpn_packs: sample_vpn_packs(),
             secrets: sample_secrets_state(),
-            rules: vec![
-                VpnRule {
-                    key: "rule:acme.example".into(),
-                    kind: VpnRuleKind::Rule,
-                    name: "acme.example".into(),
-                    detail: None,
-                    freshness: "current".into(),
-                },
-                VpnRule {
-                    key: "rule:corp.example.com".into(),
-                    kind: VpnRuleKind::Rule,
-                    name: "corp.example.com".into(),
-                    detail: None,
-                    freshness: "current".into(),
-                },
-                VpnRule {
-                    key: "exception:secure-access-office.tools.acme.example".into(),
-                    kind: VpnRuleKind::Exception,
-                    name: "secure-access-office.tools.acme.example".into(),
-                    detail: None,
-                    freshness: "current".into(),
-                },
-                VpnRule {
-                    key: "gateway:remote".into(),
-                    kind: VpnRuleKind::Gateway,
-                    name: "remote".into(),
-                    detail: Some("DNS 100.64.0.1 · prefix 198.18.0.0/16".into()),
-                    freshness: "current".into(),
-                },
-            ],
             vpn_readiness: vec![
                 ReadinessStep {
                     step: "profile".into(),
@@ -191,13 +143,13 @@ impl AppState {
                     step: "resolver guard".into(),
                     subject: "vpn".into(),
                     holds: false,
-                    detail: "/etc/resolver guard missing for corp.example.com".into(),
+                    detail: "/etc/resolver guard missing for corp.example".into(),
                     freshness: "current".into(),
                     checked_at: "2026-11-27T15:25:00Z".into(),
                     fix: Some(ReadinessFix {
                         kind: "copy".into(),
-                        title: "Copy forge vpn setup".into(),
-                        args: vec!["forge vpn setup".into()],
+                        title: "Copy sw vpn gateway verify".into(),
+                        args: vec!["sw vpn gateway verify".into()],
                     }),
                 },
             ],
@@ -277,11 +229,11 @@ impl AppState {
                 },
                 OperationItem {
                     id: "op_01M6GZ0NM81S1D9JQ8GS4GHR44".into(),
-                    capability: sw_names::VPN_RULE_CHANGE_V1.into(),
+                    capability: sw_names::VPN_GATEWAY_RECONCILE_V1.into(),
                     state: "succeeded".into(),
                     terminal: true,
                     cancel_requested: false,
-                    summary: "Add VPN rule corp.example.com".into(),
+                    summary: "Reconcile Tailscale Split DNS (corp.example)".into(),
                     stages: vec!["accepted".into(), "running".into(), "succeeded".into()],
                     error: None,
                     machine: None,
@@ -475,14 +427,15 @@ impl AppState {
     pub(crate) fn scene_vpn_code_entry() -> Self {
         let mut s = Self::sample_base();
         s.section = Section::Vpn;
-        s.vpn.state = "needs_code".into();
-        s.vpn.health_ok = false;
+        if let Some(prof) = s.vpn_profiles.first_mut() {
+            prof.state = "needs_code".into();
+        }
         s.decisions = vec![DecisionItem {
             operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR68".into(),
             tree_root: "op_01M6GZ0NM81S1D9JQ8GS4GHR68".into(),
-            action: sw_names::VPN_CONNECT_V1.into(),
-            subject: "work-vpn".into(),
-            summary: "The work VPN asked for a fresh code to connect this computer to the company network.".into(),
+            action: sw_names::VPN_PROFILE_CONNECT_V1.into(),
+            subject: "vpn:work".into(),
+            summary: "VPN profile 'work' asked for a fresh code to connect.".into(),
             answer_key: "attempt-1".into(),
             asked_at: "2026-11-27T15:30:00Z".into(),
             deadline: "2026-11-27T15:35:00Z".into(),
@@ -587,8 +540,7 @@ impl AppState {
         s.daemon_status = DaemonStatus::Offline;
         s.machines_cached = true;
         s.machines_age_ms = 142_000;
-        s.vpn.cached = true;
-        s.vpn.age_ms = 142_000;
+        s.vpn_age_ms = 142_000;
         if let Some(info) = &mut s.daemon_info {
             info.cached = true;
             info.age_ms = 142_000;

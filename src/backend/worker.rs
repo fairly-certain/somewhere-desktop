@@ -59,7 +59,6 @@ fn attach_view_subs(
         "providers",
         "machines",
         "vpn",
-        "rules",
         "decisions",
         "endpoints",
         "shares",

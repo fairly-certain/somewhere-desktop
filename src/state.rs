@@ -18,7 +18,6 @@ use crate::ingress::{
 use crate::model::{
     DaemonInfoView, DaemonStatus, DecisionItem, LogStreamState, MachineCoverageWarning,
     MachineInfo, OperationItem, ProviderItem, ProxyStatusView, ReadinessStep, ResolvedPreview,
-    VpnRule, VpnView,
 };
 use crate::platform::{Capabilities, HostOs};
 use crate::prefs::{AutoApproveMode, DesktopPrefs, load_prefs, save_prefs};
@@ -68,14 +67,13 @@ pub(crate) struct AppState {
     pub(crate) machine_filter_running_only: bool,
     pub(crate) show_advanced_forward: bool,
 
-    pub(crate) vpn: VpnView,
+    pub(crate) vpn_age_ms: u64,
     pub(crate) vpn_profiles: Vec<VpnProfileItem>,
     pub(crate) vpn_profile_form: VpnProfileForm,
     pub(crate) vpn_discover: VpnDiscoverState,
     pub(crate) vpn_gateway: VpnGatewaySplitDnsState,
     pub(crate) vpn_packs: Vec<VpnPackItem>,
     pub(crate) secrets: SecretsState,
-    pub(crate) rules: Vec<VpnRule>,
     pub(crate) pending_vpn_submit: Option<String>,
     pub(crate) vpn_readiness: Vec<ReadinessStep>,
     pub(crate) machine_readiness: Vec<ReadinessStep>,
@@ -105,9 +103,7 @@ pub(crate) struct AppState {
 
     // Interactive form buffers (empty by default so placeholders and visible labels stay crisp).
     pub(crate) code_input: TextEdit,
-    pub(crate) rule_name_input: TextEdit,
     pub(crate) rule_filter_input: TextEdit,
-    pub(crate) rule_action_idx: usize,
     pub(crate) create_machine_name: TextEdit,
     pub(crate) create_machine_provider: TextEdit,
     pub(crate) show_create_machine: bool,
@@ -158,14 +154,13 @@ impl Default for AppState {
             machine_search_input: TextEdit::default(),
             machine_filter_running_only: false,
             show_advanced_forward: false,
-            vpn: VpnView::default(),
+            vpn_age_ms: 0,
             vpn_profiles: Vec::new(),
             vpn_profile_form: VpnProfileForm::default(),
             vpn_discover: VpnDiscoverState::default(),
             vpn_gateway: VpnGatewaySplitDnsState::default(),
             vpn_packs: Vec::new(),
             secrets: SecretsState::default(),
-            rules: Vec::new(),
             pending_vpn_submit: None,
             vpn_readiness: Vec::new(),
             machine_readiness: Vec::new(),
@@ -188,9 +183,7 @@ impl Default for AppState {
             peer_reachable: BTreeMap::new(),
             logs: LogStreamState::default(),
             code_input: TextEdit::default(),
-            rule_name_input: TextEdit::default(),
             rule_filter_input: TextEdit::default(),
-            rule_action_idx: 0,
             create_machine_name: TextEdit::default(),
             create_machine_provider: TextEdit::default(),
             show_create_machine: false,
@@ -384,7 +377,7 @@ impl AppState {
     #[must_use]
     pub(crate) fn cached_age_ms(&self) -> u64 {
         self.machines_age_ms
-            .max(self.vpn.age_ms)
+            .max(self.vpn_age_ms)
             .max(self.daemon_info.as_ref().map_or(0, |d| d.age_ms))
     }
 
