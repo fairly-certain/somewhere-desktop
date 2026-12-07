@@ -188,6 +188,7 @@ pub(crate) fn parse_screen_start_response(
     raw: &str,
     fallback_peer: &str,
     fallback_label: &str,
+    requested_allow_input: bool,
 ) -> Result<ParsedScreenStart, (Option<String>, Option<String>, String)> {
     let root = serde_json::from_str::<Value>(raw).map_err(|e| {
         (
@@ -275,7 +276,7 @@ pub(crate) fn parse_screen_start_response(
         peer_daemon,
         peer_label,
         source_mode: answer.source_mode,
-        allow_input: answer.allow_input,
+        allow_input: requested_allow_input && answer.allow_input,
         expected_host,
         candidates: lan,
     })
@@ -347,7 +348,8 @@ impl ActivePinnedViewer {
             )
             .map_err(|e| e.to_string())?;
 
-        let parsed = match parse_screen_start_response(&raw, &peer_daemon, &peer_label) {
+        let parsed = match parse_screen_start_response(&raw, &peer_daemon, &peer_label, allow_input)
+        {
             Ok(p) => p,
             Err((cleanup_peer, cleanup_sid, msg)) => {
                 if cleanup_sid.is_some() {
@@ -486,12 +488,20 @@ impl ScreenShareHost for SomewhereScreenHost {
         let sid = self.session_id.clone();
         self.app.update(move |s, _tx| {
             if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
-                s.devices.screen_viewer.connecting = false;
-                s.devices.screen_viewer.status_label = "Disconnected".into();
-                s.devices.screen_viewer.fps = 0.0;
-                s.devices.screen_viewer.bitrate_mbps = 0.0;
-                s.devices.screen_viewer.rtt_ms = 0.0;
-                s.devices.screen_viewer.cursor_visible = false;
+                let peer = s.devices.screen_viewer.peer_daemon.clone();
+                let reason = s
+                    .devices
+                    .screen_viewer
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Disconnected from remote screen host".into());
+                s.devices.screen_viewer.reset(Some(reason));
+                if let Some(worker) = &s.backend {
+                    worker.send(crate::backend::BackendCommand::DeviceScreenStop {
+                        peer,
+                        session_id: Some(sid),
+                    });
+                }
             }
         });
     }
@@ -580,8 +590,9 @@ impl ScreenShareHost for SomewhereScreenHost {
 
     fn on_notice(&self, message: String) {
         let sid = self.session_id.clone();
-        let is_err = message.to_ascii_lowercase().starts_with("error")
-            || message.to_ascii_lowercase().contains("failed");
+        let lower = message.to_ascii_lowercase();
+        let is_err =
+            lower.starts_with("error") || lower.contains("failed") || lower.contains("timed out");
         self.app.update(move |s, _tx| {
             if s.devices.screen_viewer.session_id.as_deref() != Some(sid.as_str()) {
                 return;
@@ -631,8 +642,8 @@ mod tests {
         })
         .to_string();
 
-        let parsed =
-            parse_screen_start_response(&raw, "fallback", "fallback-label").expect("parse ok");
+        let parsed = parse_screen_start_response(&raw, "fallback", "fallback-label", false)
+            .expect("parse ok");
         assert_eq!(parsed.session_id, "screen-42");
         assert_eq!(parsed.peer_daemon, "01MAYBEPEER");
         assert_eq!(parsed.peer_label, "maybe");
@@ -676,7 +687,7 @@ mod tests {
         })
         .to_string();
 
-        let err = parse_screen_start_response(&raw, "01MAYBEPEER", "maybe").unwrap_err();
+        let err = parse_screen_start_response(&raw, "01MAYBEPEER", "maybe", false).unwrap_err();
         assert_eq!(err.0.as_deref(), Some("01MAYBEPEER"));
         assert_eq!(err.1.as_deref(), Some("screen-empty"));
         assert!(err.2.contains("no dialable QUIC candidates"));

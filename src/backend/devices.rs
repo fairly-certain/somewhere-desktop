@@ -249,6 +249,9 @@ fn run_device_loop(
                     prev.shutdown();
                     drop(prev);
                 }
+                if let Some(ref surf) = surface {
+                    surf.clear();
+                }
                 let p_ui = peer.clone();
                 let l_ui = peer_label.clone();
                 let m_ui = source_mode.clone();
@@ -306,8 +309,12 @@ fn run_device_loop(
                     }
                     prev.shutdown();
                     drop(prev);
+                    if let Some(ref surf) = surface {
+                        surf.clear();
+                    }
                     app.update(|s, _tx| {
-                        s.devices.screen_viewer.reset(None);
+                        let prev_err = s.devices.screen_viewer.error.clone();
+                        s.devices.screen_viewer.reset(prev_err);
                     });
                 }
 
@@ -343,6 +350,9 @@ fn run_device_loop(
     if let Some(viewer) = active_viewer.take() {
         viewer.shutdown();
         drop(viewer);
+    }
+    if let Some(ref surf) = surface {
+        surf.clear();
     }
 }
 

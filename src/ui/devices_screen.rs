@@ -69,24 +69,24 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
     } else {
         "view-only"
     };
-    let banner_text = format!(
-        "Your screen is being viewed by {} ({} · {} · {} frames · {:.1} Mbps · {})",
+    let status_verb = if sess.connected {
+        "Your screen is being viewed by"
+    } else {
+        "Screen sharing armed for"
+    };
+    let headline_text = format!(
+        "{status_verb} {} ({} · {})",
         sess.peer_label,
         source_mode_label(&sess.source_mode),
-        dims,
-        sess.frames_sent,
-        mbps,
         input_scope,
     );
+    let metrics_text = format!("{dims} · {} frames · {mbps:.1} Mbps", sess.frames_sent);
 
-    let stop_peer = sess.peer_daemon_id.clone();
     let stop_sid = Some(sess.session_id.clone());
 
     Some(
         row()
             .key("devices-host-screen-banner")
-            .role("status")
-            .live_region(LiveRegion::Polite)
             .w_full()
             .min_w(0.0)
             .items_center()
@@ -98,12 +98,26 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
             .border(1.0, warn.border)
             .child(status_pill("Screen Shared", warn, p))
             .child(
-                text(banner_text)
-                    .font(p.k.ty.small_medium)
-                    .color(warn.fg)
-                    .wrap()
+                col()
                     .grow(1.0)
-                    .min_w(220.0),
+                    .min_w(220.0)
+                    .gap(2.0)
+                    .child(
+                        text(headline_text)
+                            .role("status")
+                            .live_region(LiveRegion::Polite)
+                            .font(p.k.ty.small_medium)
+                            .color(warn.fg)
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(
+                        text(metrics_text)
+                            .font(p.k.ty.small)
+                            .color(warn.fg)
+                            .wrap()
+                            .w_full(),
+                    ),
             )
             .child(
                 Button::new("Stop Sharing Screen")
@@ -113,7 +127,7 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
                         if let Some(worker) = &s.backend {
                             s.devices.screen_busy = true;
                             worker.send(BackendCommand::DeviceScreenStop {
-                                peer: stop_peer.clone(),
+                                peer: None,
                                 session_id: stop_sid.clone(),
                             });
                             s.set_toast("Stopping screen sharing...");
@@ -311,13 +325,20 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
 
     let mut canvas = el()
         .key("devices-screen-canvas")
+        .role("img")
+        .label(format!("Remote screen from {}", sv.peer_label))
         .w_full()
         .h(VIEWER_CANVAS_H)
         .fill(p.bg_shell())
         .border(1.0, p.border())
         .radius(p.k.radius.sm)
         .on_layout(|s: &mut AppState, rect: [f32; 4]| {
-            s.devices.screen_viewer.viewport_size = [rect[2], rect[3]];
+            let next = [rect[2], rect[3]];
+            if (s.devices.screen_viewer.viewport_size[0] - next[0]).abs() > 0.5
+                || (s.devices.screen_viewer.viewport_size[1] - next[1]).abs() > 0.5
+            {
+                s.devices.screen_viewer.viewport_size = next;
+            }
         });
 
     if let Some(ref surface) = sv.surface {

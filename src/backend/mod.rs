@@ -133,6 +133,7 @@ pub(crate) struct BackendHandle {
 struct WorkerOwner {
     tx: mpsc::Sender<BackendCommand>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    done_rx: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl Drop for WorkerOwner {
@@ -153,6 +154,23 @@ impl fmt::Debug for BackendHandle {
 impl BackendHandle {
     pub(crate) fn send(&self, cmd: BackendCommand) {
         drop(self.tx.send(cmd));
+    }
+
+    /// Signals shutdown and waits up to 800 ms for the worker & active screen viewer to flush
+    /// `ReleaseAll` + `CONNECTION_CLOSE` cleanly before process exit.
+    pub(crate) fn shutdown_bounded(&self) {
+        drop(self.tx.send(BackendCommand::Shutdown));
+        if let Some(done_rx) = self
+            ._owner
+            .done_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ok = done_rx
+                .recv_timeout(std::time::Duration::from_millis(800))
+                .is_ok();
+        }
     }
 }
 
@@ -177,6 +195,7 @@ pub(crate) fn spawn(
     screen_surface: Option<NativeSurface>,
 ) -> BackendHandle {
     let (tx, rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
     let worker_tx = tx.clone();
     let owner_tx = tx.clone();
     #[expect(
@@ -185,13 +204,17 @@ pub(crate) fn spawn(
     )]
     let handle = std::thread::Builder::new()
         .name("somewhere-core-worker".into())
-        .spawn(move || worker::run_worker(config, app, rx, worker_tx, screen_surface))
+        .spawn(move || {
+            worker::run_worker(config, app, rx, worker_tx, screen_surface);
+            let _ok = done_tx.send(()).is_ok();
+        })
         .ok();
     BackendHandle {
         tx,
         _owner: Arc::new(WorkerOwner {
             tx: owner_tx,
             thread: Mutex::new(handle),
+            done_rx: Mutex::new(Some(done_rx)),
         }),
     }
 }

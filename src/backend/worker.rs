@@ -151,13 +151,13 @@ pub(crate) fn run_worker(
             devices_poll_at = now + Duration::from_secs(2);
             if let Some(core) = core_slot.as_ref() {
                 let core_c = Arc::clone(core);
-                let dw = Arc::clone(&device_worker);
+                let dw = Arc::downgrade(&device_worker);
                 app.update(move |s, _tx| {
                     let should_poll = s.section == crate::nav::Section::Devices
                         || s.devices.active_session.is_some()
                         || s.devices.active_screen_session.is_some()
                         || s.devices.screen_viewer.active;
-                    if should_poll {
+                    if should_poll && let Some(dw) = dw.upgrade() {
                         dw.enqueue_refresh(core_c);
                     }
                 });

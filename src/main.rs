@@ -116,5 +116,15 @@ fn main() {
     let worker = backend::spawn(cfg, handle, Some(screen_surface.clone()));
 
     app.init(move || AppState::live(socket_path, prefs_path, worker, Some(screen_surface)))
+        .on_close(|s, _tx| {
+            if let Some(worker) = s.backend.take() {
+                worker.shutdown_bounded();
+            }
+        })
+        .on_quit(|s, _tx| {
+            if let Some(worker) = s.backend.take() {
+                worker.shutdown_bounded();
+            }
+        })
         .run();
 }
