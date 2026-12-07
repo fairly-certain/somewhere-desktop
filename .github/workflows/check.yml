@@ -6,7 +6,7 @@ jobs:
   guards:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - run: python3 scripts/check-path-deps.py
@@ -18,7 +18,7 @@ jobs:
     environment: private-core-read
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
@@ -44,3 +44,5 @@ jobs:
           cargo fetch --locked
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       - run: cargo test --locked --offline
+      - run: cargo clippy --locked --offline --all-targets --features plugged-in-live -- -D warnings
+      - run: cargo test --locked --offline --features plugged-in-live

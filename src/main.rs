@@ -23,6 +23,7 @@ mod nav;
 mod platform;
 mod plugged_in;
 mod prefs;
+mod private_staging;
 mod secrets;
 mod secrets_actions;
 mod state;

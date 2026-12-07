@@ -275,39 +275,6 @@ fn routing_mode_index(mode: &str) -> usize {
         .unwrap_or(0)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "desktop client stages pasted .ovpn/.conf into a 0600 local file so private keys never enter operation arguments"
-)]
-fn stage_private_config(id: &str, ext: &str, content: &str) -> Option<String> {
-    let dir = crate::platform::resolve_store_path()
-        .parent()?
-        .join("vpn-imports");
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{id}.{ext}"));
-    let tmp = dir.join(format!(".{id}.{ext}.tmp"));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .ok()?;
-        f.write_all(content.as_bytes()).ok()?;
-        f.sync_all().ok()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, content.as_bytes()).ok()?;
-    }
-    std::fs::rename(&tmp, &path).ok()?;
-    Some(path.display().to_string())
-}
-
 impl AppState {
     pub(crate) fn open_new_vpn_profile_form(&mut self) {
         self.vpn_profile_form = VpnProfileForm {
@@ -445,11 +412,19 @@ impl AppState {
             .is_empty()
         {
             let ext = if driver == "openvpn" { "ovpn" } else { "conf" };
-            if self.backend.is_some()
-                && let Some(staged) =
-                    stage_private_config(&id, ext, &self.vpn_profile_form.config_content_input.text)
-            {
-                payload["config_file"] = Value::String(staged);
+            if self.backend.is_some() {
+                if let Some(staged) = crate::private_staging::stage_private_config(
+                    &id,
+                    ext,
+                    &self.vpn_profile_form.config_content_input.text,
+                ) {
+                    payload["config_file"] = Value::String(staged);
+                } else {
+                    self.set_error(
+                        "Failed to stage private VPN config securely on disk; refusing to persist raw config in intent store.",
+                    );
+                    return;
+                }
             } else {
                 payload["config_content"] =
                     Value::String(self.vpn_profile_form.config_content_input.text.clone());
