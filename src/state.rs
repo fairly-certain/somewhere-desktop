@@ -212,9 +212,14 @@ impl Default for AppState {
 impl AppState {
     /// Creates an interactive state bound to a live background worker and local prefs file.
     #[must_use]
-    pub(crate) fn live(socket_path: String, prefs_path: PathBuf, backend: BackendHandle) -> Self {
+    pub(crate) fn live(
+        socket_path: String,
+        prefs_path: PathBuf,
+        backend: BackendHandle,
+        screen_surface: Option<rune::NativeSurface>,
+    ) -> Self {
         let loaded = load_prefs(&prefs_path);
-        Self {
+        let mut state = Self {
             socket_path,
             appearance: loaded.appearance,
             auto_approve: loaded.auto_approve,
@@ -223,7 +228,9 @@ impl AppState {
             initial_load_pending: true,
             backend: Some(backend),
             ..Self::default()
-        }
+        };
+        state.devices.screen_viewer.surface = screen_surface;
+        state
     }
 
     pub(crate) fn persist_prefs(&mut self) {

@@ -7,13 +7,16 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use plugged_in_core::{EngineSnapshot, FocusOwner};
+use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
-    ActiveSeatSession, Edge, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus,
-    ReceiverTelemetry,
+    ActiveScreenSession, ActiveSeatSession, Edge, PermissionEntry, PermissionKind,
+    PermissionReport, PermissionStatus, ReceiverTelemetry,
 };
+use rune::NativeSurface;
 
 use crate::nav::Section;
 use crate::plugged_in::{DevicesState, FederatedDevicePeer};
+use crate::screen_viewer::ScreenViewerState;
 use crate::state::AppState;
 
 fn local_mac_addr() -> SocketAddr {
@@ -77,6 +80,7 @@ impl AppState {
                     inject_p99_us: 280,
                     edge_returns: 9,
                 }),
+                ..EngineSnapshot::default()
             }),
             log_tail: vec![
                 "[plugged-in-agent] Mutual TLS pinned QUIC linked: 192.168.0.65:53420 (DirectLan)"
@@ -105,6 +109,8 @@ impl AppState {
                 wakeup_send_p99_us: 410,
                 return_dead_p50_us: 610,
             }),
+            active_screen_session: None,
+            screen_viewer: ScreenViewerState::default(),
             federated_peers: vec![FederatedDevicePeer {
                 daemon: "01MAYBEPEER0000000000000000".into(),
                 display_name: "maybe".into(),
@@ -113,6 +119,12 @@ impl AppState {
                 readiness: "ready".into(),
                 os: "linux".into(),
                 form_factor: "desktop".into(),
+                roles: vec![
+                    "input_source".into(),
+                    "input_sink".into(),
+                    "screen_source".into(),
+                    "screen_sink".into(),
+                ],
                 remembered_edge: Edge::Left,
                 error: None,
             }],
@@ -141,6 +153,7 @@ impl AppState {
                 ],
             },
             sharing_busy: false,
+            screen_busy: false,
             scene_preview: true,
         };
         s
@@ -153,6 +166,92 @@ impl AppState {
         s.devices.apply_preview_focus(true);
         s.devices.log_tail.push(
             "[plugged-in-agent] FocusEnter committed on maybe (epoch 19, FocusAck 0.42ms)".into(),
+        );
+        s
+    }
+
+    /// Deterministic Devices scene showcasing both a live zero-copy GPU screen-viewing card,
+    /// an active Host "Being Viewed By" banner, and federated peers with 1-click Screen / Sidecar controls.
+    #[must_use]
+    pub(crate) fn scene_devices_screen() -> Self {
+        let mut s = Self::scene_devices();
+        let surface = NativeSurface::new();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+        drop(bridge.push_test_card(&surface, 1280, 720, 42));
+
+        s.devices.active_screen_session = Some(ActiveScreenSession {
+            session_id: "screen-host-01".into(),
+            peer_daemon_id: Some("01STUDIOMAC0000000000000000".into()),
+            peer_label: "studio-mac".into(),
+            role: "host".into(),
+            source_mode: "display".into(),
+            local_addr: local_mac_addr().to_string(),
+            peer_addr: Some("192.168.0.48:54110".into()),
+            connected: true,
+            allow_input: false,
+            frames_sent: 1_840,
+            bitrate_kbps: 18_400,
+            width: 2560,
+            height: 1440,
+        });
+
+        s.devices.screen_viewer = ScreenViewerState {
+            surface: Some(surface),
+            active: true,
+            connecting: false,
+            session_id: Some("screen-view-01".into()),
+            peer_daemon: Some("01MAYBEPEER0000000000000000".into()),
+            peer_label: "maybe".into(),
+            source_mode: "display".into(),
+            allow_input: false,
+            status_label: "Live".into(),
+            transport_label: "Direct LAN".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            bitrate_mbps: 14.8,
+            rtt_ms: 1.4,
+            zero_copy: true,
+            frames_rendered: 3_640,
+            cursor_visible: true,
+            cursor_x: 0.62,
+            cursor_y: 0.44,
+            error: None,
+            viewport_size: [840.0, 460.0],
+        };
+
+        s.devices.federated_peers.push(FederatedDevicePeer {
+            daemon: "01STUDIOMAC0000000000000000".into(),
+            display_name: "studio-mac".into(),
+            reachable: true,
+            agent_running: true,
+            readiness: "ready".into(),
+            os: "macos".into(),
+            form_factor: "desktop".into(),
+            roles: vec![
+                "input_source".into(),
+                "input_sink".into(),
+                "screen_source".into(),
+                "screen_sink".into(),
+            ],
+            remembered_edge: Edge::Right,
+            error: None,
+        });
+        s.devices.federated_peers.push(FederatedDevicePeer {
+            daemon: "01LINUXLAPTOP00000000000000".into(),
+            display_name: "linux-laptop".into(),
+            reachable: true,
+            agent_running: true,
+            readiness: "ready".into(),
+            os: "linux".into(),
+            form_factor: "desktop".into(),
+            roles: vec!["input_source".into(), "input_sink".into()],
+            remembered_edge: Edge::Bottom,
+            error: None,
+        });
+        s.devices.log_tail.push(
+            "[plugged-in-agent] Zero-copy HEVC NV12 viewer streaming maybe (1920x1080 @ 60fps, Direct LAN)"
+                .into(),
         );
         s
     }

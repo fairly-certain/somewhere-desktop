@@ -16,7 +16,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
-use rune::AppHandle;
+use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, OperationRecord, ViewPage, default_config};
 
 use crate::model::{DaemonStatus, ProxyStatusView, ResolvedPreview};
@@ -106,6 +106,17 @@ pub(crate) enum BackendCommand {
     DevicePermission {
         kind: String,
     },
+    DeviceScreenStart {
+        peer: String,
+        peer_label: String,
+        source_mode: String,
+        allow_input: bool,
+    },
+    DeviceScreenStop {
+        peer: Option<String>,
+        session_id: Option<String>,
+    },
+    DeviceScreenForceKeyframe,
     Shutdown,
 }
 
@@ -160,7 +171,11 @@ pub(crate) fn make_core_config(socket_path: String, store_path: &Path) -> CoreCo
 
 /// Spawns the live background worker thread and returns a handle for `AppState`.
 #[must_use]
-pub(crate) fn spawn(config: CoreConfig, app: AppHandle<AppState>) -> BackendHandle {
+pub(crate) fn spawn(
+    config: CoreConfig,
+    app: AppHandle<AppState>,
+    screen_surface: Option<NativeSurface>,
+) -> BackendHandle {
     let (tx, rx) = mpsc::channel();
     let worker_tx = tx.clone();
     let owner_tx = tx.clone();
@@ -170,7 +185,7 @@ pub(crate) fn spawn(config: CoreConfig, app: AppHandle<AppState>) -> BackendHand
     )]
     let handle = std::thread::Builder::new()
         .name("somewhere-core-worker".into())
-        .spawn(move || worker::run_worker(config, app, rx, worker_tx))
+        .spawn(move || worker::run_worker(config, app, rx, worker_tx, screen_surface))
         .ok();
     BackendHandle {
         tx,

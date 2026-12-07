@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use rune::AppHandle;
+use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 
 use crate::backend::listeners::{RawLogListener, ViewListener};
@@ -128,6 +128,7 @@ pub(crate) fn run_worker(
     app: AppHandle<AppState>,
     rx: mpsc::Receiver<BackendCommand>,
     worker_tx: mpsc::Sender<BackendCommand>,
+    screen_surface: Option<NativeSurface>,
 ) {
     let mut core_slot: Option<Arc<Core>> = None;
     let mut view_subs: Vec<Arc<Subscription>> = Vec::new();
@@ -138,7 +139,10 @@ pub(crate) fn run_worker(
     let mut active_logs: Option<Arc<RawOutput>> = None;
     let mut toast_expiry: Option<(u64, Instant)> = None;
     let mut copied_expiry: Option<(u64, Instant)> = None;
-    let device_worker = Arc::new(super::devices::DeviceWorker::start(app.clone()));
+    let device_worker = Arc::new(super::devices::DeviceWorker::start(
+        app.clone(),
+        screen_surface,
+    ));
     let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
 
     loop {
@@ -150,7 +154,9 @@ pub(crate) fn run_worker(
                 let dw = Arc::clone(&device_worker);
                 app.update(move |s, _tx| {
                     let should_poll = s.section == crate::nav::Section::Devices
-                        || s.devices.active_session.is_some();
+                        || s.devices.active_session.is_some()
+                        || s.devices.active_screen_session.is_some()
+                        || s.devices.screen_viewer.active;
                     if should_poll {
                         dw.enqueue_refresh(core_c);
                     }
@@ -539,6 +545,38 @@ pub(crate) fn run_worker(
                 {
                     device_worker.enqueue_permission(Arc::clone(&core), kind);
                 }
+            }
+            BackendCommand::DeviceScreenStart {
+                peer,
+                peer_label,
+                source_mode,
+                allow_input,
+            } => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    device_worker.enqueue_screen_start(
+                        Arc::clone(&core),
+                        peer,
+                        peer_label,
+                        source_mode,
+                        allow_input,
+                    );
+                } else {
+                    app.update(|s, _tx| {
+                        s.devices.screen_busy = false;
+                        s.devices
+                            .screen_viewer
+                            .reset(Some("Local daemon is offline".into()));
+                    });
+                }
+            }
+            BackendCommand::DeviceScreenStop { peer, session_id } => {
+                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                device_worker.enqueue_screen_stop(core, peer, session_id);
+            }
+            BackendCommand::DeviceScreenForceKeyframe => {
+                device_worker.enqueue_screen_force_keyframe();
             }
             BackendCommand::Shutdown => break,
         }

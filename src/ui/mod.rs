@@ -2,6 +2,8 @@
 
 mod decisions;
 mod devices;
+mod devices_permissions;
+mod devices_screen;
 mod icons;
 mod machine_controls;
 mod machine_ingress;
@@ -1430,7 +1432,7 @@ mod tests {
         };
 
         type SceneFactory = (&'static str, fn() -> AppState);
-        let scenes: [SceneFactory; 14] = [
+        let scenes: [SceneFactory; 15] = [
             ("overview", AppState::scene_overview),
             ("machines", AppState::scene_machines),
             ("machines-controls", AppState::scene_machines_controls),
@@ -1442,6 +1444,7 @@ mod tests {
             ("operations", AppState::scene_operations),
             ("devices", AppState::scene_devices),
             ("devices-remote", AppState::scene_devices_remote),
+            ("devices-screen", AppState::scene_devices_screen),
             ("linux-settings", AppState::scene_linux_settings),
             ("windows-settings", AppState::scene_windows_settings),
             ("offline", AppState::scene_offline),
@@ -1592,6 +1595,64 @@ mod tests {
         rt_win.frame(0.0);
         assert!(rt_win.find("devices-status").is_some());
         assert!(rt_win.find("devices-toggle-focus").is_none());
+    }
+
+    #[test]
+    fn devices_screen_viewer_host_banner_and_peer_buttons_work() {
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        assert!(rt.find("devices-host-screen-banner").is_some());
+        assert!(rt.find("devices-host-screen-stop").is_some());
+        assert!(rt.find("devices-screen-viewer-card").is_some());
+        assert!(rt.find("devices-screen-canvas").is_some());
+        assert!(rt.find("devices-screen-force-keyframe").is_some());
+        assert!(rt.find("devices-screen-stop-viewing").is_some());
+        assert!(
+            rt.find("devices-peer-screen-stop-01MAYBEPEER0000000000000000")
+                .is_some()
+        );
+        assert!(
+            rt.find("devices-peer-view-screen-01STUDIOMAC0000000000000000")
+                .is_some()
+        );
+        assert!(
+            rt.find("devices-peer-sidecar-01STUDIOMAC0000000000000000")
+                .is_some()
+        );
+
+        let frames_before = rt.state.devices.screen_viewer.frames_rendered;
+        click(&mut rt, "devices-screen-force-keyframe");
+        assert_eq!(
+            rt.state.devices.screen_viewer.frames_rendered,
+            frames_before + 1
+        );
+
+        // Stopping host share clears active_screen_session without killing the viewer card.
+        click(&mut rt, "devices-host-screen-stop");
+        assert!(rt.state.devices.active_screen_session.is_none());
+        assert!(rt.find("devices-host-screen-banner").is_none());
+        assert!(rt.state.devices.screen_viewer.active);
+
+        // Stopping viewer clears screen_viewer and restores 1-click View Screen / Sidecar Display.
+        click(&mut rt, "devices-screen-stop-viewing");
+        assert!(!rt.state.devices.screen_viewer.active);
+        assert!(rt.find("devices-screen-viewer-card").is_none());
+        assert!(
+            rt.find("devices-peer-view-screen-01MAYBEPEER0000000000000000")
+                .is_some()
+        );
+
+        // Clicking Sidecar Display on studio-mac opens the viewer in virtual mode.
+        click(&mut rt, "devices-peer-sidecar-01STUDIOMAC0000000000000000");
+        assert!(rt.state.devices.screen_viewer.active);
+        assert_eq!(rt.state.devices.screen_viewer.source_mode, "virtual");
+        assert_eq!(rt.state.devices.screen_viewer.peer_label, "studio-mac");
     }
 
     #[test]

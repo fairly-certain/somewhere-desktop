@@ -2400,8 +2400,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d"
 dependencies = [
  "bitflags 2.13.2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -2436,9 +2438,11 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "dispatch2",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -2794,7 +2798,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plugged-in-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=1dbbcc937afc3af934758065c42b646e55bd5179#1dbbcc937afc3af934758065c42b646e55bd5179"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=ed710a12aa751bea12d54f0b4da79055d456f9e4#ed710a12aa751bea12d54f0b4da79055d456f9e4"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2806,9 +2810,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugged-in-desktop-surface"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=1f1d722fd06d4b49bb91a027c52b9c6da826abb9#1f1d722fd06d4b49bb91a027c52b9c6da826abb9"
+dependencies = [
+ "plugged-in-media",
+ "plugged-in-wgpu",
+ "rune-media",
+]
+
+[[package]]
+name = "plugged-in-media"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=ed710a12aa751bea12d54f0b4da79055d456f9e4#ed710a12aa751bea12d54f0b4da79055d456f9e4"
+dependencies = [
+ "block2 0.6.2",
+ "bytes",
+ "libc",
+ "libloading",
+ "objc2 0.6.5",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "plugged-in-platform"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=1dbbcc937afc3af934758065c42b646e55bd5179#1dbbcc937afc3af934758065c42b646e55bd5179"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=ed710a12aa751bea12d54f0b4da79055d456f9e4#ed710a12aa751bea12d54f0b4da79055d456f9e4"
 dependencies = [
  "ashpd",
  "futures-util",
@@ -2825,16 +2852,29 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=1dbbcc937afc3af934758065c42b646e55bd5179#1dbbcc937afc3af934758065c42b646e55bd5179"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=ed710a12aa751bea12d54f0b4da79055d456f9e4#ed710a12aa751bea12d54f0b4da79055d456f9e4"
 dependencies = [
  "postcard",
  "serde",
 ]
 
 [[package]]
+name = "plugged-in-session"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=ed710a12aa751bea12d54f0b4da79055d456f9e4#ed710a12aa751bea12d54f0b4da79055d456f9e4"
+dependencies = [
+ "bytes",
+ "plugged-in-media",
+ "plugged-in-platform",
+ "plugged-in-protocol",
+ "plugged-in-transport",
+ "tokio",
+]
+
+[[package]]
 name = "plugged-in-transport"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=1dbbcc937afc3af934758065c42b646e55bd5179#1dbbcc937afc3af934758065c42b646e55bd5179"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=ed710a12aa751bea12d54f0b4da79055d456f9e4#ed710a12aa751bea12d54f0b4da79055d456f9e4"
 dependencies = [
  "bytes",
  "plugged-in-platform",
@@ -2851,6 +2891,20 @@ dependencies = [
  "socket2",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "plugged-in-wgpu"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=ed710a12aa751bea12d54f0b4da79055d456f9e4#ed710a12aa751bea12d54f0b4da79055d456f9e4"
+dependencies = [
+ "ash",
+ "libc",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
+ "plugged-in-media",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
@@ -3981,8 +4035,12 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "plugged-in-core",
+ "plugged-in-desktop-surface",
+ "plugged-in-media",
  "plugged-in-platform",
  "plugged-in-protocol",
+ "plugged-in-session",
+ "plugged-in-transport",
  "rune",
  "rune-kit",
  "rune-theme-opencode",
@@ -3991,6 +4049,7 @@ dependencies = [
  "sw-client-core",
  "sw-names",
  "tempfile",
+ "tokio",
  "toml_edit",
 ]
 
@@ -4085,7 +4144,7 @@ dependencies = [
 [[package]]
 name = "sw-client-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=b5317b4810dac551fc72434812701b78b12df433#b5317b4810dac551fc72434812701b78b12df433"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=ae5bf216e2a9f22065f35e2cef7f280a6210399b#ae5bf216e2a9f22065f35e2cef7f280a6210399b"
 dependencies = [
  "rand 0.10.1",
  "rusqlite",
@@ -4104,7 +4163,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=b5317b4810dac551fc72434812701b78b12df433#b5317b4810dac551fc72434812701b78b12df433"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=ae5bf216e2a9f22065f35e2cef7f280a6210399b#ae5bf216e2a9f22065f35e2cef7f280a6210399b"
 dependencies = [
  "jiff",
  "regress",
@@ -4115,7 +4174,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=b5317b4810dac551fc72434812701b78b12df433#b5317b4810dac551fc72434812701b78b12df433"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=ae5bf216e2a9f22065f35e2cef7f280a6210399b#ae5bf216e2a9f22065f35e2cef7f280a6210399b"
 dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -4124,12 +4183,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=b5317b4810dac551fc72434812701b78b12df433#b5317b4810dac551fc72434812701b78b12df433"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=ae5bf216e2a9f22065f35e2cef7f280a6210399b#ae5bf216e2a9f22065f35e2cef7f280a6210399b"
 
 [[package]]
 name = "sw-store"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=b5317b4810dac551fc72434812701b78b12df433#b5317b4810dac551fc72434812701b78b12df433"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=ae5bf216e2a9f22065f35e2cef7f280a6210399b#ae5bf216e2a9f22065f35e2cef7f280a6210399b"
 dependencies = [
  "jiff",
  "rusqlite",

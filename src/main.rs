@@ -24,6 +24,7 @@ mod platform;
 mod plugged_in;
 mod prefs;
 mod private_staging;
+mod screen_viewer;
 mod secrets;
 mod secrets_actions;
 mod state;
@@ -92,6 +93,7 @@ fn main() {
         ("operations", |s| *s = AppState::scene_operations()),
         ("devices", |s| *s = AppState::scene_devices()),
         ("devices-remote", |s| *s = AppState::scene_devices_remote()),
+        ("devices-screen", |s| *s = AppState::scene_devices_screen()),
         ("linux-settings", |s| *s = AppState::scene_linux_settings()),
         ("windows-settings", |s| {
             *s = AppState::scene_windows_settings()
@@ -106,12 +108,13 @@ fn main() {
 
     let app = App::new(spec);
     let handle = app.handle();
+    let screen_surface = rune::NativeSurface::new();
     let socket_path = platform::resolve_socket_path();
     let store_path = platform::resolve_store_path();
     let prefs_path = platform::resolve_prefs_path();
     let cfg = backend::make_core_config(socket_path.clone(), &store_path);
-    let worker = backend::spawn(cfg, handle);
+    let worker = backend::spawn(cfg, handle, Some(screen_surface.clone()));
 
-    app.init(move || AppState::live(socket_path, prefs_path, worker))
+    app.init(move || AppState::live(socket_path, prefs_path, worker, Some(screen_surface)))
         .run();
 }

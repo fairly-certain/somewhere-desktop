@@ -7,9 +7,12 @@ use std::sync::Arc;
 
 use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_protocol::{
-    ActiveSeatSession, Edge, PermissionKind, PermissionReport, PermissionStatus, SeatDescriptor,
+    ActiveScreenSession, ActiveSeatSession, Edge, PermissionKind, PermissionReport,
+    PermissionStatus, SeatDescriptor,
 };
 use serde_json::Value;
+
+use crate::screen_viewer::ScreenViewerState;
 
 /// One enrolled remote Tailscale peer discovered through `swd` (`GET /v1/devices/seats`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,8 +24,17 @@ pub(crate) struct FederatedDevicePeer {
     pub(crate) readiness: String,
     pub(crate) os: String,
     pub(crate) form_factor: String,
+    pub(crate) roles: Vec<String>,
     pub(crate) remembered_edge: Edge,
     pub(crate) error: Option<String>,
+}
+
+impl FederatedDevicePeer {
+    /// Returns true when this peer advertises the `screen_source` seat role.
+    #[must_use]
+    pub(crate) fn supports_screen_source(&self) -> bool {
+        self.roles.iter().any(|r| r == "screen_source")
+    }
 }
 
 /// Device-fabric state for the **Devices** section.
@@ -34,10 +46,13 @@ pub(crate) struct DevicesState {
     pub(crate) local_agent_error: Option<String>,
     pub(crate) local_host_name: String,
     pub(crate) active_session: Option<ActiveSeatSession>,
+    pub(crate) active_screen_session: Option<ActiveScreenSession>,
+    pub(crate) screen_viewer: ScreenViewerState,
     pub(crate) federated_peers: Vec<FederatedDevicePeer>,
     pub(crate) selected_edges: BTreeMap<String, Edge>,
     pub(crate) permissions: PermissionReport,
     pub(crate) sharing_busy: bool,
+    pub(crate) screen_busy: bool,
     /// True only in deterministic fixture scenes so live builds never fabricate transitions.
     pub(crate) scene_preview: bool,
 }
@@ -51,10 +66,13 @@ impl Default for DevicesState {
             local_agent_error: None,
             local_host_name: "Local Seat".into(),
             active_session: None,
+            active_screen_session: None,
+            screen_viewer: ScreenViewerState::default(),
             federated_peers: Vec::new(),
             selected_edges: BTreeMap::new(),
             permissions: PermissionReport::default(),
             sharing_busy: false,
+            screen_busy: false,
             scene_preview: false,
         }
     }
@@ -118,6 +136,7 @@ impl DevicesState {
         self.local_agent_running = false;
         self.local_agent_error = Some(msg);
         self.active_session = None;
+        self.active_screen_session = None;
         self.snapshot = Arc::new(EngineSnapshot::default());
     }
 
@@ -174,6 +193,7 @@ impl DevicesState {
 
             if !running {
                 self.active_session = None;
+                self.active_screen_session = None;
                 self.snapshot = Arc::new(EngineSnapshot::default());
             } else if let Some(desc_val) = local.get("descriptor") {
                 match serde_json::from_value::<SeatDescriptor>(desc_val.clone()) {
@@ -186,8 +206,7 @@ impl DevicesState {
                             snap.running = true;
                             snap.peer_connected = sess.connected;
                             snap.local_addr = sess.local_addr.parse().ok();
-                            snap.peer_addr =
-                                sess.peer_addr.as_deref().and_then(|s| s.parse().ok());
+                            snap.peer_addr = sess.peer_addr.as_deref().and_then(|s| s.parse().ok());
                             snap.focus = if sess.focus_remote {
                                 FocusOwner::Remote {
                                     edge_normalized: 0.5,
@@ -206,9 +225,11 @@ impl DevicesState {
                             self.snapshot = Arc::new(EngineSnapshot::default());
                         }
                         self.active_session = desc.active_session;
+                        self.active_screen_session = desc.active_screen_session;
                     }
                     Err(e) => {
                         self.active_session = None;
+                        self.active_screen_session = None;
                         self.snapshot = Arc::new(EngineSnapshot::default());
                         self.local_agent_error =
                             Some(format!("failed to decode seat descriptor: {e}"));
@@ -216,6 +237,7 @@ impl DevicesState {
                 }
             } else {
                 self.active_session = None;
+                self.active_screen_session = None;
                 self.snapshot = Arc::new(EngineSnapshot::default());
             }
         }
@@ -236,6 +258,16 @@ impl DevicesState {
                         .and_then(Value::as_str)
                         .unwrap_or("left"),
                 );
+                let roles = row
+                    .get("roles")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let peer = FederatedDevicePeer {
                     daemon: daemon.to_owned(),
                     display_name,
@@ -262,6 +294,7 @@ impl DevicesState {
                         .and_then(Value::as_str)
                         .unwrap_or("desktop")
                         .to_owned(),
+                    roles,
                     remembered_edge,
                     error: row.get("error").and_then(Value::as_str).map(str::to_owned),
                 };
@@ -327,6 +360,21 @@ mod tests {
                     "owner_pid": 1234,
                     "owner_generation": 1,
                     "active_session": null,
+                    "active_screen_session": {
+                        "session_id": "screen-host-1",
+                        "peer_daemon_id": "01TESTPEER",
+                        "peer_label": "maybe",
+                        "role": "host",
+                        "source_mode": "display",
+                        "local_addr": "192.168.0.12:51000",
+                        "peer_addr": "192.168.0.65:54321",
+                        "connected": true,
+                        "allow_input": false,
+                        "frames_sent": 420,
+                        "bitrate_kbps": 14500,
+                        "width": 1920,
+                        "height": 1080
+                    },
                     "recent_logs": []
                 }
             },
@@ -339,6 +387,7 @@ mod tests {
                     "readiness": "ready",
                     "os": "linux",
                     "form_factor": "desktop",
+                    "roles": ["input_source", "input_sink", "screen_source", "screen_sink"],
                     "remembered_edge": "left"
                 }
             ]
@@ -349,6 +398,15 @@ mod tests {
         assert_eq!(st.local_host_name, "macbook");
         assert_eq!(st.federated_peers.len(), 1);
         assert_eq!(st.federated_peers[0].display_name, "maybe");
+        assert!(st.federated_peers[0].supports_screen_source());
         assert_eq!(st.edge_for_peer(&st.federated_peers[0]), Edge::Left);
+        let hosted = st
+            .active_screen_session
+            .as_ref()
+            .expect("active_screen_session decoded");
+        assert_eq!(hosted.role, "host");
+        assert_eq!(hosted.frames_sent, 420);
+        assert_eq!(hosted.width, 1920);
+        assert_eq!(hosted.height, 1080);
     }
 }
