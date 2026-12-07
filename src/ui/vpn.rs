@@ -185,7 +185,7 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             Button::new("Edit Profiles →")
@@ -346,7 +346,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .w_full()
             .min_w(0.0)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 Button::new("Tailscale Split-Tunnel & Managed Routes →")

@@ -244,7 +244,12 @@ fn open_url(s: &mut AppState, tx: &mut Tx, url: &str) {
 }
 
 fn wrap_row(gap: f32) -> El {
-    row().w_full().min_w(0.0).items_center().wrap().gap(gap)
+    row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(gap)
 }
 
 fn muted_wrap(msg: impl Into<String>, p: Paint) -> El {
@@ -557,7 +562,7 @@ pub(crate) fn vpn_dropped_banner(state: &AppState, p: Paint) -> Option<El> {
         .find(|prof| prof.default)
         .or_else(|| state.vpn_profiles.first())
         .map(|prof| prof.id.clone());
-    let mut actions = row().items_center().wrap().gap(METRICS.gap_xs);
+    let mut actions = row().items_center().flex_wrap().gap(METRICS.gap_xs);
     if let Some(id) = default_id {
         actions = actions.child(
             Button::new("Reconnect VPN")

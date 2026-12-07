@@ -115,7 +115,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm);
     if !has_ready_kind("1password") {
         let label = match (state.capabilities.os, has_unhealthy_kind("1password")) {
@@ -186,7 +186,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
                     col()
@@ -224,7 +224,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_xs)
                 .child(text(&pr.id).font(p.k.ty.ui_medium).color(p.text()))
                 .child(neutral_badge(pr.kind_label(), p))
@@ -278,7 +278,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
             let id_browse = pr.id.clone();
             let id_del = pr.id.clone();
             let pr_edit = pr.clone();
-            let mut actions = row().items_center().wrap().gap(METRICS.gap_xs);
+            let mut actions = row().items_center().flex_wrap().gap(METRICS.gap_xs);
             if pr.list_items {
                 actions = actions.child(
                     Button::new("Browse items")
@@ -320,7 +320,7 @@ pub(crate) fn providers_card(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .padding(METRICS.gap_sm)
                 .radius(p.k.radius.sm)
@@ -346,7 +346,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             Button::new("Save a secret")
@@ -393,7 +393,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
                     col()
@@ -438,7 +438,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_xs)
                 .child(text(&b.name).font(p.k.ty.mono).color(p.text()))
                 .child(neutral_badge(b.kind_label(), p))
@@ -467,7 +467,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
                     .w_full()
                     .min_w(0.0)
                     .items_center()
-                    .wrap()
+                    .flex_wrap()
                     .gap(METRICS.gap_sm)
                     .padding(METRICS.gap_sm)
                     .radius(p.k.radius.sm)
@@ -485,7 +485,7 @@ pub(crate) fn bindings_card(state: &AppState, p: Paint) -> El {
                     .child(
                         row()
                             .items_center()
-                            .wrap()
+                            .flex_wrap()
                             .gap(METRICS.gap_xs)
                             .child(
                                 Button::new("Verify")

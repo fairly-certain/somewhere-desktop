@@ -35,7 +35,7 @@ pub(crate) fn zero_provider_bootstrap_card(state: &AppState, key_prefix: &str, p
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm);
 
     if state.capabilities.os == HostOs::MacOs {

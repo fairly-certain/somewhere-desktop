@@ -18,7 +18,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             col()
@@ -74,7 +74,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
                     text(
@@ -100,7 +100,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 format_deadline_label(&sh.expires_at, &sh.created_at, state.backend.is_some());
             let mut badges = row()
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_xs)
                 .child(
                     text(format!("{} · {}:{}", sh.machine, sh.service, sh.port))
@@ -118,7 +118,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             }
             let open_url = sh.url.clone();
             let revoke_id = sh.share_id.clone();
-            let mut actions = row().items_center().wrap().gap(METRICS.gap_xs);
+            let mut actions = row().items_center().flex_wrap().gap(METRICS.gap_xs);
             if !sh.url.is_empty() {
                 actions = actions
                     .child(
@@ -152,7 +152,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     .w_full()
                     .min_w(0.0)
                     .items_center()
-                    .wrap()
+                    .flex_wrap()
                     .gap(METRICS.gap_sm)
                     .child(
                         col().grow(1.0).min_w(220.0).gap(2.0).child(badges).child(
@@ -176,7 +176,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             col()
@@ -238,7 +238,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 format_deadline_label(&g.expires_at, &g.created_at, state.backend.is_some());
             let mut badges = row()
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_xs)
                 .child(
                     text(format!("{} · {}:{}", g.machine, g.service, g.port))
@@ -263,7 +263,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     .w_full()
                     .min_w(0.0)
                     .items_center()
-                    .wrap()
+                    .flex_wrap()
                     .gap(METRICS.gap_sm)
                     .child(
                         col().grow(1.0).min_w(220.0).gap(2.0).child(badges).child(

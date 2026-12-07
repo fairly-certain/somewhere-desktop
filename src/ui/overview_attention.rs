@@ -40,7 +40,7 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_xs)
         .child(sev_pill)
         .child(

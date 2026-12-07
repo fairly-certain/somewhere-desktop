@@ -238,7 +238,7 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
         let mut quick_row = row()
             .w_full()
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 Button::new(if state.capabilities.os == HostOs::MacOs {
@@ -408,7 +408,7 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
                     .w_full()
                     .min_w(0.0)
                     .items_center()
-                    .wrap()
+                    .flex_wrap()
                     .gap(METRICS.gap_sm)
                     .child(
                         text("Create a Tailscale OAuth client with DNS: Write scope and save it in your vault (API Credential or Login).")

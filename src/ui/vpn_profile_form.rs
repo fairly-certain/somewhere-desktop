@@ -297,7 +297,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
             .w_full()
             .min_w(0.0)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_xs)
             .child(
                 text("Auto-2FA OTP binding:")

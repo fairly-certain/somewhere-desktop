@@ -180,7 +180,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 };
                 let mut title_row = row()
                     .items_center()
-                    .wrap()
+                    .flex_wrap()
                     .gap(METRICS.gap_xs)
                     .child(text(&prov.instance).font(p.k.ty.mono).color(p.text()));
                 if !is_local {
@@ -390,7 +390,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_xs)
         .children(SettingsPane::ALL.iter().map(|&pane| {
             let active = state.settings_pane == pane;

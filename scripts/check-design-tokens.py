@@ -16,6 +16,53 @@ import sys
 MAX_NON_TEST_LINES = 600
 COLOR_LITERAL_RE = re.compile(r"\bColor::(?:rgba|rgb|hex|from_rgba|from_rgb|srgba)\b")
 CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+WRAP_CALL_RE = re.compile(r"\.wrap\(\)")
+CONTAINER_HEAD_RE = re.compile(r"(?:let\s+(?:mut\s+)?\w+\s*=\s*)?(row|col|el)\s*\(")
+
+
+def find_container_wrap_calls(text: str) -> list[tuple[int, str]]:
+    """Find `.wrap()` calls chained on `row()`, `col()`, or `el()` containers.
+
+    In Rune, `El::wrap()` only sets `text.wrap` and is silently ignored on flex
+    containers; flex wrapping requires `.flex_wrap()`.
+    """
+    hits: list[tuple[int, str]] = []
+    for match in WRAP_CALL_RE.finditer(text):
+        dot_pos = match.start()
+        depth_p = depth_b = depth_k = 0
+        k = dot_pos - 1
+        while k >= 0:
+            ch = text[k]
+            if ch == ")":
+                depth_p += 1
+            elif ch == "(":
+                if depth_p > 0:
+                    depth_p -= 1
+                else:
+                    break
+            elif ch == "}":
+                depth_b += 1
+            elif ch == "{":
+                if depth_b > 0:
+                    depth_b -= 1
+                else:
+                    break
+            elif ch == "]":
+                depth_k += 1
+            elif ch == "[":
+                if depth_k > 0:
+                    depth_k -= 1
+                else:
+                    break
+            elif depth_p == 0 and depth_b == 0 and depth_k == 0 and ch in ";=,":
+                break
+            k -= 1
+        chain = text[k + 1 : dot_pos].strip()
+        head = CONTAINER_HEAD_RE.match(chain)
+        if head:
+            lineno = text.count("\n", 0, dot_pos) + 1
+            hits.append((lineno, head.group(1)))
+    return hits
 
 
 def non_test_lines(path: pathlib.Path) -> list[tuple[int, str]]:
@@ -48,6 +95,11 @@ def main() -> int:
                     failures.append(
                         f"{rel}:{lineno}: raw Color literal outside src/theme.rs: {line.strip()}"
                     )
+        non_test_source = "\n".join(line for _, line in lines)
+        for lineno, kind in find_container_wrap_calls(non_test_source):
+            failures.append(
+                f"{rel}:{lineno}: `{kind}()...wrap()` only sets text wrapping; use `.flex_wrap()` on containers"
+            )
 
     if failures:
         for item in failures:

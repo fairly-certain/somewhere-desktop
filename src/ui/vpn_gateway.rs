@@ -167,7 +167,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_xs)
         .child(text("Readiness:").font(p.k.ty.small).color(p.muted()))
         .child(status_pill(
@@ -291,7 +291,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .padding(METRICS.pad_card)
                 .gap(METRICS.gap_sm)
                 .radius(p.k.radius.md)
@@ -356,7 +356,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
             .w_full()
             .min_w(0.0)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_xs)
             .child(text("Tailscale OAuth:").font(p.k.ty.small).color(p.muted()));
         for (idx, b) in oauth_candidates.iter().enumerate() {
@@ -431,7 +431,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .padding(METRICS.pad_card)
                 .gap(METRICS.gap_sm)
                 .radius(p.k.radius.md)
@@ -503,7 +503,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             Button::new("Check Tailscale DNS")

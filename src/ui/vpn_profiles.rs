@@ -62,7 +62,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             Button::new("Import / Add VPN")
@@ -198,7 +198,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             .w_full()
             .min_w(0.0)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(toggle_btn);
 

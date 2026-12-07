@@ -84,7 +84,7 @@ pub(crate) fn resolved_preview_row(
                 .child(
                     row()
                         .items_center()
-                        .wrap()
+                        .flex_wrap()
                         .gap(METRICS.gap_sm)
                         .child(
                             text(format!("Last resolved (:{} )", res.port).replace(" )", ")"))
@@ -129,7 +129,7 @@ pub(crate) fn ingress_endpoint_row(
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             text(format!("{} (:{})", ep.service, ep.port))
@@ -184,7 +184,7 @@ pub(crate) fn ingress_endpoint_row(
         .w_full()
         .min_w(0.0)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .gap(METRICS.gap_sm);
 
     if local_ep {
@@ -331,7 +331,7 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             .w_full()
             .min_w(0.0)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 text(format!("{} (:{})", share.service, share.port))
@@ -354,7 +354,7 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             .min_w(0.0)
             .min_h(METRICS.row_h)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 col()
@@ -489,7 +489,11 @@ pub(crate) fn persona_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     }
 
     if is_local && !state.ingress_persona_catalog.is_empty() {
-        let mut switcher = row().w_full().items_center().gap(METRICS.gap_sm).wrap();
+        let mut switcher = row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_sm)
+            .flex_wrap();
         for spec in &state.ingress_persona_catalog {
             let is_selected = active.is_some_and(|b| b.persona == spec.name);
             let machine_name = m.name.clone();
@@ -576,7 +580,7 @@ pub(crate) fn grants_card(state: &AppState, m: &MachineInfo, p: Paint) -> Option
             .w_full()
             .min_w(0.0)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 text(&grant.agent_principal)
@@ -605,7 +609,7 @@ pub(crate) fn grants_card(state: &AppState, m: &MachineInfo, p: Paint) -> Option
             .min_w(0.0)
             .min_h(METRICS.row_h)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 col().grow(1.0).min_w(180.0).gap(2.0).child(badges).child(

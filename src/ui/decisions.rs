@@ -46,7 +46,7 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
         )
     };
 
-    let mut actions = row().items_center().wrap().gap(METRICS.gap_xs);
+    let mut actions = row().items_center().flex_wrap().gap(METRICS.gap_xs);
     if first.is_code_entry() {
         actions = actions.child(
             Button::new("Enter code")
@@ -132,7 +132,7 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
             .padding(METRICS.gap_sm)
             .gap(METRICS.gap_sm)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .radius(p.k.radius.md)
             .fill(colors.bg)
             .border(1.0, colors.border)

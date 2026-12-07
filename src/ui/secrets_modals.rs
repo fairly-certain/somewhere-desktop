@@ -142,7 +142,7 @@ fn discovery_body(state: &AppState, p: Paint) -> El {
             let kind = if it.has_otp { "otp" } else { "secret" };
             let mut meta = row()
                 .items_center()
-                .wrap()
+                .flex_wrap()
                 .gap(METRICS.gap_xs)
                 .child(text(&it.title).font(p.k.ty.ui_medium).color(p.text()));
             if let Some(ref v) = it.vault {
@@ -157,7 +157,7 @@ fn discovery_body(state: &AppState, p: Paint) -> El {
                     .w_full()
                     .min_w(0.0)
                     .items_center()
-                    .wrap()
+                    .flex_wrap()
                     .gap(METRICS.gap_sm)
                     .padding(METRICS.gap_xs)
                     .radius(p.k.radius.sm)

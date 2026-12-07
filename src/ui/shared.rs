@@ -292,7 +292,7 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
         .padding(METRICS.gap_sm)
         .gap(METRICS.gap_sm)
         .items_center()
-        .wrap()
+        .flex_wrap()
         .radius(p.k.radius.md)
         .fill(colors.bg)
         .border(1.0, colors.border)
