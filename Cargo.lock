@@ -2798,7 +2798,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plugged-in-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=d632ecf1819d1d86b2ac280333f8f3b170de9604#d632ecf1819d1d86b2ac280333f8f3b170de9604"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0be88f3d5e993573fc54992281bea13e14292060#0be88f3d5e993573fc54992281bea13e14292060"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2812,7 +2812,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-surface"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=52b292466c026c6aca7fb1d655add3508e333889#52b292466c026c6aca7fb1d655add3508e333889"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=b51d5032b1efd17dbcd7454e34239a2b94278e1b#b51d5032b1efd17dbcd7454e34239a2b94278e1b"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",
@@ -2822,7 +2822,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=d632ecf1819d1d86b2ac280333f8f3b170de9604#d632ecf1819d1d86b2ac280333f8f3b170de9604"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0be88f3d5e993573fc54992281bea13e14292060#0be88f3d5e993573fc54992281bea13e14292060"
 dependencies = [
  "block2 0.6.2",
  "bytes",
@@ -2835,11 +2835,12 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=d632ecf1819d1d86b2ac280333f8f3b170de9604#d632ecf1819d1d86b2ac280333f8f3b170de9604"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0be88f3d5e993573fc54992281bea13e14292060#0be88f3d5e993573fc54992281bea13e14292060"
 dependencies = [
  "ashpd",
  "futures-util",
  "libc",
+ "objc2 0.6.5",
  "plugged-in-protocol",
  "reis",
  "rtrb",
@@ -2852,7 +2853,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=d632ecf1819d1d86b2ac280333f8f3b170de9604#d632ecf1819d1d86b2ac280333f8f3b170de9604"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0be88f3d5e993573fc54992281bea13e14292060#0be88f3d5e993573fc54992281bea13e14292060"
 dependencies = [
  "postcard",
  "serde",
@@ -2861,7 +2862,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-session"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=d632ecf1819d1d86b2ac280333f8f3b170de9604#d632ecf1819d1d86b2ac280333f8f3b170de9604"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0be88f3d5e993573fc54992281bea13e14292060#0be88f3d5e993573fc54992281bea13e14292060"
 dependencies = [
  "bytes",
  "plugged-in-media",
@@ -2877,7 +2878,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=d632ecf1819d1d86b2ac280333f8f3b170de9604#d632ecf1819d1d86b2ac280333f8f3b170de9604"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0be88f3d5e993573fc54992281bea13e14292060#0be88f3d5e993573fc54992281bea13e14292060"
 dependencies = [
  "bytes",
  "plugged-in-platform",
@@ -2899,7 +2900,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=d632ecf1819d1d86b2ac280333f8f3b170de9604#d632ecf1819d1d86b2ac280333f8f3b170de9604"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0be88f3d5e993573fc54992281bea13e14292060#0be88f3d5e993573fc54992281bea13e14292060"
 dependencies = [
  "ash",
  "libc",
@@ -4147,7 +4148,7 @@ dependencies = [
 [[package]]
 name = "sw-client-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=3edeb5173e81a11cae5cb23f56300421d174c99a#3edeb5173e81a11cae5cb23f56300421d174c99a"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=2abb2e20a77209d6544d837d218b7dbb699938e0#2abb2e20a77209d6544d837d218b7dbb699938e0"
 dependencies = [
  "rand 0.10.1",
  "rusqlite",
@@ -4166,7 +4167,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=3edeb5173e81a11cae5cb23f56300421d174c99a#3edeb5173e81a11cae5cb23f56300421d174c99a"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=2abb2e20a77209d6544d837d218b7dbb699938e0#2abb2e20a77209d6544d837d218b7dbb699938e0"
 dependencies = [
  "jiff",
  "regress",
@@ -4177,7 +4178,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=3edeb5173e81a11cae5cb23f56300421d174c99a#3edeb5173e81a11cae5cb23f56300421d174c99a"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=2abb2e20a77209d6544d837d218b7dbb699938e0#2abb2e20a77209d6544d837d218b7dbb699938e0"
 dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -4186,12 +4187,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=3edeb5173e81a11cae5cb23f56300421d174c99a#3edeb5173e81a11cae5cb23f56300421d174c99a"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=2abb2e20a77209d6544d837d218b7dbb699938e0#2abb2e20a77209d6544d837d218b7dbb699938e0"
 
 [[package]]
 name = "sw-store"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=3edeb5173e81a11cae5cb23f56300421d174c99a#3edeb5173e81a11cae5cb23f56300421d174c99a"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=2abb2e20a77209d6544d837d218b7dbb699938e0#2abb2e20a77209d6544d837d218b7dbb699938e0"
 dependencies = [
  "jiff",
  "rusqlite",

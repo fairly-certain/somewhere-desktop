@@ -46,15 +46,15 @@ plugged-in-live = [
 ]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "3edeb5173e81a11cae5cb23f56300421d174c99a" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "3edeb5173e81a11cae5cb23f56300421d174c99a" }
-plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "d632ecf1819d1d86b2ac280333f8f3b170de9604", default-features = false }
-plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "d632ecf1819d1d86b2ac280333f8f3b170de9604" }
-plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "d632ecf1819d1d86b2ac280333f8f3b170de9604", optional = true }
-plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "d632ecf1819d1d86b2ac280333f8f3b170de9604" }
-plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "d632ecf1819d1d86b2ac280333f8f3b170de9604", optional = true }
-plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "d632ecf1819d1d86b2ac280333f8f3b170de9604", optional = true }
-plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "52b292466c026c6aca7fb1d655add3508e333889" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "2abb2e20a77209d6544d837d218b7dbb699938e0" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "2abb2e20a77209d6544d837d218b7dbb699938e0" }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "0be88f3d5e993573fc54992281bea13e14292060", default-features = false }
+plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "0be88f3d5e993573fc54992281bea13e14292060" }
+plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "0be88f3d5e993573fc54992281bea13e14292060", optional = true }
+plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "0be88f3d5e993573fc54992281bea13e14292060" }
+plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "0be88f3d5e993573fc54992281bea13e14292060", optional = true }
+plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "0be88f3d5e993573fc54992281bea13e14292060", optional = true }
+plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "b51d5032b1efd17dbcd7454e34239a2b94278e1b" }
 arc-swap = "1"
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false }
@@ -65,8 +65,8 @@ tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-t
 toml_edit = "0.25"
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "3edeb5173e81a11cae5cb23f56300421d174c99a", features = ["fake-daemon"] }
-plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "d632ecf1819d1d86b2ac280333f8f3b170de9604", default-features = false, features = ["fake-engine"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "2abb2e20a77209d6544d837d218b7dbb699938e0", features = ["fake-daemon"] }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "0be88f3d5e993573fc54992281bea13e14292060", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 
 [lints.rust]

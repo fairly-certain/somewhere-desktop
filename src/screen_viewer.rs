@@ -1,13 +1,15 @@
-//! Zero-copy GPU mutually-pinned screen viewer for `Somewhere.app`.
+//! Zero-copy GPU mutually-pinned screen viewer for `Somewhere.app` (Seat Wire Protocol v2, ADR-004).
 //!
-//! Coordinates ephemeral viewer keypair binding (`QuicPeer::bind_client_only`), `swd` signaling
-//! (`POST /v1/devices/screen/start`), candidate ordering (Direct LAN first, Tailscale fallback),
-//! and zero-copy frame presentation through [`RuneVideoBridge`] into Rune's [`NativeSurface`].
+//! Coordinates dual-channel (`VO` control + `VI` media) viewer endpoint binding via
+//! `PinnedViewerTransport::bind_for_direction`, `swd` signaling (`POST /v1/devices/screen/start`),
+//! fail-closed Seat v2 `ViewerSessionGrant` validation (rejecting legacy v1 answers), candidate
+//! ordering (`DirectLan` first, `Tailscale` fallback), and zero-copy frame presentation through
+//! `RuneVideoBridge` into Rune's [`NativeSurface`].
 
 #[cfg(feature = "plugged-in-live")]
 use std::fmt;
-#[cfg(any(test, feature = "plugged-in-live"))]
-use std::net::SocketAddr;
+#[cfg(feature = "plugged-in-live")]
+use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "plugged-in-live")]
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "plugged-in-live")]
@@ -15,14 +17,15 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_desktop_surface::RuneVideoBridge;
-#[cfg(feature = "plugged-in-live")]
-use plugged_in_platform::BufferProfile;
 #[cfg(any(test, feature = "plugged-in-live"))]
-use plugged_in_protocol::{CandidateKind, ScreenShareAnswer};
+use plugged_in_protocol::{
+    CandidateAddr, CandidateKind, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
+    ScreenShareAnswer, ViewerSessionGrant, is_valid_session_binding_token,
+};
 #[cfg(feature = "plugged-in-live")]
-use plugged_in_session::{PinnedViewerConfig, PinnedViewerHandle, spawn_pinned_viewer};
-#[cfg(feature = "plugged-in-live")]
-use plugged_in_transport::{NodeId, PathKind, QuicPeer, TrafficClass};
+use plugged_in_session::{
+    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, spawn_pinned_viewer,
+};
 use rune::{AppHandle, NativeSurface};
 #[cfg(any(test, feature = "plugged-in-live"))]
 use serde_json::Value;
@@ -177,30 +180,37 @@ pub(crate) fn source_mode_label(mode: &str) -> &'static str {
     }
 }
 
-/// Runtime-free candidate path classification mirroring `plugged_in_transport::PathKind`
-/// so default builds stay free of `tokio` and `quinn`.
 #[cfg(any(test, feature = "plugged-in-live"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ViewerPathKind {
-    DirectLan,
-    Tailscale,
-}
-
-#[cfg(any(test, feature = "plugged-in-live"))]
-fn parse_node_id_bytes(hex_str: &str) -> Result<[u8; 32], String> {
+fn validate_pin_hex(hex_str: &str) -> Result<(), String> {
     let s = hex_str.trim();
     if s.len() != 64 {
         return Err(format!("expected 64 hex chars, got {}", s.len()));
     }
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&s[idx * 2..idx * 2 + 2], 16)
-            .map_err(|e| format!("invalid hex byte at {}: {e}", idx * 2))?;
+    for idx in (0..64).step_by(2) {
+        u8::from_str_radix(&s[idx..idx + 2], 16)
+            .map_err(|e| format!("invalid hex byte at {idx}: {e}"))?;
     }
-    Ok(out)
+    Ok(())
 }
 
-/// Decoded and validated `/v1/devices/screen/start` response.
+#[cfg(any(test, feature = "plugged-in-live"))]
+fn sort_lan_before_tailscale(candidates: &[CandidateAddr]) -> Vec<CandidateAddr> {
+    let mut lan = Vec::with_capacity(candidates.len());
+    let mut tailscale = Vec::new();
+    for cand in candidates {
+        if cand.addr.port() == 0 {
+            continue;
+        }
+        match cand.kind {
+            CandidateKind::DirectLan => lan.push(cand.clone()),
+            CandidateKind::Tailscale => tailscale.push(cand.clone()),
+        }
+    }
+    lan.extend(tailscale);
+    lan
+}
+
+/// Decoded and validated Seat v2 `/v1/devices/screen/start` response.
 #[cfg(any(test, feature = "plugged-in-live"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedScreenStart {
@@ -209,14 +219,16 @@ pub(crate) struct ParsedScreenStart {
     pub(crate) peer_label: String,
     pub(crate) source_mode: String,
     pub(crate) allow_input: bool,
-    pub(crate) expected_host_bytes: [u8; 32],
-    pub(crate) candidates: Vec<(SocketAddr, ViewerPathKind)>,
+    pub(crate) viewer_grant: ViewerSessionGrant,
 }
 
-/// Parses and validates `{ session_id, peer, peer_label, answer }` from `POST /v1/devices/screen/start`.
+/// Parses and validates `{ session_id, peer, peer_label, answer, viewer_grant }` from
+/// `POST /v1/devices/screen/start` under Seat Wire Protocol v2 (ADR-004).
 ///
-/// Orders candidates with `DirectLan` first and `Tailscale` fallback, and honors host-authoritative
-/// `answer.allow_input` and `answer.source_mode`.
+/// Fails closed on legacy `protocol_version < 2`, missing/mismatched `viewer_grant`, invalid
+/// 32-hex `session_binding_token`, or empty `VO`/`VI` candidates for `ViewerDialsHost`. Orders
+/// both `control_candidates` and `media_candidates` with `DirectLan` before `Tailscale`, and
+/// clamps `viewer_grant.permissions` against requested and host-authoritative interaction flags.
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) fn parse_screen_start_response(
     raw: &str,
@@ -277,39 +289,99 @@ pub(crate) fn parse_screen_start_response(
         ));
     }
     let cleanup_sid = Some(resolved_session_id.clone());
-    let expected_host_bytes = parse_node_id_bytes(&answer.host_node_id).map_err(|e| {
-        (
-            cleanup_peer.clone(),
-            cleanup_sid.clone(),
-            format!("invalid host_node_id in ScreenShareAnswer: {e}"),
-        )
-    })?;
 
-    let mut lan = Vec::new();
-    let mut tailscale = Vec::new();
-    for cand in &answer.candidates {
-        match cand.kind {
-            CandidateKind::DirectLan => lan.push((cand.addr, ViewerPathKind::DirectLan)),
-            CandidateKind::Tailscale => tailscale.push((cand.addr, ViewerPathKind::Tailscale)),
-        }
-    }
-    lan.extend(tailscale);
-    if lan.is_empty() {
+    if answer.protocol_version < SEAT_PROTOCOL_VERSION {
         return Err((
             cleanup_peer,
             cleanup_sid,
-            format!("peer {peer_label} returned no dialable QUIC candidates for screen sharing"),
+            format!(
+                "peer {peer_label} returned unsupported Seat protocol_version {} (expected >= {SEAT_PROTOCOL_VERSION})",
+                answer.protocol_version
+            ),
         ));
     }
+
+    let Some(grant_val) = root.get("viewer_grant") else {
+        return Err((
+            cleanup_peer,
+            cleanup_sid,
+            "screen start response missing Seat v2 `viewer_grant` payload".into(),
+        ));
+    };
+    let mut grant =
+        serde_json::from_value::<ViewerSessionGrant>(grant_val.clone()).map_err(|e| {
+            (
+                cleanup_peer.clone(),
+                cleanup_sid.clone(),
+                format!("failed to decode ViewerSessionGrant: {e}"),
+            )
+        })?;
+
+    if grant.session_id.trim() != resolved_session_id {
+        return Err((
+            cleanup_peer,
+            cleanup_sid,
+            format!(
+                "viewer_grant session_id {:?} does not match response session_id {:?}",
+                grant.session_id, resolved_session_id
+            ),
+        ));
+    }
+    validate_pin_hex(&grant.host_node_id).map_err(|e| {
+        (
+            cleanup_peer.clone(),
+            cleanup_sid.clone(),
+            format!("invalid host_node_id in ViewerSessionGrant: {e}"),
+        )
+    })?;
+    if let Some(ref media_pin) = grant.host_media_node_id {
+        validate_pin_hex(media_pin).map_err(|e| {
+            (
+                cleanup_peer.clone(),
+                cleanup_sid.clone(),
+                format!("invalid host_media_node_id in ViewerSessionGrant: {e}"),
+            )
+        })?;
+    }
+    if !is_valid_session_binding_token(&grant.session_binding_token) {
+        return Err((
+            cleanup_peer,
+            cleanup_sid,
+            "viewer_grant session_binding_token must be 32 lowercase hex chars".into(),
+        ));
+    }
+
+    grant.control_candidates = sort_lan_before_tailscale(&grant.control_candidates);
+    grant.media_candidates = sort_lan_before_tailscale(&grant.media_candidates);
+    if grant.direction == ScreenDialDirection::ViewerDialsHost
+        && (grant.control_candidates.is_empty() || grant.media_candidates.is_empty())
+    {
+        return Err((
+            cleanup_peer,
+            cleanup_sid,
+            format!(
+                "peer {peer_label} returned incomplete dual-channel (VO+VI) QUIC candidates for screen sharing"
+            ),
+        ));
+    }
+
+    let effective_interactive = requested_allow_input
+        && answer.allow_input
+        && answer.permissions == ScreenPermission::Interactive
+        && grant.permissions == ScreenPermission::Interactive;
+    grant.permissions = if effective_interactive {
+        ScreenPermission::Interactive
+    } else {
+        ScreenPermission::ViewOnly
+    };
 
     Ok(ParsedScreenStart {
         session_id: resolved_session_id,
         peer_daemon,
         peer_label,
         source_mode: answer.source_mode,
-        allow_input: requested_allow_input && answer.allow_input,
-        expected_host_bytes,
-        candidates: lan,
+        allow_input: effective_interactive,
+        viewer_grant: grant,
     })
 }
 
@@ -347,18 +419,12 @@ impl ActivePinnedViewer {
     pub(crate) fn shutdown(&self) {}
 }
 
-/// Owned handle to a live mutually-pinned screen viewer running on `DeviceWorker`.
-///
-/// Field declaration order is load-bearing: `handle` MUST drop BEFORE `_rt` so
-/// `PinnedViewerHandle::drop` can flush `ReleaseAll` + `CONNECTION_CLOSE` (`wait_idle`) and
-/// join the viewer OS thread while the Tokio runtime driving `QuicPeer`'s `EndpointDriver`
-/// is still alive.
+/// Owned handle to a live dual-channel (`VO` + `VI`) mutually-pinned screen viewer on `DeviceWorker`.
 #[cfg(feature = "plugged-in-live")]
 pub(crate) struct ActivePinnedViewer {
     handle: PinnedViewerHandle,
     session_id: String,
     peer_daemon: String,
-    _rt: tokio::runtime::Runtime,
 }
 
 #[cfg(feature = "plugged-in-live")]
@@ -374,7 +440,8 @@ impl fmt::Debug for ActivePinnedViewer {
 
 #[cfg(feature = "plugged-in-live")]
 impl ActivePinnedViewer {
-    /// Negotiates a mutually-pinned screen session via `swd` and spawns the zero-copy GPU viewer.
+    /// Negotiates a Seat v2 dual-channel mutually-pinned screen session via `swd` and spawns the
+    /// zero-copy GPU viewer.
     pub(crate) fn start(
         core: &Core,
         app: &AppHandle<AppState>,
@@ -387,32 +454,24 @@ impl ActivePinnedViewer {
         let surface = surface
             .ok_or_else(|| "GPU video surface is unavailable in headless mode".to_owned())?;
 
-        // Use a 1-worker multi-thread runtime so `quinn::EndpointDriver` spawned inside
-        // `QuicPeer::bind_client_only` is actively driven off `DeviceWorker`'s synchronous loop.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("somewhere-viewer-quic")
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to initialize viewer QUIC runtime: {e}"))?;
-
-        let peer = {
-            let _enter = rt.enter();
-            QuicPeer::bind_client_only(
-                SocketAddr::from(([0, 0, 0, 0], 0)),
-                TrafficClass::InteractiveVideo,
-                BufferProfile::Media,
-            )
-            .map_err(|e| format!("failed to bind client-only QUIC peer: {e}"))?
-        };
-        let viewer_node_id = peer.node_id().to_hex();
+        // Bind both `VO` (InteractiveVoice/Input) and `VI` (InteractiveVideo/Media) client-only
+        // endpoints on `plugged-in-session`'s `'static` sync QUIC reactor so endpoint drivers
+        // outlive every `PinnedViewerHandle::drop` drain.
+        let (transport, advert) = PinnedViewerTransport::bind_for_direction(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ScreenDialDirection::ViewerDialsHost,
+        )
+        .map_err(|e| format!("failed to bind dual-channel viewer QUIC endpoints: {e}"))?;
 
         let raw = core
-            .devices_screen_start(
+            .devices_screen_start_v2(
                 peer_daemon.clone(),
-                source_mode.clone(),
+                source_mode,
                 allow_input,
-                Some(viewer_node_id),
+                Some(advert.control_node_id.to_hex()),
+                Some(advert.media_node_id.to_hex()),
+                Some("cert_der_sha256_v1".into()),
+                Some("viewer_dials_host".into()),
             )
             .map_err(|e| e.to_string())?;
 
@@ -427,10 +486,21 @@ impl ActivePinnedViewer {
             }
         };
 
+        let cfg = match PinnedViewerConfig::from_grant(&parsed.viewer_grant, transport) {
+            Ok(cfg) => cfg,
+            Err(msg) => {
+                drop(core.devices_screen_stop(Some(parsed.peer_daemon), Some(parsed.session_id)));
+                return Err(msg);
+            }
+        };
+
         #[cfg(target_os = "linux")]
-        let bridge = rt
-            .block_on(RuneVideoBridge::new())
-            .unwrap_or_else(|_| RuneVideoBridge::without_wgpu());
+        let bridge = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| rt.block_on(RuneVideoBridge::new()).ok())
+            .unwrap_or_else(RuneVideoBridge::without_wgpu);
         #[cfg(not(target_os = "linux"))]
         let bridge = RuneVideoBridge::without_wgpu();
 
@@ -454,34 +524,12 @@ impl ActivePinnedViewer {
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
         });
 
-        let expected_host = NodeId(parsed.expected_host_bytes);
-        let live_candidates = parsed
-            .candidates
-            .into_iter()
-            .map(|(addr, kind)| {
-                let pk = match kind {
-                    ViewerPathKind::DirectLan => PathKind::DirectLan,
-                    ViewerPathKind::Tailscale => PathKind::Tailscale,
-                };
-                (addr, pk)
-            })
-            .collect();
-
-        let handle = spawn_pinned_viewer(
-            PinnedViewerConfig {
-                peer,
-                expected_host,
-                candidates: live_candidates,
-                allow_input: parsed.allow_input,
-            },
-            host,
-        );
+        let handle = spawn_pinned_viewer(cfg, host);
 
         Ok(Self {
             handle,
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
-            _rt: rt,
         })
     }
 
@@ -509,96 +557,196 @@ impl ActivePinnedViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "plugged-in-live")]
-    use plugged_in_media::VideoFrame;
-    #[cfg(feature = "plugged-in-live")]
-    use plugged_in_session::{FramePresentation, ScreenShareHost};
-    #[cfg(feature = "plugged-in-live")]
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::net::SocketAddr;
 
-    #[test]
-    fn parse_screen_start_orders_direct_lan_before_tailscale_and_honors_host_flags() {
-        let host_hex = "a".repeat(64);
-        let raw = serde_json::json!({
+    fn sample_v2_response(
+        protocol_version: u32,
+        include_grant: bool,
+        ctrl_candidates: serde_json::Value,
+        media_candidates: serde_json::Value,
+    ) -> String {
+        let host_ctrl = "a".repeat(64);
+        let host_media = "b".repeat(64);
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut root = serde_json::json!({
             "session_id": "screen-42",
             "peer": "01MAYBEPEER",
             "peer_label": "maybe",
             "answer": {
-                "protocol_version": 1,
+                "protocol_version": protocol_version,
                 "session_id": "screen-42",
-                "host_node_id": host_hex,
+                "pin_scheme": "cert_der_sha256_v1",
+                "direction": "viewer_dials_host",
+                "host_node_id": host_ctrl,
+                "host_media_node_id": host_media,
                 "host_label": "maybe",
                 "source_mode": "virtual",
-                "allow_input": false,
-                "candidates": [
-                    { "addr": "100.64.0.10:51000", "kind": "tailscale" },
-                    { "addr": "192.168.0.65:51000", "kind": "direct_lan" }
-                ],
+                "permissions": "interactive",
+                "allow_input": true,
+                "control_candidates": ctrl_candidates,
+                "media_candidates": media_candidates,
                 "topology": { "generation": 1, "displays": [] },
                 "readiness": "ready",
-                "permissions": {
+                "os_permissions": {
                     "os_label": "Linux",
                     "responsible_app": "plugged-in-agent",
                     "entries": []
                 }
             }
-        })
-        .to_string();
+        });
+        if include_grant {
+            root["viewer_grant"] = serde_json::json!({
+                "session_id": "screen-42",
+                "host_label": "maybe",
+                "host_node_id": "a".repeat(64),
+                "host_media_node_id": "b".repeat(64),
+                "pin_scheme": "cert_der_sha256_v1",
+                "direction": "viewer_dials_host",
+                "permissions": "interactive",
+                "control_candidates": ctrl_candidates,
+                "media_candidates": media_candidates,
+                "session_binding_token": token,
+                "expires_at_unix_s": 0
+            });
+        }
+        root.to_string()
+    }
 
+    #[test]
+    fn parse_screen_start_orders_direct_lan_before_tailscale_and_clamps_permissions() {
+        let ctrl = serde_json::json!([
+            { "addr": "100.64.0.10:51000", "kind": "tailscale" },
+            { "addr": "192.168.0.65:51000", "kind": "direct_lan" }
+        ]);
+        let media = serde_json::json!([
+            { "addr": "100.64.0.10:51001", "kind": "tailscale" },
+            { "addr": "192.168.0.65:51001", "kind": "direct_lan" }
+        ]);
+        let raw = sample_v2_response(2, true, ctrl, media);
+
+        // Caller requested view-only (`requested_allow_input = false`), so even though host
+        // offered `interactive`, the resulting grant MUST clamp to `ViewOnly`.
         let parsed = parse_screen_start_response(&raw, "fallback", "fallback-label", false)
-            .expect("parse ok");
+            .expect("parse v2 ok");
         assert_eq!(parsed.session_id, "screen-42");
         assert_eq!(parsed.peer_daemon, "01MAYBEPEER");
         assert_eq!(parsed.peer_label, "maybe");
         assert_eq!(parsed.source_mode, "virtual");
         assert!(!parsed.allow_input);
-        assert_eq!(parsed.candidates.len(), 2);
-        assert_eq!(parsed.candidates[0].1, ViewerPathKind::DirectLan);
+        assert_eq!(parsed.viewer_grant.permissions, ScreenPermission::ViewOnly);
         assert_eq!(
-            parsed.candidates[0].0,
+            parsed.viewer_grant.control_candidates[0].addr,
             "192.168.0.65:51000".parse::<SocketAddr>().unwrap()
         );
-        assert_eq!(parsed.candidates[1].1, ViewerPathKind::Tailscale);
         assert_eq!(
-            parsed.candidates[1].0,
+            parsed.viewer_grant.control_candidates[1].addr,
             "100.64.0.10:51000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parsed.viewer_grant.media_candidates[0].addr,
+            "192.168.0.65:51001".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parsed.viewer_grant.media_candidates[1].addr,
+            "100.64.0.10:51001".parse::<SocketAddr>().unwrap()
         );
     }
 
     #[test]
-    fn parse_screen_start_rejects_empty_candidates_and_returns_cleanup_ids() {
-        let raw = serde_json::json!({
-            "session_id": "screen-empty",
-            "peer": "01MAYBEPEER",
-            "peer_label": "maybe",
-            "answer": {
-                "protocol_version": 1,
-                "session_id": "screen-empty",
-                "host_node_id": "b".repeat(64),
-                "host_label": "maybe",
-                "source_mode": "display",
-                "allow_input": false,
-                "candidates": [],
-                "topology": { "generation": 1, "displays": [] },
-                "readiness": "ready",
-                "permissions": {
-                    "os_label": "Linux",
-                    "responsible_app": "plugged-in-agent",
-                    "entries": []
-                }
-            }
-        })
-        .to_string();
+    fn parse_screen_start_rejects_v1_missing_grant_and_incomplete_legs_with_cleanup_ids() {
+        let cands = serde_json::json!([{ "addr": "192.168.0.65:51000", "kind": "direct_lan" }]);
 
-        let err = parse_screen_start_response(&raw, "01MAYBEPEER", "maybe", false).unwrap_err();
-        assert_eq!(err.0.as_deref(), Some("01MAYBEPEER"));
-        assert_eq!(err.1.as_deref(), Some("screen-empty"));
-        assert!(err.2.contains("no dialable QUIC candidates"));
+        // 1. Legacy Seat v1 answer must fail closed with cleanup IDs so `swd` rolls back.
+        let v1_raw = sample_v2_response(1, true, cands.clone(), cands.clone());
+        let v1_err =
+            parse_screen_start_response(&v1_raw, "01MAYBEPEER", "maybe", false).unwrap_err();
+        assert_eq!(v1_err.0.as_deref(), Some("01MAYBEPEER"));
+        assert_eq!(v1_err.1.as_deref(), Some("screen-42"));
+        assert!(v1_err.2.contains("unsupported Seat protocol_version 1"));
+
+        // 2. Missing `viewer_grant` must fail closed.
+        let no_grant = sample_v2_response(2, false, cands.clone(), cands.clone());
+        let ng_err =
+            parse_screen_start_response(&no_grant, "01MAYBEPEER", "maybe", false).unwrap_err();
+        assert_eq!(ng_err.1.as_deref(), Some("screen-42"));
+        assert!(ng_err.2.contains("viewer_grant"));
+
+        // 3. Missing media leg (`VI` candidates empty) must fail closed.
+        let no_media = sample_v2_response(2, true, cands, serde_json::json!([]));
+        let nm_err =
+            parse_screen_start_response(&no_media, "01MAYBEPEER", "maybe", false).unwrap_err();
+        assert_eq!(nm_err.1.as_deref(), Some("screen-42"));
+        assert!(nm_err.2.contains("incomplete dual-channel"));
+    }
+
+    #[test]
+    fn cross_repo_contract_decodes_sw_client_core_fake_daemon_v2_response() {
+        use crate::backend::make_core_config;
+        use std::path::Path;
+        use std::sync::Arc;
+        use sw_client_core::SystemClock;
+        use sw_client_core::fake::FakeDaemon;
+        use sw_client_core::fixture::load_client_fixture;
+
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixture =
+            load_client_fixture(fixture_root.join("client-s1.yaml").display().to_string())
+                .expect("load client-s1 fixture");
+        let dir = tempfile::Builder::new()
+            .prefix("sw-screen-v2-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("desktop-core.db");
+        let fake = FakeDaemon::start(
+            sock.display().to_string(),
+            fixture_root.display().to_string(),
+            fixture.setup,
+            Arc::new(SystemClock),
+        )
+        .expect("start fake daemon");
+        let core =
+            Core::new(make_core_config(sock.display().to_string(), &store)).expect("open core");
+
+        let raw = core
+            .devices_screen_start_v2(
+                "maybe".into(),
+                "virtual".into(),
+                true,
+                Some("1".repeat(64)),
+                Some("2".repeat(64)),
+                Some("cert_der_sha256_v1".into()),
+                Some("viewer_dials_host".into()),
+            )
+            .expect("fake devices_screen_start_v2");
+        let parsed =
+            parse_screen_start_response(&raw, "maybe", "maybe", true).expect("v2 contract ok");
+        assert_eq!(parsed.session_id, "screen-fake-01");
+        assert_eq!(parsed.source_mode, "virtual");
+        assert!(parsed.allow_input);
+        assert_eq!(
+            parsed.viewer_grant.permissions,
+            ScreenPermission::Interactive
+        );
+        assert_eq!(parsed.viewer_grant.control_candidates.len(), 1);
+        assert_eq!(parsed.viewer_grant.media_candidates.len(), 1);
+        fake.stop();
     }
 
     #[cfg(feature = "plugged-in-live")]
     #[test]
-    fn viewer_quic_runtime_drives_client_peer_across_spawn_pinned_viewer_thread() {
+    fn dual_channel_viewer_completes_magic_bind_and_drops_cleanly_from_sync_thread() {
+        use plugged_in_media::VideoFrame;
+        use plugged_in_platform::{BufferProfile, TrafficClass};
+        use plugged_in_protocol::PinScheme;
+        use plugged_in_session::{
+            BindLegRole, FramePresentation, ScreenShareHost, SingleUseBindSlot, accept_pinned_leg,
+            generate_session_binding_token,
+        };
+        use plugged_in_transport::{PathKind, QuicPeer};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
         struct CountingSink {
             connected: AtomicBool,
             frames: AtomicU64,
@@ -618,85 +766,121 @@ mod tests {
             }
         }
 
-        let viewer_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("test-viewer-quic")
-            .enable_all()
-            .build()
-            .expect("viewer runtime");
-        let viewer_peer = {
-            let _enter = viewer_rt.enter();
-            QuicPeer::bind_client_only(
-                SocketAddr::from(([127, 0, 0, 1], 0)),
-                TrafficClass::InteractiveVideo,
-                BufferProfile::Media,
-            )
-            .expect("bind viewer peer")
-        };
+        // Bind both viewer legs from a synchronous non-Tokio test thread, proving
+        // `PinnedViewerTransport::bind_for_direction` lazily drives both QUIC endpoints.
+        let (transport, advert) = PinnedViewerTransport::bind_for_direction(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ScreenDialDirection::ViewerDialsHost,
+        )
+        .expect("bind dual-channel viewer transport");
+        assert_ne!(
+            advert.control_node_id, advert.media_node_id,
+            "VO and VI viewer endpoints must use distinct ephemeral TLS pins"
+        );
 
         let host_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("test-host-quic")
+            .thread_name("test-host-quic-v2")
             .enable_all()
             .build()
             .expect("host runtime");
-        let host_peer = {
+        let (host_ctrl, host_media) = {
             let _enter = host_rt.enter();
-            QuicPeer::bind_mutual_pinned(
+            let ctrl = QuicPeer::bind_mutual_pinned(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                PathKind::DirectLan,
+                TrafficClass::InteractiveVoice,
+                BufferProfile::Input,
+                advert.control_node_id,
+            )
+            .expect("bind host VO control");
+            let media = QuicPeer::bind_mutual_pinned(
                 SocketAddr::from(([127, 0, 0, 1], 0)),
                 PathKind::DirectLan,
                 TrafficClass::InteractiveVideo,
                 BufferProfile::Media,
-                viewer_peer.node_id(),
+                advert.media_node_id,
             )
-            .expect("bind host peer")
+            .expect("bind host VI media");
+            (ctrl, media)
         };
-        let host_addr = host_peer.local_addr().expect("host addr");
-        let host_node_id = host_peer.node_id();
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let host_ctrl_addr = host_ctrl.local_addr().expect("host ctrl addr");
+        let host_media_addr = host_media.local_addr().expect("host media addr");
+        let host_ctrl_id = host_ctrl.node_id();
+        let host_media_id = host_media.node_id();
+        let token = generate_session_binding_token().expect("generate token");
+        let slot = Arc::new(SingleUseBindSlot::new("screen-live-v2", &token).expect("bind slot"));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
         #[allow(clippy::disallowed_methods)]
         let host_task = host_rt.spawn(async move {
-            if let Ok(Some(sess)) = host_peer.accept().await {
-                drop((&mut stop_rx).await);
-                sess.close();
+            let accepted = tokio::try_join!(
+                accept_pinned_leg(
+                    &host_ctrl,
+                    BindLegRole::Control,
+                    Arc::clone(&slot),
+                    Duration::from_secs(5),
+                ),
+                accept_pinned_leg(
+                    &host_media,
+                    BindLegRole::Media,
+                    Arc::clone(&slot),
+                    Duration::from_secs(5),
+                ),
+            );
+            if let Ok((ctrl_sess, media_sess)) = accepted {
+                drop(stop_rx.await);
+                ctrl_sess.close();
+                media_sess.close();
             }
-            host_peer.close();
+            host_ctrl.close();
+            host_media.close();
         });
+
+        let grant = ViewerSessionGrant {
+            session_id: "screen-live-v2".into(),
+            host_label: "loopback-host".into(),
+            host_node_id: host_ctrl_id.to_hex(),
+            host_media_node_id: Some(host_media_id.to_hex()),
+            pin_scheme: PinScheme::CertDerSha256V1,
+            direction: ScreenDialDirection::ViewerDialsHost,
+            permissions: ScreenPermission::ViewOnly,
+            control_candidates: vec![CandidateAddr {
+                addr: host_ctrl_addr,
+                kind: CandidateKind::DirectLan,
+            }],
+            media_candidates: vec![CandidateAddr {
+                addr: host_media_addr,
+                kind: CandidateKind::DirectLan,
+            }],
+            session_binding_token: token,
+            expires_at_unix_s: 0,
+        };
+        let cfg = PinnedViewerConfig::from_grant(&grant, transport).expect("config from grant");
 
         let sink = Arc::new(CountingSink {
             connected: AtomicBool::new(false),
             frames: AtomicU64::new(0),
         });
-        let handle = spawn_pinned_viewer(
-            PinnedViewerConfig {
-                peer: viewer_peer,
-                expected_host: host_node_id,
-                candidates: vec![(host_addr, PathKind::DirectLan)],
-                allow_input: false,
-            },
-            Arc::clone(&sink) as Arc<dyn ScreenShareHost>,
-        );
+        let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
 
         let mut connected = false;
-        for _ in 0..80 {
+        for _ in 0..100 {
             if sink.connected.load(Ordering::Acquire) {
                 connected = true;
                 break;
             }
             #[allow(clippy::disallowed_methods)]
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(25));
         }
         assert!(
             connected,
-            "client-only QuicPeer bound on viewer runtime must complete handshake from pinned viewer thread"
+            "dual-channel VO+VI PinnedViewerTransport must complete mutual TLS + MAGIC_BIND handshake"
         );
 
-        // Verify drop order: handle drops before viewer_rt without hanging.
         drop(handle);
         drop(stop_tx);
         drop(host_rt.block_on(host_task));
-        drop(viewer_rt);
         drop(host_rt);
     }
 }
