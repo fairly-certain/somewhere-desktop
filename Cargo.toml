@@ -42,9 +42,9 @@ plugged-in-live = ["plugged-in-core/engine", "dep:plugged-in-platform", "dep:tok
 [dependencies]
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "86be7f26af688635f1fd585efe1a81b15450bde4" }
 sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "86be7f26af688635f1fd585efe1a81b15450bde4" }
-plugged-in-core = { git = "file:///Users/micheal/Development/fairly-certain/plugged-in", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a", default-features = false }
-plugged-in-platform = { git = "file:///Users/micheal/Development/fairly-certain/plugged-in", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a", optional = true }
-plugged-in-protocol = { git = "file:///Users/micheal/Development/fairly-certain/plugged-in", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a" }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a", default-features = false }
+plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a", optional = true }
+plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a" }
 arc-swap = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "sync"], optional = true }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
@@ -56,7 +56,7 @@ toml_edit = "0.25"
 
 [dev-dependencies]
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "86be7f26af688635f1fd585efe1a81b15450bde4", features = ["fake-daemon"] }
-plugged-in-core = { git = "file:///Users/micheal/Development/fairly-certain/plugged-in", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a", default-features = false, features = ["fake-engine"] }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "5655d42e134aaa521a1c30e97aedbbac67dbef8a", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 
 [lints.rust]
