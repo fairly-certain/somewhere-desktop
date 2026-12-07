@@ -7,7 +7,7 @@ use serde_json::Value;
 use sw_client_core::{OperationRecord, ViewPage};
 
 use crate::model::{
-    DaemonInfoView, DecisionInteraction, DecisionItem, InteractionKindView, LogLine,
+    DaemonInfoView, DecisionInteraction, DecisionItem, InteractionKindView, IssueItem, LogLine,
     MachineCoverageWarning, MachineEndpointInfo, MachineInfo, ProviderItem, ReadinessFix,
     ReadinessStep,
 };
@@ -420,6 +420,60 @@ pub(crate) fn decode_providers(page: &ViewPage) -> Vec<ProviderItem> {
     out
 }
 
+/// Decodes deduplicated attention rows from `swd`'s common `issues` View.
+#[must_use]
+pub(crate) fn decode_issues(page: &ViewPage) -> Vec<IssueItem> {
+    let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
+        return Vec::new();
+    };
+    let Some(rows) = root.get("rows").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cur = row.get("current").unwrap_or(row);
+        let id = str_at(cur, &["id"]).unwrap_or("").trim().to_owned();
+        let title = str_at(cur, &["title"]).unwrap_or("").trim().to_owned();
+        if id.is_empty() && title.is_empty() {
+            continue;
+        }
+        let category = str_at(cur, &["category"])
+            .unwrap_or("diagnostic")
+            .trim()
+            .to_owned();
+        let severity = str_at(cur, &["severity"])
+            .unwrap_or("warn")
+            .trim()
+            .to_owned();
+        let host = str_at(cur, &["host"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let machine = str_at(cur, &["machine"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let detail = str_at(cur, &["detail"]).unwrap_or("").trim().to_owned();
+        let hint = str_at(cur, &["hint"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let stale = bool_at(cur, &["stale"]).unwrap_or(false);
+        out.push(IssueItem {
+            id,
+            category,
+            severity,
+            host,
+            machine,
+            title,
+            detail,
+            hint,
+            stale,
+        });
+    }
+    out
+}
+
 /// Decodes the active workspace context name from a `contexts` View page.
 #[must_use]
 pub(crate) fn decode_active_context(page: &ViewPage) -> Option<String> {
@@ -762,5 +816,55 @@ mod tests {
                 "biometric_hardware_key".into()
             ))
         );
+    }
+
+    #[test]
+    fn decodes_common_issues_view_rows() {
+        let page = ViewPage {
+            name: "issues".into(),
+            body: serde_json::json!({
+                "rows": [
+                    {
+                        "id": "readiness:daemon:clock sync",
+                        "category": "diagnostic",
+                        "severity": "warn",
+                        "title": "host: clock sync",
+                        "detail": "System clock offset is 2.400s (chrony).",
+                        "hint": "sudo timedatectl set-ntp true",
+                        "stale": false
+                    },
+                    {
+                        "id": "machine:host-a:firecracker/dev:stuck",
+                        "category": "machine",
+                        "severity": "critical",
+                        "host": "host-a",
+                        "machine": "firecracker/dev",
+                        "title": "firecracker/dev: stuck",
+                        "detail": "stuck in starting state",
+                        "stale": true
+                    },
+                    {}
+                ]
+            })
+            .to_string(),
+            cursor: None,
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        };
+        let items = decode_issues(&page);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "readiness:daemon:clock sync");
+        assert_eq!(items[0].category, "diagnostic");
+        assert_eq!(items[0].severity, "warn");
+        assert_eq!(
+            items[0].hint.as_deref(),
+            Some("sudo timedatectl set-ntp true")
+        );
+        assert!(!items[0].stale);
+        assert_eq!(items[1].machine.as_deref(), Some("firecracker/dev"));
+        assert_eq!(items[1].host.as_deref(), Some("host-a"));
+        assert!(items[1].stale);
     }
 }

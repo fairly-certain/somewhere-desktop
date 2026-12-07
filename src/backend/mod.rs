@@ -234,6 +234,9 @@ pub(crate) fn apply_view_page_scoped(
                 s.deliver_pending_oauth_secret();
                 s.apply_desktop_auto_approve();
             }
+            "issues" => {
+                s.issues = decode::decode_issues(&page);
+            }
             "providers" => {
                 s.providers = decode::decode_providers(&page);
             }
@@ -553,6 +556,7 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
         "machines",
         "vpn",
         "decisions",
+        "issues",
         "endpoints",
         "shares",
         "grants",

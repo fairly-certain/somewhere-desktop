@@ -1580,4 +1580,66 @@ mod tests {
         assert!(rt_win.find("devices-status").is_some());
         assert!(rt_win.find("devices-toggle-focus").is_none());
     }
+
+    #[test]
+    fn overview_needs_attention_card_navigates_to_machine_and_diagnostics() {
+        let mut state = AppState::scene_overview();
+        state.issues = vec![
+            crate::model::IssueItem {
+                id: "readiness:daemon:clock sync".into(),
+                category: "diagnostic".into(),
+                severity: "warn".into(),
+                host: None,
+                machine: None,
+                title: "host: clock sync".into(),
+                detail: "System clock offset is 2.400s (chrony).".into(),
+                hint: Some("sudo timedatectl set-ntp true".into()),
+                stale: false,
+            },
+            crate::model::IssueItem {
+                id: "machine:local:apple/int-9313:drift".into(),
+                category: "drift".into(),
+                severity: "warn".into(),
+                host: Some("mac-local".into()),
+                machine: Some("apple/int-9313".into()),
+                title: "apple/int-9313: version drift".into(),
+                detail: "guest running v0.24.0 (differs from host)".into(),
+                hint: Some("sw machine sync-cli apple/int-9313".into()),
+                stale: false,
+            },
+        ];
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.find("overview-issue-readiness:daemon:clock sync")
+                .is_some()
+        );
+        assert!(
+            rt.find("overview-issue-machine:local:apple/int-9313:drift")
+                .is_some()
+        );
+
+        click(&mut rt, "overview-issue-diag-readiness:daemon:clock sync");
+        assert_eq!(rt.state.section, Section::Settings);
+        assert_eq!(
+            rt.state.settings_pane,
+            crate::state::SettingsPane::Diagnostics
+        );
+
+        click(&mut rt, "nav-overview");
+        click(
+            &mut rt,
+            "overview-issue-machine-machine:local:apple/int-9313:drift",
+        );
+        assert_eq!(rt.state.section, Section::Machines);
+        assert_eq!(
+            rt.state.selected_machine.as_deref(),
+            Some("dmn_01mac:apple/int-9313")
+        );
+    }
 }

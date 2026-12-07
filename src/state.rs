@@ -16,7 +16,7 @@ use crate::ingress::{
     IngressRuntimeInfo, IngressShareRow,
 };
 use crate::model::{
-    DaemonInfoView, DaemonStatus, DecisionItem, LogStreamState, MachineCoverageWarning,
+    DaemonInfoView, DaemonStatus, DecisionItem, IssueItem, LogStreamState, MachineCoverageWarning,
     MachineInfo, OperationItem, ProviderItem, ProxyStatusView, ReadinessStep, ResolvedPreview,
 };
 use crate::platform::{Capabilities, HostOs};
@@ -82,6 +82,7 @@ pub(crate) struct AppState {
     pub(crate) daemon_readiness: Vec<ReadinessStep>,
 
     pub(crate) decisions: Vec<DecisionItem>,
+    pub(crate) issues: Vec<IssueItem>,
     pub(crate) providers: Vec<ProviderItem>,
     pub(crate) enabling_runtime: Option<String>,
     pub(crate) operations: Vec<OperationItem>,
@@ -169,6 +170,7 @@ impl Default for AppState {
             machine_readiness_by_instance: BTreeMap::new(),
             daemon_readiness: Vec::new(),
             decisions: Vec::new(),
+            issues: Vec::new(),
             providers: Vec::new(),
             enabling_runtime: None,
             operations: Vec::new(),

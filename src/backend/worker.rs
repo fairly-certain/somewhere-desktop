@@ -60,6 +60,7 @@ fn attach_view_subs(
         "machines",
         "vpn",
         "decisions",
+        "issues",
         "endpoints",
         "shares",
         "grants",

@@ -94,6 +94,20 @@ pub(crate) struct VpnActivity {
     pub(crate) cancel_requested: bool,
 }
 
+/// One deduplicated attention item folded from `swd`'s common `issues` View.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IssueItem {
+    pub(crate) id: String,
+    pub(crate) category: String,
+    pub(crate) severity: String,
+    pub(crate) host: Option<String>,
+    pub(crate) machine: Option<String>,
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) hint: Option<String>,
+    pub(crate) stale: bool,
+}
+
 /// One coverage warning emitted on the `machines` View (e.g. unreachable federated peer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MachineCoverageWarning {
