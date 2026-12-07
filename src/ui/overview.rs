@@ -5,9 +5,10 @@ use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::format::{format_count, format_status_pill};
 use crate::ingress::{is_direct_open_access, open_validated_url};
-use crate::model::{IssueItem, MachineInfo};
-use crate::state::{AppState, MachineDetailTab, Section, SettingsPane};
+use crate::model::MachineInfo;
+use crate::state::{AppState, MachineDetailTab, Section};
 use crate::theme::{METRICS, Paint};
+use crate::ui::overview_attention::{attention_card, workspace_filter_bar};
 use crate::ui::shared::{card, neutral_badge, status_pill};
 use crate::ui::{decisions, icons, onboarding};
 
@@ -118,6 +119,11 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
             .key(format!("overview-machine-start-{unique_key}"))
     };
 
+    let mut subtitle = format!("{} · {}", m.provider, host_label);
+    if let Some(act) = &activity {
+        subtitle.push_str(" · ");
+        subtitle.push_str(&act.detail);
+    }
     let mut row_el = row()
         .w_full()
         .min_w(0.0)
@@ -131,11 +137,13 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                 .gap(2.0)
                 .child(text(&m.name).font(p.k.ty.mono).color(p.text()))
                 .child(
-                    text(format!("{} · {}", m.provider, host_label))
+                    text(subtitle)
                         .font(p.k.ty.small)
-                        .color(p.muted()),
+                        .color(p.muted())
+                        .truncate(),
                 ),
-        );
+        )
+        .child(neutral_badge(m.context_label(), p));
     if !is_local {
         row_el = row_el.child(neutral_badge(&host_label, p));
     }
@@ -152,180 +160,15 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
     )
 }
 
-fn issue_severity_colors(sev: &str, p: Paint) -> rune_kit::StateColors {
-    match sev {
-        "critical" => p.danger_colors(),
-        "warn" => p.warning_colors(),
-        _ => p.info_colors(),
-    }
-}
-
-fn find_matching_machine_key(state: &AppState, target: &str) -> Option<String> {
-    state
-        .machines
-        .iter()
-        .find(|m| {
-            m.machine == target
-                || m.name == target
-                || format!("{}/{}", m.provider_instance, m.name) == target
-                || format!("{}/{}", m.provider, m.name) == target
-        })
-        .map(MachineInfo::unique_key)
-}
-
-fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
-    let sev_pill = status_pill(
-        &issue.severity,
-        issue_severity_colors(&issue.severity, p),
-        p,
-    );
-    let mut head = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .wrap()
-        .gap(METRICS.gap_xs)
-        .child(sev_pill)
-        .child(
-            text(&issue.title)
-                .font(p.k.ty.ui_medium)
-                .color(p.text())
-                .wrap(),
-        );
-    if issue.stale {
-        head = head.child(neutral_badge("stale", p));
-    }
-    let mut body = col().grow(1.0).min_w(0.0).gap(METRICS.gap_xs).child(head);
-    if !issue.detail.is_empty() {
-        body = body.child(
-            text(&issue.detail)
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        );
-    }
-    if let Some(hint) = &issue.hint {
-        body = body.child(
-            text(hint)
-                .font(p.k.ty.mono)
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        );
-    }
-
-    let action_btn = if let Some(target) = issue.machine.as_deref()
-        && let Some(machine_key) = find_matching_machine_key(state, target)
-    {
-        let key_id = issue.id.clone();
-        Some(
-            Button::new("Inspect")
-                .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut AppState| {
-                    s.selected_machine = Some(machine_key.clone());
-                    s.machine_tab = MachineDetailTab::Controls;
-                    s.section = Section::Machines;
-                })
-                .build(p.k)
-                .key(format!("overview-issue-machine-{key_id}")),
-        )
-    } else if matches!(issue.category.as_str(), "diagnostic" | "resource" | "host") {
-        let key_id = issue.id.clone();
-        Some(
-            Button::new("Diagnostics")
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| {
-                    s.settings_pane = SettingsPane::Diagnostics;
-                    s.section = Section::Settings;
-                })
-                .build(p.k)
-                .key(format!("overview-issue-diag-{key_id}")),
-        )
-    } else if issue.category == "provider" {
-        let key_id = issue.id.clone();
-        Some(
-            Button::new("Compute")
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| {
-                    s.settings_pane = SettingsPane::Compute;
-                    s.section = Section::Settings;
-                })
-                .build(p.k)
-                .key(format!("overview-issue-provider-{key_id}")),
-        )
-    } else {
-        None
-    };
-
-    let mut r = row()
-        .key(format!("overview-issue-{}", issue.id))
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(METRICS.gap_sm)
-        .child(body);
-    if let Some(btn) = action_btn {
-        r = r.child(btn);
-    }
-    r
-}
-
-fn attention_card(state: &AppState, p: Paint) -> Option<El> {
-    if state.issues.is_empty() {
-        return None;
-    }
-    let has_critical = state.issues.iter().any(|i| i.severity == "critical");
-    let has_warn = state.issues.iter().any(|i| i.severity == "warn");
-    let pill_colors = if has_critical {
-        p.danger_colors()
-    } else if has_warn {
-        p.warning_colors()
-    } else {
-        p.info_colors()
-    };
-    let mut box_el = card(p)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text("Needs attention")
-                        .font(p.card_title())
-                        .color(p.text())
-                        .grow(1.0),
-                )
-                .child(status_pill(
-                    &format_count(state.issues.len() as u64, "issue", "issues"),
-                    pill_colors,
-                    p,
-                )),
-        )
-        .child(Divider::horizontal().build(p.k));
-
-    for issue in state.issues.iter().take(6) {
-        box_el = box_el.child(attention_row(state, issue, p));
-    }
-    if state.issues.len() > 6 {
-        box_el = box_el.child(
-            text(format!(
-                "Showing 6 of {} issues — inspect Diagnostics or Machines for full details.",
-                state.issues.len()
-            ))
-            .font(p.k.ty.small)
-            .color(p.muted()),
-        );
-    }
-    Some(box_el)
-}
-
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
     let mut root = col().w_full().min_w(0.0).gap(METRICS.gap_md);
 
     if let Some(banner) = decisions::urgent_banner(state, p) {
         root = root.child(banner);
+    }
+    if let Some(ws_bar) = workspace_filter_bar(state, "overview", p) {
+        root = root.child(ws_bar);
     }
     if let Some(attention) = attention_card(state, p) {
         root = root.child(attention);

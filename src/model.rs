@@ -102,6 +102,7 @@ pub(crate) struct IssueItem {
     pub(crate) severity: String,
     pub(crate) host: Option<String>,
     pub(crate) machine: Option<String>,
+    pub(crate) context: Option<String>,
     pub(crate) title: String,
     pub(crate) detail: String,
     pub(crate) hint: Option<String>,
@@ -140,6 +141,8 @@ pub(crate) struct MachineInfo {
     pub(crate) provider: String,
     pub(crate) provider_instance: String,
     pub(crate) host: String,
+    /// Owning workspace context (`None` for legacy/default untagged rows).
+    pub(crate) context: Option<String>,
     pub(crate) platform: String,
     pub(crate) observed: String,
     pub(crate) owner: String,
@@ -186,6 +189,15 @@ fn infer_url_port(raw: &str, default_port: u16) -> u16 {
 }
 
 impl MachineInfo {
+    /// Display label for the machine's owning workspace context (`"default"` when untagged).
+    #[must_use]
+    pub(crate) fn context_label(&self) -> &str {
+        self.context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+    }
     /// Unique federated composite key distinguishing identical machine names across peers.
     #[must_use]
     pub(crate) fn unique_key(&self) -> String {
@@ -426,6 +438,10 @@ pub(crate) struct OperationItem {
     pub(crate) stages: Vec<String>,
     pub(crate) error: Option<String>,
     pub(crate) machine: Option<String>,
+    /// Workspace context targeted by this background intent (`"default"`, `"vsware"`, etc.).
+    pub(crate) context: Option<String>,
+    /// Host or peer owning the targeted machine/intent.
+    pub(crate) owner_label: Option<String>,
     pub(crate) forward_port: Option<u16>,
     pub(crate) forward_listen: Option<String>,
     /// True when a proxy-backed `Resolve & open` started this forward and should open the browser once bound.

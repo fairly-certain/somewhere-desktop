@@ -4,7 +4,9 @@ use rune::TextEdit;
 
 use crate::backend::BackendCommand;
 use crate::format::{human_capability_title, machine_transition_verb, vpn_transition_verb};
-use crate::model::{DecisionItem, MachineActivity, MachineInfo, ReadinessStep, VpnActivity};
+use crate::model::{
+    DecisionItem, IssueItem, MachineActivity, MachineInfo, ReadinessStep, VpnActivity,
+};
 use crate::prefs::AutoApproveMode;
 use crate::state::AppState;
 
@@ -62,10 +64,60 @@ impl AppState {
         )
     }
 
-    /// Returns the unfiltered full-fleet machine shortlist for Overview (running first, then name).
+    /// Returns sorted distinct workspace/context names present across loaded machines & issues.
+    #[must_use]
+    pub(crate) fn available_workspaces(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for m in &self.machines {
+            set.insert(m.context_label().to_owned());
+        }
+        for i in &self.issues {
+            if let Some(ctx) = i
+                .context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                set.insert(ctx.to_owned());
+            }
+        }
+        if !self.context_name.trim().is_empty() {
+            set.insert(self.context_name.trim().to_owned());
+        }
+        set.into_iter().collect()
+    }
+
+    /// Returns whether `ctx` matches the active workspace filter (`None` = all workspaces).
+    #[must_use]
+    pub(crate) fn matches_workspace_filter(&self, ctx: &str) -> bool {
+        self.workspace_filter
+            .as_deref()
+            .is_none_or(|want| ctx.eq_ignore_ascii_case(want))
+    }
+
+    /// Returns issues matching the current workspace filter (host/global issues always stay visible).
+    #[must_use]
+    pub(crate) fn filtered_issues(&self) -> Vec<&IssueItem> {
+        self.issues
+            .iter()
+            .filter(|i| {
+                i.context
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|ctx| self.matches_workspace_filter(ctx))
+            })
+            .collect()
+    }
+
+    /// Returns the Overview machine shortlist (all workspaces by default, or filtered when picked).
     #[must_use]
     pub(crate) fn overview_machines(&self) -> Vec<&MachineInfo> {
-        let mut items: Vec<&MachineInfo> = self.machines.iter().collect();
+        let mut items: Vec<&MachineInfo> = self
+            .machines
+            .iter()
+            .filter(|m| self.matches_workspace_filter(m.context_label()))
+            .collect();
         items.sort_by(|a, b| {
             b.is_running()
                 .cmp(&a.is_running())
@@ -75,7 +127,7 @@ impl AppState {
         items
     }
 
-    /// Returns machines matching the current search query and status filter (running first).
+    /// Returns machines matching the current workspace, search query, and status filter (running first).
     #[must_use]
     pub(crate) fn filtered_machines(&self) -> Vec<&MachineInfo> {
         let query = self.machine_search_input.text.trim().to_ascii_lowercase();
@@ -83,6 +135,9 @@ impl AppState {
             .machines
             .iter()
             .filter(|m| {
+                if !self.matches_workspace_filter(m.context_label()) {
+                    return false;
+                }
                 if self.machine_filter_running_only && !m.is_running() {
                     return false;
                 }
@@ -93,6 +148,7 @@ impl AppState {
                 m.name.to_ascii_lowercase().contains(&query)
                     || m.machine.to_ascii_lowercase().contains(&query)
                     || m.host.to_ascii_lowercase().contains(&query)
+                    || m.context_label().to_ascii_lowercase().contains(&query)
                     || peer.contains(&query)
                     || m.provider.to_ascii_lowercase().contains(&query)
                     || m.provider_instance.to_ascii_lowercase().contains(&query)
@@ -271,12 +327,23 @@ impl AppState {
             } else {
                 op.stages.join(" → ")
             };
-            let detail = if op.cancel_requested {
-                format!("Cancelling {} ({})…", op.summary, op.state)
-            } else if waiting {
-                format!("{gerund} paused awaiting confirmation ({trail}).")
+            let owner_ctx = op.context.as_deref().unwrap_or_else(|| m.context_label());
+            let owner_host = if is_local {
+                m.host.as_str()
             } else {
-                format!("{gerund}… ({trail})")
+                op.owner_label.as_deref().unwrap_or(m.host.as_str())
+            };
+            let detail = if op.cancel_requested {
+                format!(
+                    "Cancelling {} ({}) · {} · {}…",
+                    op.summary, op.state, owner_ctx, owner_host
+                )
+            } else if waiting {
+                format!(
+                    "{gerund} paused awaiting confirmation ({trail}) · {owner_ctx} · {owner_host}."
+                )
+            } else {
+                format!("{gerund}… ({trail}) · {owner_ctx} · {owner_host}")
             };
             return Some(MachineActivity {
                 pill,

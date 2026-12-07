@@ -51,6 +51,10 @@ fn operation_row(op: &OperationItem, live: bool, p: Paint) -> El {
     }
 
     let mut meta = op.id.clone();
+    if !op.capability.is_empty() {
+        meta.push_str(" · ");
+        meta.push_str(&op.capability);
+    }
     if !op.stages.is_empty() {
         meta.push_str(" · ");
         meta.push_str(&op.stages.join(" → "));
@@ -65,16 +69,20 @@ fn operation_row(op: &OperationItem, live: bool, p: Paint) -> El {
                 .build(p.k),
         );
     }
-    top = top
-        .child(
-            text(&op.summary)
-                .font(p.k.ty.ui_medium)
-                .color(p.text())
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(badge)
-        .child(controls);
+    top = top.child(
+        text(&op.summary)
+            .font(p.k.ty.ui_medium)
+            .color(p.text())
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if let Some(ctx) = op.context.as_deref().filter(|s| !s.is_empty()) {
+        top = top.child(neutral_badge(ctx, p));
+    }
+    if let Some(owner) = op.owner_label.as_deref().filter(|s| !s.is_empty()) {
+        top = top.child(neutral_badge(owner, p));
+    }
+    top = top.child(badge).child(controls);
 
     let mut box_el = col()
         .w_full()

@@ -66,6 +66,8 @@ pub(crate) struct AppState {
     pub(crate) machine_tab: MachineDetailTab,
     pub(crate) machine_search_input: TextEdit,
     pub(crate) machine_filter_running_only: bool,
+    /// Optional workspace/context filter (`None` = show all workspaces by default).
+    pub(crate) workspace_filter: Option<String>,
     pub(crate) show_advanced_forward: bool,
 
     pub(crate) vpn_age_ms: u64,
@@ -156,6 +158,7 @@ impl Default for AppState {
             machine_tab: MachineDetailTab::Controls,
             machine_search_input: TextEdit::default(),
             machine_filter_running_only: false,
+            workspace_filter: None,
             show_advanced_forward: false,
             vpn_age_ms: 0,
             vpn_profiles: Vec::new(),
@@ -438,6 +441,8 @@ impl AppState {
                     stages: vec!["accepted".into()],
                     error: None,
                     machine,
+                    context: Some(self.context_name.clone()),
+                    owner_label: None,
                     forward_port,
                     forward_listen: forward_port.map(|p| format!("http://127.0.0.1:{p}/")),
                     open_when_ready: false,

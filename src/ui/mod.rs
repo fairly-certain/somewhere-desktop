@@ -10,6 +10,7 @@ mod machines;
 mod onboarding;
 mod operations;
 mod overview;
+mod overview_attention;
 mod panes;
 mod routing;
 mod secrets_modals;
@@ -1169,6 +1170,8 @@ mod tests {
                 error: None,
                 machine: Some("dmn_01linux:boat/web-us".into()),
                 forward_port: Some(3000),
+                context: Some("vsware".into()),
+                owner_label: Some("mac".into()),
                 forward_listen: Some("http://127.0.0.1:41234/".into()),
                 open_when_ready: false,
             },
@@ -1186,6 +1189,8 @@ mod tests {
                 error: None,
                 machine: Some("dmn_02mac:boat/web-us".into()),
                 forward_port: None,
+                context: Some("vsware".into()),
+                owner_label: Some("mac".into()),
                 forward_listen: None,
                 open_when_ready: false,
             },
@@ -1591,6 +1596,7 @@ mod tests {
                 severity: "warn".into(),
                 host: None,
                 machine: None,
+                context: None,
                 title: "host: clock sync".into(),
                 detail: "System clock offset is 2.400s (chrony).".into(),
                 hint: Some("sudo timedatectl set-ntp true".into()),
@@ -1602,6 +1608,7 @@ mod tests {
                 severity: "warn".into(),
                 host: Some("mac-local".into()),
                 machine: Some("apple/int-9313".into()),
+                context: Some("vsware".into()),
                 title: "apple/int-9313: version drift".into(),
                 detail: "guest running v0.24.0 (differs from host)".into(),
                 hint: Some("sw machine sync-cli apple/int-9313".into()),
@@ -1641,5 +1648,32 @@ mod tests {
             rt.state.selected_machine.as_deref(),
             Some("dmn_01mac:apple/int-9313")
         );
+    }
+
+    #[test]
+    fn workspace_filter_defaults_to_all_and_filters_by_context() {
+        let state = AppState::scene_machines();
+        assert!(state.workspace_filter.is_none());
+        assert_eq!(state.filtered_machines().len(), 3);
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("machines-workspace-filter").is_some());
+        click(&mut rt, "machines-workspace-vsware");
+        assert_eq!(rt.state.workspace_filter.as_deref(), Some("vsware"));
+        assert_eq!(rt.state.filtered_machines().len(), 2);
+
+        click(&mut rt, "machines-workspace-default");
+        assert_eq!(rt.state.workspace_filter.as_deref(), Some("default"));
+        assert_eq!(rt.state.filtered_machines().len(), 1);
+
+        click(&mut rt, "machines-workspace-all");
+        assert!(rt.state.workspace_filter.is_none());
+        assert_eq!(rt.state.filtered_machines().len(), 3);
     }
 }

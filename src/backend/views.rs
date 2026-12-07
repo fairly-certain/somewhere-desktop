@@ -5,7 +5,7 @@
 //! continuation pages up to `MAX_VIEW_PAGES`, concatenates `rows`, and merges
 //! `coverage` entries so federated Views never silently truncate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 use sw_client_core::{Core, CoreError, ViewPage};
@@ -101,6 +101,11 @@ pub(crate) fn complete_view_page(
     }
 }
 
+/// Returns true for Views that support cross-context human overviews (`?all_contexts=1`).
+fn supports_all_contexts(view_name: &str) -> bool {
+    matches!(view_name, "machines" | "endpoints" | "issues")
+}
+
 fn fetch_single_page(
     core: &Core,
     view_name: &str,
@@ -113,6 +118,18 @@ fn fetch_single_page(
         Some(subj) => core
             .view_of(view_name.to_owned(), subj.to_owned(), cursor, rows, bytes)
             .map_err(Box::new),
+        None if supports_all_contexts(view_name) => {
+            let mut args = HashMap::new();
+            args.insert("all_contexts".to_owned(), "1".to_owned());
+            match core.view_with(view_name.to_owned(), args, cursor.clone(), rows, bytes) {
+                Ok(page) => Ok(page),
+                // Graceful fallback when talking to an older swd that rejects `all_contexts`.
+                Err(CoreError::Refused { .. }) => core
+                    .view(view_name.to_owned(), cursor, rows, bytes)
+                    .map_err(Box::new),
+                Err(err) => Err(Box::new(err)),
+            }
+        }
         None => core
             .view(view_name.to_owned(), cursor, rows, bytes)
             .map_err(Box::new),

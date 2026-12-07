@@ -58,6 +58,8 @@ pub(super) fn handle_submit_intent(
                         stages: vec![op.state.clone()],
                         error: error.clone(),
                         machine: machine.clone(),
+                        context: None,
+                        owner_label: None,
                         forward_port,
                         forward_listen,
                         open_when_ready: open_when_ready && launch_now.is_none(),
@@ -76,6 +78,20 @@ pub(super) fn handle_submit_intent(
                     };
                     let cm = clear_machine.clone();
                     app.update(move |s, tx| {
+                        let mut item = item;
+                        if let Some(m_key) = item.machine.as_deref()
+                            && let Some(row) = s.machines.iter().find(|r| r.unique_key() == m_key)
+                        {
+                            item.context = Some(row.context_label().to_owned());
+                            let owner = if row.is_local_owner(s.self_daemon_id()) {
+                                row.host.clone()
+                            } else {
+                                s.peer_display_name(&row.owner)
+                            };
+                            item.owner_label = Some(owner);
+                        } else if !s.context_name.is_empty() {
+                            item.context = Some(s.context_name.clone());
+                        }
                         if let Some(target) = cm {
                             s.pending_machine_submits.remove(&target);
                         }

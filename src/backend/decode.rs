@@ -114,6 +114,11 @@ pub(crate) fn decode_machines(page: &ViewPage) -> Vec<MachineInfo> {
                 .unwrap_or("local")
                 .to_owned(),
             host: str_at(current, &["host"]).unwrap_or("local").to_owned(),
+            context: str_at(current, &["context"])
+                .or_else(|| str_at(row, &["context"]))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             platform: str_at(current, &["platform"]).unwrap_or("-").to_owned(),
             observed,
             owner: str_at(row, &["owner"]).unwrap_or("local").to_owned(),
@@ -453,6 +458,10 @@ pub(crate) fn decode_issues(page: &ViewPage) -> Vec<IssueItem> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let context = str_at(cur, &["context"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let detail = str_at(cur, &["detail"]).unwrap_or("").trim().to_owned();
         let hint = str_at(cur, &["hint"])
             .map(str::trim)
@@ -465,6 +474,7 @@ pub(crate) fn decode_issues(page: &ViewPage) -> Vec<IssueItem> {
             severity,
             host,
             machine,
+            context,
             title,
             detail,
             hint,

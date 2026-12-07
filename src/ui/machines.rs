@@ -56,11 +56,15 @@ fn machine_list_row(
     } else {
         state.peer_display_name(&m.owner)
     };
-    let mut meta = format!("{} · {}", m.provider, host_label);
+    let mut meta = format!("{} · {} · {}", m.provider, host_label, m.context_label());
     if !reachable {
         meta.push_str(" · unreachable");
     } else if m.is_stale() {
         meta.push_str(" · stale");
+    }
+    if let Some(act) = activity {
+        meta.push_str(" · ");
+        meta.push_str(&act.pill);
     }
 
     row()
@@ -168,14 +172,14 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         root = root.child(machine_controls::create_machine_drawer(state, p));
     }
 
-    let filter_controls = col()
+    let mut filter_controls = col()
         .w_full()
         .gap(METRICS.gap_xs)
         .child(field_group(
             "Search machines",
             TextInput::new(&state.machine_search_input)
                 .label("Search machines")
-                .placeholder("Name, ticket, or host…")
+                .placeholder("Name, workspace, ticket, or host…")
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.machine_search_input)
                 .build(p.k)
@@ -196,6 +200,46 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .build(p.k)
             .key("machines-status-filter"),
         );
+
+    let workspaces = state.available_workspaces();
+    if workspaces.len() > 1 {
+        let mut ws_row = row()
+            .key("machines-workspace-filter")
+            .w_full()
+            .min_w(0.0)
+            .wrap()
+            .gap(METRICS.gap_xs)
+            .child(
+                Button::new("All workspaces")
+                    .variant(if state.workspace_filter.is_none() {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(|s: &mut AppState| s.workspace_filter = None)
+                    .build(p.k)
+                    .key("machines-workspace-all"),
+            );
+        for ws in workspaces {
+            let active = state
+                .workspace_filter
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case(&ws));
+            let ws_pick = ws.clone();
+            ws_row = ws_row.child(
+                Button::new(&ws)
+                    .variant(if active {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(move |s: &mut AppState| s.workspace_filter = Some(ws_pick.clone()))
+                    .build(p.k)
+                    .key(format!("machines-workspace-{ws}")),
+            );
+        }
+        filter_controls = filter_controls.child(ws_row);
+    }
 
     let filtered = state.filtered_machines();
     let selected_in_filtered = state.selected_machine.as_deref().is_some_and(|sel| {
