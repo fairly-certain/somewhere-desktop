@@ -37,11 +37,11 @@ fn permission_row(entry: &PermissionEntry, can_act: bool, p: Paint) -> El {
         .w_full()
         .items_center()
         .gap(METRICS.gap_xs)
-        .child(text(kind.title()).font(p.k.ty.ui).color(p.text()))
+        .child(text(entry.title()).font(p.k.ty.ui).color(p.text()))
         .child(
             status_pill(pill_label, pill_colors, p)
                 .role("status")
-                .label(format!("{} status: {pill_label}", kind.title())),
+                .label(format!("{} status: {pill_label}", entry.title())),
         );
     if entry.requires_relaunch && entry.status.is_missing() {
         header = header.child(neutral_badge("Relaunch after grant", p));
@@ -84,7 +84,7 @@ fn permission_row(entry: &PermissionEntry, can_act: bool, p: Paint) -> El {
                 )
                 .build(p.k)
                 .key(format!("devices-perm-grant-{}", kind.key()))
-                .label(format!("{btn_label} for {}", kind.title())),
+                .label(format!("{btn_label} for {}", entry.title())),
         );
     }
 
@@ -112,7 +112,7 @@ fn permissions_card(state: &AppState, p: Paint) -> El {
         )
         .child(
             text(format!(
-                "{} · Accessibility applies immediately; Screen Recording and Full Disk Access apply after relaunch.",
+                "{} · Device Control / Accessibility applies immediately; Screen Recording and Full Disk Access apply after relaunch.",
                 report.os_label
             ))
             .font(p.k.ty.small)
@@ -183,7 +183,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let (status_label, status_colors) = if !state.capabilities.plugged_in {
         ("Unsupported OS", p.warning_colors())
     } else if waiting_ax {
-        ("Waiting for Accessibility", p.warning_colors())
+        ("Waiting for Permission", p.warning_colors())
     } else if connected && remote_focus {
         ("Remote Focus", p.info_colors())
     } else if connected {
@@ -403,14 +403,18 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     } else {
         if missing_ax || waiting_ax {
             let warn = p.warning_colors();
+            let ax_title = state
+                .devices
+                .permissions
+                .display_title(PermissionKind::Accessibility);
             let msg = if waiting_ax {
                 format!(
-                    "Waiting for {} in System Settings -> Privacy & Security -> Accessibility. Toggle it ON and mouse sharing will start automatically.",
+                    "Waiting for {} in System Settings -> Privacy & Security -> {ax_title}. Toggle it ON and mouse sharing will start automatically.",
                     state.devices.permissions.responsible_app
                 )
             } else {
                 format!(
-                    "Accessibility permission is required for {} before enabling mouse & keyboard sharing.",
+                    "{ax_title} permission is required for {} before enabling mouse & keyboard sharing.",
                     state.devices.permissions.responsible_app
                 )
             };

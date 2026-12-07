@@ -88,24 +88,25 @@ impl AppState {
             kvm_addr_input: TextEdit::new("192.168.0.65:24910"),
             kvm_enabled: true,
             permissions: PermissionReport {
-                os_label: "macOS (Apple Silicon)".into(),
+                os_label: "macOS 27.0.1 (Privacy & Security)".into(),
                 app_bundle_path: Some("/Applications/Somewhere.app".into()),
                 responsible_app: "Somewhere.app".into(),
                 entries: vec![
                     PermissionEntry::new(
                         PermissionKind::Accessibility,
                         PermissionStatus::Granted,
-                        "Granted via macOS Accessibility (CGEventTap / CGEventPost ready).",
-                    ),
+                        "Granted via Privacy & Security -> Device Control and Data Access (CGEventTap / CGEventPost ready).",
+                    )
+                    .with_title("Device Control and Data Access (Accessibility)"),
                     PermissionEntry::new(
                         PermissionKind::ScreenRecording,
                         PermissionStatus::Missing,
-                        "Enable Somewhere.app in Screen & System Audio Recording, then click Relaunch Somewhere.",
+                        "Enable Somewhere.app in Privacy & Security -> Screen & System Audio Recording, then click Relaunch Somewhere.",
                     ),
                     PermissionEntry::new(
                         PermissionKind::FullDiskAccess,
                         PermissionStatus::Missing,
-                        "Prepared for VM disk images & backups — click Reveal in Finder and drag Somewhere.app into Full Disk Access.",
+                        "Prepared for VM disk images & backups — click Reveal in Finder and drag Somewhere.app into Privacy & Security -> Full Disk Access.",
                     ),
                 ],
             },

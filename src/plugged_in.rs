@@ -127,7 +127,7 @@ impl DevicesState {
                     self.kvm_edge,
                 );
                 return Ok(
-                    "Opening System Settings -> Accessibility; mouse sharing starts automatically once enabled",
+                    "Opening System Settings -> Privacy & Security; mouse sharing starts automatically once enabled",
                 );
             }
             self.waiting_for_permission = None;
@@ -450,9 +450,11 @@ fn run_perm_worker(
                     s.devices.waiting_for_permission = None;
                     if pending_kvm.is_some() {
                         s.devices.kvm_enabled = true;
-                        s.set_toast("Accessibility granted! Mouse & keyboard sharing started");
+                        s.set_toast(
+                            "Device Control / Accessibility granted! Mouse & keyboard sharing started",
+                        );
                     } else {
-                        s.set_toast("Accessibility permission granted");
+                        s.set_toast("Device Control / Accessibility permission granted");
                     }
                 });
                 active_watch = None;
