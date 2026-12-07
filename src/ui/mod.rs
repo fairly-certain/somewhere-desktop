@@ -2,6 +2,7 @@
 
 mod decisions;
 mod devices;
+mod devices_diagnostics;
 mod devices_permissions;
 mod devices_screen;
 mod icons;
@@ -1653,6 +1654,123 @@ mod tests {
         assert!(rt.state.devices.screen_viewer.active);
         assert_eq!(rt.state.devices.screen_viewer.source_mode, "virtual");
         assert_eq!(rt.state.devices.screen_viewer.peer_label, "studio-mac");
+    }
+
+    #[test]
+    fn devices_route_badges_draining_and_remediation_hints_render_truthfully() {
+        use crate::plugged_in::{PeerNetworkPath, PeerRemediationHint};
+
+        // Every Devices scene renders with truthful, hint-free routes.
+        for make_scene in [
+            AppState::scene_devices,
+            AppState::scene_devices_remote,
+            AppState::scene_devices_screen,
+        ] {
+            let mut rt = Runtime::new(
+                make_scene(),
+                view,
+                (METRICS.window_w, 2400.0),
+                Env::new(true, 2.0),
+            );
+            rt.frame(0.0);
+            assert!(
+                rt.find("devices-peer-route-01MAYBEPEER0000000000000000-direct_lan")
+                    .is_some()
+            );
+            assert!(rt.find("devices-local-draining").is_none());
+            assert!(
+                rt.find("devices-peer-hints-01MAYBEPEER0000000000000000")
+                    .is_none()
+            );
+        }
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 2400.0),
+            Env::new(false, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            rt.find("devices-peer-route-01LINUXLAPTOP00000000000000-idle")
+                .is_some()
+        );
+        assert!(
+            rt.find("devices-peer-hints-01LINUXLAPTOP00000000000000")
+                .is_none(),
+            "idle peers never show DERP warnings"
+        );
+
+        // A DERP-relayed, draining peer plus a draining local host.
+        let derp_id = "01DERPPEER00000000000000000";
+        let mut state = AppState::scene_devices();
+        state.devices.local_draining = true;
+        let mut derp = state.devices.federated_peers[0].clone();
+        derp.daemon = derp_id.into();
+        derp.display_name = "travel".into();
+        derp.draining = true;
+        derp.network_path = PeerNetworkPath::TailscaleDerp {
+            region: "lhr".into(),
+        };
+        derp.remediation_hints = ["bypass_local_proxy_tun", "allow_tailscale_udp"]
+            .iter()
+            .zip(1_u8..)
+            .map(|(id, priority)| PeerRemediationHint {
+                id: (*id).into(),
+                priority,
+                title: format!("Step {priority}"),
+                detail: format!("Detail for {id}"),
+            })
+            .collect();
+        // An idle peer with (bogus) hints must still render no warning strip.
+        let mut idle = derp.clone();
+        idle.daemon = "01IDLEPEER00000000000000000".into();
+        idle.draining = false;
+        idle.network_path = PeerNetworkPath::Idle;
+        state.devices.federated_peers.push(derp);
+        state.devices.federated_peers.push(idle);
+
+        let mut rt = Runtime::new(state, view, (METRICS.window_w, 2400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("devices-local-draining").is_some());
+        assert!(
+            rt.find(&format!("devices-peer-route-{derp_id}-tailscale_derp"))
+                .is_some()
+        );
+        assert!(
+            rt.find(&format!("devices-peer-draining-{derp_id}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("devices-peer-hints-{derp_id}")).is_some());
+        assert!(
+            rt.find(&format!(
+                "devices-peer-hint-{derp_id}-bypass_local_proxy_tun"
+            ))
+            .is_none(),
+            "hints start collapsed"
+        );
+        assert!(
+            rt.find("devices-peer-hints-01IDLEPEER00000000000000000")
+                .is_none()
+        );
+        assert!(
+            rt.find("devices-peer-route-01IDLEPEER00000000000000000-idle")
+                .is_some()
+        );
+
+        click(&mut rt, &format!("devices-peer-hints-toggle-{derp_id}"));
+        assert!(rt.state.devices.peer_hints_expanded(derp_id));
+        for id in ["bypass_local_proxy_tun", "allow_tailscale_udp"] {
+            assert!(
+                rt.find(&format!("devices-peer-hint-{derp_id}-{id}"))
+                    .is_some()
+            );
+        }
+        click(&mut rt, &format!("devices-peer-hints-toggle-{derp_id}"));
+        assert!(!rt.state.devices.peer_hints_expanded(derp_id));
+
+        click(&mut rt, "devices-local-wake");
+        assert!(!rt.state.devices.local_draining);
+        assert!(rt.find("devices-local-draining").is_none());
     }
 
     #[test]

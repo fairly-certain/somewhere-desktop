@@ -10,6 +10,9 @@ use crate::backend::BackendCommand;
 use crate::plugged_in::{FederatedDevicePeer, edge_wire_name};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+use crate::ui::devices_diagnostics::{
+    draining_badge, local_draining_controls, peer_remediation_section, peer_route_badge,
+};
 use crate::ui::devices_permissions::{dispatch_permission, permissions_card};
 use crate::ui::devices_screen::{host_screen_banner, peer_screen_actions, screen_viewer_card};
 use crate::ui::shared::{card, kv_row, neutral_badge, status_pill};
@@ -155,7 +158,32 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
         )
     };
 
-    col()
+    let mut title_row = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            text(&peer.display_name)
+                .font(p.card_title())
+                .color(p.text())
+                .grow(1.0),
+        )
+        .child(neutral_badge(&peer.os, p))
+        .child(peer_route_badge(peer, p));
+    if peer.draining {
+        title_row = title_row.child(
+            draining_badge(p)
+                .key(format!("devices-peer-draining-{}", peer.daemon))
+                .label(format!("{} is draining before sleep", peer.display_name)),
+        );
+    }
+    let title_row = title_row.child(
+        status_pill(pill_label, pill_colors, p)
+            .role("status")
+            .label(format!("{} status: {pill_label}", peer.display_name)),
+    );
+
+    let mut peer_col = col()
         .key(format!("devices-peer-row-{}", peer.daemon))
         .w_full()
         .padding(METRICS.gap_sm)
@@ -163,41 +191,27 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
         .radius(p.k.radius.sm)
         .fill(p.bg_panel())
         .border(1.0, p.border())
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text(&peer.display_name)
-                        .font(p.card_title())
-                        .color(p.text())
-                        .grow(1.0),
-                )
-                .child(neutral_badge(&peer.os, p))
-                .child(
-                    status_pill(pill_label, pill_colors, p)
-                        .role("status")
-                        .label(format!("{} status: {pill_label}", peer.display_name)),
-                ),
-        )
+        .child(title_row)
         .child(
             text(subtitle)
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()
                 .w_full(),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .flex_wrap()
-                .gap(METRICS.gap_sm)
-                .child(edge_row)
-                .child(action_btn)
-                .child(peer_screen_actions(state, peer, p)),
-        )
+        );
+    if let Some(hints) = peer_remediation_section(state, peer, p) {
+        peer_col = peer_col.child(hints);
+    }
+    peer_col.child(
+        row()
+            .w_full()
+            .items_center()
+            .flex_wrap()
+            .gap(METRICS.gap_sm)
+            .child(edge_row)
+            .child(action_btn)
+            .child(peer_screen_actions(state, peer, p)),
+    )
 }
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
@@ -238,6 +252,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         );
     if connected {
         status_header = status_header.child(neutral_badge("Mutual TLS QUIC", p));
+    }
+    if let Some(draining) = local_draining_controls(state, p) {
+        status_header = status_header.child(draining);
     }
 
     let active_summary = state.devices.active_session.as_ref().map_or_else(

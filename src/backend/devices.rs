@@ -46,6 +46,11 @@ enum DeviceTask {
         session_id: Option<String>,
     },
     ScreenForceKeyframe,
+    Presleep {
+        core: Arc<Core>,
+        action: String,
+        reason: Option<String>,
+    },
     Shutdown,
 }
 
@@ -140,6 +145,24 @@ impl DeviceWorker {
 
     pub(super) fn enqueue_screen_force_keyframe(&self) {
         drop(self.tx.send(DeviceTask::ScreenForceKeyframe));
+    }
+
+    /// Queues a best-effort lifecycle `POST /v1/devices/presleep` (`sleep` / `wake`).
+    pub(super) fn enqueue_presleep(&self, core: Arc<Core>, action: &str, reason: &str) {
+        self.enqueue_presleep_owned(core, action.to_owned(), Some(reason.to_owned()));
+    }
+
+    pub(super) fn enqueue_presleep_owned(
+        &self,
+        core: Arc<Core>,
+        action: String,
+        reason: Option<String>,
+    ) {
+        drop(self.tx.send(DeviceTask::Presleep {
+            core,
+            action,
+            reason,
+        }));
     }
 }
 
@@ -343,6 +366,11 @@ fn run_device_loop(
                     push_notice(&app, "Requested fresh video keyframe".into(), false);
                 }
             }
+            DeviceTask::Presleep {
+                core,
+                action,
+                reason,
+            } => presleep_sync(&core, &app, action, reason),
             DeviceTask::Shutdown => break,
         }
     }
@@ -367,11 +395,30 @@ fn extract_message(raw: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+/// Best-effort presleep: an offline or older `swd` (no `/v1/devices/presleep`) is ignored, so
+/// app start and quit never surface an error for it.
+fn presleep_sync(core: &Core, app: &AppHandle<AppState>, action: String, reason: Option<String>) {
+    let Ok(raw) = core.devices_presleep(action.clone(), reason) else {
+        return;
+    };
+    let draining = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("draining").and_then(serde_json::Value::as_bool))
+        .unwrap_or_else(|| action.eq_ignore_ascii_case("sleep"));
+    app.update(move |s, _tx| s.devices.local_draining = draining);
+}
+
 fn refresh_sync(core: &Core, app: &AppHandle<AppState>) {
     match core.devices_seats_json() {
         Ok(raw) => {
+            // `GET /v1/devices/status` is newer than seats: an older `swd` that refuses it
+            // leaves the seats refresh intact and the route fields at their last value.
+            let status = core.devices_status_json().ok();
             app.update(move |s, _tx| {
                 s.devices.apply_daemon_seats_json(&raw);
+                if let Some(status) = status {
+                    s.devices.apply_daemon_status_json(&status);
+                }
             });
         }
         Err(err) => {
@@ -380,5 +427,98 @@ fn refresh_sync(core: &Core, app: &AppHandle<AppState>) {
                 s.devices.clear_on_refresh_error(msg);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use sw_client_core::SystemClock;
+    use sw_client_core::fake::FakeDaemon;
+    use sw_client_core::fixture::load_client_fixture;
+
+    use super::*;
+    use crate::backend::make_core_config;
+    use crate::plugged_in::{DevicesState, PeerNetworkPath};
+
+    #[test]
+    fn fake_daemon_status_and_presleep_round_trip_into_devices_state() {
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixture =
+            load_client_fixture(fixture_root.join("client-s1.yaml").display().to_string())
+                .expect("load client-s1 fixture");
+        let dir = tempfile::Builder::new()
+            .prefix("sw-dev-status-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("desktop-core.db");
+        let fake = FakeDaemon::start(
+            sock.display().to_string(),
+            fixture_root.display().to_string(),
+            fixture.setup,
+            Arc::new(SystemClock),
+        )
+        .expect("start fake daemon");
+        let core =
+            Core::new(make_core_config(sock.display().to_string(), &store)).expect("open core");
+
+        let desk = "dmn_00000000000000000000000002";
+        let travel = "dmn_00000000000000000000000003";
+        let seats = serde_json::json!({
+            "local": { "agent_running": false },
+            "peers": [
+                { "daemon": desk, "display_name": "Desk", "reachable": true, "readiness": "ready" },
+                { "daemon": travel, "display_name": "Travel", "reachable": true, "readiness": "needs_consent" }
+            ]
+        })
+        .to_string();
+        let mut st = DevicesState::default();
+        st.apply_daemon_seats_json(&seats);
+        st.local_draining = true;
+
+        let status = core.devices_status_json().expect("fake devices status");
+        st.apply_daemon_status_json(&status);
+        assert!(!st.local_draining, "fake local.draining is false");
+        let find = |d: &str| {
+            st.federated_peers
+                .iter()
+                .find(|p| p.daemon == d)
+                .expect("peer")
+                .clone()
+        };
+        let desk_row = find(desk);
+        assert_eq!(desk_row.network_path, PeerNetworkPath::DirectLan);
+        assert!(!desk_row.draining);
+        assert!(desk_row.remediation_hints.is_empty());
+        let travel_row = find(travel);
+        assert_eq!(
+            travel_row.network_path,
+            PeerNetworkPath::TailscaleDerp {
+                region: "fra".into()
+            }
+        );
+        assert!(travel_row.draining);
+        assert_eq!(travel_row.remediation_hints.len(), 1);
+        assert!(
+            travel_row.remediation_hints[0]
+                .title
+                .contains("going to sleep")
+        );
+
+        for (action, draining) in [("sleep", true), ("wake", false)] {
+            let raw = core
+                .devices_presleep(action.into(), Some("desktop-test".into()))
+                .expect("fake presleep");
+            let v: serde_json::Value = serde_json::from_str(&raw).expect("presleep json");
+            assert_eq!(v["action"], action);
+            assert_eq!(v["draining"], draining);
+        }
+        assert!(
+            core.devices_presleep("nap".into(), None).is_err(),
+            "invalid action refused client-side"
+        );
+        drop(fake);
     }
 }

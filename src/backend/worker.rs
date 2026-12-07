@@ -52,22 +52,7 @@ fn attach_view_subs(
     if !view_subs.is_empty() {
         return;
     }
-    for view_name in [
-        "daemon",
-        "contexts",
-        "peers",
-        "providers",
-        "machines",
-        "vpn",
-        "decisions",
-        "issues",
-        "endpoints",
-        "shares",
-        "grants",
-        "personas",
-        "secrets_providers",
-        "secrets_bindings",
-    ] {
+    for view_name in views::LIVE_VIEW_NAMES {
         let listener = Arc::new(ViewListener {
             view_name: view_name.into(),
             core: core.clone(),
@@ -144,8 +129,14 @@ pub(crate) fn run_worker(
         screen_surface,
     ));
     let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
+    let mut presleep_woke = false;
 
     loop {
+        // First connection to `swd`: clear a drain this host signalled before the desktop quit.
+        if !presleep_woke && let Some(core) = core_slot.as_ref() {
+            presleep_woke = true;
+            device_worker.enqueue_presleep(Arc::clone(core), "wake", "desktop-active");
+        }
         let now = now_monotonic();
         if now >= devices_poll_at {
             devices_poll_at = now + Duration::from_secs(2);
@@ -578,8 +569,21 @@ pub(crate) fn run_worker(
             BackendCommand::DeviceScreenForceKeyframe => {
                 device_worker.enqueue_screen_force_keyframe();
             }
+            BackendCommand::DevicePresleep { action, reason } => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    device_worker.enqueue_presleep_owned(core, action, reason);
+                }
+            }
             BackendCommand::Shutdown => break,
         }
+    }
+
+    // Graceful quit: queue the goodbye ahead of DeviceWorker's Shutdown. Only when already
+    // connected, so quitting never dials `swd`; `shutdown_bounded` caps the wait at 800 ms.
+    if let Some(core) = core_slot.take() {
+        device_worker.enqueue_presleep(core, "sleep", "desktop-shutdown");
     }
 
     if let Some(prev) = active_logs.take() {

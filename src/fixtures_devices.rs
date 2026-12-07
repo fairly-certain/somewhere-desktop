@@ -2,7 +2,7 @@
 //!
 //! Pure literal data with no clock, no socket, and no background threads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use plugged_in_protocol::{
 use rune::NativeSurface;
 
 use crate::nav::Section;
-use crate::plugged_in::{DevicesState, FederatedDevicePeer};
+use crate::plugged_in::{DevicesState, FederatedDevicePeer, PeerNetworkPath};
 use crate::screen_viewer::ScreenViewerState;
 use crate::state::AppState;
 
@@ -127,6 +127,9 @@ impl AppState {
                 ],
                 remembered_edge: Edge::Left,
                 error: None,
+                draining: false,
+                network_path: PeerNetworkPath::DirectLan,
+                remediation_hints: Vec::new(),
             }],
             selected_edges,
             permissions: PermissionReport {
@@ -154,6 +157,8 @@ impl AppState {
             },
             sharing_busy: false,
             screen_busy: false,
+            local_draining: false,
+            expanded_hint_peers: BTreeSet::new(),
             scene_preview: true,
         };
         s
@@ -236,6 +241,9 @@ impl AppState {
             ],
             remembered_edge: Edge::Right,
             error: None,
+            draining: false,
+            network_path: PeerNetworkPath::TailscaleDirect,
+            remediation_hints: Vec::new(),
         });
         s.devices.federated_peers.push(FederatedDevicePeer {
             daemon: "01LINUXLAPTOP00000000000000".into(),
@@ -248,6 +256,10 @@ impl AppState {
             roles: vec!["input_source".into(), "input_sink".into()],
             remembered_edge: Edge::Bottom,
             error: None,
+            draining: false,
+            // Online with no recent traffic: a healthy `idle` route never carries hints.
+            network_path: PeerNetworkPath::Idle,
+            remediation_hints: Vec::new(),
         });
         s.devices.log_tail.push(
             "[plugged-in-agent] Zero-copy HEVC NV12 viewer streaming maybe (1920x1080 @ 60fps, Direct LAN)"

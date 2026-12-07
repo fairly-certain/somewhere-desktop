@@ -13,6 +13,24 @@ use sw_client_core::{Core, CoreError, ViewPage};
 /// Upper bound on pages followed per View read to guard against malformed loops.
 pub(crate) const MAX_VIEW_PAGES: usize = 32;
 
+/// Live Views the desktop subscribes to and refreshes on every probe.
+pub(crate) const LIVE_VIEW_NAMES: [&str; 14] = [
+    "daemon",
+    "contexts",
+    "peers",
+    "providers",
+    "machines",
+    "vpn",
+    "decisions",
+    "issues",
+    "endpoints",
+    "shares",
+    "grants",
+    "personas",
+    "secrets_providers",
+    "secrets_bindings",
+];
+
 /// Maximum restart attempts when a live View's cursor moves mid-pagination.
 const MAX_CURSOR_RESTARTS: usize = 2;
 

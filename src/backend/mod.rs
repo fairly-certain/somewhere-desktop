@@ -117,6 +117,11 @@ pub(crate) enum BackendCommand {
         session_id: Option<String>,
     },
     DeviceScreenForceKeyframe,
+    /// Best-effort `POST /v1/devices/presleep` (`action` is `sleep` or `wake`).
+    DevicePresleep {
+        action: String,
+        reason: Option<String>,
+    },
     Shutdown,
 }
 
@@ -603,22 +608,7 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
             });
         }
     }
-    for view_name in [
-        "daemon",
-        "contexts",
-        "peers",
-        "providers",
-        "machines",
-        "vpn",
-        "decisions",
-        "issues",
-        "endpoints",
-        "shares",
-        "grants",
-        "personas",
-        "secrets_providers",
-        "secrets_bindings",
-    ] {
+    for view_name in views::LIVE_VIEW_NAMES {
         if let Ok(page) = views::read_full_view(core, view_name, None) {
             apply_view_page(app, view_name, None, page);
         }
