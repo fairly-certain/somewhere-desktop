@@ -428,9 +428,20 @@ pub(crate) fn decode_ingress_operation(op: &OperationRecord) -> IngressOperation
                 .get("conflicts")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
+            let bound_ports = res
+                .get("ports")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|p| u16::try_from(p).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             update.runtime_info = Some(IngressRuntimeInfo {
                 observed: true,
                 serving: bool_at(res, &["serving"]).unwrap_or(false),
+                bound_ports,
                 mux_port: u64_at(res, &["mux_port"]).and_then(|p| u16::try_from(p).ok()),
                 mux_conflict: str_at(res, &["mux_conflict"])
                     .filter(|s| !s.is_empty())

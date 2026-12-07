@@ -120,7 +120,10 @@ pub(crate) fn ingress_endpoint_row(
     p: Paint,
 ) -> Option<El> {
     let self_id = state.self_daemon_id();
-    let projected = ep.projected_url(self_id, &state.peer_labels)?;
+    let direct_url = ep.projected_url(self_id, &state.peer_labels)?;
+    let projected =
+        ep.preferred_browser_url(self_id, &state.peer_labels, &state.ingress_runtime)?;
+    let using_mux = projected != direct_url;
     let local_ep = ep.is_local_owner(self_id);
     let mux_url = ep.projected_mux_url(self_id, &state.peer_labels, state.ingress_runtime.mux_port);
     let pinned_url = ep.pinned_url(self_id);
@@ -166,6 +169,13 @@ pub(crate) fn ingress_endpoint_row(
     if let Some(pin_u) = pinned_url {
         info = info.child(
             text(format!("Bare localhost: {pin_u}"))
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .truncate_middle(),
+        );
+    } else if using_mux {
+        info = info.child(
+            text(format!("Direct (port {} unbound): {direct_url}", ep.port))
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .truncate_middle(),

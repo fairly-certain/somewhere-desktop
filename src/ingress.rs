@@ -145,6 +145,28 @@ impl IngressEndpointRow {
         Some(format!("http://{}--{domain}:{mux_port}/", self.port))
     }
 
+    /// Selects the URL most likely to answer immediately on this host: prefers the direct
+    /// `*.sw.localhost:<port>` URL when bound (or before runtime observation completes), and
+    /// falls back seamlessly to the conflict-free `:mux_port` URL whenever the local proxy is
+    /// serving and `self.port` is not bound (e.g. a local port conflict or an unbound peer port).
+    #[must_use]
+    pub(crate) fn preferred_browser_url(
+        &self,
+        self_daemon_id: Option<&str>,
+        peer_labels: &BTreeMap<String, String>,
+        runtime: &IngressRuntimeInfo,
+    ) -> Option<String> {
+        let direct = self.projected_url(self_daemon_id, peer_labels)?;
+        if runtime.observed
+            && runtime.serving
+            && !runtime.bound_ports.contains(&self.port)
+            && let Some(mux) = self.projected_mux_url(self_daemon_id, peer_labels, runtime.mux_port)
+        {
+            return Some(mux);
+        }
+        Some(direct)
+    }
+
     /// Returns `http://localhost:<port>/` when this local endpoint holds the bare-localhost pin.
     #[must_use]
     pub(crate) fn pinned_url(&self, self_daemon_id: Option<&str>) -> Option<String> {
@@ -228,6 +250,7 @@ pub(crate) struct IngressPersonaBinding {
 pub(crate) struct IngressRuntimeInfo {
     pub(crate) observed: bool,
     pub(crate) serving: bool,
+    pub(crate) bound_ports: Vec<u16>,
     pub(crate) mux_port: Option<u16>,
     pub(crate) mux_conflict: Option<String>,
     pub(crate) conflict_count: usize,
@@ -423,7 +446,9 @@ impl AppState {
     pub(crate) fn primary_open_endpoint(&self, m: &MachineInfo) -> Option<MachineEndpointInfo> {
         let self_id = self.self_daemon_id();
         for ep in self.ingress_endpoints_for(m) {
-            if let Some(url) = ep.projected_url(self_id, &self.peer_labels) {
+            if let Some(url) =
+                ep.preferred_browser_url(self_id, &self.peer_labels, &self.ingress_runtime)
+            {
                 return Some(MachineEndpointInfo {
                     label: ep.service.clone(),
                     port: ep.port,
@@ -804,6 +829,57 @@ mod tests {
         assert!(
             !endpoint_matches_machine(&wrong_peer_ep, &mac_local, Some("dmn_01linux")),
             "endpoint from dmn_03other must never match machine owned by dmn_02mac"
+        );
+    }
+
+    #[test]
+    fn preferred_browser_url_falls_back_to_mux_when_direct_port_is_not_bound() {
+        let peers = BTreeMap::from([("dmn_02linux".into(), "actuallymaybe-linux".into())]);
+        let mut remote_ep = sample_ep("dmn_02linux", "dmn_02linux/ingress");
+        remote_ep.machine = "int-9758".into();
+        remote_ep.port = 30000;
+
+        // When port 30000 is bound locally, prefer the clean direct URL.
+        let bound_rt = IngressRuntimeInfo {
+            observed: true,
+            serving: true,
+            bound_ports: vec![30000],
+            mux_port: Some(7480),
+            mux_conflict: None,
+            conflict_count: 0,
+        };
+        assert_eq!(
+            remote_ep
+                .preferred_browser_url(Some("dmn_01mac"), &peers, &bound_rt)
+                .as_deref(),
+            Some("http://int-9758.actuallymaybe-linux.sw.localhost:30000/")
+        );
+
+        // When port 30000 is unbound/conflicting, fall back seamlessly to the active mux URL.
+        let unbound_rt = IngressRuntimeInfo {
+            observed: true,
+            serving: true,
+            bound_ports: Vec::new(),
+            mux_port: Some(7480),
+            mux_conflict: None,
+            conflict_count: 0,
+        };
+        assert_eq!(
+            remote_ep
+                .preferred_browser_url(Some("dmn_01mac"), &peers, &unbound_rt)
+                .as_deref(),
+            Some("http://30000--int-9758.actuallymaybe-linux.sw.localhost:7480/")
+        );
+
+        // Local endpoint also falls back to its service mux URL when its direct port conflicts.
+        let mut local_ep = sample_ep("dmn_01mac", "ingress");
+        local_ep.machine = "int-9313".into();
+        local_ep.port = 30000;
+        assert_eq!(
+            local_ep
+                .preferred_browser_url(Some("dmn_01mac"), &peers, &unbound_rt)
+                .as_deref(),
+            Some("http://frontend--int-9313.sw.localhost:7480/")
         );
     }
 

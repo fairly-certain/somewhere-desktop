@@ -287,6 +287,7 @@ impl AppState {
             ingress_runtime: IngressRuntimeInfo {
                 observed: true,
                 serving: true,
+                bound_ports: vec![30000, 8080, 3000],
                 mux_port: Some(18080),
                 mux_conflict: None,
                 conflict_count: 0,
