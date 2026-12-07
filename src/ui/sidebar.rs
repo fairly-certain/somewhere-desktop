@@ -264,6 +264,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 state.capabilities.os.label(),
                 state.context_name
             ))
+            .label("Active context")
             .font(p.k.ty.small)
             .color(p.muted()),
         );

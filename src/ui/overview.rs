@@ -8,7 +8,7 @@ use crate::ingress::{is_direct_open_access, open_validated_url};
 use crate::model::MachineInfo;
 use crate::state::{AppState, MachineDetailTab, Section};
 use crate::theme::{METRICS, Paint};
-use crate::ui::overview_attention::{attention_card, workspace_filter_bar};
+use crate::ui::overview_attention::attention_card;
 use crate::ui::shared::{card, neutral_badge, status_pill};
 use crate::ui::{decisions, icons, onboarding};
 
@@ -135,17 +135,16 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(&m.name).font(p.k.ty.mono).color(p.text()))
+                .child(text(&m.name).font(p.k.ty.mono).color(p.text()).truncate())
                 .child(
                     text(subtitle)
                         .font(p.k.ty.small)
                         .color(p.muted())
                         .truncate(),
                 ),
-        )
-        .child(neutral_badge(m.context_label(), p));
-    if !is_local {
-        row_el = row_el.child(neutral_badge(&host_label, p));
+        );
+    if state.workspace_filter.is_none() {
+        row_el = row_el.child(neutral_badge(m.context_label(), p));
     }
     row_el.child(pill).child(quick_btn).child(
         Button::new("Manage")
@@ -167,26 +166,34 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     if let Some(banner) = decisions::urgent_banner(state, p) {
         root = root.child(banner);
     }
-    if let Some(ws_bar) = workspace_filter_bar(state, "overview", p) {
-        root = root.child(ws_bar);
-    }
     if let Some(attention) = attention_card(state, p) {
         root = root.child(attention);
     }
 
-    // Hero 1: Actionable Machines launchpad card (unfiltered full-fleet shortlist).
-    let machines_title = if live {
-        format!(
+    // Hero 1: Actionable Machines launchpad card (full fleet by default, or scoped by header filter).
+    let shortlist = state.overview_machines();
+    let shortlist_running = shortlist.iter().filter(|m| m.is_running()).count();
+    let machines_title = match (live, state.workspace_filter.as_deref()) {
+        (true, Some(ws)) => format!(
+            "Machines · {ws} ({} of {} · {shortlist_running} running)",
+            shortlist.len(),
+            state.machines.len()
+        ),
+        (false, Some(ws)) => format!(
+            "Machines · {ws} (last known: {} of {} · {shortlist_running} running)",
+            shortlist.len(),
+            state.machines.len()
+        ),
+        (true, None) => format!(
             "Machines ({}/{} running)",
             state.running_machine_count(),
             state.machines.len()
-        )
-    } else {
-        format!(
+        ),
+        (false, None) => format!(
             "Machines (last known: {}/{} running)",
             state.running_machine_count(),
             state.machines.len()
-        )
+        ),
     };
     let mut machines_card = card(p).child(
         row()
@@ -257,8 +264,31 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                         .key("overview-create-machine"),
                 ),
         );
+    } else if shortlist.is_empty() {
+        let ws_label = state
+            .workspace_filter
+            .as_deref()
+            .unwrap_or("this workspace");
+        machines_card = machines_card.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(format!("No machines in {ws_label}."))
+                        .font(p.k.ty.ui)
+                        .color(p.muted())
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Show all workspaces")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| s.set_workspace_filter(None))
+                        .build(p.k)
+                        .key("overview-workspace-reset"),
+                ),
+        );
     } else {
-        let shortlist = state.overview_machines();
         for m in shortlist.iter().take(4) {
             machines_card = machines_card.child(machine_quick_row(state, m, live, p));
         }
@@ -380,12 +410,12 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 ),
         );
 
-    let active_fwds = state
-        .operations
+    let scoped_ops = state.filtered_operations();
+    let active_fwds = scoped_ops
         .iter()
         .filter(|o| o.capability == sw_names::MACHINE_FORWARD_V1 && !o.terminal)
         .count();
-    let active_ops = state.operations.iter().filter(|o| !o.terminal).count();
+    let active_ops = scoped_ops.iter().filter(|o| !o.terminal).count();
 
     let activity_summary = format!(
         "{}{} · {} · {}",

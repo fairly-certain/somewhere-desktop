@@ -27,6 +27,7 @@ mod vpn_gateway;
 mod vpn_gateway_wizard;
 mod vpn_profile_form;
 mod vpn_profiles;
+mod workspace_scope;
 
 use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, row};
 
@@ -91,6 +92,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         return true;
     }
     if ev.key == Key::Escape {
+        if state.workspace_select_open {
+            state.workspace_select_open = false;
+            return true;
+        }
         if state.confirm_action.is_some() {
             state.confirm_action = None;
             return true;
@@ -1651,7 +1656,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_filter_defaults_to_all_and_filters_by_context() {
+    fn workspace_scope_defaults_to_all_filters_panes_and_groups_machines() {
         let state = AppState::scene_machines();
         assert!(state.workspace_filter.is_none());
         assert_eq!(state.filtered_machines().len(), 3);
@@ -1663,17 +1668,128 @@ mod tests {
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
-        assert!(rt.find("machines-workspace-filter").is_some());
-        click(&mut rt, "machines-workspace-vsware");
-        assert_eq!(rt.state.workspace_filter.as_deref(), Some("vsware"));
+        assert!(rt.find("workspace-scope").is_some());
+        assert!(rt.find("workspace-scope-segmented").is_some());
+        assert!(rt.find("machines-group-default").is_some());
+        assert!(rt.find("machines-group-vsware").is_some());
+
+        // Header scope stays strictly inside content-panel.
+        let (panel_rect, _) = rt.presented("content-panel").expect("content-panel rect");
+        let (scope_rect, _) = rt
+            .presented("workspace-scope")
+            .expect("workspace-scope rect");
+        assert!(
+            scope_rect[0] >= panel_rect[0]
+                && scope_rect[0] + scope_rect[2] <= panel_rect[0] + panel_rect[2] + 0.5,
+            "workspace-scope {scope_rect:?} overflowed content-panel {panel_rect:?}"
+        );
+
+        // Selecting a workspace hides group headers and updates scoped counts.
+        rt.update(|s, _tx| s.set_workspace_filter(Some("vsware".into())));
+        rt.frame(0.0);
         assert_eq!(rt.state.filtered_machines().len(), 2);
+        assert!(rt.find("machines-group-vsware").is_none());
+        assert!(rt.a11y_json().contains("2 of 3 machines · vsware"));
 
-        click(&mut rt, "machines-workspace-default");
-        assert_eq!(rt.state.workspace_filter.as_deref(), Some("default"));
-        assert_eq!(rt.state.filtered_machines().len(), 1);
+        // Overview also reflects the scoped count.
+        click(&mut rt, "nav-overview");
+        assert!(rt.find("workspace-scope").is_some());
+        assert!(rt.a11y_json().contains("Machines · vsware (2 of 3"));
 
-        click(&mut rt, "machines-workspace-all");
-        assert!(rt.state.workspace_filter.is_none());
+        // Reset back to All restores full fleet.
+        rt.update(|s, _tx| s.set_workspace_filter(None));
+        rt.frame(0.0);
         assert_eq!(rt.state.filtered_machines().len(), 3);
+    }
+
+    #[test]
+    fn workspace_scope_select_scales_for_five_workspaces_without_overflow() {
+        let mut state = AppState::scene_machines();
+        for (idx, ctx) in ["alpha", "beta", "gamma", "delta", "epsilon"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut m = state.machines[0].clone();
+            m.machine = format!("apple/ws-box-{idx}");
+            m.name = format!("ws-box-{idx}");
+            m.context = Some(ctx.to_owned());
+            state.machines.push(m);
+        }
+        let mut rt = Runtime::new(state, view, (920.0, 680.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("workspace-scope").is_some());
+        assert!(rt.find("workspace-scope-segmented").is_none());
+        let (panel_rect, _) = rt.presented("content-panel").expect("content-panel rect");
+        let (scope_rect, _) = rt
+            .presented("workspace-scope")
+            .expect("workspace-scope rect");
+        assert!(
+            scope_rect[0] >= panel_rect[0]
+                && scope_rect[0] + scope_rect[2] <= panel_rect[0] + panel_rect[2] + 0.5,
+            "5-workspace scope {scope_rect:?} overflowed content-panel {panel_rect:?}"
+        );
+    }
+
+    #[test]
+    fn clear_filter_banner_resets_workspace_filter_and_operations_respect_scope() {
+        let mut state = AppState::scene_machines();
+        // Force a hidden selection under a workspace filter to test the Clear filter banner.
+        state.selected_machine = Some("dmn_01mac:apple/int-9313".into());
+        state.workspace_filter = Some("default".into());
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("machine-selection-filtered-banner").is_some());
+        click(&mut rt, "machine-clear-filter-btn");
+        assert!(rt.state.workspace_filter.is_none());
+        assert!(rt.find("machine-selection-filtered-banner").is_none());
+
+        // Operations pane scopes by workspace while keeping context-less operations visible.
+        rt.update(|s, _tx| {
+            s.section = Section::Operations;
+            s.operations = vec![
+                crate::model::OperationItem {
+                    id: "op_1".into(),
+                    capability: "machine.start.v1".into(),
+                    state: "succeeded".into(),
+                    terminal: true,
+                    cancel_requested: false,
+                    summary: "Start vsware box".into(),
+                    stages: vec!["succeeded".into()],
+                    error: None,
+                    machine: None,
+                    context: Some("vsware".into()),
+                    owner_label: Some("local".into()),
+                    forward_port: None,
+                    forward_listen: None,
+                    open_when_ready: false,
+                },
+                crate::model::OperationItem {
+                    id: "op_2".into(),
+                    capability: "inventory.observe.v1".into(),
+                    state: "succeeded".into(),
+                    terminal: true,
+                    cancel_requested: false,
+                    summary: "Global host refresh".into(),
+                    stages: vec!["succeeded".into()],
+                    error: None,
+                    machine: None,
+                    context: None,
+                    owner_label: None,
+                    forward_port: None,
+                    forward_listen: None,
+                    open_when_ready: false,
+                },
+            ];
+            s.set_workspace_filter(Some("default".into()));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.filtered_operations().len(), 1);
+        assert_eq!(rt.state.filtered_operations()[0].id, "op_2");
+        assert!(rt.a11y_json().contains("1 of 2 · default"));
     }
 }

@@ -5,7 +5,8 @@ use rune::TextEdit;
 use crate::backend::BackendCommand;
 use crate::format::{human_capability_title, machine_transition_verb, vpn_transition_verb};
 use crate::model::{
-    DecisionItem, IssueItem, MachineActivity, MachineInfo, ReadinessStep, VpnActivity,
+    DecisionItem, IssueItem, MachineActivity, MachineInfo, OperationItem, ReadinessStep,
+    VpnActivity,
 };
 use crate::prefs::AutoApproveMode;
 use crate::state::AppState;
@@ -64,7 +65,7 @@ impl AppState {
         )
     }
 
-    /// Returns sorted distinct workspace/context names present across loaded machines & issues.
+    /// Returns sorted distinct workspace/context names present across loaded machines, issues, and operations.
     #[must_use]
     pub(crate) fn available_workspaces(&self) -> Vec<String> {
         let mut set = std::collections::BTreeSet::new();
@@ -73,6 +74,16 @@ impl AppState {
         }
         for i in &self.issues {
             if let Some(ctx) = i
+                .context
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                set.insert(ctx.to_owned());
+            }
+        }
+        for op in &self.operations {
+            if let Some(ctx) = op
                 .context
                 .as_deref()
                 .map(str::trim)
@@ -93,6 +104,59 @@ impl AppState {
         self.workspace_filter
             .as_deref()
             .is_none_or(|want| ctx.eq_ignore_ascii_case(want))
+    }
+
+    /// Updates the active workspace scope, closing any dropdown and keeping machine selection aligned.
+    pub(crate) fn set_workspace_filter(&mut self, next: Option<String>) {
+        self.workspace_filter = next;
+        self.workspace_select_open = false;
+        let filtered = self.filtered_machines();
+        let selected_visible = self.selected_machine.as_deref().is_some_and(|sel| {
+            filtered
+                .iter()
+                .any(|m| m.unique_key() == sel || m.machine == sel)
+        });
+        if !selected_visible && let Some(first) = filtered.first() {
+            self.selected_machine = Some(first.unique_key());
+            self.confirm_action = None;
+        }
+    }
+
+    /// Resets search, running-only, and workspace filters on the Machines pane.
+    pub(crate) fn clear_machine_filters(&mut self) {
+        self.machine_search_input = TextEdit::default();
+        self.machine_filter_running_only = false;
+        self.workspace_filter = None;
+        self.workspace_select_open = false;
+    }
+
+    /// Returns the workspace/context that newly created machines will target.
+    #[must_use]
+    pub(crate) fn effective_create_workspace(&self) -> &str {
+        self.workspace_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let ctx = self.context_name.trim();
+                (!ctx.is_empty()).then_some(ctx)
+            })
+            .unwrap_or("default")
+    }
+
+    /// Returns operations matching the current workspace filter (context-less operations stay visible).
+    #[must_use]
+    pub(crate) fn filtered_operations(&self) -> Vec<&OperationItem> {
+        self.operations
+            .iter()
+            .filter(|op| {
+                op.context
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|ctx| self.matches_workspace_filter(ctx))
+            })
+            .collect()
     }
 
     /// Returns issues matching the current workspace filter (host/global issues always stay visible).
@@ -157,9 +221,15 @@ impl AppState {
                         .is_some_and(|t| t.to_ascii_lowercase().contains(&query))
             })
             .collect();
+        let grouped = self.workspace_filter.is_none() && self.available_workspaces().len() > 1;
         items.sort_by(|a, b| {
-            b.is_running()
-                .cmp(&a.is_running())
+            let group_ord = if grouped {
+                a.context_label().cmp(b.context_label())
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            group_ord
+                .then_with(|| b.is_running().cmp(&a.is_running()))
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| a.owner.cmp(&b.owner))
         });

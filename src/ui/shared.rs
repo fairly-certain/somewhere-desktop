@@ -179,10 +179,8 @@ pub(crate) fn scroll_pane(area_key: &str, scroll_key: &str, content: El, p: Pain
 /// Vertical selection accent bar (`3px`) placed on the leading edge of active list/nav rows.
 #[must_use]
 pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
-    el().w(METRICS.accent_bar_w)
-        .h(18.0)
-        .radius(2.0)
-        .fill(if active { p.accent() } else { p.bg_shell() })
+    let bar = el().w(METRICS.accent_bar_w).h(18.0).radius(2.0);
+    if active { bar.fill(p.accent()) } else { bar }
 }
 
 /// Compact top-right notification toast (never shifts layout or covers bottom-right buttons).

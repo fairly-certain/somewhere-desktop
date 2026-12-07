@@ -1,7 +1,7 @@
 //! Content panel chrome, page header, global inline approvals tray, centered modal dialogs,
 //! and top-right floating notification overlay.
 
-use rune::{El, col, text};
+use rune::{El, col, row, text};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
@@ -10,12 +10,12 @@ use crate::ui::shared::{
 };
 use crate::ui::{
     decisions, devices, machines, operations, overview, routing, secrets_modals, settings,
-    settings_secrets, sharing, vpn, vpn_discover,
+    settings_secrets, sharing, vpn, vpn_discover, workspace_scope,
 };
 
 pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
-    let header = col()
-        .w_full()
+    let title_block = col()
+        .grow(1.0)
         .min_w(0.0)
         .gap(METRICS.gap_xs)
         .child(
@@ -31,6 +31,16 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
                 .wrap()
                 .w_full(),
         );
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(METRICS.gap_md)
+        .child(title_block);
+    if let Some(scope) = workspace_scope::workspace_scope(state, p, layer) {
+        header = header.child(scope);
+    }
 
     // Mount transient notices and errors in the ACTUAL top-right header corner (clear of the
     // sidebar brand and bottom-right form actions, and always beneath modal dialogs).

@@ -68,6 +68,8 @@ pub(crate) struct AppState {
     pub(crate) machine_filter_running_only: bool,
     /// Optional workspace/context filter (`None` = show all workspaces by default).
     pub(crate) workspace_filter: Option<String>,
+    /// Open state for the header workspace dropdown when too many workspaces exist for segments.
+    pub(crate) workspace_select_open: bool,
     pub(crate) show_advanced_forward: bool,
 
     pub(crate) vpn_age_ms: u64,
@@ -159,6 +161,7 @@ impl Default for AppState {
             machine_search_input: TextEdit::default(),
             machine_filter_running_only: false,
             workspace_filter: None,
+            workspace_select_open: false,
             show_advanced_forward: false,
             vpn_age_ms: 0,
             vpn_profiles: Vec::new(),

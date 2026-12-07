@@ -10,7 +10,7 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::decisions;
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
-fn operation_row(op: &OperationItem, live: bool, p: Paint) -> El {
+fn operation_row(op: &OperationItem, show_context: bool, live: bool, p: Paint) -> El {
     let status_label = format_status_pill(&op.state);
     let badge = match op.state.as_str() {
         "succeeded" => status_pill(&status_label, p.success_colors(), p),
@@ -76,7 +76,7 @@ fn operation_row(op: &OperationItem, live: bool, p: Paint) -> El {
             .grow(1.0)
             .min_w(0.0),
     );
-    if let Some(ctx) = op.context.as_deref().filter(|s| !s.is_empty()) {
+    if show_context && let Some(ctx) = op.context.as_deref().filter(|s| !s.is_empty()) {
         top = top.child(neutral_badge(ctx, p));
     }
     if let Some(owner) = op.owner_label.as_deref().filter(|s| !s.is_empty()) {
@@ -137,6 +137,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         }
     }
 
+    let scoped_ops = state.filtered_operations();
+    let count_label = match state.workspace_filter.as_deref() {
+        Some(ws) => format!("{} of {} · {ws}", scoped_ops.len(), state.operations.len()),
+        None => format!("{} recorded", scoped_ops.len()),
+    };
     let mut ops_card = card(p).child(
         row()
             .w_full()
@@ -147,11 +152,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     .color(p.text())
                     .grow(1.0),
             )
-            .child(
-                text(format!("{} recorded", state.operations.len()))
-                    .font(p.k.ty.mono)
-                    .color(p.muted()),
-            ),
+            .child(text(count_label).font(p.k.ty.mono).color(p.muted())),
     );
     ops_card = ops_card.child(Divider::horizontal().build(p.k));
 
@@ -163,9 +164,34 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .wrap()
                 .w_full(),
         );
+    } else if scoped_ops.is_empty() {
+        let ws = state
+            .workspace_filter
+            .as_deref()
+            .unwrap_or("this workspace");
+        ops_card = ops_card.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(format!("No recent activity in {ws}."))
+                        .font(p.k.ty.ui)
+                        .color(p.muted())
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Show all workspaces")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| s.set_workspace_filter(None))
+                        .build(p.k)
+                        .key("ops-empty-clear-workspace"),
+                ),
+        );
     } else {
-        for op in &state.operations {
-            ops_card = ops_card.child(operation_row(op, live, p));
+        let show_context = state.workspace_filter.is_none();
+        for op in scoped_ops {
+            ops_card = ops_card.child(operation_row(op, show_context, live, p));
         }
     }
 

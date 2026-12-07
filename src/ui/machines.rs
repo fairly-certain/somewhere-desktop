@@ -1,5 +1,7 @@
 //! Machines pane: searchable master-detail split view with independent scroll panes.
 
+use std::collections::BTreeMap;
+
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, TextInput};
 
@@ -56,7 +58,7 @@ fn machine_list_row(
     } else {
         state.peer_display_name(&m.owner)
     };
-    let mut meta = format!("{} · {} · {}", m.provider, host_label, m.context_label());
+    let mut meta = format!("{} · {}", m.provider, host_label);
     if !reachable {
         meta.push_str(" · unreachable");
     } else if m.is_stale() {
@@ -114,6 +116,27 @@ fn machine_list_row(
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
+    let filtered = state.filtered_machines();
+    let filtered_running = filtered.iter().filter(|m| m.is_running()).count();
+    let has_local_filter =
+        !state.machine_search_input.text.trim().is_empty() || state.machine_filter_running_only;
+    let toolbar_title = match state.workspace_filter.as_deref() {
+        Some(ws) => format!(
+            "{} of {} machines · {ws} ({filtered_running} running)",
+            filtered.len(),
+            state.machines.len()
+        ),
+        None if has_local_filter => format!(
+            "{} of {} machines ({filtered_running} running)",
+            filtered.len(),
+            state.machines.len()
+        ),
+        None => format!(
+            "{} machines ({} running)",
+            state.machines.len(),
+            state.running_machine_count()
+        ),
+    };
 
     let mut root = col()
         .grow(1.0)
@@ -127,14 +150,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .items_center()
         .gap(METRICS.gap_sm)
         .child(
-            text(format!(
-                "{} machines ({} running)",
-                state.machines.len(),
-                state.running_machine_count()
-            ))
-            .font(p.card_title())
-            .color(p.text())
-            .grow(1.0),
+            text(toolbar_title)
+                .font(p.card_title())
+                .color(p.text())
+                .grow(1.0),
         )
         .child(
             Button::new(if state.show_create_machine {
@@ -172,7 +191,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         root = root.child(machine_controls::create_machine_drawer(state, p));
     }
 
-    let mut filter_controls = col()
+    let filter_controls = col()
         .w_full()
         .gap(METRICS.gap_xs)
         .child(field_group(
@@ -201,47 +220,6 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .key("machines-status-filter"),
         );
 
-    let workspaces = state.available_workspaces();
-    if workspaces.len() > 1 {
-        let mut ws_row = row()
-            .key("machines-workspace-filter")
-            .w_full()
-            .min_w(0.0)
-            .wrap()
-            .gap(METRICS.gap_xs)
-            .child(
-                Button::new("All workspaces")
-                    .variant(if state.workspace_filter.is_none() {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .on_press(|s: &mut AppState| s.workspace_filter = None)
-                    .build(p.k)
-                    .key("machines-workspace-all"),
-            );
-        for ws in workspaces {
-            let active = state
-                .workspace_filter
-                .as_deref()
-                .is_some_and(|w| w.eq_ignore_ascii_case(&ws));
-            let ws_pick = ws.clone();
-            ws_row = ws_row.child(
-                Button::new(&ws)
-                    .variant(if active {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .on_press(move |s: &mut AppState| s.workspace_filter = Some(ws_pick.clone()))
-                    .build(p.k)
-                    .key(format!("machines-workspace-{ws}")),
-            );
-        }
-        filter_controls = filter_controls.child(ws_row);
-    }
-
-    let filtered = state.filtered_machines();
     let selected_in_filtered = state.selected_machine.as_deref().is_some_and(|sel| {
         filtered
             .iter()
@@ -292,15 +270,69 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             ),
         );
     } else if filtered.is_empty() {
+        let (empty_msg, reset_label) = match state.workspace_filter.as_deref() {
+            Some(ws) if !has_local_filter => {
+                (format!("No machines in {ws}."), "Show all workspaces")
+            }
+            Some(ws) => (
+                format!("No machines in {ws} match the current filter."),
+                "Clear filters",
+            ),
+            None => (
+                "No machines match the current search or filter.".to_owned(),
+                "Clear filters",
+            ),
+        };
         rows_col = rows_col.child(
             card(p).child(
-                text("No machines match the current search or filter.")
-                    .font(p.k.ty.ui)
-                    .color(p.muted())
-                    .wrap()
-                    .w_full(),
+                col()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text(empty_msg)
+                            .font(p.k.ty.ui)
+                            .color(p.muted())
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(
+                        Button::new(reset_label)
+                            .variant(ButtonVariant::Outline)
+                            .on_press(AppState::clear_machine_filters)
+                            .build(p.k)
+                            .key("machines-empty-clear-filter"),
+                    ),
             ),
         );
+    } else if state.workspace_filter.is_none() && state.available_workspaces().len() > 1 {
+        let mut groups: BTreeMap<&str, Vec<&MachineInfo>> = BTreeMap::new();
+        for m in filtered {
+            groups.entry(m.context_label()).or_default().push(m);
+        }
+        for (idx, (ws, group)) in groups.into_iter().enumerate() {
+            let mut header_row = row()
+                .key(format!("machines-group-{ws}"))
+                .w_full()
+                .px(METRICS.gap_xs)
+                .pb(2.0);
+            if idx > 0 {
+                header_row = header_row.pt(METRICS.gap_sm);
+            }
+            rows_col = rows_col.child(
+                header_row.child(
+                    text(format!("{} · {}", ws.to_ascii_uppercase(), group.len()))
+                        .font(p.k.ty.small_medium)
+                        .color(p.muted()),
+                ),
+            );
+            for m in group {
+                let unique_key = m.unique_key();
+                let selected = state.selected_machine.as_deref() == Some(unique_key.as_str())
+                    || state.selected_machine.as_deref() == Some(m.machine.as_str());
+                let act = state.machine_activity(m);
+                rows_col =
+                    rows_col.child(machine_list_row(state, m, act.as_ref(), selected, live, p));
+            }
+        }
     } else {
         for m in filtered {
             let unique_key = m.unique_key();
@@ -444,10 +476,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     .child(
                         Button::new("Clear filter")
                             .variant(ButtonVariant::Outline)
-                            .on_press(|s: &mut AppState| {
-                                s.machine_search_input = rune::TextEdit::default();
-                                s.machine_filter_running_only = false;
-                            })
+                            .on_press(AppState::clear_machine_filters)
                             .build(p.k)
                             .key("machine-clear-filter-btn"),
                     ),

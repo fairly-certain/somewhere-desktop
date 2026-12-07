@@ -46,7 +46,22 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
     }
     let mut box_el = card(p)
         .key("create-machine-form")
-        .child(text("Create machine").font(p.card_title()).color(p.text()))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Create machine")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(neutral_badge(
+                    &format!("Workspace: {}", state.effective_create_workspace()),
+                    p,
+                )),
+        )
         .child(
             row()
                 .w_full()
@@ -101,7 +116,7 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
             .w_full()
             .min_w(0.0)
             .items_center()
-            .wrap()
+            .flex_wrap()
             .gap(METRICS.gap_xs)
             .child(text("Quick pick:").font(p.k.ty.small).color(p.muted()));
         for prov in state.providers.iter().take(8) {
@@ -225,6 +240,7 @@ pub(crate) fn selected_machine_header(
     if !is_local {
         header = header.child(neutral_badge(&peer_name, p));
     }
+    header = header.child(neutral_badge(m.context_label(), p));
     if let Some(ticket) = &m.ticket {
         header = header.child(neutral_badge(ticket, p));
     }

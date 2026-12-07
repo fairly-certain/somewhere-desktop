@@ -1,4 +1,4 @@
-//! Overview attention issues card and workspace filter pill bar.
+//! Overview attention issues card backed by the daemon `issues` View.
 
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
@@ -179,49 +179,4 @@ pub(crate) fn attention_card(state: &AppState, p: Paint) -> Option<El> {
         );
     }
     Some(box_el)
-}
-
-pub(crate) fn workspace_filter_bar(state: &AppState, prefix: &str, p: Paint) -> Option<El> {
-    let workspaces = state.available_workspaces();
-    if workspaces.len() <= 1 {
-        return None;
-    }
-    let mut bar = row()
-        .key(format!("{prefix}-workspace-filter"))
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .wrap()
-        .gap(METRICS.gap_xs)
-        .child(text("Workspace").font(p.k.ty.small_medium).color(p.muted()))
-        .child(
-            Button::new("All")
-                .variant(if state.workspace_filter.is_none() {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .on_press(|s: &mut AppState| s.workspace_filter = None)
-                .build(p.k)
-                .key(format!("{prefix}-workspace-all")),
-        );
-    for ws in workspaces {
-        let active = state
-            .workspace_filter
-            .as_deref()
-            .is_some_and(|w| w.eq_ignore_ascii_case(&ws));
-        let ws_pick = ws.clone();
-        bar = bar.child(
-            Button::new(&ws)
-                .variant(if active {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .on_press(move |s: &mut AppState| s.workspace_filter = Some(ws_pick.clone()))
-                .build(p.k)
-                .key(format!("{prefix}-workspace-{ws}")),
-        );
-    }
-    Some(bar)
 }
