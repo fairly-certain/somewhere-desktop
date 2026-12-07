@@ -40,8 +40,8 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bb
 plugged-in-live = ["plugged-in-core/engine"]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "ae5bf216e2a9f22065f35e2cef7f280a6210399b" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "ae5bf216e2a9f22065f35e2cef7f280a6210399b" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "1f3aebabbc32a62b7ad2e95d1026076329812567" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "1f3aebabbc32a62b7ad2e95d1026076329812567" }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ed710a12aa751bea12d54f0b4da79055d456f9e4", default-features = false }
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ed710a12aa751bea12d54f0b4da79055d456f9e4" }
 plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ed710a12aa751bea12d54f0b4da79055d456f9e4" }
@@ -59,7 +59,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-t
 toml_edit = "0.25"
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "ae5bf216e2a9f22065f35e2cef7f280a6210399b", features = ["fake-daemon"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "1f3aebabbc32a62b7ad2e95d1026076329812567", features = ["fake-daemon"] }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ed710a12aa751bea12d54f0b4da79055d456f9e4", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 

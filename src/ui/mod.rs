@@ -1720,6 +1720,68 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_reauth_and_admin_buttons_appear_in_overview_and_diagnostics() {
+        let mut state = AppState::scene_overview();
+        state.issues = vec![crate::model::IssueItem {
+            id: "readiness:daemon:tailscale".into(),
+            category: "diagnostic".into(),
+            severity: "warn".into(),
+            host: None,
+            machine: None,
+            context: None,
+            title: "host: tailscale".into(),
+            detail: "Tailscale node key expires in 14 hour(s) (2026-12-08T16:23:36Z); re-authenticate or disable key expiry for unattended hosts.".into(),
+            hint: Some("sudo tailscale up --force-reauth".into()),
+            stale: false,
+        }];
+        state.daemon_readiness = vec![crate::model::ReadinessStep {
+            subject: "daemon".into(),
+            step: "tailscale".into(),
+            holds: false,
+            detail: "Tailscale node key expires in 14 hour(s).".into(),
+            checked_at: "2026-12-07T21:00:00Z".into(),
+            freshness: "current".into(),
+            fix: Some(crate::model::ReadinessFix {
+                kind: "settings".into(),
+                title: "Re-authenticate Tailscale".into(),
+                args: vec!["sudo tailscale up --force-reauth".into()],
+            }),
+        }];
+
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("overview-issue-tailscale-reauth").is_some());
+        assert!(rt.find("overview-issue-tailscale-admin").is_some());
+
+        click(&mut rt, "overview-issue-tailscale-admin");
+        assert!(
+            rt.take_url_requests()
+                .contains(&crate::ui::shared::TAILSCALE_ADMIN_MACHINES_URL.to_owned()),
+            "expected Tailscale Admin URL to open"
+        );
+
+        click(&mut rt, "overview-issue-tailscale-reauth");
+        assert_eq!(
+            rt.state.toast.as_deref(),
+            Some("Tailscale re-authentication requested")
+        );
+
+        click(&mut rt, "overview-issue-diag-readiness:daemon:tailscale");
+        assert_eq!(rt.state.section, Section::Settings);
+        assert_eq!(
+            rt.state.settings_pane,
+            crate::state::SettingsPane::Diagnostics
+        );
+        assert!(rt.find("daemon-readiness-check-ts-reauth-0").is_some());
+        assert!(rt.find("daemon-readiness-check-ts-admin-0").is_some());
+    }
+
+    #[test]
     fn workspace_scope_defaults_to_all_filters_panes_and_groups_machines() {
         let state = AppState::scene_machines();
         assert!(state.workspace_filter.is_none());

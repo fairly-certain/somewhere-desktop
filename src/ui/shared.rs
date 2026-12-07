@@ -506,6 +506,9 @@ pub(crate) fn overlay_toast_region(items: Vec<El>) -> El {
         .children(items)
 }
 
+/// Tailscale Admin Console URL for managing node key expiry on unattended hosts.
+pub(crate) const TAILSCALE_ADMIN_MACHINES_URL: &str = "https://login.tailscale.com/admin/machines";
+
 /// Renders a `readiness` checklist card with inline Copy/Check actions.
 #[must_use]
 pub(crate) fn readiness_card(
@@ -580,6 +583,34 @@ pub(crate) fn readiness_card(
                     ),
             )
             .child(pill);
+
+        if step.step.eq_ignore_ascii_case("tailscale") {
+            let reauth_variant = if step.holds {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Contrast
+            };
+            r = r
+                .child(
+                    Button::new("Re-authenticate")
+                        .variant(reauth_variant)
+                        .icon(&icons::REFRESH)
+                        .disabled(!live)
+                        .on_press(|s: &mut AppState| s.reauth_tailscale())
+                        .build(p.k)
+                        .key(format!("{check_button_key}-ts-reauth-{idx}")),
+                )
+                .child(
+                    Button::new("Tailscale Admin")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::EXTERNAL)
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            crate::ingress::open_validated_url(s, tx, TAILSCALE_ADMIN_MACHINES_URL);
+                        })
+                        .build(p.k)
+                        .key(format!("{check_button_key}-ts-admin-{idx}")),
+                );
+        }
 
         if let Some(fix) = &step.fix {
             let cmd_text = fix.args.join(" ");

@@ -1,13 +1,14 @@
 //! Overview attention issues card backed by the daemon `issues` View.
 
-use rune::{El, col, row, text};
+use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::format::format_count;
 use crate::model::{IssueItem, MachineInfo};
 use crate::state::{AppState, MachineDetailTab, Section, SettingsPane};
 use crate::theme::{METRICS, Paint};
-use crate::ui::shared::{card, neutral_badge, status_pill};
+use crate::ui::icons;
+use crate::ui::shared::{TAILSCALE_ADMIN_MACHINES_URL, card, neutral_badge, status_pill};
 
 fn issue_severity_colors(sev: &str, p: Paint) -> rune_kit::StateColors {
     match sev {
@@ -75,11 +76,38 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         );
     }
 
-    let action_btn = if let Some(target) = issue.machine.as_deref()
+    let mut actions: Vec<El> = Vec::new();
+    if issue.id == "readiness:daemon:tailscale" {
+        actions.push(
+            Button::new(if state.tailscale_reauth_busy {
+                "Re-authenticating…"
+            } else {
+                "Re-authenticate"
+            })
+            .variant(ButtonVariant::Contrast)
+            .icon(&icons::REFRESH)
+            .disabled(!state.is_live() || state.tailscale_reauth_busy)
+            .on_press(|s: &mut AppState| s.reauth_tailscale())
+            .build(p.k)
+            .key("overview-issue-tailscale-reauth"),
+        );
+        actions.push(
+            Button::new("Tailscale Admin")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::EXTERNAL)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    crate::ingress::open_validated_url(s, tx, TAILSCALE_ADMIN_MACHINES_URL);
+                })
+                .build(p.k)
+                .key("overview-issue-tailscale-admin"),
+        );
+    }
+
+    if let Some(target) = issue.machine.as_deref()
         && let Some(machine_key) = find_matching_machine_key(state, target)
     {
         let key_id = issue.id.clone();
-        Some(
+        actions.push(
             Button::new("Inspect")
                 .variant(ButtonVariant::Outline)
                 .on_press(move |s: &mut AppState| {
@@ -89,10 +117,10 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
                 })
                 .build(p.k)
                 .key(format!("overview-issue-machine-{key_id}")),
-        )
+        );
     } else if matches!(issue.category.as_str(), "diagnostic" | "resource" | "host") {
         let key_id = issue.id.clone();
-        Some(
+        actions.push(
             Button::new("Diagnostics")
                 .variant(ButtonVariant::Outline)
                 .on_press(|s: &mut AppState| {
@@ -101,10 +129,10 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
                 })
                 .build(p.k)
                 .key(format!("overview-issue-diag-{key_id}")),
-        )
+        );
     } else if issue.category == "provider" {
         let key_id = issue.id.clone();
-        Some(
+        actions.push(
             Button::new("Compute")
                 .variant(ButtonVariant::Outline)
                 .on_press(|s: &mut AppState| {
@@ -113,10 +141,8 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
                 })
                 .build(p.k)
                 .key(format!("overview-issue-provider-{key_id}")),
-        )
-    } else {
-        None
-    };
+        );
+    }
 
     let mut r = row()
         .key(format!("overview-issue-{}", issue.id))
@@ -125,8 +151,8 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         .items_center()
         .gap(METRICS.gap_sm)
         .child(body);
-    if let Some(btn) = action_btn {
-        r = r.child(btn);
+    if !actions.is_empty() {
+        r = r.child(row().items_center().gap(METRICS.gap_xs).children(actions));
     }
     r
 }

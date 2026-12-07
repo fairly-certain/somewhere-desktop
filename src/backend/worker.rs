@@ -507,6 +507,15 @@ pub(crate) fn run_worker(
                     );
                 }
             }
+            BackendCommand::ReauthTailscale => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    repair::handle_reauth_tailscale(&core, &app, &worker_tx);
+                } else {
+                    app.update(|s, _tx| s.tailscale_reauth_busy = false);
+                }
+            }
             BackendCommand::RefreshDeviceSeats => {
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)

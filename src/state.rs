@@ -84,6 +84,7 @@ pub(crate) struct AppState {
     pub(crate) machine_readiness: Vec<ReadinessStep>,
     pub(crate) machine_readiness_by_instance: BTreeMap<String, Vec<ReadinessStep>>,
     pub(crate) daemon_readiness: Vec<ReadinessStep>,
+    pub(crate) tailscale_reauth_busy: bool,
 
     pub(crate) decisions: Vec<DecisionItem>,
     pub(crate) issues: Vec<IssueItem>,
@@ -175,6 +176,7 @@ impl Default for AppState {
             machine_readiness: Vec::new(),
             machine_readiness_by_instance: BTreeMap::new(),
             daemon_readiness: Vec::new(),
+            tailscale_reauth_busy: false,
             decisions: Vec::new(),
             issues: Vec::new(),
             providers: Vec::new(),
@@ -665,6 +667,25 @@ impl AppState {
                 access: "token_url".into(),
             });
             self.set_toast(format!("Opened {clean}"));
+        }
+    }
+
+    /// Triggers Tailscale LocalAPI `login-interactive` through `swd` (`POST /v1/host/tailscale/reauth`).
+    pub(crate) fn reauth_tailscale(&mut self) {
+        if !self.is_live() {
+            self.set_error("Daemon is offline; cannot start Tailscale re-authentication.");
+            return;
+        }
+        if self.tailscale_reauth_busy {
+            return;
+        }
+        self.tailscale_reauth_busy = true;
+        if let Some(backend) = &self.backend {
+            backend.send(BackendCommand::ReauthTailscale);
+            self.set_toast("Starting Tailscale re-authentication…");
+        } else {
+            self.tailscale_reauth_busy = false;
+            self.set_toast("Tailscale re-authentication requested");
         }
     }
 }
