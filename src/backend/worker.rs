@@ -224,6 +224,7 @@ pub(crate) fn run_worker(
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     probe_and_refresh(&core, &app);
+                    refresh_device_seats(&core, &app);
                 }
             }
             BackendCommand::RefreshAuxiliaryViews => {
@@ -481,6 +482,100 @@ pub(crate) fn run_worker(
                     );
                 }
             }
+            BackendCommand::RefreshDeviceSeats => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    refresh_device_seats(&core, &app);
+                }
+            }
+            BackendCommand::DeviceShare { peer, edge } => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    match core.devices_share(peer, edge, true) {
+                        Ok(raw) => {
+                            let msg = serde_json::from_str::<serde_json::Value>(&raw)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("message")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "Mouse & keyboard sharing connected".into());
+                            refresh_device_seats(&core, &app);
+                            app.update(|s, _tx| s.devices.sharing_busy = false);
+                            push_notice(&app, msg, false);
+                        }
+                        Err(err) => {
+                            app.update(|s, _tx| s.devices.sharing_busy = false);
+                            push_notice(&app, format!("Share failed: {err}"), true);
+                            refresh_device_seats(&core, &app);
+                        }
+                    }
+                } else {
+                    app.update(|s, _tx| s.devices.sharing_busy = false);
+                }
+            }
+            BackendCommand::DeviceStop { peer, session_id } => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    match core.devices_stop(peer, session_id) {
+                        Ok(_) => {
+                            refresh_device_seats(&core, &app);
+                            app.update(|s, _tx| s.devices.sharing_busy = false);
+                            push_notice(&app, "Mouse & keyboard sharing stopped".into(), false);
+                        }
+                        Err(err) => {
+                            app.update(|s, _tx| s.devices.sharing_busy = false);
+                            push_notice(&app, format!("Stop failed: {err}"), true);
+                        }
+                    }
+                } else {
+                    app.update(|s, _tx| s.devices.sharing_busy = false);
+                }
+            }
+            BackendCommand::DeviceFocus { remote } => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    match core.devices_focus(remote) {
+                        Ok(_) => {
+                            refresh_device_seats(&core, &app);
+                            push_notice(
+                                &app,
+                                if remote {
+                                    "Focus routed to remote peer".into()
+                                } else {
+                                    "Focus returned to local seat".into()
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => push_notice(&app, format!("Focus switch failed: {err}"), true),
+                    }
+                }
+            }
+            BackendCommand::DevicePermission { kind } => {
+                if let Some(core) =
+                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                {
+                    match core.devices_permission(kind) {
+                        Ok(_) => {
+                            refresh_device_seats(&core, &app);
+                            push_notice(
+                                &app,
+                                "Opened system privacy settings for Plugged-In Agent".into(),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            push_notice(&app, format!("Permission action failed: {err}"), true);
+                        }
+                    }
+                }
+            }
             BackendCommand::Shutdown => break,
         }
     }
@@ -493,5 +588,22 @@ pub(crate) fn run_worker(
     }
     for sub in op_subs {
         sub.cancel();
+    }
+}
+
+fn refresh_device_seats(core: &Core, app: &AppHandle<AppState>) {
+    match core.devices_seats_json() {
+        Ok(raw) => {
+            app.update(move |s, _tx| {
+                s.devices.apply_daemon_seats_json(&raw);
+            });
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            app.update(move |s, _tx| {
+                s.devices.local_agent_running = false;
+                s.devices.local_agent_error = Some(msg);
+            });
+        }
     }
 }

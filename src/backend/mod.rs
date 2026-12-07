@@ -90,6 +90,21 @@ pub(crate) enum BackendCommand {
         instance: Option<String>,
         open_in_browser: bool,
     },
+    RefreshDeviceSeats,
+    DeviceShare {
+        peer: String,
+        edge: String,
+    },
+    DeviceStop {
+        peer: Option<String>,
+        session_id: Option<String>,
+    },
+    DeviceFocus {
+        remote: bool,
+    },
+    DevicePermission {
+        kind: String,
+    },
     Shutdown,
 }
 

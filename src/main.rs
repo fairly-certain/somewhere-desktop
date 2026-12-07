@@ -106,34 +106,12 @@ fn main() {
 
     let app = App::new(spec);
     let handle = app.handle();
-    #[cfg(feature = "plugged-in-live")]
-    let live_plugged_in = {
-        let auto_bind = std::env::var("SOMEWHERE_PLUGGED_IN_BIND")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<std::net::SocketAddr>().ok());
-        Some(plugged_in::PluggedInHandle::spawn_controller(
-            handle.clone(),
-            auto_bind,
-        ))
-    };
     let socket_path = platform::resolve_socket_path();
     let store_path = platform::resolve_store_path();
     let prefs_path = platform::resolve_prefs_path();
     let cfg = backend::make_core_config(socket_path.clone(), &store_path);
     let worker = backend::spawn(cfg, handle);
 
-    app.init(move || {
-        #[cfg(feature = "plugged-in-live")]
-        {
-            let mut st = AppState::live(socket_path, prefs_path, worker);
-            st.devices.permissions = plugged_in_platform::probe_permissions();
-            st.devices.link = live_plugged_in;
-            st
-        }
-        #[cfg(not(feature = "plugged-in-live"))]
-        {
-            AppState::live(socket_path, prefs_path, worker)
-        }
-    })
-    .run();
+    app.init(move || AppState::live(socket_path, prefs_path, worker))
+        .run();
 }

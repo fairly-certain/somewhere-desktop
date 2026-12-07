@@ -1,34 +1,37 @@
-//! Deterministic headless fixtures for the embedded `plugged-in-core` Devices section.
+//! Deterministic headless fixtures for the federated Plugged-In Devices section.
 //!
-//! Pure literal `EngineSnapshot` data with no clock, no socket, and no background threads.
+//! Pure literal data with no clock, no socket, and no background threads.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use plugged_in_core::{EngineSnapshot, FocusOwner, KvmRole};
+use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_protocol::{
-    Edge, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus, ReceiverTelemetry,
+    ActiveSeatSession, Edge, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus,
+    ReceiverTelemetry,
 };
-use rune::TextEdit;
 
 use crate::nav::Section;
-use crate::plugged_in::DevicesState;
+use crate::plugged_in::{DevicesState, FederatedDevicePeer};
 use crate::state::AppState;
 
 fn local_mac_addr() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 12)), 24910)
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 12)), 52141)
 }
 
 fn remote_linux_addr() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 65)), 24910)
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 65)), 53420)
 }
 
 impl AppState {
-    /// Deterministic Devices scene with a live Mac ↔ Linux (`maybe`) LAN KVM link on Local focus.
+    /// Deterministic Devices scene with a live Mac ↔ Linux (`maybe`) federated KVM link.
     #[must_use]
     pub(crate) fn scene_devices() -> Self {
         let mut s = Self::scene_overview();
         s.section = Section::Devices;
+        let mut selected_edges = BTreeMap::new();
+        let _prev = selected_edges.insert("01MAYBEPEER0000000000000000".into(), Edge::Left);
         s.devices = DevicesState {
             snapshot: Arc::new(EngineSnapshot {
                 running: true,
@@ -76,21 +79,47 @@ impl AppState {
                 }),
             }),
             log_tail: vec![
-                "[plugged-in-core] QUIC DirectLan peer linked: 192.168.0.65:24910 (0-RTT)".into(),
-                "[plugged-in-core] TopologyUpdate received: HDMI-1 1920x1080@60Hz (scale 1.0x)"
+                "[plugged-in-agent] Mutual TLS pinned QUIC linked: 192.168.0.65:53420 (DirectLan)"
                     .into(),
-                "[plugged-in-core] TwoLanePacker active (32B mouse, 4x stride FEC discrete)".into(),
-                "[plugged-in-core] Focus returned to local seat (epoch 18, 0 stuck keys)".into(),
+                "[plugged-in-agent] Ephemeral session seat-1 negotiated via swd Tailscale federation"
+                    .into(),
+                "[plugged-in-agent] Focus returned to local seat (epoch 18, 0 stuck keys)".into(),
             ],
-            link: None,
-            kvm_role: KvmRole::Sender,
-            kvm_edge: Edge::Right,
-            kvm_addr_input: TextEdit::new("192.168.0.65:24910"),
-            kvm_enabled: true,
+            local_agent_running: true,
+            local_agent_error: None,
+            local_host_name: "MacBook-Pro".into(),
+            active_session: Some(ActiveSeatSession {
+                session_id: "seat-1".into(),
+                peer_label: "maybe".into(),
+                role: "sender".into(),
+                edge: Edge::Left,
+                local_addr: local_mac_addr().to_string(),
+                peer_addr: Some(remote_linux_addr().to_string()),
+                connected: true,
+                focus_remote: false,
+                events_forwarded: 18_420,
+                events_injected: 4_110,
+                clipboard_offers: 12,
+                wakeup_send_p50_us: 185,
+                wakeup_send_p99_us: 410,
+                return_dead_p50_us: 610,
+            }),
+            federated_peers: vec![FederatedDevicePeer {
+                daemon: "01MAYBEPEER0000000000000000".into(),
+                display_name: "maybe".into(),
+                reachable: true,
+                agent_running: true,
+                readiness: "ready".into(),
+                os: "linux".into(),
+                form_factor: "desktop".into(),
+                remembered_edge: Edge::Left,
+                error: None,
+            }],
+            selected_edges,
             permissions: PermissionReport {
                 os_label: "macOS 27.0.1 (Privacy & Security)".into(),
-                app_bundle_path: Some("/Applications/Somewhere.app".into()),
-                responsible_app: "Somewhere.app".into(),
+                app_bundle_path: Some("/Applications/Plugged-In Agent.app".into()),
+                responsible_app: "Plugged-In Agent.app".into(),
                 entries: vec![
                     PermissionEntry::new(
                         PermissionKind::Accessibility,
@@ -101,43 +130,28 @@ impl AppState {
                     PermissionEntry::new(
                         PermissionKind::ScreenRecording,
                         PermissionStatus::Missing,
-                        "Enable Somewhere.app in Privacy & Security -> Screen & System Audio Recording, then click Relaunch Somewhere.",
+                        "Enable Plugged-In Agent.app in Privacy & Security -> Screen & System Audio Recording.",
                     ),
                     PermissionEntry::new(
                         PermissionKind::FullDiskAccess,
                         PermissionStatus::Missing,
-                        "Prepared for VM disk images & backups — click Reveal in Finder and drag Somewhere.app into Privacy & Security -> Full Disk Access.",
+                        "Prepared for VM disk images & backups — click Reveal Agent in Finder and drag into Full Disk Access.",
                     ),
                 ],
             },
-            waiting_for_permission: None,
+            sharing_busy: false,
             scene_preview: true,
         };
         s
     }
 
-    /// Deterministic Devices scene with active Remote focus routed to `maybe` (`192.168.0.65`).
+    /// Deterministic Devices scene with active Remote focus routed to `maybe`.
     #[must_use]
     pub(crate) fn scene_devices_remote() -> Self {
         let mut s = Self::scene_devices();
-        let mut snap = (*s.devices.snapshot).clone();
-        snap.focus = FocusOwner::Remote {
-            edge_normalized: 0.5,
-        };
-        snap.events_forwarded = 24_910;
-        snap.edge_crossings = 10;
-        if let Some(ref mut rt) = snap.remote_telemetry {
-            rt.focus_active = true;
-            rt.active_epoch = 19;
-            rt.cursor_x = 960.0;
-            rt.cursor_y = 540.0;
-            rt.cursor_norm_x = 0.500;
-            rt.cursor_norm_y = 0.500;
-            rt.injected_events = 24_910;
-        }
-        s.devices.snapshot = Arc::new(snap);
+        s.devices.apply_preview_focus(true);
         s.devices.log_tail.push(
-            "[plugged-in-core] FocusEnter committed on peer (epoch 19, FocusAck 0.42ms)".into(),
+            "[plugged-in-agent] FocusEnter committed on maybe (epoch 19, FocusAck 0.42ms)".into(),
         );
         s
     }

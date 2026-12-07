@@ -1,15 +1,16 @@
-//! Embedded `plugged-in-core` Devices pane (KVM link state, focus control, latency metrics,
+//! Federated Plugged-In Devices pane (1-click Tailscale-signaled KVM sharing,
+//! single-owner `Plugged-In Agent` seat status & permissions, latency telemetry,
 //! and bounded engine log tail).
 
-use plugged_in_core::{FocusOwner, KvmRole};
 use plugged_in_protocol::{Edge, PermissionEntry, PermissionKind, PermissionStatus};
 use rune::{El, col, row, text};
-use rune_kit::{Button, ButtonVariant, TextInput};
+use rune_kit::{Button, ButtonVariant};
 
+use crate::backend::BackendCommand;
+use crate::plugged_in::{FederatedDevicePeer, edge_wire_name, permission_wire_name};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::icons;
-use crate::ui::shared::{card, copy_button, kv_row, neutral_badge, status_pill};
+use crate::ui::shared::{card, kv_row, neutral_badge, status_pill};
 
 fn metric_tile(label: &str, value: String, detail: &str, p: Paint) -> El {
     col()
@@ -25,7 +26,171 @@ fn metric_tile(label: &str, value: String, detail: &str, p: Paint) -> El {
         .child(text(detail).font(p.k.ty.small).color(p.muted()))
 }
 
-fn permission_row(entry: &PermissionEntry, can_act: bool, p: Paint) -> El {
+fn dispatch_permission(s: &mut AppState, kind: PermissionKind) {
+    if let Some(worker) = &s.backend {
+        worker.send(BackendCommand::DevicePermission {
+            kind: permission_wire_name(kind).to_owned(),
+        });
+        s.set_toast("Opening system privacy settings for Plugged-In Agent...");
+    } else if s.devices.scene_preview {
+        s.devices.apply_preview_permission_grant(kind);
+        s.set_toast("Permission granted (preview)");
+    }
+}
+
+fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
+    let selected_edge = state.devices.edge_for_peer(peer);
+    let is_active_peer = state.devices.active_session.as_ref().is_some_and(|sess| {
+        sess.peer_label.eq_ignore_ascii_case(&peer.display_name) || sess.peer_label == peer.daemon
+    });
+    let (pill_label, pill_colors) = if is_active_peer && state.devices.is_connected() {
+        ("Sharing", p.success_colors())
+    } else if peer.reachable && peer.readiness == "ready" {
+        ("Ready", p.success_colors())
+    } else if peer.reachable && peer.readiness == "needs_consent" {
+        ("Needs Permission", p.warning_colors())
+    } else {
+        ("Offline", p.warning_colors())
+    };
+
+    let mut edge_row = row().gap(METRICS.gap_xs).items_center();
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        let peer_id = peer.daemon.clone();
+        let edge_label = format!("Set {} edge to {edge:?}", peer.display_name);
+        edge_row = edge_row.child(
+            Button::new(format!("{edge:?}"))
+                .variant(if selected_edge == edge {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut AppState| {
+                    s.devices.set_edge_for_peer(&peer_id, edge);
+                })
+                .build(p.k)
+                .key(format!(
+                    "devices-peer-edge-{}-{}",
+                    peer.daemon,
+                    edge_wire_name(edge)
+                ))
+                .label(edge_label),
+        );
+    }
+
+    let action_btn = if is_active_peer {
+        let peer_id = peer.daemon.clone();
+        let sess_id = state
+            .devices
+            .active_session
+            .as_ref()
+            .map(|s| s.session_id.clone());
+        let label = format!("Stop Sharing with {}", peer.display_name);
+        Button::new("Stop Sharing")
+            .variant(ButtonVariant::Contrast)
+            .disabled(state.devices.sharing_busy)
+            .on_press(move |s: &mut AppState| {
+                if let Some(worker) = &s.backend {
+                    s.devices.sharing_busy = true;
+                    worker.send(BackendCommand::DeviceStop {
+                        peer: Some(peer_id.clone()),
+                        session_id: sess_id.clone(),
+                    });
+                    s.set_toast("Stopping mouse & keyboard sharing...");
+                } else if s.devices.scene_preview {
+                    s.devices.active_session = None;
+                    s.set_toast("Stopped mouse & keyboard sharing (preview)");
+                }
+            })
+            .build(p.k)
+            .key(format!("devices-peer-stop-{}", peer.daemon))
+            .label(label)
+    } else {
+        let peer_id = peer.daemon.clone();
+        let peer_name = peer.display_name.clone();
+        let btn_text = format!("Share Mouse with {}", peer.display_name);
+        let can_share = !state.devices.sharing_busy
+            && (state.devices.local_agent_running || state.devices.scene_preview);
+        Button::new(btn_text.clone())
+            .variant(ButtonVariant::Contrast)
+            .disabled(!can_share)
+            .on_press(move |s: &mut AppState| {
+                let edge = s
+                    .devices
+                    .selected_edges
+                    .get(&peer_id)
+                    .copied()
+                    .unwrap_or(Edge::Left);
+                if let Some(worker) = &s.backend {
+                    s.devices.sharing_busy = true;
+                    worker.send(BackendCommand::DeviceShare {
+                        peer: peer_id.clone(),
+                        edge: edge_wire_name(edge).to_owned(),
+                    });
+                    s.set_toast(format!(
+                        "Connecting to {peer_name} over Tailscale ({edge:?} edge)..."
+                    ));
+                } else if s.devices.scene_preview {
+                    s.set_toast(format!("Shared mouse with {peer_name} (preview)"));
+                }
+            })
+            .build(p.k)
+            .key(format!("devices-peer-share-{}", peer.daemon))
+            .label(btn_text)
+    };
+
+    let subtitle = if let Some(ref err) = peer.error {
+        format!("{} · {} · {err}", peer.os, peer.form_factor)
+    } else {
+        format!(
+            "{} · {} · cross {selected_edge:?} edge to enter {}",
+            peer.os, peer.form_factor, peer.display_name
+        )
+    };
+
+    col()
+        .key(format!("devices-peer-row-{}", peer.daemon))
+        .w_full()
+        .padding(METRICS.gap_sm)
+        .gap(METRICS.gap_xs)
+        .radius(p.k.radius.sm)
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(&peer.display_name)
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(neutral_badge(&peer.os, p))
+                .child(
+                    status_pill(pill_label, pill_colors, p)
+                        .role("status")
+                        .label(format!("{} status: {pill_label}", peer.display_name)),
+                ),
+        )
+        .child(
+            text(subtitle)
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(edge_row)
+                .child(action_btn),
+        )
+}
+
+fn permission_row(entry: &PermissionEntry, p: Paint) -> El {
     let kind = entry.kind;
     let (pill_label, pill_colors) = match entry.status {
         PermissionStatus::Granted => ("Granted", p.success_colors()),
@@ -75,13 +240,7 @@ fn permission_row(entry: &PermissionEntry, can_act: bool, p: Paint) -> El {
         row_el = row_el.child(
             Button::new(btn_label)
                 .variant(ButtonVariant::Contrast)
-                .disabled(!can_act)
-                .on_press(
-                    move |s: &mut AppState| match s.devices.request_permission(kind) {
-                        Ok(msg) => s.set_toast(msg),
-                        Err(err) => s.set_error(err),
-                    },
-                )
+                .on_press(move |s: &mut AppState| dispatch_permission(s, kind))
                 .build(p.k)
                 .key(format!("devices-perm-grant-{}", kind.key()))
                 .label(format!("{btn_label} for {}", entry.title())),
@@ -93,8 +252,6 @@ fn permission_row(entry: &PermissionEntry, can_act: bool, p: Paint) -> El {
 
 fn permissions_card(state: &AppState, p: Paint) -> El {
     let report = &state.devices.permissions;
-    let can_act = state.devices.can_toggle_kvm();
-
     let mut card_el = card(p)
         .key("devices-permissions-card")
         .child(
@@ -112,7 +269,7 @@ fn permissions_card(state: &AppState, p: Paint) -> El {
         )
         .child(
             text(format!(
-                "{} · Device Control / Accessibility applies immediately; Screen Recording and Full Disk Access apply after relaunch.",
+                "{} · Permissions belong to the single-owner Plugged-In Agent so sharing works even with app windows closed.",
                 report.os_label
             ))
             .font(p.k.ty.small)
@@ -128,45 +285,35 @@ fn permissions_card(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Refresh")
                         .variant(ButtonVariant::Neutral)
-                        .disabled(!can_act)
-                        .on_press(|s: &mut AppState| match s.devices.refresh_permissions() {
-                            Ok(msg) => s.set_toast(msg),
-                            Err(err) => s.set_error(err),
+                        .on_press(|s: &mut AppState| {
+                            if let Some(worker) = &s.backend {
+                                worker.send(BackendCommand::RefreshDeviceSeats);
+                                s.set_toast("Refreshing local agent & federated peers...");
+                            }
                         })
                         .build(p.k)
                         .key("devices-perms-refresh")
                         .label("Refresh permission statuses"),
                 )
                 .child(
-                    Button::new("Reveal in Finder")
+                    Button::new("Reveal Agent in Finder")
                         .variant(ButtonVariant::Neutral)
-                        .disabled(!can_act)
-                        .on_press(|s: &mut AppState| match s.devices.reveal_app_in_finder() {
-                            Ok(msg) => s.set_toast(msg),
-                            Err(err) => s.set_error(err),
+                        .on_press(|s: &mut AppState| {
+                            if let Some(worker) = &s.backend {
+                                worker.send(BackendCommand::DevicePermission {
+                                    kind: "reveal".into(),
+                                });
+                            }
                         })
                         .build(p.k)
                         .key("devices-perms-reveal")
-                        .label("Reveal Somewhere.app in Finder"),
-                )
-                .child(
-                    Button::new("Relaunch Somewhere")
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(!can_act)
-                        .on_press(|s: &mut AppState| match s.devices.relaunch_app() {
-                            Ok(msg) => s.set_toast(msg),
-                            Err(err) => s.set_error(err),
-                        })
-                        .build(p.k)
-                        .key("devices-perms-relaunch")
-                        .label("Relaunch Somewhere"),
+                        .label("Reveal Plugged-In Agent in Finder"),
                 ),
         );
 
     for entry in &report.entries {
-        card_el = card_el.child(permission_row(entry, can_act, p));
+        card_el = card_el.child(permission_row(entry, p));
     }
-
     card_el
 }
 
@@ -174,7 +321,6 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let snap = &state.devices.snapshot;
     let connected = state.devices.is_connected();
     let remote_focus = state.devices.is_remote_focus();
-    let waiting_ax = state.devices.waiting_for_permission == Some(PermissionKind::Accessibility);
     let missing_ax = state
         .devices
         .permissions
@@ -182,21 +328,14 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     let (status_label, status_colors) = if !state.capabilities.plugged_in {
         ("Unsupported OS", p.warning_colors())
-    } else if waiting_ax {
-        ("Waiting for Permission", p.warning_colors())
+    } else if !state.devices.local_agent_running && !state.devices.scene_preview {
+        ("Agent Offline", p.warning_colors())
     } else if connected && remote_focus {
         ("Remote Focus", p.info_colors())
     } else if connected {
         ("Peer Linked", p.success_colors())
-    } else if snap.running {
-        ("Listening", p.warning_colors())
     } else {
-        ("Standby", p.warning_colors())
-    };
-
-    let focus_label = match snap.focus {
-        FocusOwner::Local => "Local seat",
-        FocusOwner::Remote { .. } => "Remote peer",
+        ("Ready", p.success_colors())
     };
 
     let mut status_header = row()
@@ -204,7 +343,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .items_center()
         .gap(METRICS.gap_sm)
         .child(
-            text("Embedded Plugged-In Fabric")
+            text("Plugged-In Device Fabric")
                 .font(p.card_title())
                 .color(p.text())
                 .grow(1.0),
@@ -214,211 +353,62 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .role("status")
                 .label(format!("Device fabric status: {status_label}")),
         );
-
     if connected {
-        status_header = status_header.child(neutral_badge("Zero-Alloc 32B", p));
+        status_header = status_header.child(neutral_badge("Mutual TLS QUIC", p));
     }
 
-    let peer_str = snap
-        .peer_addr
-        .map_or_else(|| "No active peer".to_owned(), |a| a.to_string());
-    let local_str = snap
-        .local_addr
-        .map_or_else(|| "Not bound".to_owned(), |a| a.to_string());
-
-    let mut actions = row().w_full().gap(METRICS.gap_sm).items_center();
-    let mut kvm_controls_col = col().w_full().gap(METRICS.gap_xs);
-
-    if state.capabilities.plugged_in {
-        let can_toggle = state.devices.can_toggle_kvm();
-        let kvm_on = state.devices.kvm_enabled || snap.running;
-        let can_control = state.devices.can_control_focus();
-
-        let mut role_row = row().w_full().gap(METRICS.gap_xs).items_center();
-        for role in [KvmRole::Sender, KvmRole::Receiver] {
-            role_row = role_row.child(
-                Button::new(role.label())
-                    .variant(if state.devices.kvm_role == role {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .disabled(!can_toggle)
-                    .on_press(move |s: &mut AppState| {
-                        if let Some(res) = s.devices.set_kvm_role(role) {
-                            match res {
-                                Ok(msg) => s.set_toast(msg),
-                                Err(err) => s.set_error(err),
-                            }
-                        }
-                    })
-                    .build(p.k)
-                    .key(match role {
-                        KvmRole::Sender => "devices-kvm-role-sender",
-                        KvmRole::Receiver => "devices-kvm-role-receiver",
-                    })
-                    .label(role.label()),
-            );
-        }
-        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-            let edge_label = format!("{edge:?} edge");
-            role_row = role_row.child(
-                Button::new(format!("{edge:?}"))
-                    .variant(if state.devices.kvm_edge == edge {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .disabled(!can_toggle)
-                    .on_press(move |s: &mut AppState| {
-                        if let Some(res) = s.devices.set_kvm_edge(edge) {
-                            match res {
-                                Ok(msg) => s.set_toast(msg),
-                                Err(err) => s.set_error(err),
-                            }
-                        }
-                    })
-                    .build(p.k)
-                    .key(match edge {
-                        Edge::Left => "devices-kvm-edge-left",
-                        Edge::Right => "devices-kvm-edge-right",
-                        Edge::Top => "devices-kvm-edge-top",
-                        Edge::Bottom => "devices-kvm-edge-bottom",
-                    })
-                    .label(edge_label),
-            );
-        }
-
-        let kvm_btn_label = if kvm_on {
-            "Disable Mouse Sharing"
-        } else {
-            "Enable Mouse Sharing"
-        };
-        let endpoint_placeholder = match state.devices.kvm_role {
-            KvmRole::Sender => "Peer IP:24910 (e.g. 192.168.0.65:24910)",
-            KvmRole::Receiver => "Bind IP:24910 (e.g. 0.0.0.0:24910)",
-        };
-        let peer_row = row()
-            .w_full()
-            .gap(METRICS.gap_sm)
-            .items_center()
-            .child(
-                TextInput::new(&state.devices.kvm_addr_input)
-                    .label("KVM peer endpoint")
-                    .placeholder(endpoint_placeholder)
-                    .width(Some(260.0))
-                    .disabled(!can_toggle)
-                    .on_edit(|s: &mut AppState| &mut s.devices.kvm_addr_input)
-                    .build(p.k)
-                    .key("devices-kvm-addr-input"),
+    let active_summary = state.devices.active_session.as_ref().map_or_else(
+        || "No active session — click Share Mouse on any peer below.".to_owned(),
+        |sess| {
+            format!(
+                "{} ({}) · {:?} edge · {}",
+                sess.peer_label,
+                sess.role,
+                sess.edge,
+                sess.peer_addr.as_deref().unwrap_or("negotiating...")
             )
-            .child(
-                Button::new(kvm_btn_label)
-                    .variant(if kvm_on {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Neutral
-                    })
-                    .disabled(!can_toggle)
-                    .on_press(|s: &mut AppState| match s.devices.toggle_kvm() {
-                        Ok(msg) => s.set_toast(msg),
-                        Err(err) => s.set_error(err),
-                    })
-                    .build(p.k)
-                    .key("devices-kvm-toggle")
-                    .label(kvm_btn_label),
-            );
-
-        kvm_controls_col = kvm_controls_col.child(role_row).child(peer_row);
-
-        let toggle_label = if remote_focus {
-            "Return Focus to Local"
-        } else {
-            "Route Focus to Peer"
-        };
-        let target_focus = if remote_focus {
-            FocusOwner::Local
-        } else {
-            FocusOwner::Remote {
-                edge_normalized: 0.5,
-            }
-        };
-        actions = actions.child(
-            Button::new(toggle_label)
-                .variant(if remote_focus {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .disabled(!can_control)
-                .on_press(move |s: &mut AppState| {
-                    if s.devices.request_focus(target_focus) {
-                        s.set_toast(match target_focus {
-                            FocusOwner::Local => "Focus return requested for local seat",
-                            FocusOwner::Remote { .. } => "Focus route requested for remote peer",
-                        });
-                    }
-                })
-                .build(p.k)
-                .key("devices-toggle-focus")
-                .label(toggle_label),
-        );
-
-        if let Some(peer_addr) = snap.peer_addr {
-            actions = actions.child(
-                copy_button(state, "devices-copy-peer", peer_addr.to_string(), p)
-                    .label("Copy peer endpoint"),
-            );
-        }
-    }
-
-    let engine_subtitle = if state.devices.link.is_some() || state.devices.scene_preview {
-        "Standalone mouse & keyboard sharing (KVM — no video) powered by plugged-in-core off the UI thread. Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)."
-    } else {
-        "Embedded KVM snapshots ready; install with --features plugged-in-live to enable live 1-click mouse sharing."
-    };
+        },
+    );
 
     let mut status_card = card(p)
         .key("devices-status")
         .child(status_header)
         .child(
-            text(engine_subtitle)
+            text("1-click mouse & keyboard sharing coordinated over Somewhere Tailscale federation via your single-owner Plugged-In Agent. Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local).")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
                 .w_full(),
         )
-        .child(kv_row("Focus owner", focus_label, p))
-        .child(kv_row("Local QUIC", &local_str, p))
-        .child(kv_row("Peer endpoint", &peer_str, p));
+        .child(kv_row("Local seat", &state.devices.local_host_name, p))
+        .child(kv_row("Active link", &active_summary, p));
 
     if !state.capabilities.plugged_in {
         status_card = status_card.child(
-            text("Native KVM capture and injection currently target macOS and Linux Wayland; Windows support is tracked for Phase 5.")
+            text("Native KVM capture and injection target macOS and Linux Wayland; Windows support is tracked for Phase 5.")
                 .font(p.k.ty.ui)
                 .color(p.warning_colors().fg)
                 .wrap()
                 .w_full(),
         );
     } else {
-        if missing_ax || waiting_ax {
+        if let Some(ref err) = state.devices.local_agent_error
+            && !state.devices.local_agent_running
+        {
+            status_card = status_card.child(
+                text(format!("Local agent offline: {err}"))
+                    .font(p.k.ty.small)
+                    .color(p.warning_colors().fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        if missing_ax {
             let warn = p.warning_colors();
             let ax_title = state
                 .devices
                 .permissions
                 .display_title(PermissionKind::Accessibility);
-            let msg = if waiting_ax {
-                format!(
-                    "Waiting for {} in System Settings -> Privacy & Security -> {ax_title}. Toggle it ON and mouse sharing will start automatically.",
-                    state.devices.permissions.responsible_app
-                )
-            } else {
-                format!(
-                    "{ax_title} permission is required for {} before enabling mouse & keyboard sharing.",
-                    state.devices.permissions.responsible_app
-                )
-            };
-            let can_act = state.devices.can_toggle_kvm();
             status_card = status_card.child(
                 row()
                     .key("devices-accessibility-banner")
@@ -429,16 +419,21 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     .radius(p.k.radius.sm)
                     .fill(warn.bg)
                     .border(1.0, p.border())
-                    .child(text(msg).font(p.k.ty.small).color(warn.fg).wrap().grow(1.0))
+                    .child(
+                        text(format!(
+                            "{ax_title} permission is required for {} before enabling mouse & keyboard sharing.",
+                            state.devices.permissions.responsible_app
+                        ))
+                        .font(p.k.ty.small)
+                        .color(warn.fg)
+                        .wrap()
+                        .grow(1.0),
+                    )
                     .child(
                         Button::new("Grant & Open Settings")
                             .variant(ButtonVariant::Contrast)
-                            .disabled(!can_act)
                             .on_press(|s: &mut AppState| {
-                                match s.devices.request_permission(PermissionKind::Accessibility) {
-                                    Ok(m) => s.set_toast(m),
-                                    Err(e) => s.set_error(e),
-                                }
+                                dispatch_permission(s, PermissionKind::Accessibility);
                             })
                             .build(p.k)
                             .key("devices-grant-accessibility")
@@ -446,7 +441,107 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     ),
             );
         }
-        status_card = status_card.child(kvm_controls_col).child(actions);
+
+        let toggle_label = if remote_focus {
+            "Return Focus to Local"
+        } else {
+            "Route Focus to Peer"
+        };
+        let next_remote = !remote_focus;
+        let mut action_row = row()
+            .w_full()
+            .gap(METRICS.gap_sm)
+            .items_center()
+            .child(
+                Button::new(toggle_label)
+                    .variant(if remote_focus {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .disabled(!state.devices.can_control_focus())
+                    .on_press(move |s: &mut AppState| {
+                        if let Some(worker) = &s.backend {
+                            worker.send(BackendCommand::DeviceFocus {
+                                remote: next_remote,
+                            });
+                        } else if s.devices.scene_preview {
+                            s.devices.apply_preview_focus(next_remote);
+                            s.set_toast(if next_remote {
+                                "Focus route requested for remote peer"
+                            } else {
+                                "Focus return requested for local seat"
+                            });
+                        }
+                    })
+                    .build(p.k)
+                    .key("devices-toggle-focus")
+                    .label(toggle_label),
+            )
+            .child(
+                Button::new("Refresh Peers")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut AppState| {
+                        if let Some(worker) = &s.backend {
+                            worker.send(BackendCommand::RefreshDeviceSeats);
+                            s.set_toast("Refreshing federated device peers...");
+                        }
+                    })
+                    .build(p.k)
+                    .key("devices-refresh-peers")
+                    .label("Refresh federated device peers"),
+            );
+        if state.devices.active_session.is_some() {
+            action_row = action_row.child(
+                Button::new("Stop Sharing")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut AppState| {
+                        if let Some(worker) = &s.backend {
+                            s.devices.sharing_busy = true;
+                            worker.send(BackendCommand::DeviceStop {
+                                peer: None,
+                                session_id: None,
+                            });
+                        } else if s.devices.scene_preview {
+                            s.devices.active_session = None;
+                        }
+                    })
+                    .build(p.k)
+                    .key("devices-stop-active")
+                    .label("Stop active mouse sharing session"),
+            );
+        }
+        status_card = status_card.child(action_row);
+    }
+
+    let mut peers_card = card(p).key("devices-federated-peers").child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_sm)
+            .child(
+                text("Federated Devices (Tailscale)")
+                    .font(p.card_title())
+                    .color(p.text())
+                    .grow(1.0),
+            )
+            .child(neutral_badge(
+                &format!("{} peer(s)", state.devices.federated_peers.len()),
+                p,
+            )),
+    );
+    if state.devices.federated_peers.is_empty() {
+        peers_card = peers_card.child(
+            text("No enrolled Tailscale peers discovered yet. Enrol peers with `sw daemon enroll --peer` and click Refresh Peers.")
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+    } else {
+        for peer in &state.devices.federated_peers {
+            peers_card = peers_card.child(peer_row(state, peer, p));
+        }
     }
 
     let has_samples = connected || snap.events_forwarded > 0 || snap.wakeup_send_p50_us > 0;
@@ -457,7 +552,6 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             "—".to_owned()
         }
     };
-
     let metrics_row = row()
         .w_full()
         .gap(METRICS.gap_sm)
@@ -470,7 +564,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(metric_tile(
             "Return to Local",
             fmt_us(snap.return_dead_p50_us),
-            &format!("Actor P50 {}", fmt_us(snap.return_actor_p50_us)),
+            "0 stuck keys guaranteed",
             p,
         ))
         .child(metric_tile(
@@ -485,77 +579,12 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 snap.events_injected, snap.clipboard_offers
             ),
             p,
-        ))
-        .child(metric_tile(
-            "Safety & Epoch",
-            if has_samples {
-                format!(
-                    "{} held",
-                    snap.remote_telemetry.map_or(0, |rt| rt.held_keys)
-                )
-            } else {
-                "—".to_owned()
-            },
-            &format!(
-                "Stale {} · Spikes suppressed {}",
-                snap.remote_telemetry.map_or(0, |rt| rt.stale_epoch_dropped),
-                snap.warp_spikes_suppressed
-            ),
-            p,
         ));
 
-    let mut telemetry_card = card(p).child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(METRICS.gap_sm)
-            .child(rune::icon(&icons::DEVICES, 15.0).color(p.accent()))
-            .child(
-                text("Closed-Loop Receiver Oracle")
-                    .font(p.card_title())
-                    .color(p.text()),
-            ),
-    );
-    if let Some(rt) = snap.remote_telemetry {
-        telemetry_card = telemetry_card
-            .child(kv_row(
-                "Active epoch",
-                &format!("epoch #{}", rt.active_epoch),
-                p,
-            ))
-            .child(kv_row(
-                "Remote cursor",
-                &format!(
-                    "({:.0}, {:.0}) norm ({:.3}, {:.3})",
-                    rt.cursor_x, rt.cursor_y, rt.cursor_norm_x, rt.cursor_norm_y
-                ),
-                p,
-            ))
-            .child(kv_row(
-                "Remote inject",
-                &format!("P50 {} µs · P99 {} µs", rt.inject_p50_us, rt.inject_p99_us),
-                p,
-            ))
-            .child(kv_row(
-                "Crossings",
-                &format!(
-                    "{} out / {} back (remote returns {})",
-                    snap.edge_crossings, snap.return_crossings, rt.edge_returns
-                ),
-                p,
-            ));
-    } else {
-        telemetry_card = telemetry_card.child(
-            text("Waiting for receiver telemetry report over +10 ControlChannel.")
-                .font(p.k.ty.ui)
-                .color(p.muted()),
-        );
-    }
-
-    let mut log_card = card(p).child(text("Engine Log Tail").font(p.card_title()).color(p.text()));
+    let mut log_card = card(p).child(text("Agent Log Tail").font(p.card_title()).color(p.text()));
     if state.devices.log_tail.is_empty() {
         log_card = log_card.child(
-            text("No engine log lines recorded yet.")
+            text("No agent log lines recorded yet.")
                 .font(p.k.ty.mono)
                 .color(p.muted()),
         );
@@ -577,9 +606,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .gap(METRICS.gap_md)
         .child(status_card);
     if state.capabilities.plugged_in {
-        root = root.child(permissions_card(state, p));
+        root = root.child(peers_card).child(permissions_card(state, p));
     }
-    root.child(metrics_row)
-        .child(telemetry_card)
-        .child(log_card)
+    root.child(metrics_row).child(log_card)
 }

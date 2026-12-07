@@ -2794,7 +2794,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plugged-in-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=921a3dc6863294ee8d95a82c2508ba2de518e259#921a3dc6863294ee8d95a82c2508ba2de518e259"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2808,7 +2808,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=921a3dc6863294ee8d95a82c2508ba2de518e259#921a3dc6863294ee8d95a82c2508ba2de518e259"
 dependencies = [
  "ashpd",
  "futures-util",
@@ -2816,6 +2816,8 @@ dependencies = [
  "plugged-in-protocol",
  "reis",
  "rtrb",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2823,7 +2825,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=921a3dc6863294ee8d95a82c2508ba2de518e259#921a3dc6863294ee8d95a82c2508ba2de518e259"
 dependencies = [
  "postcard",
  "serde",
@@ -2832,7 +2834,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=921a3dc6863294ee8d95a82c2508ba2de518e259#921a3dc6863294ee8d95a82c2508ba2de518e259"
 dependencies = [
  "bytes",
  "plugged-in-platform",
@@ -4083,7 +4085,7 @@ dependencies = [
 [[package]]
 name = "sw-client-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=6ade8c07d78d48e6bde19d396785c42771acee25#6ade8c07d78d48e6bde19d396785c42771acee25"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=89a4575af757a5b41e2a0695491d615228d59a91#89a4575af757a5b41e2a0695491d615228d59a91"
 dependencies = [
  "rand 0.10.1",
  "rusqlite",
@@ -4102,7 +4104,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=6ade8c07d78d48e6bde19d396785c42771acee25#6ade8c07d78d48e6bde19d396785c42771acee25"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=89a4575af757a5b41e2a0695491d615228d59a91#89a4575af757a5b41e2a0695491d615228d59a91"
 dependencies = [
  "jiff",
  "regress",
@@ -4113,7 +4115,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=6ade8c07d78d48e6bde19d396785c42771acee25#6ade8c07d78d48e6bde19d396785c42771acee25"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=89a4575af757a5b41e2a0695491d615228d59a91#89a4575af757a5b41e2a0695491d615228d59a91"
 dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -4122,12 +4124,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=6ade8c07d78d48e6bde19d396785c42771acee25#6ade8c07d78d48e6bde19d396785c42771acee25"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=89a4575af757a5b41e2a0695491d615228d59a91#89a4575af757a5b41e2a0695491d615228d59a91"
 
 [[package]]
 name = "sw-store"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=6ade8c07d78d48e6bde19d396785c42771acee25#6ade8c07d78d48e6bde19d396785c42771acee25"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=89a4575af757a5b41e2a0695491d615228d59a91#89a4575af757a5b41e2a0695491d615228d59a91"
 dependencies = [
  "jiff",
  "rusqlite",
