@@ -40,11 +40,16 @@ fn dispatch_permission(s: &mut AppState, kind: PermissionKind) {
 
 fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
     let selected_edge = state.devices.edge_for_peer(peer);
-    let is_active_peer = state.devices.active_session.as_ref().is_some_and(|sess| {
-        sess.peer_label.eq_ignore_ascii_case(&peer.display_name) || sess.peer_label == peer.daemon
-    });
+    let is_active_peer = state.devices.is_active_peer(peer);
+    let active_edge = if is_active_peer {
+        state.devices.active_session.as_ref().map(|s| s.edge)
+    } else {
+        None
+    };
     let (pill_label, pill_colors) = if is_active_peer && state.devices.is_connected() {
         ("Sharing", p.success_colors())
+    } else if is_active_peer {
+        ("Connecting", p.warning_colors())
     } else if peer.reachable && peer.readiness == "ready" {
         ("Ready", p.success_colors())
     } else if peer.reachable && peer.readiness == "needs_consent" {
@@ -108,8 +113,9 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
         let peer_id = peer.daemon.clone();
         let peer_name = peer.display_name.clone();
         let btn_text = format!("Share Mouse with {}", peer.display_name);
+        let peer_ready = peer.reachable && peer.readiness == "ready";
         let can_share = !state.devices.sharing_busy
-            && (state.devices.local_agent_running || state.devices.scene_preview);
+            && ((state.devices.local_agent_running && peer_ready) || state.devices.scene_preview);
         Button::new(btn_text.clone())
             .variant(ButtonVariant::Contrast)
             .disabled(!can_share)
@@ -140,6 +146,18 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
 
     let subtitle = if let Some(ref err) = peer.error {
         format!("{} · {} · {err}", peer.os, peer.form_factor)
+    } else if let Some(running_edge) = active_edge {
+        if running_edge == selected_edge {
+            format!(
+                "{} · {} · active on {running_edge:?} edge",
+                peer.os, peer.form_factor
+            )
+        } else {
+            format!(
+                "{} · {} · active on {running_edge:?} edge (next share: {selected_edge:?})",
+                peer.os, peer.form_factor
+            )
+        }
     } else {
         format!(
             "{} · {} · cross {selected_edge:?} edge to enter {}",
@@ -564,7 +582,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(metric_tile(
             "Return to Local",
             fmt_us(snap.return_dead_p50_us),
-            "0 stuck keys guaranteed",
+            "Automatic key release on return",
             p,
         ))
         .child(metric_tile(

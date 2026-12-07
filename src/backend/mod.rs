@@ -5,6 +5,7 @@
 
 pub(crate) mod decode;
 pub(crate) mod decode_ingress;
+mod devices;
 mod listeners;
 pub(crate) mod repair;
 pub(crate) mod views;

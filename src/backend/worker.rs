@@ -138,9 +138,25 @@ pub(crate) fn run_worker(
     let mut active_logs: Option<Arc<RawOutput>> = None;
     let mut toast_expiry: Option<(u64, Instant)> = None;
     let mut copied_expiry: Option<(u64, Instant)> = None;
+    let device_worker = Arc::new(super::devices::DeviceWorker::start(app.clone()));
+    let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
 
     loop {
         let now = now_monotonic();
+        if now >= devices_poll_at {
+            devices_poll_at = now + Duration::from_secs(2);
+            if let Some(core) = core_slot.as_ref() {
+                let core_c = Arc::clone(core);
+                let dw = Arc::clone(&device_worker);
+                app.update(move |s, _tx| {
+                    let should_poll = s.section == crate::nav::Section::Devices
+                        || s.devices.active_session.is_some();
+                    if should_poll {
+                        dw.enqueue_refresh(core_c);
+                    }
+                });
+            }
+        }
         if let Some((seq, deadline)) = toast_expiry
             && now >= deadline
         {
@@ -165,10 +181,14 @@ pub(crate) fn run_worker(
             });
         }
 
-        let next_deadline = [toast_expiry.map(|(_, d)| d), copied_expiry.map(|(_, d)| d)]
-            .into_iter()
-            .flatten()
-            .min();
+        let next_deadline = [
+            toast_expiry.map(|(_, d)| d),
+            copied_expiry.map(|(_, d)| d),
+            Some(devices_poll_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let cmd = match next_deadline {
             Some(deadline) => {
                 match rx.recv_timeout(deadline.saturating_duration_since(now_monotonic())) {
@@ -224,7 +244,6 @@ pub(crate) fn run_worker(
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     probe_and_refresh(&core, &app);
-                    refresh_device_seats(&core, &app);
                 }
             }
             BackendCommand::RefreshAuxiliaryViews => {
@@ -486,33 +505,14 @@ pub(crate) fn run_worker(
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    refresh_device_seats(&core, &app);
+                    device_worker.enqueue_refresh(Arc::clone(&core));
                 }
             }
             BackendCommand::DeviceShare { peer, edge } => {
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    match core.devices_share(peer, edge, true) {
-                        Ok(raw) => {
-                            let msg = serde_json::from_str::<serde_json::Value>(&raw)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("message")
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_owned)
-                                })
-                                .unwrap_or_else(|| "Mouse & keyboard sharing connected".into());
-                            refresh_device_seats(&core, &app);
-                            app.update(|s, _tx| s.devices.sharing_busy = false);
-                            push_notice(&app, msg, false);
-                        }
-                        Err(err) => {
-                            app.update(|s, _tx| s.devices.sharing_busy = false);
-                            push_notice(&app, format!("Share failed: {err}"), true);
-                            refresh_device_seats(&core, &app);
-                        }
-                    }
+                    device_worker.enqueue_share(Arc::clone(&core), peer, edge);
                 } else {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                 }
@@ -521,17 +521,7 @@ pub(crate) fn run_worker(
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    match core.devices_stop(peer, session_id) {
-                        Ok(_) => {
-                            refresh_device_seats(&core, &app);
-                            app.update(|s, _tx| s.devices.sharing_busy = false);
-                            push_notice(&app, "Mouse & keyboard sharing stopped".into(), false);
-                        }
-                        Err(err) => {
-                            app.update(|s, _tx| s.devices.sharing_busy = false);
-                            push_notice(&app, format!("Stop failed: {err}"), true);
-                        }
-                    }
+                    device_worker.enqueue_stop(Arc::clone(&core), peer, session_id);
                 } else {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                 }
@@ -540,40 +530,14 @@ pub(crate) fn run_worker(
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    match core.devices_focus(remote) {
-                        Ok(_) => {
-                            refresh_device_seats(&core, &app);
-                            push_notice(
-                                &app,
-                                if remote {
-                                    "Focus routed to remote peer".into()
-                                } else {
-                                    "Focus returned to local seat".into()
-                                },
-                                false,
-                            );
-                        }
-                        Err(err) => push_notice(&app, format!("Focus switch failed: {err}"), true),
-                    }
+                    device_worker.enqueue_focus(Arc::clone(&core), remote);
                 }
             }
             BackendCommand::DevicePermission { kind } => {
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    match core.devices_permission(kind) {
-                        Ok(_) => {
-                            refresh_device_seats(&core, &app);
-                            push_notice(
-                                &app,
-                                "Opened system privacy settings for Plugged-In Agent".into(),
-                                false,
-                            );
-                        }
-                        Err(err) => {
-                            push_notice(&app, format!("Permission action failed: {err}"), true);
-                        }
-                    }
+                    device_worker.enqueue_permission(Arc::clone(&core), kind);
                 }
             }
             BackendCommand::Shutdown => break,
@@ -588,22 +552,5 @@ pub(crate) fn run_worker(
     }
     for sub in op_subs {
         sub.cancel();
-    }
-}
-
-fn refresh_device_seats(core: &Core, app: &AppHandle<AppState>) {
-    match core.devices_seats_json() {
-        Ok(raw) => {
-            app.update(move |s, _tx| {
-                s.devices.apply_daemon_seats_json(&raw);
-            });
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            app.update(move |s, _tx| {
-                s.devices.local_agent_running = false;
-                s.devices.local_agent_error = Some(msg);
-            });
-        }
     }
 }

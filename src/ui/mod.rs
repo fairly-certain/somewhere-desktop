@@ -76,6 +76,9 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
     }
     if ev.is_command('8') {
         state.section = Section::Devices;
+        if let Some(worker) = &state.backend {
+            worker.send(crate::backend::BackendCommand::RefreshDeviceSeats);
+        }
         return true;
     }
     if ev.is_command(',') {

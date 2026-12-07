@@ -92,7 +92,33 @@ impl DevicesState {
     /// Returns whether focus controls should be interactive.
     #[must_use]
     pub(crate) fn can_control_focus(&self) -> bool {
-        self.is_connected() || self.scene_preview
+        (self.is_connected()
+            && self
+                .active_session
+                .as_ref()
+                .is_none_or(|s| s.role == "sender"))
+            || self.scene_preview
+    }
+
+    /// Returns true if `peer` is the authenticated peer of the current active session.
+    #[must_use]
+    pub(crate) fn is_active_peer(&self, peer: &FederatedDevicePeer) -> bool {
+        self.active_session.as_ref().is_some_and(|sess| {
+            if let Some(ref did) = sess.peer_daemon_id {
+                did == &peer.daemon
+            } else {
+                sess.peer_label.eq_ignore_ascii_case(&peer.display_name)
+                    || sess.peer_label == peer.daemon
+            }
+        })
+    }
+
+    /// Clear stale live session state whenever the daemon or local agent becomes unreachable.
+    pub(crate) fn clear_on_refresh_error(&mut self, msg: String) {
+        self.local_agent_running = false;
+        self.local_agent_error = Some(msg);
+        self.active_session = None;
+        self.snapshot = Arc::new(EngineSnapshot::default());
     }
 
     /// Update local preview focus state strictly in deterministic scene mode.
@@ -131,6 +157,7 @@ impl DevicesState {
     /// Fold raw JSON from `swd`'s `GET /v1/devices/seats` into `DevicesState`.
     pub(crate) fn apply_daemon_seats_json(&mut self, raw: &str) {
         let Ok(root) = serde_json::from_str::<Value>(raw) else {
+            self.clear_on_refresh_error("failed to parse /v1/devices/seats JSON".into());
             return;
         };
 
@@ -145,36 +172,51 @@ impl DevicesState {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
-            if let Some(desc_val) = local.get("descriptor")
-                && let Ok(desc) = serde_json::from_value::<SeatDescriptor>(desc_val.clone())
-            {
-                self.local_host_name = desc.host_name;
-                self.permissions = desc.permissions;
-                self.log_tail = desc.recent_logs;
-                if let Some(ref sess) = desc.active_session {
-                    let mut snap = (*self.snapshot).clone();
-                    snap.running = true;
-                    snap.peer_connected = sess.connected;
-                    snap.local_addr = sess.local_addr.parse().ok();
-                    snap.peer_addr = sess.peer_addr.as_deref().and_then(|s| s.parse().ok());
-                    snap.focus = if sess.focus_remote {
-                        FocusOwner::Remote {
-                            edge_normalized: 0.5,
+            if !running {
+                self.active_session = None;
+                self.snapshot = Arc::new(EngineSnapshot::default());
+            } else if let Some(desc_val) = local.get("descriptor") {
+                match serde_json::from_value::<SeatDescriptor>(desc_val.clone()) {
+                    Ok(desc) => {
+                        self.local_host_name = desc.host_name;
+                        self.permissions = desc.permissions;
+                        self.log_tail = desc.recent_logs;
+                        if let Some(ref sess) = desc.active_session {
+                            let mut snap = (*self.snapshot).clone();
+                            snap.running = true;
+                            snap.peer_connected = sess.connected;
+                            snap.local_addr = sess.local_addr.parse().ok();
+                            snap.peer_addr =
+                                sess.peer_addr.as_deref().and_then(|s| s.parse().ok());
+                            snap.focus = if sess.focus_remote {
+                                FocusOwner::Remote {
+                                    edge_normalized: 0.5,
+                                }
+                            } else {
+                                FocusOwner::Local
+                            };
+                            snap.events_forwarded = sess.events_forwarded;
+                            snap.events_injected = sess.events_injected;
+                            snap.clipboard_offers = sess.clipboard_offers;
+                            snap.wakeup_send_p50_us = sess.wakeup_send_p50_us;
+                            snap.wakeup_send_p99_us = sess.wakeup_send_p99_us;
+                            snap.return_dead_p50_us = sess.return_dead_p50_us;
+                            self.snapshot = Arc::new(snap);
+                        } else {
+                            self.snapshot = Arc::new(EngineSnapshot::default());
                         }
-                    } else {
-                        FocusOwner::Local
-                    };
-                    snap.events_forwarded = sess.events_forwarded;
-                    snap.events_injected = sess.events_injected;
-                    snap.clipboard_offers = sess.clipboard_offers;
-                    snap.wakeup_send_p50_us = sess.wakeup_send_p50_us;
-                    snap.wakeup_send_p99_us = sess.wakeup_send_p99_us;
-                    snap.return_dead_p50_us = sess.return_dead_p50_us;
-                    self.snapshot = Arc::new(snap);
-                } else {
-                    self.snapshot = Arc::new(EngineSnapshot::default());
+                        self.active_session = desc.active_session;
+                    }
+                    Err(e) => {
+                        self.active_session = None;
+                        self.snapshot = Arc::new(EngineSnapshot::default());
+                        self.local_agent_error =
+                            Some(format!("failed to decode seat descriptor: {e}"));
+                    }
                 }
-                self.active_session = desc.active_session;
+            } else {
+                self.active_session = None;
+                self.snapshot = Arc::new(EngineSnapshot::default());
             }
         }
 

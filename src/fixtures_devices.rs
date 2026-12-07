@@ -90,6 +90,7 @@ impl AppState {
             local_host_name: "MacBook-Pro".into(),
             active_session: Some(ActiveSeatSession {
                 session_id: "seat-1".into(),
+                peer_daemon_id: Some("01MAYBEPEER0000000000000000".into()),
                 peer_label: "maybe".into(),
                 role: "sender".into(),
                 edge: Edge::Left,

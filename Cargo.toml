@@ -40,11 +40,11 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bb
 plugged-in-live = ["plugged-in-core/engine", "dep:plugged-in-platform"]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "89a4575af757a5b41e2a0695491d615228d59a91" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "89a4575af757a5b41e2a0695491d615228d59a91" }
-plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "921a3dc6863294ee8d95a82c2508ba2de518e259", default-features = false }
-plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "921a3dc6863294ee8d95a82c2508ba2de518e259", optional = true }
-plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "921a3dc6863294ee8d95a82c2508ba2de518e259" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "b5317b4810dac551fc72434812701b78b12df433" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "b5317b4810dac551fc72434812701b78b12df433" }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "1dbbcc937afc3af934758065c42b646e55bd5179", default-features = false }
+plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "1dbbcc937afc3af934758065c42b646e55bd5179", optional = true }
+plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "1dbbcc937afc3af934758065c42b646e55bd5179" }
 arc-swap = "1"
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false }
@@ -54,8 +54,8 @@ serde_json = "1"
 toml_edit = "0.25"
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "89a4575af757a5b41e2a0695491d615228d59a91", features = ["fake-daemon"] }
-plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "921a3dc6863294ee8d95a82c2508ba2de518e259", default-features = false, features = ["fake-engine"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "b5317b4810dac551fc72434812701b78b12df433", features = ["fake-daemon"] }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "1dbbcc937afc3af934758065c42b646e55bd5179", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 
 [lints.rust]

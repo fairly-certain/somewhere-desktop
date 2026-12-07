@@ -219,6 +219,11 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
         .border(1.0, border)
         .on_press(move |s: &mut AppState| {
             s.section = section;
+            if section == Section::Devices
+                && let Some(worker) = &s.backend
+            {
+                worker.send(crate::backend::BackendCommand::RefreshDeviceSeats);
+            }
         })
         .child(selection_bar(selected, p))
         .child(icon(section_icon(section), 15.0).color(label_color))
