@@ -1,9 +1,10 @@
 //! Embedded `plugged-in-core` Devices pane (KVM link state, focus control, latency metrics,
 //! and bounded engine log tail).
 
-use plugged_in_core::FocusOwner;
+use plugged_in_core::{FocusOwner, KvmRole};
+use plugged_in_protocol::Edge;
 use rune::{El, col, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
@@ -74,9 +75,110 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .map_or_else(|| "Not bound".to_owned(), |a| a.to_string());
 
     let mut actions = row().w_full().gap(METRICS.gap_sm).items_center();
+    let mut kvm_controls_col = col().w_full().gap(METRICS.gap_xs);
 
     if state.capabilities.plugged_in {
+        let can_toggle = state.devices.can_toggle_kvm();
+        let kvm_on = state.devices.kvm_enabled || snap.running;
         let can_control = state.devices.can_control_focus();
+
+        let mut role_row = row().w_full().gap(METRICS.gap_xs).items_center();
+        for role in [KvmRole::Sender, KvmRole::Receiver] {
+            role_row = role_row.child(
+                Button::new(role.label())
+                    .variant(if state.devices.kvm_role == role {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .disabled(!can_toggle)
+                    .on_press(move |s: &mut AppState| {
+                        if let Some(res) = s.devices.set_kvm_role(role) {
+                            match res {
+                                Ok(msg) => s.set_toast(msg),
+                                Err(err) => s.set_error(err),
+                            }
+                        }
+                    })
+                    .build(p.k)
+                    .key(match role {
+                        KvmRole::Sender => "devices-kvm-role-sender",
+                        KvmRole::Receiver => "devices-kvm-role-receiver",
+                    })
+                    .label(role.label()),
+            );
+        }
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let edge_label = format!("{edge:?} edge");
+            role_row = role_row.child(
+                Button::new(format!("{edge:?}"))
+                    .variant(if state.devices.kvm_edge == edge {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .disabled(!can_toggle)
+                    .on_press(move |s: &mut AppState| {
+                        if let Some(res) = s.devices.set_kvm_edge(edge) {
+                            match res {
+                                Ok(msg) => s.set_toast(msg),
+                                Err(err) => s.set_error(err),
+                            }
+                        }
+                    })
+                    .build(p.k)
+                    .key(match edge {
+                        Edge::Left => "devices-kvm-edge-left",
+                        Edge::Right => "devices-kvm-edge-right",
+                        Edge::Top => "devices-kvm-edge-top",
+                        Edge::Bottom => "devices-kvm-edge-bottom",
+                    })
+                    .label(edge_label),
+            );
+        }
+
+        let kvm_btn_label = if kvm_on {
+            "Disable Mouse Sharing"
+        } else {
+            "Enable Mouse Sharing"
+        };
+        let endpoint_placeholder = match state.devices.kvm_role {
+            KvmRole::Sender => "Peer IP:24910 (e.g. 192.168.0.65:24910)",
+            KvmRole::Receiver => "Bind IP:24910 (e.g. 0.0.0.0:24910)",
+        };
+        let peer_row = row()
+            .w_full()
+            .gap(METRICS.gap_sm)
+            .items_center()
+            .child(
+                TextInput::new(&state.devices.kvm_addr_input)
+                    .label("KVM peer endpoint")
+                    .placeholder(endpoint_placeholder)
+                    .width(Some(260.0))
+                    .disabled(!can_toggle)
+                    .on_edit(|s: &mut AppState| &mut s.devices.kvm_addr_input)
+                    .build(p.k)
+                    .key("devices-kvm-addr-input"),
+            )
+            .child(
+                Button::new(kvm_btn_label)
+                    .variant(if kvm_on {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .disabled(!can_toggle)
+                    .on_press(|s: &mut AppState| match s.devices.toggle_kvm() {
+                        Ok(msg) => s.set_toast(msg),
+                        Err(err) => s.set_error(err),
+                    })
+                    .build(p.k)
+                    .key("devices-kvm-toggle")
+                    .label(kvm_btn_label),
+            );
+
+        kvm_controls_col = kvm_controls_col.child(role_row).child(peer_row);
+
         let toggle_label = if remote_focus {
             "Return Focus to Local"
         } else {
@@ -119,11 +221,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     }
 
     let engine_subtitle = if state.devices.link.is_some() || state.devices.scene_preview {
-        "Shared plugged-in-core engine publishing coalesced ArcSwap snapshots off the UI thread."
-    } else if cfg!(feature = "plugged-in-live") {
-        "Set SOMEWHERE_PLUGGED_IN_BIND (e.g. 0.0.0.0:24910) to start the embedded KVM receiver."
+        "Standalone mouse & keyboard sharing (KVM — no video) powered by plugged-in-core off the UI thread. Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)."
     } else {
-        "Embedded KVM snapshots ready; build with the plugged-in-live feature to connect a live peer."
+        "Embedded KVM snapshots ready; install with --features plugged-in-live to enable live 1-click mouse sharing."
     };
 
     let mut status_card = card(p)
@@ -149,7 +249,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .w_full(),
         );
     } else {
-        status_card = status_card.child(actions);
+        status_card = status_card.child(kvm_controls_col).child(actions);
     }
 
     let has_samples = connected || snap.events_forwarded > 0 || snap.wakeup_send_p50_us > 0;

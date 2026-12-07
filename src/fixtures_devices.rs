@@ -5,8 +5,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use plugged_in_core::{EngineSnapshot, FocusOwner};
-use plugged_in_protocol::ReceiverTelemetry;
+use plugged_in_core::{EngineSnapshot, FocusOwner, KvmRole};
+use plugged_in_protocol::{Edge, ReceiverTelemetry};
+use rune::TextEdit;
 
 use crate::nav::Section;
 use crate::plugged_in::DevicesState;
@@ -80,6 +81,10 @@ impl AppState {
                 "[plugged-in-core] Focus returned to local seat (epoch 18, 0 stuck keys)".into(),
             ],
             link: None,
+            kvm_role: KvmRole::Sender,
+            kvm_edge: Edge::Right,
+            kvm_addr_input: TextEdit::new("192.168.0.65:24910"),
+            kvm_enabled: true,
             scene_preview: true,
         };
         s

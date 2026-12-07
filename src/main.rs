@@ -106,10 +106,15 @@ fn main() {
     let app = App::new(spec);
     let handle = app.handle();
     #[cfg(feature = "plugged-in-live")]
-    let live_plugged_in = std::env::var("SOMEWHERE_PLUGGED_IN_BIND")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<std::net::SocketAddr>().ok())
-        .map(|addr| plugged_in::PluggedInHandle::spawn_live_receiver(addr, handle.clone()));
+    let live_plugged_in = {
+        let auto_bind = std::env::var("SOMEWHERE_PLUGGED_IN_BIND")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<std::net::SocketAddr>().ok());
+        Some(plugged_in::PluggedInHandle::spawn_controller(
+            handle.clone(),
+            auto_bind,
+        ))
+    };
     let socket_path = platform::resolve_socket_path();
     let store_path = platform::resolve_store_path();
     let prefs_path = platform::resolve_prefs_path();

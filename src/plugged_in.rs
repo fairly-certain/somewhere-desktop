@@ -1,15 +1,17 @@
 //! Thin Rune `AppHandle` adapter embedding `plugged-in-core` (`CoalescingHost` +
-//! `ArcSwap<EngineSnapshot>`) off the UI thread with zero `unsafe`.
+//! `ArcSwap<EngineSnapshot>` + `KvmController`) off the UI thread with zero `unsafe`.
 //!
 //! Proves the `libghostty` split: `plugged-in-core` knows nothing about Rune or `wgpu`,
 //! while `somewhere-desktop` folds coalesced `EngineSnapshot` updates via `AppHandle::update_if`.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
-use plugged_in_core::{CoalescingHost, EngineSnapshot, FocusOwner};
-use rune::AppHandle;
+use plugged_in_core::{CoalescingHost, EngineSnapshot, FocusOwner, KvmRole};
+use plugged_in_protocol::Edge;
+use rune::{AppHandle, TextEdit};
 
 use crate::nav::Section;
 use crate::state::AppState;
@@ -23,6 +25,10 @@ pub(crate) struct DevicesState {
     pub(crate) snapshot: Arc<EngineSnapshot>,
     pub(crate) log_tail: Vec<String>,
     pub(crate) link: Option<PluggedInHandle>,
+    pub(crate) kvm_role: KvmRole,
+    pub(crate) kvm_edge: Edge,
+    pub(crate) kvm_addr_input: TextEdit,
+    pub(crate) kvm_enabled: bool,
     /// True only in deterministic fixture scenes so live builds never fabricate focus transitions.
     pub(crate) scene_preview: bool,
 }
@@ -33,6 +39,10 @@ impl Default for DevicesState {
             snapshot: Arc::new(EngineSnapshot::default()),
             log_tail: Vec::new(),
             link: None,
+            kvm_role: KvmRole::Sender,
+            kvm_edge: Edge::Right,
+            kvm_addr_input: TextEdit::new("192.168.0.65:24910"),
+            kvm_enabled: false,
             scene_preview: false,
         }
     }
@@ -51,10 +61,95 @@ impl DevicesState {
         matches!(self.snapshot.focus, FocusOwner::Remote { .. })
     }
 
-    /// Returns true when a live engine handle is attached or we are in deterministic scene mode.
+    /// Returns true when a live KVM controller is attached or we are in deterministic scene mode.
+    #[must_use]
+    pub(crate) fn can_toggle_kvm(&self) -> bool {
+        self.link.is_some() || self.scene_preview
+    }
+
+    /// Returns true when a live engine handle is attached and connected, or in scene preview mode.
     #[must_use]
     pub(crate) fn can_control_focus(&self) -> bool {
         (self.link.is_some() && self.is_connected()) || self.scene_preview
+    }
+
+    /// Update KVM role (`Sender` vs `Receiver`) and adjust default port-24910 endpoint unless
+    /// the user typed a custom address. Restarts live KVM sharing if currently active.
+    pub(crate) fn set_kvm_role(&mut self, role: KvmRole) -> Option<Result<&'static str, String>> {
+        self.kvm_role = role;
+        let current = self.kvm_addr_input.text.trim();
+        if matches!(
+            current,
+            "" | "192.168.0.65:24910" | "0.0.0.0:24910" | "192.168.0.12:24910"
+        ) {
+            self.kvm_addr_input = TextEdit::new(match role {
+                KvmRole::Sender => "192.168.0.65:24910",
+                KvmRole::Receiver => "0.0.0.0:24910",
+            });
+        }
+        if self.kvm_enabled || self.snapshot.running {
+            Some(self.start_kvm_from_input())
+        } else {
+            None
+        }
+    }
+
+    /// Update KVM seam edge and restart live sharing if currently active.
+    pub(crate) fn set_kvm_edge(&mut self, edge: Edge) -> Option<Result<&'static str, String>> {
+        self.kvm_edge = edge;
+        if self.kvm_enabled || self.snapshot.running {
+            Some(self.start_kvm_from_input())
+        } else {
+            None
+        }
+    }
+
+    /// Parse `kvm_addr_input` and enable standalone KVM mouse/keyboard sharing.
+    pub(crate) fn start_kvm_from_input(&mut self) -> Result<&'static str, String> {
+        let raw = self.kvm_addr_input.text.trim().to_owned();
+        let addr = raw.parse::<SocketAddr>().map_err(|_| {
+            format!("Invalid KVM address {raw:?} (expected <ip>:<port>, e.g. 192.168.0.65:24910)")
+        })?;
+        if let Some(link) = &self.link {
+            self.kvm_enabled = true;
+            link.start_kvm(self.kvm_role, addr, self.kvm_edge);
+            Ok(match self.kvm_role {
+                KvmRole::Sender => "Mouse & keyboard sharing (sender) enabled",
+                KvmRole::Receiver => "Mouse & keyboard sharing (receiver) listening",
+            })
+        } else if self.scene_preview {
+            self.kvm_enabled = true;
+            let mut next = (*self.snapshot).clone();
+            next.running = true;
+            match self.kvm_role {
+                KvmRole::Sender => next.peer_addr = Some(addr),
+                KvmRole::Receiver => next.local_addr = Some(addr),
+            }
+            self.snapshot = Arc::new(next);
+            Ok("Mouse & keyboard sharing preview enabled")
+        } else {
+            Err("Build with --features plugged-in-live to start live KVM sharing".into())
+        }
+    }
+
+    /// Stop standalone KVM mouse/keyboard sharing cleanly.
+    pub(crate) fn stop_kvm(&mut self) -> &'static str {
+        self.kvm_enabled = false;
+        if let Some(link) = &self.link {
+            link.stop_kvm();
+        } else if self.scene_preview {
+            self.snapshot = Arc::new(EngineSnapshot::default());
+        }
+        "Mouse & keyboard sharing stopped"
+    }
+
+    /// 1-click ON/OFF toggle for standalone KVM mouse/keyboard sharing.
+    pub(crate) fn toggle_kvm(&mut self) -> Result<&'static str, String> {
+        if self.kvm_enabled || self.snapshot.running {
+            Ok(self.stop_kvm())
+        } else {
+            self.start_kvm_from_input()
+        }
     }
 
     /// Request toggling or returning focus via the live handle (or update local preview state
@@ -90,6 +185,7 @@ pub(crate) fn fold_snapshot(
     if *state.snapshot == *next_snapshot && state.log_tail == next_logs {
         return false;
     }
+    state.kvm_enabled = next_snapshot.running;
     state.snapshot = next_snapshot;
     state.log_tail = next_logs;
     true
@@ -107,7 +203,7 @@ pub(crate) type RuneCoalescingHost = CoalescingHost<Box<dyn Fn() + Send + Sync>>
     not(feature = "plugged-in-live"),
     expect(
         dead_code,
-        reason = "used by PluggedInHandle::spawn_live_receiver under the plugged-in-live feature"
+        reason = "used by PluggedInHandle::spawn_controller under the plugged-in-live feature"
     )
 )]
 pub(crate) fn make_rune_host(app: AppHandle<AppState>) -> Arc<RuneCoalescingHost> {
@@ -150,9 +246,7 @@ pub(crate) fn make_rune_host(app: AppHandle<AppState>) -> Arc<RuneCoalescingHost
 #[derive(Clone)]
 pub(crate) struct PluggedInHandle {
     #[cfg(feature = "plugged-in-live")]
-    cmd_tx: tokio::sync::mpsc::UnboundedSender<LiveCommand>,
-    #[cfg(feature = "plugged-in-live")]
-    _owner: Arc<LiveEngineOwner>,
+    controller: plugged_in_core::KvmController,
     #[cfg(not(feature = "plugged-in-live"))]
     _stub: (),
 }
@@ -163,43 +257,39 @@ impl fmt::Debug for PluggedInHandle {
     }
 }
 
-#[cfg(feature = "plugged-in-live")]
-#[derive(Debug, Clone, Copy)]
-enum LiveCommand {
-    SetFocus(FocusOwner),
-    Shutdown,
-}
-
-#[cfg(feature = "plugged-in-live")]
-struct LiveEngineOwner {
-    cmd_tx: tokio::sync::mpsc::UnboundedSender<LiveCommand>,
-    thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-#[cfg(feature = "plugged-in-live")]
-impl Drop for LiveEngineOwner {
-    fn drop(&mut self) {
-        // Signal graceful shutdown asynchronously; never block the UI thread on join().
-        if self.cmd_tx.send(LiveCommand::Shutdown).is_err() {
-            // Receiver already exited.
-        }
-        drop(
-            self.thread
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
-        );
-    }
-}
-
 impl PluggedInHandle {
+    /// Start (or restart) live standalone KVM sharing in the chosen role.
+    pub(crate) fn start_kvm(&self, role: KvmRole, addr: SocketAddr, edge: Edge) {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            match role {
+                KvmRole::Sender => self.controller.start_sender(addr, edge),
+                KvmRole::Receiver => self.controller.start_receiver(
+                    addr,
+                    edge,
+                    plugged_in_platform::ModifierPolicy::Physical,
+                ),
+            }
+        }
+        #[cfg(not(feature = "plugged-in-live"))]
+        {
+            let _ = (role, addr, edge);
+        }
+    }
+
+    /// Stop any active live KVM engine cleanly.
+    pub(crate) fn stop_kvm(&self) {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            self.controller.stop();
+        }
+    }
+
     /// Request a focus transition on the embedded `plugged-in-core` engine.
     pub(crate) fn request_focus(&self, target: FocusOwner) {
         #[cfg(feature = "plugged-in-live")]
         {
-            if self.cmd_tx.send(LiveCommand::SetFocus(target)).is_err() {
-                // Live engine thread already exited.
-            }
+            self.controller.request_focus(target);
         }
         #[cfg(not(feature = "plugged-in-live"))]
         {
@@ -207,97 +297,24 @@ impl PluggedInHandle {
         }
     }
 
-    /// Spawn a live embedded `plugged-in-core` receiver session on a dedicated owned thread
-    /// with a single-threaded Tokio runtime (never blocking the Rune UI thread).
+    /// Spawn the reusable `plugged_in_core::KvmController` wired to Rune's `AppHandle`
+    /// (idle until the user clicks Enable Mouse Sharing, or auto-started if `auto_bind` is set).
     #[cfg(feature = "plugged-in-live")]
     #[must_use]
-    pub(crate) fn spawn_live_receiver(
-        bind_addr: std::net::SocketAddr,
+    pub(crate) fn spawn_controller(
         app: AppHandle<AppState>,
+        auto_bind: Option<SocketAddr>,
     ) -> Self {
-        use plugged_in_core::EngineHost as _;
-
-        let host_arc = make_rune_host(app);
-        let host_err = Arc::clone(&host_arc);
-        let host: Arc<dyn plugged_in_core::EngineHost> = host_arc;
-        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<LiveCommand>();
-        let owner_tx = cmd_tx.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(spawn): owned by LiveEngineOwner inside PluggedInHandle; signalled on Drop"
-        )]
-        let spawn_res = std::thread::Builder::new()
-            .name("somewhere-plugged-in-core".into())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        host.on_log(&format!("[plugged-in-core] runtime error: {e}"));
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    let cfg = plugged_in_core::ReceiverConfig::new(
-                        bind_addr,
-                        plugged_in_platform::ModifierPolicy::Physical,
-                        plugged_in_protocol::Edge::Left,
-                        1920.0,
-                        1080.0,
-                    );
-                    let engine =
-                        match plugged_in_core::Engine::spawn_receiver(cfg, Arc::clone(&host)).await
-                        {
-                            Ok(engine) => engine,
-                            Err(e) => {
-                                host.on_log(&format!(
-                                    "[plugged-in-core] receiver startup failed on {bind_addr}: {e}"
-                                ));
-                                return;
-                            }
-                        };
-                    while let Some(cmd) = cmd_rx.recv().await {
-                        match cmd {
-                            LiveCommand::SetFocus(FocusOwner::Local) => {
-                                engine.send_command(plugged_in_core::EngineCommand::ReturnFocus {
-                                    edge_normalized: 0.5,
-                                });
-                            }
-                            LiveCommand::SetFocus(FocusOwner::Remote { edge_normalized }) => {
-                                engine.send_command(
-                                    plugged_in_core::EngineCommand::FocusToRemote {
-                                        edge_normalized,
-                                    },
-                                );
-                            }
-                            LiveCommand::Shutdown => {
-                                if let Err(e) = engine.shutdown().await {
-                                    host.on_log(&format!("[plugged-in-core] shutdown error: {e}"));
-                                }
-                                break;
-                            }
-                        }
-                    }
-                });
-            });
-
-        let handle = match spawn_res {
-            Ok(h) => Some(h),
-            Err(e) => {
-                host_err.on_log(&format!("[plugged-in-core] thread spawn failed: {e}"));
-                None
-            }
-        };
-
-        Self {
-            cmd_tx,
-            _owner: Arc::new(LiveEngineOwner {
-                cmd_tx: owner_tx,
-                thread: std::sync::Mutex::new(handle),
-            }),
+        let host: Arc<dyn plugged_in_core::EngineHost> = make_rune_host(app);
+        let controller = plugged_in_core::KvmController::spawn(host);
+        if let Some(bind_addr) = auto_bind {
+            controller.start_receiver(
+                bind_addr,
+                Edge::Left,
+                plugged_in_platform::ModifierPolicy::Physical,
+            );
         }
+        Self { controller }
     }
 }
 
@@ -337,12 +354,11 @@ mod tests {
         let mut devices = DevicesState::default();
         let (snap, logs) = host.drain();
         assert!(fold_snapshot(&mut devices, Arc::clone(&snap), logs.clone()));
-        // Shutdown safely restores local focus.
         assert_eq!(devices.snapshot.focus, FocusOwner::Local);
         assert_eq!(devices.snapshot.events_forwarded, 42);
         assert!(!devices.snapshot.running);
 
-        // Identical snapshot + logs must return false so Rune skips redundant shell rebuilds.
+        // Folding the exact same snapshot + logs again returns false (no redundant UI rebuild).
         assert!(!fold_snapshot(&mut devices, snap, logs));
     }
 
@@ -363,6 +379,7 @@ mod tests {
             });
         }
         assert_eq!(posts.load(Ordering::SeqCst), 1);
+
         let (snap, _) = host.drain();
         assert_eq!(snap.events_forwarded, 1_000);
     }

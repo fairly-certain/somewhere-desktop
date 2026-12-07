@@ -65,8 +65,8 @@ case "$PROFILE" in
     ;;
 esac
 
-echo "Building somewhere-desktop ($PROFILE)..."
-cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" "${CARGO_FLAGS[@]}"
+echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
+cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
 
 BIN_PATH="$DESKTOP_DIR/target/$TARGET_SUBDIR/somewhere-desktop"
 if [[ ! -x "$BIN_PATH" ]]; then
