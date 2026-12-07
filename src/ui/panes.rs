@@ -9,8 +9,8 @@ use crate::ui::shared::{
     mount_confirm_dialog, notice_banner, offline_banner, overlay_toast_region, scroll_pane,
 };
 use crate::ui::{
-    decisions, machines, operations, overview, routing, secrets_modals, settings, settings_secrets,
-    sharing, vpn, vpn_discover,
+    decisions, devices, machines, operations, overview, routing, secrets_modals, settings,
+    settings_secrets, sharing, vpn, vpn_discover,
 };
 
 pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -67,6 +67,7 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
             Section::Routing => routing::view(state, p),
             Section::Operations => operations::view(state, p),
             Section::Secrets => settings_secrets::view(state, p),
+            Section::Devices => devices::view(state, p),
             Section::Settings => settings::view(state, p),
             Section::Machines => unreachable!(),
         };

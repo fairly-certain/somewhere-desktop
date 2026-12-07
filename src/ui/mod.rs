@@ -1,6 +1,7 @@
 //! Shared desktop UI modules (sidebar, panes, overview, machines, VPN, decisions, operations, settings).
 
 mod decisions;
+mod devices;
 mod icons;
 mod machine_controls;
 mod machine_ingress;
@@ -69,6 +70,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
     }
     if ev.is_command('7') {
         state.section = Section::Secrets;
+        return true;
+    }
+    if ev.is_command('8') {
+        state.section = Section::Devices;
         return true;
     }
     if ev.is_command(',') {
@@ -1412,7 +1417,7 @@ mod tests {
         };
 
         type SceneFactory = (&'static str, fn() -> AppState);
-        let scenes: [SceneFactory; 12] = [
+        let scenes: [SceneFactory; 14] = [
             ("overview", AppState::scene_overview),
             ("machines", AppState::scene_machines),
             ("machines-controls", AppState::scene_machines_controls),
@@ -1422,6 +1427,8 @@ mod tests {
             ("vpn-discover", make_vpn_discover),
             ("vpn-code-entry", AppState::scene_vpn_code_entry),
             ("operations", AppState::scene_operations),
+            ("devices", AppState::scene_devices),
+            ("devices-remote", AppState::scene_devices_remote),
             ("linux-settings", AppState::scene_linux_settings),
             ("windows-settings", AppState::scene_windows_settings),
             ("offline", AppState::scene_offline),
@@ -1499,5 +1506,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn devices_section_shortcut_and_focus_toggle_work() {
+        let mut rt = Runtime::new(
+            AppState::scene_overview(),
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        click(&mut rt, "nav-overview");
+        rt.key(KeyEvent {
+            key: Key::Command('8'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, Section::Devices);
+
+        let mut rt_dev = Runtime::new(
+            AppState::scene_devices(),
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt_dev.frame(0.0);
+        assert!(rt_dev.find("devices-status").is_some());
+        assert!(!rt_dev.state.devices.is_remote_focus());
+        click(&mut rt_dev, "devices-toggle-focus");
+        assert!(rt_dev.state.devices.is_remote_focus());
+
+        // Verify Windows OS capability renders the unsupported notice and withholds focus controls.
+        let mut win_state = AppState::scene_devices();
+        win_state.capabilities =
+            crate::platform::Capabilities::for_os(crate::platform::HostOs::Windows);
+        let mut rt_win = Runtime::new(
+            win_state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt_win.frame(0.0);
+        assert!(rt_win.find("devices-status").is_some());
+        assert!(rt_win.find("devices-toggle-focus").is_none());
     }
 }

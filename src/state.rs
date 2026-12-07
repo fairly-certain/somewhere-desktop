@@ -20,6 +20,7 @@ use crate::model::{
     MachineInfo, OperationItem, ProviderItem, ProxyStatusView, ReadinessStep, ResolvedPreview,
 };
 use crate::platform::{Capabilities, HostOs};
+use crate::plugged_in::DevicesState;
 use crate::prefs::{AutoApproveMode, DesktopPrefs, load_prefs, save_prefs};
 use crate::secrets::SecretsState;
 use crate::vpn_discover::VpnDiscoverState;
@@ -113,6 +114,7 @@ pub(crate) struct AppState {
     pub(crate) log_components_input: TextEdit,
     pub(crate) log_filter_input: TextEdit,
     pub(crate) confirm_action: Option<ConfirmAction>,
+    pub(crate) devices: DevicesState,
 
     pub(crate) backend: Option<BackendHandle>,
 }
@@ -193,6 +195,7 @@ impl Default for AppState {
             log_components_input: TextEdit::default(),
             log_filter_input: TextEdit::default(),
             confirm_action: None,
+            devices: DevicesState::default(),
             backend: None,
         }
     }

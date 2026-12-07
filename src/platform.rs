@@ -125,6 +125,8 @@ pub(crate) struct Capabilities {
     pub(crate) local_hypervisor: bool,
     /// Local work-VPN helper integration (`SMAppService` on macOS, `systemd` on Linux).
     pub(crate) local_vpn_helper: bool,
+    /// Embedded `plugged-in-core` native KVM / device-fabric support (macOS & Linux Wayland).
+    pub(crate) plugged_in: bool,
     /// Native daemon supervision via OS service manager.
     pub(crate) service_manager: &'static str,
 }
@@ -139,6 +141,7 @@ impl Capabilities {
                 status_tray: true,
                 local_hypervisor: true,
                 local_vpn_helper: true,
+                plugged_in: true,
                 service_manager: "launchd (SMAppService)",
             },
             HostOs::Linux => Self {
@@ -146,6 +149,7 @@ impl Capabilities {
                 status_tray: true,
                 local_hypervisor: true,
                 local_vpn_helper: true,
+                plugged_in: true,
                 service_manager: "systemd --user",
             },
             HostOs::Windows => Self {
@@ -153,6 +157,7 @@ impl Capabilities {
                 status_tray: true,
                 local_hypervisor: false,
                 local_vpn_helper: false,
+                plugged_in: false,
                 service_manager: "remote daemon / WSL2 bridge",
             },
         }
@@ -188,6 +193,12 @@ pub(crate) const DIFFERENCES: &[PlatformDifference] = &[
         summary: "Windows connects via named pipe or authenticated remote tailnet endpoint",
         reason: "Unix domain socket path ~/.local/state/somewhere/sw-api.sock is POSIX-specific.",
     },
+    PlatformDifference {
+        id: "windows-plugged-in",
+        os: HostOs::Windows,
+        summary: "Embedded Plugged-In native KVM controls show an OS notice on Windows",
+        reason: "Native input capture/injection currently supports macOS CGEventTap and Linux Wayland/uinput.",
+    },
 ];
 
 #[cfg(test)]
@@ -212,6 +223,14 @@ mod tests {
                         .iter()
                         .any(|d| d.os == os && d.id == "windows-vpn-helper"),
                     "missing difference entry for local_vpn_helper on {os:?}"
+                );
+            }
+            if !caps.plugged_in {
+                assert!(
+                    DIFFERENCES
+                        .iter()
+                        .any(|d| d.os == os && d.id == "windows-plugged-in"),
+                    "missing difference entry for plugged_in on {os:?}"
                 );
             }
             assert!(!caps.service_manager.is_empty());

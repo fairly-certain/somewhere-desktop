@@ -121,3 +121,9 @@ pub(crate) static SECRETS: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="5.5" cy="8" r="3" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M8.5 8H14M11.75 8V10.5M13.75 8V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
+
+pub(crate) static DEVICES: Icon = Icon {
+    name: "sw-devices",
+    view: 16.0,
+    body: r#"<rect x="1.75" y="3" width="7.25" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><rect x="8.5" y="6.5" width="5.75" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M4.25 11.75H6.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};

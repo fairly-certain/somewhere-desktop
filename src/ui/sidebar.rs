@@ -34,6 +34,7 @@ fn section_icon(section: Section) -> &'static Icon {
         Section::Routing => &icons::ROUTING,
         Section::Operations => &icons::OPERATIONS,
         Section::Secrets => &icons::SECRETS,
+        Section::Devices => &icons::DEVICES,
         Section::Settings => &icons::SETTINGS,
     }
 }
@@ -177,6 +178,19 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
                 (None, None)
             }
         }
+        Section::Devices if state.devices.is_connected() => {
+            if state.devices.is_remote_focus() {
+                (
+                    Some(nav_pill("Remote".into(), Some(p.info_colors()), p)),
+                    Some("remote focus active"),
+                )
+            } else {
+                (
+                    Some(nav_pill("Link".into(), Some(p.success_colors()), p)),
+                    Some("peer linked"),
+                )
+            }
+        }
         _ => (None, None),
     };
 
@@ -301,6 +315,12 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             state,
             Section::Secrets,
             state.section == Section::Secrets,
+            p,
+        ))
+        .child(nav_item(
+            state,
+            Section::Devices,
+            state.section == Section::Devices,
             p,
         ));
 

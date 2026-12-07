@@ -10,6 +10,7 @@ pub(crate) enum Section {
     Routing,
     Operations,
     Secrets,
+    Devices,
     Settings,
 }
 
@@ -23,6 +24,7 @@ impl Section {
         Self::Routing,
         Self::Operations,
         Self::Secrets,
+        Self::Devices,
         Self::Settings,
     ];
 
@@ -36,6 +38,7 @@ impl Section {
             Self::Routing => "nav-routing",
             Self::Operations => "nav-operations",
             Self::Secrets => "nav-secrets",
+            Self::Devices => "nav-devices",
             Self::Settings => "nav-settings",
         }
     }
@@ -50,6 +53,7 @@ impl Section {
             Self::Routing => "Routing & DNS",
             Self::Operations => "Activity",
             Self::Secrets => "Secrets",
+            Self::Devices => "Devices",
             Self::Settings => "Settings",
         }
     }
@@ -72,6 +76,9 @@ impl Section {
             Self::Secrets => {
                 "Connect password managers and manage secret pointers — Somewhere never stores secret values"
             }
+            Self::Devices => {
+                "Embedded Plugged-In KVM peer link, focus routing, and sub-millisecond input telemetry"
+            }
             Self::Settings => {
                 "Appearance, approval rules, host configuration, compute providers, and diagnostics"
             }
@@ -88,6 +95,7 @@ impl Section {
             Self::Routing => '5',
             Self::Operations => '6',
             Self::Secrets => '7',
+            Self::Devices => '8',
             Self::Settings => ',',
         }
     }

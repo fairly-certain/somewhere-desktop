@@ -12,6 +12,7 @@
 mod backend;
 mod errors;
 mod fixtures;
+mod fixtures_devices;
 mod fixtures_mesh;
 mod format;
 mod host_approvals;
@@ -20,6 +21,7 @@ mod ingress;
 mod model;
 mod nav;
 mod platform;
+mod plugged_in;
 mod prefs;
 mod secrets;
 mod secrets_actions;
@@ -87,6 +89,8 @@ fn main() {
         }),
         ("vpn-code-entry", |s| *s = AppState::scene_vpn_code_entry()),
         ("operations", |s| *s = AppState::scene_operations()),
+        ("devices", |s| *s = AppState::scene_devices()),
+        ("devices-remote", |s| *s = AppState::scene_devices_remote()),
         ("linux-settings", |s| *s = AppState::scene_linux_settings()),
         ("windows-settings", |s| {
             *s = AppState::scene_windows_settings()
@@ -101,12 +105,28 @@ fn main() {
 
     let app = App::new(spec);
     let handle = app.handle();
+    #[cfg(feature = "plugged-in-live")]
+    let live_plugged_in = std::env::var("SOMEWHERE_PLUGGED_IN_BIND")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<std::net::SocketAddr>().ok())
+        .map(|addr| plugged_in::PluggedInHandle::spawn_live_receiver(addr, handle.clone()));
     let socket_path = platform::resolve_socket_path();
     let store_path = platform::resolve_store_path();
     let prefs_path = platform::resolve_prefs_path();
     let cfg = backend::make_core_config(socket_path.clone(), &store_path);
     let worker = backend::spawn(cfg, handle);
 
-    app.init(move || AppState::live(socket_path, prefs_path, worker))
-        .run();
+    app.init(move || {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            let mut st = AppState::live(socket_path, prefs_path, worker);
+            st.devices.link = live_plugged_in;
+            st
+        }
+        #[cfg(not(feature = "plugged-in-live"))]
+        {
+            AppState::live(socket_path, prefs_path, worker)
+        }
+    })
+    .run();
 }
