@@ -25,6 +25,8 @@ mod plugged_in;
 mod prefs;
 mod private_staging;
 mod screen_viewer;
+#[cfg(feature = "plugged-in-live")]
+mod screen_viewer_host;
 mod secrets;
 mod secrets_actions;
 mod state;

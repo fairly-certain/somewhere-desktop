@@ -4,24 +4,32 @@
 //! (`POST /v1/devices/screen/start`), candidate ordering (Direct LAN first, Tailscale fallback),
 //! and zero-copy frame presentation through [`RuneVideoBridge`] into Rune's [`NativeSurface`].
 
+#[cfg(feature = "plugged-in-live")]
 use std::fmt;
+#[cfg(any(test, feature = "plugged-in-live"))]
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "plugged-in-live")]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "plugged-in-live")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "plugged-in-live")]
 use plugged_in_desktop_surface::RuneVideoBridge;
-use plugged_in_media::VideoFrame;
+#[cfg(feature = "plugged-in-live")]
 use plugged_in_platform::BufferProfile;
+#[cfg(any(test, feature = "plugged-in-live"))]
 use plugged_in_protocol::{CandidateKind, ScreenShareAnswer};
-use plugged_in_session::{
-    CursorUpdate, FramePresentation, PinnedViewerConfig, PinnedViewerHandle, ScreenShareHost,
-    SessionLinkStatus, SessionStats, SessionTransportKind, spawn_pinned_viewer,
-};
+#[cfg(feature = "plugged-in-live")]
+use plugged_in_session::{PinnedViewerConfig, PinnedViewerHandle, spawn_pinned_viewer};
+#[cfg(feature = "plugged-in-live")]
 use plugged_in_transport::{NodeId, PathKind, QuicPeer, TrafficClass};
 use rune::{AppHandle, NativeSurface};
+#[cfg(any(test, feature = "plugged-in-live"))]
 use serde_json::Value;
 use sw_client_core::Core;
 
+#[cfg(feature = "plugged-in-live")]
+use crate::screen_viewer_host::SomewhereScreenHost;
 use crate::state::AppState;
 
 /// Pure UI-facing state for an active (or connecting) zero-copy GPU screen-viewing session.
@@ -126,6 +134,7 @@ impl ScreenViewerState {
     }
 
     /// Records the negotiated session identity and host-authoritative mode/input flags.
+    #[cfg(feature = "plugged-in-live")]
     pub(crate) fn mark_negotiated(
         &mut self,
         session_id: String,
@@ -168,7 +177,31 @@ pub(crate) fn source_mode_label(mode: &str) -> &'static str {
     }
 }
 
+/// Runtime-free candidate path classification mirroring `plugged_in_transport::PathKind`
+/// so default builds stay free of `tokio` and `quinn`.
+#[cfg(any(test, feature = "plugged-in-live"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewerPathKind {
+    DirectLan,
+    Tailscale,
+}
+
+#[cfg(any(test, feature = "plugged-in-live"))]
+fn parse_node_id_bytes(hex_str: &str) -> Result<[u8; 32], String> {
+    let s = hex_str.trim();
+    if s.len() != 64 {
+        return Err(format!("expected 64 hex chars, got {}", s.len()));
+    }
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[idx * 2..idx * 2 + 2], 16)
+            .map_err(|e| format!("invalid hex byte at {}: {e}", idx * 2))?;
+    }
+    Ok(out)
+}
+
 /// Decoded and validated `/v1/devices/screen/start` response.
+#[cfg(any(test, feature = "plugged-in-live"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedScreenStart {
     pub(crate) session_id: String,
@@ -176,14 +209,15 @@ pub(crate) struct ParsedScreenStart {
     pub(crate) peer_label: String,
     pub(crate) source_mode: String,
     pub(crate) allow_input: bool,
-    pub(crate) expected_host: NodeId,
-    pub(crate) candidates: Vec<(SocketAddr, PathKind)>,
+    pub(crate) expected_host_bytes: [u8; 32],
+    pub(crate) candidates: Vec<(SocketAddr, ViewerPathKind)>,
 }
 
 /// Parses and validates `{ session_id, peer, peer_label, answer }` from `POST /v1/devices/screen/start`.
 ///
 /// Orders candidates with `DirectLan` first and `Tailscale` fallback, and honors host-authoritative
 /// `answer.allow_input` and `answer.source_mode`.
+#[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) fn parse_screen_start_response(
     raw: &str,
     fallback_peer: &str,
@@ -218,7 +252,6 @@ pub(crate) fn parse_screen_start_response(
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_label)
         .to_owned();
-
     let cleanup_peer = Some(peer_daemon.clone());
 
     let Some(answer_val) = root.get("answer") else {
@@ -235,7 +268,6 @@ pub(crate) fn parse_screen_start_response(
             format!("failed to decode ScreenShareAnswer: {e}"),
         )
     })?;
-
     let resolved_session_id = session_id.unwrap_or_else(|| answer.session_id.clone());
     if resolved_session_id.trim().is_empty() {
         return Err((
@@ -245,8 +277,7 @@ pub(crate) fn parse_screen_start_response(
         ));
     }
     let cleanup_sid = Some(resolved_session_id.clone());
-
-    let expected_host = NodeId::from_hex(&answer.host_node_id).map_err(|e| {
+    let expected_host_bytes = parse_node_id_bytes(&answer.host_node_id).map_err(|e| {
         (
             cleanup_peer.clone(),
             cleanup_sid.clone(),
@@ -258,8 +289,8 @@ pub(crate) fn parse_screen_start_response(
     let mut tailscale = Vec::new();
     for cand in &answer.candidates {
         match cand.kind {
-            CandidateKind::DirectLan => lan.push((cand.addr, PathKind::DirectLan)),
-            CandidateKind::Tailscale => tailscale.push((cand.addr, PathKind::Tailscale)),
+            CandidateKind::DirectLan => lan.push((cand.addr, ViewerPathKind::DirectLan)),
+            CandidateKind::Tailscale => tailscale.push((cand.addr, ViewerPathKind::Tailscale)),
         }
     }
     lan.extend(tailscale);
@@ -277,9 +308,43 @@ pub(crate) fn parse_screen_start_response(
         peer_label,
         source_mode: answer.source_mode,
         allow_input: requested_allow_input && answer.allow_input,
-        expected_host,
+        expected_host_bytes,
         candidates: lan,
     })
+}
+
+#[cfg(not(feature = "plugged-in-live"))]
+#[derive(Debug)]
+pub(crate) struct ActivePinnedViewer(std::convert::Infallible);
+
+#[cfg(not(feature = "plugged-in-live"))]
+impl Drop for ActivePinnedViewer {
+    fn drop(&mut self) {}
+}
+
+#[cfg(not(feature = "plugged-in-live"))]
+impl ActivePinnedViewer {
+    pub(crate) fn start(
+        _c: &Core,
+        _a: &AppHandle<AppState>,
+        _s: Option<NativeSurface>,
+        _d: String,
+        _l: String,
+        _m: String,
+        _i: bool,
+    ) -> Result<Self, String> {
+        Err("Live QUIC screen viewing requires `--features plugged-in-live`.".into())
+    }
+    #[must_use]
+    pub(crate) fn session_id(&self) -> &str {
+        match self.0 {}
+    }
+    #[must_use]
+    pub(crate) fn peer_daemon(&self) -> &str {
+        match self.0 {}
+    }
+    pub(crate) fn force_keyframe(&self) {}
+    pub(crate) fn shutdown(&self) {}
 }
 
 /// Owned handle to a live mutually-pinned screen viewer running on `DeviceWorker`.
@@ -288,6 +353,7 @@ pub(crate) fn parse_screen_start_response(
 /// `PinnedViewerHandle::drop` can flush `ReleaseAll` + `CONNECTION_CLOSE` (`wait_idle`) and
 /// join the viewer OS thread while the Tokio runtime driving `QuicPeer`'s `EndpointDriver`
 /// is still alive.
+#[cfg(feature = "plugged-in-live")]
 pub(crate) struct ActivePinnedViewer {
     handle: PinnedViewerHandle,
     session_id: String,
@@ -295,6 +361,7 @@ pub(crate) struct ActivePinnedViewer {
     _rt: tokio::runtime::Runtime,
 }
 
+#[cfg(feature = "plugged-in-live")]
 impl fmt::Debug for ActivePinnedViewer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ActivePinnedViewer")
@@ -305,6 +372,7 @@ impl fmt::Debug for ActivePinnedViewer {
     }
 }
 
+#[cfg(feature = "plugged-in-live")]
 impl ActivePinnedViewer {
     /// Negotiates a mutually-pinned screen session via `swd` and spawns the zero-copy GPU viewer.
     pub(crate) fn start(
@@ -386,11 +454,24 @@ impl ActivePinnedViewer {
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
         });
 
+        let expected_host = NodeId(parsed.expected_host_bytes);
+        let live_candidates = parsed
+            .candidates
+            .into_iter()
+            .map(|(addr, kind)| {
+                let pk = match kind {
+                    ViewerPathKind::DirectLan => PathKind::DirectLan,
+                    ViewerPathKind::Tailscale => PathKind::Tailscale,
+                };
+                (addr, pk)
+            })
+            .collect();
+
         let handle = spawn_pinned_viewer(
             PinnedViewerConfig {
                 peer,
-                expected_host: parsed.expected_host,
-                candidates: parsed.candidates,
+                expected_host,
+                candidates: live_candidates,
                 allow_input: parsed.allow_input,
             },
             host,
@@ -425,193 +506,15 @@ impl ActivePinnedViewer {
     }
 }
 
-struct SomewhereScreenHost {
-    surface: NativeSurface,
-    bridge: Mutex<RuneVideoBridge>,
-    app: AppHandle<AppState>,
-    session_id: String,
-    /// Latest-wins cursor slot + coalescing flag so 120 Hz `PICR` updates never flood Rune UI.
-    pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
-    cursor_update_scheduled: Arc<AtomicBool>,
-}
-
-impl ScreenShareHost for SomewhereScreenHost {
-    fn on_video_frame(&self, frame: &VideoFrame, _is_warmup: bool) -> FramePresentation {
-        let mut bridge = self
-            .bridge
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match bridge.push_frame(&self.surface, frame) {
-            Ok(res) => FramePresentation {
-                presented: true,
-                zero_copy: res.used_zero_copy,
-                used_nv12_renderer: res.used_nv12_renderer,
-                gpu_ms: res
-                    .gpu_timing
-                    .map_or(0.0, |gt| gt.gpu_done_us as f64 / 1000.0),
-            },
-            Err(_) => FramePresentation::default(),
-        }
-    }
-
-    fn presented_frame_count(&self) -> Option<u64> {
-        Some(self.surface.counts().1)
-    }
-
-    fn on_transport_discovered(&self, kind: SessionTransportKind, _label: String) {
-        let transport_label = match kind {
-            SessionTransportKind::DirectLan => "Direct LAN",
-            SessionTransportKind::TailscaleDirect => "Tailscale",
-            SessionTransportKind::DerpRelay => "Tailscale DERP",
-        };
-        let sid = self.session_id.clone();
-        self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
-                s.devices.screen_viewer.transport_label = transport_label.to_owned();
-            }
-        });
-    }
-
-    fn on_peer_connected(&self, _peer_addr: SocketAddr) {
-        let sid = self.session_id.clone();
-        self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
-                s.devices.screen_viewer.active = true;
-                s.devices.screen_viewer.connecting = false;
-                s.devices.screen_viewer.status_label = "Live".into();
-                s.devices.screen_viewer.error = None;
-            }
-        });
-    }
-
-    fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {
-        let sid = self.session_id.clone();
-        self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
-                let peer = s.devices.screen_viewer.peer_daemon.clone();
-                let reason = s
-                    .devices
-                    .screen_viewer
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Disconnected from remote screen host".into());
-                s.devices.screen_viewer.reset(Some(reason));
-                if let Some(worker) = &s.backend {
-                    worker.send(crate::backend::BackendCommand::DeviceScreenStop {
-                        peer,
-                        session_id: Some(sid),
-                    });
-                }
-            }
-        });
-    }
-
-    fn on_stats(&self, stats: SessionStats) {
-        let status_label = match stats.status {
-            SessionLinkStatus::Waiting => "Connecting",
-            SessionLinkStatus::Live => "Live",
-            SessionLinkStatus::IdleSkipping => "Idle",
-            SessionLinkStatus::Degraded => "Degraded",
-        };
-        let sid = self.session_id.clone();
-        self.app.update(move |s, _tx| {
-            let sv = &mut s.devices.screen_viewer;
-            if sv.session_id.as_deref() != Some(sid.as_str()) {
-                return;
-            }
-            sv.connecting = stats.status == SessionLinkStatus::Waiting;
-            sv.status_label = status_label.to_owned();
-            if stats.width > 0 && stats.height > 0 {
-                sv.width = stats.width;
-                sv.height = stats.height;
-            }
-            sv.fps = stats.fps;
-            sv.bitrate_mbps = stats.bitrate_mbps;
-            sv.zero_copy = stats.zero_copy;
-            sv.frames_rendered = stats.frames_rendered;
-            if let Some(note) = stats.notice
-                && note.to_ascii_lowercase().starts_with("error")
-            {
-                sv.error = Some(note);
-            }
-        });
-    }
-
-    fn on_cursor(&self, cursor: CursorUpdate) {
-        {
-            let mut slot = self
-                .pending_cursor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some(cursor);
-        }
-        if self
-            .cursor_update_scheduled
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let pending = Arc::clone(&self.pending_cursor);
-            let scheduled = Arc::clone(&self.cursor_update_scheduled);
-            let sid = self.session_id.clone();
-            self.app.update_if(move |s, _tx| {
-                scheduled.store(false, Ordering::Release);
-                let latest = pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                let Some(c) = latest else {
-                    return false;
-                };
-                let sv = &mut s.devices.screen_viewer;
-                if sv.session_id.as_deref() != Some(sid.as_str()) {
-                    return false;
-                }
-                let nx = c.norm_x.clamp(0.0, 1.0);
-                let ny = c.norm_y.clamp(0.0, 1.0);
-                let changed = sv.cursor_visible != c.visible
-                    || (sv.cursor_x - nx).abs() > 0.0005
-                    || (sv.cursor_y - ny).abs() > 0.0005;
-                sv.cursor_visible = c.visible;
-                sv.cursor_x = nx;
-                sv.cursor_y = ny;
-                changed
-            });
-        }
-    }
-
-    fn on_rtt_ms(&self, rtt_ms: f64) {
-        let sid = self.session_id.clone();
-        self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
-                s.devices.screen_viewer.rtt_ms = rtt_ms;
-            }
-        });
-    }
-
-    fn on_notice(&self, message: String) {
-        let sid = self.session_id.clone();
-        let lower = message.to_ascii_lowercase();
-        let is_err =
-            lower.starts_with("error") || lower.contains("failed") || lower.contains("timed out");
-        self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() != Some(sid.as_str()) {
-                return;
-            }
-            if is_err {
-                s.devices.screen_viewer.error = Some(message.clone());
-                s.devices.screen_viewer.connecting = false;
-                s.set_error(message);
-            } else {
-                s.set_toast(message);
-            }
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    #[cfg(feature = "plugged-in-live")]
+    use plugged_in_media::VideoFrame;
+    #[cfg(feature = "plugged-in-live")]
+    use plugged_in_session::{FramePresentation, ScreenShareHost};
+    #[cfg(feature = "plugged-in-live")]
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn parse_screen_start_orders_direct_lan_before_tailscale_and_honors_host_flags() {
@@ -650,12 +553,12 @@ mod tests {
         assert_eq!(parsed.source_mode, "virtual");
         assert!(!parsed.allow_input);
         assert_eq!(parsed.candidates.len(), 2);
-        assert_eq!(parsed.candidates[0].1, PathKind::DirectLan);
+        assert_eq!(parsed.candidates[0].1, ViewerPathKind::DirectLan);
         assert_eq!(
             parsed.candidates[0].0,
             "192.168.0.65:51000".parse::<SocketAddr>().unwrap()
         );
-        assert_eq!(parsed.candidates[1].1, PathKind::Tailscale);
+        assert_eq!(parsed.candidates[1].1, ViewerPathKind::Tailscale);
         assert_eq!(
             parsed.candidates[1].0,
             "100.64.0.10:51000".parse::<SocketAddr>().unwrap()
@@ -693,6 +596,7 @@ mod tests {
         assert!(err.2.contains("no dialable QUIC candidates"));
     }
 
+    #[cfg(feature = "plugged-in-live")]
     #[test]
     fn viewer_quic_runtime_drives_client_peer_across_spawn_pinned_viewer_thread() {
         struct CountingSink {
