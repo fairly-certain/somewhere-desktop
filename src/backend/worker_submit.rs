@@ -24,12 +24,13 @@ pub(super) fn handle_submit_intent(
     arguments_json: String,
     summary: String,
     machine: Option<String>,
+    context: Option<String>,
     forward_port: Option<u16>,
     open_when_ready: bool,
 ) {
     let clear_machine = machine.clone();
     let is_vpn = capability.starts_with("vpn.");
-    match core.submit(capability.clone(), arguments_json, None) {
+    match core.submit_in_context(capability.clone(), arguments_json, None, context.clone()) {
         Ok(sub) => match sub.outcome {
             Outcome::Accepted => {
                 if let Some(op) = sub.operation {
@@ -58,7 +59,7 @@ pub(super) fn handle_submit_intent(
                         stages: vec![op.state.clone()],
                         error: error.clone(),
                         machine: machine.clone(),
-                        context: None,
+                        context,
                         owner_label: None,
                         forward_port,
                         forward_listen,

@@ -403,6 +403,15 @@ impl AppState {
             return;
         }
         let summary = summary.into();
+        let intent_context = machine
+            .as_deref()
+            .and_then(|target| {
+                self.machines
+                    .iter()
+                    .find(|row| row.unique_key() == target)
+                    .map(|row| row.context_label().to_owned())
+            })
+            .or_else(|| self.workspace_filter.clone());
         if let Some(backend) = &self.backend {
             if let Some(ref target) = machine
                 && capability != sw_names::MACHINE_FORWARD_V1
@@ -417,6 +426,7 @@ impl AppState {
                 arguments_json,
                 summary: summary.clone(),
                 machine,
+                context: intent_context,
                 forward_port,
                 open_when_ready: false,
             });
@@ -441,7 +451,7 @@ impl AppState {
                     stages: vec!["accepted".into()],
                     error: None,
                     machine,
-                    context: Some(self.context_name.clone()),
+                    context: intent_context.or_else(|| Some(self.context_name.clone())),
                     owner_label: None,
                     forward_port,
                     forward_listen: forward_port.map(|p| format!("http://127.0.0.1:{p}/")),

@@ -59,6 +59,7 @@ pub(crate) enum BackendCommand {
         arguments_json: String,
         summary: String,
         machine: Option<String>,
+        context: Option<String>,
         forward_port: Option<u16>,
         open_when_ready: bool,
     },

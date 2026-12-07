@@ -93,6 +93,12 @@ fn ensure_core(
     }
     match repair::open_core_with_recovery(config) {
         Ok((core, migrated)) => {
+            let host_snap =
+                crate::host_config::load_host_config_dir(&crate::host_config::resolve_config_dir());
+            if !host_snap.active_context.is_empty() {
+                drop(core.set_context(Some(host_snap.active_context)));
+            }
+            core.set_all_contexts(true);
             if migrated {
                 push_notice(
                     app,
@@ -279,6 +285,7 @@ pub(crate) fn run_worker(
                 arguments_json,
                 summary,
                 machine,
+                context,
                 forward_port,
                 open_when_ready,
             } => {
@@ -294,6 +301,7 @@ pub(crate) fn run_worker(
                         arguments_json,
                         summary,
                         machine,
+                        context,
                         forward_port,
                         open_when_ready,
                     );

@@ -40,8 +40,8 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bb
 plugged-in-live = ["plugged-in-core/engine", "dep:plugged-in-platform"]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "86be7f26af688635f1fd585efe1a81b15450bde4" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "86be7f26af688635f1fd585efe1a81b15450bde4" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "6ade8c07d78d48e6bde19d396785c42771acee25" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "6ade8c07d78d48e6bde19d396785c42771acee25" }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "950c9642d97cbc678b47819c55310fd7e532035a", default-features = false }
 plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "950c9642d97cbc678b47819c55310fd7e532035a", optional = true }
 plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "950c9642d97cbc678b47819c55310fd7e532035a" }
@@ -54,7 +54,7 @@ serde_json = "1"
 toml_edit = "0.25"
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "86be7f26af688635f1fd585efe1a81b15450bde4", features = ["fake-daemon"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "6ade8c07d78d48e6bde19d396785c42771acee25", features = ["fake-daemon"] }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "950c9642d97cbc678b47819c55310fd7e532035a", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 

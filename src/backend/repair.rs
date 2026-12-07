@@ -342,6 +342,7 @@ pub(crate) fn handle_resolve_preview(
                     arguments_json: fwd_args.to_string(),
                     summary: format!("Forward {machine} :{port}"),
                     machine: Some(machine_key),
+                    context: None,
                     forward_port: Some(port),
                     open_when_ready: open_in_browser,
                 }));
