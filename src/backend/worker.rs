@@ -580,11 +580,10 @@ pub(crate) fn run_worker(
         }
     }
 
-    // Graceful quit: queue the goodbye ahead of DeviceWorker's Shutdown. Only when already
-    // connected, so quitting never dials `swd`; `shutdown_bounded` caps the wait at 800 ms.
-    if let Some(core) = core_slot.take() {
-        device_worker.enqueue_presleep(core, "sleep", "desktop-shutdown");
-    }
+    // Note: quitting the desktop GUI client must NOT emit `presleep(sleep)`, because `swd`
+    // continues running in the background and observes real OS sleep directly (`IORegisterForSystemPower`
+    // on macOS / `login1` `PrepareForSleep` on Linux).
+    drop(core_slot.take());
 
     if let Some(prev) = active_logs.take() {
         prev.cancel();
