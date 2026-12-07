@@ -125,6 +125,7 @@ fn main() {
         #[cfg(feature = "plugged-in-live")]
         {
             let mut st = AppState::live(socket_path, prefs_path, worker);
+            st.devices.permissions = plugged_in_platform::probe_permissions();
             st.devices.link = live_plugged_in;
             st
         }

@@ -1536,9 +1536,35 @@ mod tests {
         );
         rt_dev.frame(0.0);
         assert!(rt_dev.find("devices-status").is_some());
+        assert!(rt_dev.find("devices-permissions-card").is_some());
+        for kind in plugged_in_protocol::PermissionKind::ALL {
+            assert!(
+                rt_dev
+                    .find(&format!("devices-perm-row-{}", kind.key()))
+                    .is_some(),
+                "missing permission row for {kind:?}"
+            );
+        }
         assert!(!rt_dev.state.devices.is_remote_focus());
         click(&mut rt_dev, "devices-toggle-focus");
         assert!(rt_dev.state.devices.is_remote_focus());
+
+        // Missing Accessibility surfaces inline banner inside the Devices status card.
+        let mut missing_ax = AppState::scene_devices();
+        for entry in &mut missing_ax.devices.permissions.entries {
+            if entry.kind == plugged_in_protocol::PermissionKind::Accessibility {
+                entry.status = plugged_in_protocol::PermissionStatus::Missing;
+            }
+        }
+        let mut rt_ax = Runtime::new(
+            missing_ax,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt_ax.frame(0.0);
+        assert!(rt_ax.find("devices-accessibility-banner").is_some());
+        assert!(rt_ax.find("devices-grant-accessibility").is_some());
 
         // Verify Windows OS capability renders the unsupported notice and withholds focus controls.
         let mut win_state = AppState::scene_devices();

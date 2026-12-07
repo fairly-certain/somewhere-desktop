@@ -6,7 +6,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use plugged_in_core::{EngineSnapshot, FocusOwner, KvmRole};
-use plugged_in_protocol::{Edge, ReceiverTelemetry};
+use plugged_in_protocol::{
+    Edge, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus, ReceiverTelemetry,
+};
 use rune::TextEdit;
 
 use crate::nav::Section;
@@ -85,6 +87,29 @@ impl AppState {
             kvm_edge: Edge::Right,
             kvm_addr_input: TextEdit::new("192.168.0.65:24910"),
             kvm_enabled: true,
+            permissions: PermissionReport {
+                os_label: "macOS (Apple Silicon)".into(),
+                app_bundle_path: Some("/Applications/Somewhere.app".into()),
+                responsible_app: "Somewhere.app".into(),
+                entries: vec![
+                    PermissionEntry::new(
+                        PermissionKind::Accessibility,
+                        PermissionStatus::Granted,
+                        "Granted via macOS Accessibility (CGEventTap / CGEventPost ready).",
+                    ),
+                    PermissionEntry::new(
+                        PermissionKind::ScreenRecording,
+                        PermissionStatus::Missing,
+                        "Enable Somewhere.app in Screen & System Audio Recording, then click Relaunch Somewhere.",
+                    ),
+                    PermissionEntry::new(
+                        PermissionKind::FullDiskAccess,
+                        PermissionStatus::Missing,
+                        "Prepared for VM disk images & backups — click Reveal in Finder and drag Somewhere.app into Full Disk Access.",
+                    ),
+                ],
+            },
+            waiting_for_permission: None,
             scene_preview: true,
         };
         s

@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use plugged_in_core::{CoalescingHost, EngineSnapshot, FocusOwner, KvmRole};
-use plugged_in_protocol::Edge;
+use plugged_in_protocol::{Edge, PermissionKind, PermissionReport, PermissionStatus};
 use rune::{AppHandle, TextEdit};
 
 use crate::nav::Section;
@@ -29,6 +29,8 @@ pub(crate) struct DevicesState {
     pub(crate) kvm_edge: Edge,
     pub(crate) kvm_addr_input: TextEdit,
     pub(crate) kvm_enabled: bool,
+    pub(crate) permissions: PermissionReport,
+    pub(crate) waiting_for_permission: Option<PermissionKind>,
     /// True only in deterministic fixture scenes so live builds never fabricate focus transitions.
     pub(crate) scene_preview: bool,
 }
@@ -43,6 +45,8 @@ impl Default for DevicesState {
             kvm_edge: Edge::Right,
             kvm_addr_input: TextEdit::new("192.168.0.65:24910"),
             kvm_enabled: false,
+            permissions: PermissionReport::default(),
+            waiting_for_permission: None,
             scene_preview: false,
         }
     }
@@ -111,6 +115,22 @@ impl DevicesState {
             format!("Invalid KVM address {raw:?} (expected <ip>:<port>, e.g. 192.168.0.65:24910)")
         })?;
         if let Some(link) = &self.link {
+            if cfg!(target_os = "macos")
+                && self.permissions.is_missing(PermissionKind::Accessibility)
+            {
+                self.kvm_enabled = false;
+                self.waiting_for_permission = Some(PermissionKind::Accessibility);
+                link.watch_permission_for_kvm(
+                    PermissionKind::Accessibility,
+                    self.kvm_role,
+                    addr,
+                    self.kvm_edge,
+                );
+                return Ok(
+                    "Opening System Settings -> Accessibility; mouse sharing starts automatically once enabled",
+                );
+            }
+            self.waiting_for_permission = None;
             self.kvm_enabled = true;
             link.start_kvm(self.kvm_role, addr, self.kvm_edge);
             Ok(match self.kvm_role {
@@ -118,6 +138,14 @@ impl DevicesState {
                 KvmRole::Receiver => "Mouse & keyboard sharing (receiver) listening",
             })
         } else if self.scene_preview {
+            if cfg!(target_os = "macos")
+                && self.permissions.is_missing(PermissionKind::Accessibility)
+            {
+                self.kvm_enabled = false;
+                self.waiting_for_permission = Some(PermissionKind::Accessibility);
+                return Ok("Waiting for Accessibility permission (preview)");
+            }
+            self.waiting_for_permission = None;
             self.kvm_enabled = true;
             let mut next = (*self.snapshot).clone();
             next.running = true;
@@ -135,6 +163,7 @@ impl DevicesState {
     /// Stop standalone KVM mouse/keyboard sharing cleanly.
     pub(crate) fn stop_kvm(&mut self) -> &'static str {
         self.kvm_enabled = false;
+        self.waiting_for_permission = None;
         if let Some(link) = &self.link {
             link.stop_kvm();
         } else if self.scene_preview {
@@ -145,10 +174,70 @@ impl DevicesState {
 
     /// 1-click ON/OFF toggle for standalone KVM mouse/keyboard sharing.
     pub(crate) fn toggle_kvm(&mut self) -> Result<&'static str, String> {
-        if self.kvm_enabled || self.snapshot.running {
+        if self.kvm_enabled || self.snapshot.running || self.waiting_for_permission.is_some() {
             Ok(self.stop_kvm())
         } else {
             self.start_kvm_from_input()
+        }
+    }
+
+    /// Trigger the native OS permission prompt/deep-link for `kind` (or simulate grant in preview).
+    pub(crate) fn request_permission(
+        &mut self,
+        kind: PermissionKind,
+    ) -> Result<&'static str, String> {
+        if let Some(link) = &self.link {
+            link.request_permission(kind);
+            Ok("Opening OS privacy settings...")
+        } else if self.scene_preview {
+            for entry in &mut self.permissions.entries {
+                if entry.kind == kind {
+                    entry.status = PermissionStatus::Granted;
+                    entry.detail = format!("Granted ({})", kind.title());
+                }
+            }
+            if self.waiting_for_permission == Some(kind) {
+                self.waiting_for_permission = None;
+            }
+            Ok("Permission granted (preview)")
+        } else {
+            Err("Build with --features plugged-in-live to request live OS permissions".into())
+        }
+    }
+
+    /// Re-probe live OS permission statuses.
+    pub(crate) fn refresh_permissions(&mut self) -> Result<&'static str, String> {
+        if let Some(link) = &self.link {
+            link.refresh_permissions();
+            Ok("Refreshing OS permission statuses...")
+        } else if self.scene_preview {
+            Ok("Permission statuses refreshed (preview)")
+        } else {
+            Err("Build with --features plugged-in-live to refresh OS permissions".into())
+        }
+    }
+
+    /// Reveal the running app bundle in Finder (for dragging into macOS Full Disk Access).
+    pub(crate) fn reveal_app_in_finder(&self) -> Result<&'static str, String> {
+        if let Some(link) = &self.link {
+            link.reveal_app_in_finder();
+            Ok("Revealing Somewhere.app in Finder...")
+        } else if self.scene_preview {
+            Ok("Revealed /Applications/Somewhere.app in Finder (preview)")
+        } else {
+            Err("Build with --features plugged-in-live to reveal app in Finder".into())
+        }
+    }
+
+    /// Relaunch the running `.app` bundle after granting Screen Recording or Full Disk Access.
+    pub(crate) fn relaunch_app(&self) -> Result<&'static str, String> {
+        if let Some(link) = &self.link {
+            link.relaunch_app();
+            Ok("Relaunching Somewhere.app...")
+        } else if self.scene_preview {
+            Ok("Relaunching Somewhere.app (preview)")
+        } else {
+            Err("Build with --features plugged-in-live to relaunch app".into())
         }
     }
 
@@ -242,11 +331,154 @@ pub(crate) fn make_rune_host(app: AppHandle<AppState>) -> Arc<RuneCoalescingHost
     host
 }
 
+#[cfg(feature = "plugged-in-live")]
+enum PermWorkerCmd {
+    Refresh,
+    Request(PermissionKind),
+    WatchForKvm {
+        kind: PermissionKind,
+        role: KvmRole,
+        addr: SocketAddr,
+        edge: Edge,
+    },
+    CancelWatch,
+    RevealInFinder,
+    Relaunch,
+}
+
+#[cfg(feature = "plugged-in-live")]
+fn run_perm_worker(
+    rx: &std::sync::mpsc::Receiver<PermWorkerCmd>,
+    app: &AppHandle<AppState>,
+    controller: &plugged_in_core::KvmController,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    type PendingKvm = (KvmRole, SocketAddr, Edge);
+    let mut active_watch: Option<(PermissionKind, Option<PendingKvm>, u32)> = None;
+
+    loop {
+        let next = match active_watch {
+            Some(_) => match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            },
+        };
+
+        if let Some(cmd) = next {
+            match cmd {
+                PermWorkerCmd::Refresh => {
+                    let report = plugged_in_platform::probe_permissions();
+                    app.update(move |s, _tx| {
+                        s.devices.permissions = report;
+                    });
+                }
+                PermWorkerCmd::Request(kind) => {
+                    let req_err = plugged_in_platform::request_and_open_settings(kind).err();
+                    let report = plugged_in_platform::probe_permissions();
+                    let err_msg = req_err.map(|e| format!("{}: {e}", kind.title()));
+                    app.update(move |s, _tx| {
+                        s.devices.permissions = report;
+                        if let Some(msg) = err_msg {
+                            s.set_error(msg);
+                        }
+                    });
+                    if cfg!(target_os = "macos") && kind == PermissionKind::Accessibility {
+                        active_watch = Some((kind, None, 120));
+                    }
+                }
+                PermWorkerCmd::WatchForKvm {
+                    kind,
+                    role,
+                    addr,
+                    edge,
+                } => {
+                    if let Err(err) = plugged_in_platform::request_and_open_settings(kind) {
+                        let msg = format!("Could not open {} settings: {err}", kind.title());
+                        app.update(move |s, _tx| {
+                            s.set_error(msg);
+                        });
+                    }
+                    active_watch = Some((kind, Some((role, addr, edge)), 240));
+                }
+                PermWorkerCmd::CancelWatch => {
+                    active_watch = None;
+                }
+                PermWorkerCmd::RevealInFinder => {
+                    let res = plugged_in_platform::reveal_current_app_in_finder();
+                    app.update(move |s, _tx| match res {
+                        Ok(()) => s.set_toast(
+                            "Revealed Somewhere.app in Finder (drag into System Settings if needed)",
+                        ),
+                        Err(err) => s.set_error(format!("Could not reveal app in Finder: {err}")),
+                    });
+                }
+                PermWorkerCmd::Relaunch => {
+                    if let Err(err) = plugged_in_platform::relaunch_current_app() {
+                        let msg = format!("Relaunch unavailable: {err}");
+                        app.update(move |s, _tx| {
+                            s.set_error(msg);
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Timeout tick: poll the watched permission live (500 ms cadence, zero std::thread::sleep).
+        if let Some((kind, pending_kvm, remaining)) = active_watch {
+            if plugged_in_platform::check_permission(kind) == PermissionStatus::Granted {
+                let report = plugged_in_platform::probe_permissions();
+                if let Some((role, addr, edge)) = pending_kvm {
+                    match role {
+                        KvmRole::Sender => controller.start_sender(addr, edge),
+                        KvmRole::Receiver => controller.start_receiver(
+                            addr,
+                            edge,
+                            plugged_in_platform::ModifierPolicy::Physical,
+                        ),
+                    }
+                }
+                app.update(move |s, _tx| {
+                    s.devices.permissions = report;
+                    s.devices.waiting_for_permission = None;
+                    if pending_kvm.is_some() {
+                        s.devices.kvm_enabled = true;
+                        s.set_toast("Accessibility granted! Mouse & keyboard sharing started");
+                    } else {
+                        s.set_toast("Accessibility permission granted");
+                    }
+                });
+                active_watch = None;
+            } else if remaining <= 1 {
+                let report = plugged_in_platform::probe_permissions();
+                app.update(move |s, _tx| {
+                    s.devices.permissions = report;
+                    if s.devices.waiting_for_permission == Some(kind) {
+                        s.devices.waiting_for_permission = None;
+                    }
+                });
+                active_watch = None;
+            } else {
+                active_watch = Some((kind, pending_kvm, remaining - 1));
+            }
+        }
+    }
+}
+
 /// Cloneable UI-to-engine control handle (`Debug + Clone` to match `AppState`).
 #[derive(Clone)]
 pub(crate) struct PluggedInHandle {
     #[cfg(feature = "plugged-in-live")]
     controller: plugged_in_core::KvmController,
+    #[cfg(feature = "plugged-in-live")]
+    perm_tx: std::sync::mpsc::Sender<PermWorkerCmd>,
     #[cfg(not(feature = "plugged-in-live"))]
     _stub: (),
 }
@@ -262,6 +494,7 @@ impl PluggedInHandle {
     pub(crate) fn start_kvm(&self, role: KvmRole, addr: SocketAddr, edge: Edge) {
         #[cfg(feature = "plugged-in-live")]
         {
+            drop(self.perm_tx.send(PermWorkerCmd::CancelWatch));
             match role {
                 KvmRole::Sender => self.controller.start_sender(addr, edge),
                 KvmRole::Receiver => self.controller.start_receiver(
@@ -277,10 +510,70 @@ impl PluggedInHandle {
         }
     }
 
+    /// Open privacy settings for `kind`, poll live every 500 ms, and auto-start KVM once granted.
+    pub(crate) fn watch_permission_for_kvm(
+        &self,
+        kind: PermissionKind,
+        role: KvmRole,
+        addr: SocketAddr,
+        edge: Edge,
+    ) {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            drop(self.perm_tx.send(PermWorkerCmd::WatchForKvm {
+                kind,
+                role,
+                addr,
+                edge,
+            }));
+        }
+        #[cfg(not(feature = "plugged-in-live"))]
+        {
+            let _ = (kind, role, addr, edge);
+        }
+    }
+
+    /// Request a single OS permission and open its System Settings pane.
+    pub(crate) fn request_permission(&self, kind: PermissionKind) {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            drop(self.perm_tx.send(PermWorkerCmd::Request(kind)));
+        }
+        #[cfg(not(feature = "plugged-in-live"))]
+        {
+            let _ = kind;
+        }
+    }
+
+    /// Re-probe live OS permission statuses.
+    pub(crate) fn refresh_permissions(&self) {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            drop(self.perm_tx.send(PermWorkerCmd::Refresh));
+        }
+    }
+
+    /// Reveal the running app bundle in Finder.
+    pub(crate) fn reveal_app_in_finder(&self) {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            drop(self.perm_tx.send(PermWorkerCmd::RevealInFinder));
+        }
+    }
+
+    /// Relaunch the running app bundle.
+    pub(crate) fn relaunch_app(&self) {
+        #[cfg(feature = "plugged-in-live")]
+        {
+            drop(self.perm_tx.send(PermWorkerCmd::Relaunch));
+        }
+    }
+
     /// Stop any active live KVM engine cleanly.
     pub(crate) fn stop_kvm(&self) {
         #[cfg(feature = "plugged-in-live")]
         {
+            drop(self.perm_tx.send(PermWorkerCmd::CancelWatch));
             self.controller.stop();
         }
     }
@@ -297,15 +590,16 @@ impl PluggedInHandle {
         }
     }
 
-    /// Spawn the reusable `plugged_in_core::KvmController` wired to Rune's `AppHandle`
-    /// (idle until the user clicks Enable Mouse Sharing, or auto-started if `auto_bind` is set).
+    /// Spawn the reusable `plugged_in_core::KvmController` and owned permission watcher wired to
+    /// Rune's `AppHandle` (idle until the user clicks Enable Mouse Sharing, or auto-started if
+    /// `auto_bind` is set).
     #[cfg(feature = "plugged-in-live")]
     #[must_use]
     pub(crate) fn spawn_controller(
         app: AppHandle<AppState>,
         auto_bind: Option<SocketAddr>,
     ) -> Self {
-        let host: Arc<dyn plugged_in_core::EngineHost> = make_rune_host(app);
+        let host: Arc<dyn plugged_in_core::EngineHost> = make_rune_host(app.clone());
         let controller = plugged_in_core::KvmController::spawn(host);
         if let Some(bind_addr) = auto_bind {
             controller.start_receiver(
@@ -314,7 +608,19 @@ impl PluggedInHandle {
                 plugged_in_platform::ModifierPolicy::Physical,
             );
         }
-        Self { controller }
+        let (perm_tx, perm_rx) = std::sync::mpsc::channel();
+        let worker_ctrl = controller.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(spawn): owned permission probe/watcher worker stopped when handle drops"
+        )]
+        let _spawned = std::thread::Builder::new()
+            .name("somewhere-perms-worker".into())
+            .spawn(move || run_perm_worker(&perm_rx, &app, &worker_ctrl));
+        Self {
+            controller,
+            perm_tx,
+        }
     }
 }
 

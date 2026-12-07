@@ -2,7 +2,7 @@
 //! and bounded engine log tail).
 
 use plugged_in_core::{FocusOwner, KvmRole};
-use plugged_in_protocol::Edge;
+use plugged_in_protocol::{Edge, PermissionEntry, PermissionKind, PermissionStatus};
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
 
@@ -25,13 +25,165 @@ fn metric_tile(label: &str, value: String, detail: &str, p: Paint) -> El {
         .child(text(detail).font(p.k.ty.small).color(p.muted()))
 }
 
+fn permission_row(entry: &PermissionEntry, can_act: bool, p: Paint) -> El {
+    let kind = entry.kind;
+    let (pill_label, pill_colors) = match entry.status {
+        PermissionStatus::Granted => ("Granted", p.success_colors()),
+        PermissionStatus::Missing => ("Action Needed", p.warning_colors()),
+        PermissionStatus::NotApplicable => ("N/A", p.info_colors()),
+    };
+
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_xs)
+        .child(text(kind.title()).font(p.k.ty.ui).color(p.text()))
+        .child(
+            status_pill(pill_label, pill_colors, p)
+                .role("status")
+                .label(format!("{} status: {pill_label}", kind.title())),
+        );
+    if entry.requires_relaunch && entry.status.is_missing() {
+        header = header.child(neutral_badge("Relaunch after grant", p));
+    }
+
+    let mut row_el = row()
+        .key(format!("devices-perm-row-{}", kind.key()))
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .padding(METRICS.gap_sm)
+        .radius(p.k.radius.sm)
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .child(
+            col().grow(1.0).min_w(0.0).gap(2.0).child(header).child(
+                text(&entry.detail)
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            ),
+        );
+
+    if entry.status.is_missing() {
+        let btn_label = if entry.auto_registers_in_settings {
+            "Grant & Open Settings"
+        } else {
+            "Open Settings"
+        };
+        row_el = row_el.child(
+            Button::new(btn_label)
+                .variant(ButtonVariant::Contrast)
+                .disabled(!can_act)
+                .on_press(
+                    move |s: &mut AppState| match s.devices.request_permission(kind) {
+                        Ok(msg) => s.set_toast(msg),
+                        Err(err) => s.set_error(err),
+                    },
+                )
+                .build(p.k)
+                .key(format!("devices-perm-grant-{}", kind.key()))
+                .label(format!("{btn_label} for {}", kind.title())),
+        );
+    }
+
+    row_el
+}
+
+fn permissions_card(state: &AppState, p: Paint) -> El {
+    let report = &state.devices.permissions;
+    let can_act = state.devices.can_toggle_kvm();
+
+    let mut card_el = card(p)
+        .key("devices-permissions-card")
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("System Permissions")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(neutral_badge(&report.responsible_app, p)),
+        )
+        .child(
+            text(format!(
+                "{} · Accessibility applies immediately; Screen Recording and Full Disk Access apply after relaunch.",
+                report.os_label
+            ))
+            .font(p.k.ty.small)
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(METRICS.gap_xs)
+                .items_center()
+                .child(
+                    Button::new("Refresh")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(!can_act)
+                        .on_press(|s: &mut AppState| match s.devices.refresh_permissions() {
+                            Ok(msg) => s.set_toast(msg),
+                            Err(err) => s.set_error(err),
+                        })
+                        .build(p.k)
+                        .key("devices-perms-refresh")
+                        .label("Refresh permission statuses"),
+                )
+                .child(
+                    Button::new("Reveal in Finder")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(!can_act)
+                        .on_press(|s: &mut AppState| match s.devices.reveal_app_in_finder() {
+                            Ok(msg) => s.set_toast(msg),
+                            Err(err) => s.set_error(err),
+                        })
+                        .build(p.k)
+                        .key("devices-perms-reveal")
+                        .label("Reveal Somewhere.app in Finder"),
+                )
+                .child(
+                    Button::new("Relaunch Somewhere")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(!can_act)
+                        .on_press(|s: &mut AppState| match s.devices.relaunch_app() {
+                            Ok(msg) => s.set_toast(msg),
+                            Err(err) => s.set_error(err),
+                        })
+                        .build(p.k)
+                        .key("devices-perms-relaunch")
+                        .label("Relaunch Somewhere"),
+                ),
+        );
+
+    for entry in &report.entries {
+        card_el = card_el.child(permission_row(entry, can_act, p));
+    }
+
+    card_el
+}
+
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let snap = &state.devices.snapshot;
     let connected = state.devices.is_connected();
     let remote_focus = state.devices.is_remote_focus();
+    let waiting_ax = state.devices.waiting_for_permission == Some(PermissionKind::Accessibility);
+    let missing_ax = state
+        .devices
+        .permissions
+        .is_missing(PermissionKind::Accessibility);
 
     let (status_label, status_colors) = if !state.capabilities.plugged_in {
         ("Unsupported OS", p.warning_colors())
+    } else if waiting_ax {
+        ("Waiting for Accessibility", p.warning_colors())
     } else if connected && remote_focus {
         ("Remote Focus", p.info_colors())
     } else if connected {
@@ -249,6 +401,47 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .w_full(),
         );
     } else {
+        if missing_ax || waiting_ax {
+            let warn = p.warning_colors();
+            let msg = if waiting_ax {
+                format!(
+                    "Waiting for {} in System Settings -> Privacy & Security -> Accessibility. Toggle it ON and mouse sharing will start automatically.",
+                    state.devices.permissions.responsible_app
+                )
+            } else {
+                format!(
+                    "Accessibility permission is required for {} before enabling mouse & keyboard sharing.",
+                    state.devices.permissions.responsible_app
+                )
+            };
+            let can_act = state.devices.can_toggle_kvm();
+            status_card = status_card.child(
+                row()
+                    .key("devices-accessibility-banner")
+                    .w_full()
+                    .items_center()
+                    .gap(METRICS.gap_sm)
+                    .padding(METRICS.gap_sm)
+                    .radius(p.k.radius.sm)
+                    .fill(warn.bg)
+                    .border(1.0, p.border())
+                    .child(text(msg).font(p.k.ty.small).color(warn.fg).wrap().grow(1.0))
+                    .child(
+                        Button::new("Grant & Open Settings")
+                            .variant(ButtonVariant::Contrast)
+                            .disabled(!can_act)
+                            .on_press(|s: &mut AppState| {
+                                match s.devices.request_permission(PermissionKind::Accessibility) {
+                                    Ok(m) => s.set_toast(m),
+                                    Err(e) => s.set_error(e),
+                                }
+                            })
+                            .build(p.k)
+                            .key("devices-grant-accessibility")
+                            .label("Grant Accessibility permission and open settings"),
+                    ),
+            );
+        }
         status_card = status_card.child(kvm_controls_col).child(actions);
     }
 
@@ -374,12 +567,15 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         }
     }
 
-    col()
+    let mut root = col()
         .w_full()
         .min_w(0.0)
         .gap(METRICS.gap_md)
-        .child(status_card)
-        .child(metrics_row)
+        .child(status_card);
+    if state.capabilities.plugged_in {
+        root = root.child(permissions_card(state, p));
+    }
+    root.child(metrics_row)
         .child(telemetry_card)
         .child(log_card)
 }
