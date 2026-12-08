@@ -1,6 +1,6 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check fmt clippy test pins tokens path-deps snap snap-all install install-dev open clean
+.PHONY: run build check fmt clippy test pins tokens path-deps codesign snap snap-all install install-dev open clean
 
 CARGO ?= cargo
 SCENE ?= overview
@@ -32,7 +32,10 @@ tokens:
 path-deps:
 	python3 scripts/check-path-deps.py
 
-check: pins tokens path-deps fmt clippy test
+codesign:
+	python3 scripts/check-codesign.py
+
+check: pins tokens path-deps codesign fmt clippy test
 
 snap:
 	$(CARGO) run -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"

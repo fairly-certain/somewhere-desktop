@@ -159,7 +159,12 @@ ${ICON_PLIST}
 </plist>
 EOF
 
-codesign --force --deep --sign "$CODESIGN_IDENTITY" "$STAGE_APP" >/dev/null
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  codesign --force --deep --identifier "$BUNDLE_ID" --sign "-" "$STAGE_APP" >/dev/null
+else
+  codesign --force --deep --options runtime --identifier "$BUNDLE_ID" --sign "$CODESIGN_IDENTITY" "$STAGE_APP" >/dev/null
+fi
+codesign --verify --deep --strict "$STAGE_APP"
 
 DEST_APP="$INSTALL_DIR/$APP_NAME"
 WAS_RUNNING=0
@@ -183,4 +188,7 @@ fi
 
 if [[ "$OPEN_AFTER" -eq 1 || "$WAS_RUNNING" -eq 1 ]]; then
   open -a "$DEST_APP"
+fi
+if [[ -f "$DESKTOP_DIR/../plugged-in/scripts/check-macos-codesign-contract.py" ]] && command -v python3 >/dev/null 2>&1; then
+  python3 "$DESKTOP_DIR/../plugged-in/scripts/check-macos-codesign-contract.py" --verify-installed --warn-only || true
 fi
