@@ -22,6 +22,7 @@ use plugged_in_protocol::{
     CandidateAddr, CandidateKind, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
     ScreenShareAnswer, ViewerSessionGrant, is_valid_session_binding_token,
 };
+use plugged_in_protocol::{CursorOwner, CursorShape};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, spawn_pinned_viewer,
@@ -61,6 +62,11 @@ pub(crate) struct ScreenViewerState {
     pub(crate) cursor_visible: bool,
     pub(crate) cursor_x: f32,
     pub(crate) cursor_y: f32,
+    pub(crate) cursor_shape: CursorShape,
+    pub(crate) cursor_hotspot_x: f32,
+    pub(crate) cursor_hotspot_y: f32,
+    pub(crate) cursor_scale: f32,
+    pub(crate) cursor_owner: CursorOwner,
     pub(crate) error: Option<String>,
     /// Last measured logical canvas dimensions (`[width, height]`) for cursor overlay mapping.
     pub(crate) viewport_size: [f32; 2],
@@ -89,6 +95,11 @@ impl Default for ScreenViewerState {
             cursor_visible: false,
             cursor_x: 0.5,
             cursor_y: 0.5,
+            cursor_shape: CursorShape::Arrow,
+            cursor_hotspot_x: 0.0,
+            cursor_hotspot_y: 0.0,
+            cursor_scale: 1.0,
+            cursor_owner: CursorOwner::PicrOverlay,
             error: None,
             viewport_size: [0.0, 0.0],
         }
@@ -470,7 +481,7 @@ impl ActivePinnedViewer {
                 allow_input,
                 Some(advert.control_node_id.to_hex()),
                 Some(advert.media_node_id.to_hex()),
-                Some("cert_der_sha256_v1".into()),
+                Some("spki_der_sha256_v2".into()),
                 Some("viewer_dials_host".into()),
             )
             .map_err(|e| e.to_string())?;
@@ -715,7 +726,7 @@ mod tests {
                 true,
                 Some("1".repeat(64)),
                 Some("2".repeat(64)),
-                Some("cert_der_sha256_v1".into()),
+                Some("spki_der_sha256_v2".into()),
                 Some("viewer_dials_host".into()),
             )
             .expect("fake devices_screen_start_v2");
@@ -842,7 +853,7 @@ mod tests {
             host_label: "loopback-host".into(),
             host_node_id: host_ctrl_id.to_hex(),
             host_media_node_id: Some(host_media_id.to_hex()),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             direction: ScreenDialDirection::ViewerDialsHost,
             permissions: ScreenPermission::ViewOnly,
             control_candidates: vec![CandidateAddr {

@@ -223,6 +223,7 @@ impl AppState {
             cursor_y: 0.44,
             error: None,
             viewport_size: [840.0, 460.0],
+            ..ScreenViewerState::default()
         };
 
         s.devices.federated_peers.push(FederatedDevicePeer {

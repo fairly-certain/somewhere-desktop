@@ -157,12 +157,30 @@ impl ScreenShareHost for SomewhereScreenHost {
                 }
                 let nx = c.norm_x.clamp(0.0, 1.0);
                 let ny = c.norm_y.clamp(0.0, 1.0);
-                let changed = sv.cursor_visible != c.visible
+                let effective_vis = c.visible
+                    && c.owner.picr_renders_overlay()
+                    && c.shape != plugged_in_protocol::CursorShape::Hidden;
+                let next_scale = if c.scale.is_finite() && c.scale > 0.0 {
+                    c.scale
+                } else {
+                    1.0
+                };
+                let changed = sv.cursor_visible != effective_vis
                     || (sv.cursor_x - nx).abs() > 0.0005
-                    || (sv.cursor_y - ny).abs() > 0.0005;
-                sv.cursor_visible = c.visible;
+                    || (sv.cursor_y - ny).abs() > 0.0005
+                    || sv.cursor_shape != c.shape
+                    || (sv.cursor_hotspot_x - c.hotspot_x).abs() > 0.05
+                    || (sv.cursor_hotspot_y - c.hotspot_y).abs() > 0.05
+                    || (sv.cursor_scale - next_scale).abs() > 0.003
+                    || sv.cursor_owner != c.owner;
+                sv.cursor_visible = effective_vis;
                 sv.cursor_x = nx;
                 sv.cursor_y = ny;
+                sv.cursor_shape = c.shape;
+                sv.cursor_hotspot_x = c.hotspot_x;
+                sv.cursor_hotspot_y = c.hotspot_y;
+                sv.cursor_scale = next_scale;
+                sv.cursor_owner = c.owner;
                 changed
             });
         }

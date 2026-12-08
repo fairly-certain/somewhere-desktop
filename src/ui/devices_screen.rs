@@ -3,6 +3,7 @@
 //! - Embedded zero-copy GPU `NativeSurface` live viewer card with telemetry & cursor overlay
 //! - 1-click **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
 
+use plugged_in_protocol::{CursorShape, cursor_overlay_top_left_px};
 use rune::{El, LiveRegion, SurfaceFit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
@@ -14,18 +15,14 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
 const VIEWER_CANVAS_H: f32 = 460.0;
-const CURSOR_RADIUS: f32 = 6.0;
 
-/// Maps normalized `[0.0, 1.0]` stream coordinates into letterboxed canvas coordinates
-/// matching Rune's `SurfaceFit::Fit`.
-fn norm_to_canvas(
-    norm_x: f32,
-    norm_y: f32,
+/// Computes the fitted letterbox rectangle `(ox, oy, draw_w, draw_h)` inside `(viewport_w, viewport_h)`.
+fn fitted_canvas_rect(
     viewport_w: f32,
     viewport_h: f32,
     stream_w: u32,
     stream_h: u32,
-) -> (f32, f32) {
+) -> (f32, f32, f32, f32) {
     let vw = if viewport_w > 1.0 { viewport_w } else { 820.0 };
     let vh = if viewport_h > 1.0 {
         viewport_h
@@ -33,19 +30,14 @@ fn norm_to_canvas(
         VIEWER_CANVAS_H
     };
     if stream_w == 0 || stream_h == 0 {
-        return (norm_x.clamp(0.0, 1.0) * vw, norm_y.clamp(0.0, 1.0) * vh);
+        return (0.0, 0.0, vw, vh);
     }
     let sw = stream_w as f32;
     let sh = stream_h as f32;
     let scale = (vw / sw).min(vh / sh);
     let draw_w = sw * scale;
     let draw_h = sh * scale;
-    let ox = (vw - draw_w) * 0.5;
-    let oy = (vh - draw_h) * 0.5;
-    (
-        ox + norm_x.clamp(0.0, 1.0) * draw_w,
-        oy + norm_y.clamp(0.0, 1.0) * draw_h,
-    )
+    ((vw - draw_w) * 0.5, (vh - draw_h) * 0.5, draw_w, draw_h)
 }
 
 /// Prominent warning/active banner shown at the top of the Devices pane whenever this
@@ -165,24 +157,54 @@ fn telemetry_item(label: &str, value: String, p: Paint) -> El {
 }
 
 fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
-    if !sv.cursor_visible || sv.connecting {
+    if !sv.cursor_visible
+        || !sv.cursor_owner.picr_renders_overlay()
+        || sv.cursor_shape == CursorShape::Hidden
+        || sv.connecting
+    {
         return None;
     }
-    let (cx, cy) = norm_to_canvas(
-        sv.cursor_x,
-        sv.cursor_y,
+    let (ox, oy, draw_w, draw_h) = fitted_canvas_rect(
         sv.viewport_size[0],
         sv.viewport_size[1],
         sv.width,
         sv.height,
     );
+    let (w, h, radius, accent, fallback_hx, fallback_hy) = match sv.cursor_shape {
+        CursorShape::IBeam => (4.0, 16.0, 2.0, p.info_colors().fg, 2.0, 8.0),
+        CursorShape::ResizeLeftRight => (16.0, 6.0, 3.0, p.info_colors().fg, 8.0, 3.0),
+        CursorShape::ResizeUpDown => (6.0, 16.0, 3.0, p.info_colors().fg, 3.0, 8.0),
+        CursorShape::Crosshair => (14.0, 14.0, 3.0, p.success_colors().fg, 7.0, 7.0),
+        CursorShape::NotAllowed => (12.0, 12.0, 6.0, p.danger_colors().fg, 6.0, 6.0),
+        CursorShape::Wait => (12.0, 12.0, 6.0, p.warning_colors().fg, 6.0, 6.0),
+        CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
+            (12.0, 12.0, 5.0, p.info_colors().fg, 5.0, 2.0)
+        }
+        _ => (12.0, 12.0, 6.0, p.success_colors().fg, 6.0, 6.0),
+    };
+    let (hx, hy) = if sv.cursor_hotspot_x.abs() > 0.01 || sv.cursor_hotspot_y.abs() > 0.01 {
+        (sv.cursor_hotspot_x, sv.cursor_hotspot_y)
+    } else {
+        (fallback_hx, fallback_hy)
+    };
+    let (rel_x, rel_y) = cursor_overlay_top_left_px(
+        sv.cursor_x,
+        sv.cursor_y,
+        hx,
+        hy,
+        sv.cursor_scale,
+        sv.width as f32,
+        sv.height as f32,
+        draw_w,
+        draw_h,
+    );
     Some(
         el().key("devices-screen-cursor")
             .inert()
-            .absolute((cx - CURSOR_RADIUS).max(0.0), (cy - CURSOR_RADIUS).max(0.0))
-            .size(CURSOR_RADIUS * 2.0, CURSOR_RADIUS * 2.0)
-            .radius(CURSOR_RADIUS)
-            .fill(p.success_colors().fg)
+            .absolute((ox + rel_x).max(0.0), (oy + rel_y).max(0.0))
+            .size(w, h)
+            .radius(radius)
+            .fill(accent)
             .border(2.0, p.bg_shell()),
     )
 }
