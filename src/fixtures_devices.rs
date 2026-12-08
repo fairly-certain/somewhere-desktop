@@ -9,7 +9,7 @@ use std::sync::Arc;
 use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
-    ActiveScreenSession, ActiveSeatSession, Edge, PermissionEntry, PermissionKind,
+    ActiveScreenSession, ActiveSeatSession, CursorOwner, Edge, PermissionEntry, PermissionKind,
     PermissionReport, PermissionStatus, ReceiverTelemetry,
 };
 use rune::NativeSurface;
@@ -222,6 +222,7 @@ impl AppState {
             cursor_visible: true,
             cursor_x: 0.62,
             cursor_y: 0.44,
+            cursor_owner: CursorOwner::PicrOverlay,
             error: None,
             viewport_size: [840.0, 460.0],
             ..ScreenViewerState::default()

@@ -140,7 +140,7 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
 fn viewer_status_colors(sv: &ScreenViewerState, p: Paint) -> rune_kit::StateColors {
     match sv.status_label.as_str() {
         "Live" => p.success_colors(),
-        "Connecting" | "Degraded" | "Disconnected" => p.warning_colors(),
+        "Connecting" | "Waiting for video" | "Degraded" | "Disconnected" => p.warning_colors(),
         _ => p.info_colors(),
     }
 }
@@ -395,6 +395,34 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         canvas = canvas.child(cursor);
     }
 
+    let mut canvas_stage = el().w_full().h(VIEWER_CANVAS_H).child(canvas);
+    if (sv.active || sv.connecting) && sv.frames_rendered == 0 {
+        let hint = sv.waiting_hint.clone().unwrap_or_else(|| {
+            format!("If prompted on {peer_title}, approve the one-time ScreenCast dialog.")
+        });
+        canvas_stage = canvas_stage.child(
+            col()
+                .key("devices-screen-waiting-overlay")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .gap(METRICS.gap_xs)
+                .padding(METRICS.pad_card)
+                .fill(p.bg_shell())
+                .radius(p.k.radius.sm)
+                .child(
+                    text(format!("Waiting for video stream from {peer_title}…"))
+                        .role("status")
+                        .live_region(LiveRegion::Polite)
+                        .font(p.detail_title())
+                        .color(p.text()),
+                )
+                .child(text(hint).font(p.k.ty.small).color(p.muted()).wrap()),
+        );
+    }
+
     let mut viewer_card = card(p)
         .key("devices-screen-viewer-card")
         .child(header)
@@ -410,7 +438,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         );
     }
 
-    Some(viewer_card.child(canvas))
+    Some(viewer_card.child(canvas_stage))
 }
 
 /// 1-click **View Screen** / **Sidecar Display** (or **Stop Viewing**) buttons for one peer row.

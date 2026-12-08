@@ -72,6 +72,11 @@ fn main() {
     );
     spec.min_size = Some((860.0, 560.0));
     spec.on_key = Some(ui::handle_global_shortcut);
+    spec.setup = Some(|s, waker| {
+        if let Some(ref surface) = s.devices.screen_viewer.surface {
+            surface.set_waker(waker);
+        }
+    });
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
     spec.scenes = &[

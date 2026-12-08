@@ -241,7 +241,9 @@ fn handle_canvas_pointer_move(s: &mut AppState, pe: PointerEvent, tx: &mut Tx) {
     ) {
         sv.cursor_x = nx;
         sv.cursor_y = ny;
-        sv.cursor_visible = true;
+        if sv.cursor_owner.picr_renders_overlay() {
+            sv.cursor_visible = true;
+        }
         let _sent = sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
     } else {
         tx.live_only();
@@ -270,7 +272,9 @@ fn handle_canvas_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
             ) {
                 sv.cursor_x = nx;
                 sv.cursor_y = ny;
-                sv.cursor_visible = true;
+                if sv.cursor_owner.picr_renders_overlay() {
+                    sv.cursor_visible = true;
+                }
                 let _abs = sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
                 let _btn = sv.send_input(InputKind::MouseButton, btn_code, 1, 0);
             }

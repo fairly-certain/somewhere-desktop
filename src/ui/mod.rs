@@ -2432,4 +2432,62 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn screen_viewer_shows_waiting_overlay_and_blocks_input_while_zero_frames() {
+        let mut waiting_state = AppState::scene_devices_screen();
+        waiting_state.devices.screen_viewer.connecting = true;
+        waiting_state.devices.screen_viewer.status_label = "Waiting for video".into();
+        waiting_state.devices.screen_viewer.frames_rendered = 0;
+        waiting_state.devices.screen_viewer.width = 0;
+        waiting_state.devices.screen_viewer.height = 0;
+        waiting_state.devices.screen_viewer.waiting_hint = Some(
+            "Waiting for remote video stream — approve the ScreenCast prompt on maybe.".into(),
+        );
+
+        let mut rt = Runtime::new(
+            waiting_state,
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        assert!(
+            rt.find("devices-screen-waiting-overlay").is_some(),
+            "waiting overlay must render when active/connecting with 0 rendered frames"
+        );
+        let a11y = rt.a11y_json();
+        assert!(a11y.contains("Waiting for video stream from maybe"));
+        assert!(a11y.contains("approve the ScreenCast prompt on maybe"));
+        assert!(!rt.state.devices.screen_viewer.can_send_input());
+
+        // Moving/clicking over a 0-frame canvas must NOT inject blind remote input.
+        let (cx, cy) = rt.find("devices-screen-canvas").expect("canvas");
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .input_events_forwarded(),
+            0
+        );
+
+        // Once frames arrive, waiting overlay disappears and input unlocks.
+        rt.state.devices.screen_viewer.connecting = false;
+        rt.state.devices.screen_viewer.status_label = "Live".into();
+        rt.state.devices.screen_viewer.frames_rendered = 1;
+        rt.state.devices.screen_viewer.width = 1920;
+        rt.state.devices.screen_viewer.height = 1080;
+        rt.state.devices.screen_viewer.waiting_hint = None;
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("devices-screen-waiting-overlay").is_none());
+        assert!(rt.state.devices.screen_viewer.can_send_input());
+    }
 }

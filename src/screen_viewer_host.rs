@@ -25,24 +25,71 @@ pub(super) struct SomewhereScreenHost {
     /// Latest-wins cursor slot + coalescing flag so 120 Hz `PICR` updates never flood Rune UI.
     pub(super) pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
     pub(super) cursor_update_scheduled: Arc<AtomicBool>,
+    /// Flipped once when the first non-warmup frame presents so UI transitions from
+    /// `"Waiting for video"` to `"Live"` immediately without waiting for the 4 Hz stats tick.
+    pub(super) first_frame_seen: AtomicBool,
+    /// Ensures GPU presentation or decode errors surface once without flooding UI updates.
+    pub(super) presentation_error_reported: AtomicBool,
 }
 
 impl ScreenShareHost for SomewhereScreenHost {
-    fn on_video_frame(&self, frame: &VideoFrame, _is_warmup: bool) -> FramePresentation {
+    fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
         let mut bridge = self
             .bridge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match bridge.push_frame(&self.surface, frame) {
-            Ok(res) => FramePresentation {
-                presented: true,
-                zero_copy: res.used_zero_copy,
-                used_nv12_renderer: res.used_nv12_renderer,
-                gpu_ms: res
-                    .gpu_timing
-                    .map_or(0.0, |gt| gt.gpu_done_us as f64 / 1000.0),
-            },
-            Err(_) => FramePresentation::default(),
+            Ok(res) => {
+                if !is_warmup && !self.first_frame_seen.swap(true, Ordering::AcqRel) {
+                    let sid = self.session_id.clone();
+                    let w = frame.width;
+                    let h = frame.height;
+                    self.app.update(move |s, _tx| {
+                        let sv = &mut s.devices.screen_viewer;
+                        if sv.session_id.as_deref() == Some(sid.as_str()) {
+                            sv.connecting = false;
+                            if sv.status_label == "Waiting for video"
+                                || sv.status_label == "Connecting"
+                            {
+                                sv.status_label = "Live".into();
+                            }
+                            if w > 0 && h > 0 {
+                                sv.width = w;
+                                sv.height = h;
+                            }
+                            if sv.frames_rendered == 0 {
+                                sv.frames_rendered = 1;
+                            }
+                            sv.waiting_hint = None;
+                        }
+                    });
+                }
+                FramePresentation {
+                    presented: true,
+                    zero_copy: res.used_zero_copy,
+                    used_nv12_renderer: res.used_nv12_renderer,
+                    gpu_ms: res
+                        .gpu_timing
+                        .map_or(0.0, |gt| gt.gpu_done_us as f64 / 1000.0),
+                }
+            }
+            Err(e) => {
+                if !self
+                    .presentation_error_reported
+                    .swap(true, Ordering::AcqRel)
+                {
+                    let msg = format!("Video presentation failed: {e}");
+                    eprintln!("[somewhere-desktop] {msg}");
+                    let sid = self.session_id.clone();
+                    self.app.update(move |s, _tx| {
+                        let sv = &mut s.devices.screen_viewer;
+                        if sv.session_id.as_deref() == Some(sid.as_str()) {
+                            sv.error = Some(msg);
+                        }
+                    });
+                }
+                FramePresentation::default()
+            }
         }
     }
 
@@ -67,11 +114,14 @@ impl ScreenShareHost for SomewhereScreenHost {
     fn on_peer_connected(&self, _peer_addr: SocketAddr) {
         let sid = self.session_id.clone();
         self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
-                s.devices.screen_viewer.active = true;
-                s.devices.screen_viewer.connecting = false;
-                s.devices.screen_viewer.status_label = "Live".into();
-                s.devices.screen_viewer.error = None;
+            let sv = &mut s.devices.screen_viewer;
+            if sv.session_id.as_deref() == Some(sid.as_str()) {
+                sv.active = true;
+                if sv.frames_rendered == 0 {
+                    sv.connecting = true;
+                    sv.status_label = "Waiting for video".into();
+                }
+                sv.error = None;
             }
         });
     }
@@ -103,7 +153,7 @@ impl ScreenShareHost for SomewhereScreenHost {
 
     fn on_stats(&self, stats: SessionStats) {
         let status_label = match stats.status {
-            SessionLinkStatus::Waiting => "Connecting",
+            SessionLinkStatus::Waiting => "Waiting for video",
             SessionLinkStatus::Live => "Live",
             SessionLinkStatus::IdleSkipping => "Idle",
             SessionLinkStatus::Degraded => "Degraded",
@@ -124,12 +174,45 @@ impl ScreenShareHost for SomewhereScreenHost {
             sv.bitrate_mbps = stats.bitrate_mbps;
             sv.zero_copy = stats.zero_copy;
             sv.frames_rendered = stats.frames_rendered;
-            if let Some(note) = stats.notice
-                && note.to_ascii_lowercase().starts_with("error")
-            {
-                sv.error = Some(note);
+            if stats.frames_rendered > 0 {
+                sv.waiting_hint = None;
+            }
+            if let Some(note) = stats.notice {
+                let lower = note.to_ascii_lowercase();
+                if lower.starts_with("error")
+                    || lower.contains("failed")
+                    || lower.contains("timed out")
+                {
+                    sv.error = Some(note);
+                } else if stats.frames_rendered == 0 {
+                    sv.waiting_hint = Some(note);
+                }
             }
         });
+    }
+
+    fn on_drop_event(
+        &self,
+        stage: &'static str,
+        _capture_seq: u64,
+        _frame_id: Option<u32>,
+        detail: &str,
+    ) {
+        if stage == "viewer_decode_err"
+            && !self
+                .presentation_error_reported
+                .swap(true, Ordering::AcqRel)
+        {
+            let msg = format!("Video decode error: {detail}");
+            eprintln!("[somewhere-desktop] {msg}");
+            let sid = self.session_id.clone();
+            self.app.update(move |s, _tx| {
+                let sv = &mut s.devices.screen_viewer;
+                if sv.session_id.as_deref() == Some(sid.as_str()) {
+                    sv.error = Some(msg);
+                }
+            });
+        }
     }
 
     fn on_cursor(&self, cursor: CursorUpdate) {

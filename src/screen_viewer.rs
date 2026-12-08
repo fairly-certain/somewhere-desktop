@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "plugged-in-live")]
-use plugged_in_desktop_surface::RuneVideoBridge;
+use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
 #[cfg(any(test, feature = "plugged-in-live"))]
 use plugged_in_protocol::{
     CandidateAddr, CandidateKind, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
@@ -70,6 +70,7 @@ pub(crate) struct ScreenViewerState {
     pub(crate) cursor_hotspot_y: f32,
     pub(crate) cursor_scale: f32,
     pub(crate) cursor_owner: CursorOwner,
+    pub(crate) waiting_hint: Option<String>,
     pub(crate) error: Option<String>,
     /// Last measured logical canvas dimensions (`[width, height]`) for cursor overlay mapping.
     pub(crate) viewport_size: [f32; 2],
@@ -104,7 +105,8 @@ impl Default for ScreenViewerState {
             cursor_hotspot_x: 0.0,
             cursor_hotspot_y: 0.0,
             cursor_scale: 1.0,
-            cursor_owner: CursorOwner::PicrOverlay,
+            cursor_owner: CursorOwner::EmbeddedInVideo,
+            waiting_hint: None,
             error: None,
             viewport_size: [0.0, 0.0],
         }
@@ -125,9 +127,17 @@ impl ScreenViewerState {
     }
 
     /// True when live in-window mouse/keyboard/scroll events should be forwarded to the host.
+    /// Requires at least one rendered video frame with valid dimensions so users never blindly
+    /// inject input onto a black `0`-frame waiting canvas.
     #[must_use]
     pub(crate) fn can_send_input(&self) -> bool {
-        self.active && !self.connecting && self.allow_input && !self.input_paused
+        self.active
+            && !self.connecting
+            && self.allow_input
+            && !self.input_paused
+            && self.frames_rendered > 0
+            && self.width > 0
+            && self.height > 0
     }
 
     /// Pauses or resumes live remote input forwarding; pausing immediately sends `ReleaseAll`.
@@ -183,6 +193,8 @@ impl ScreenViewerState {
         self.zero_copy = false;
         self.frames_rendered = 0;
         self.cursor_visible = false;
+        self.cursor_owner = CursorOwner::EmbeddedInVideo;
+        self.waiting_hint = None;
         self.error = None;
     }
 
@@ -207,6 +219,8 @@ impl ScreenViewerState {
         self.input_paused = false;
         self.input_sink = input_sink;
         self.status_label = "Connecting".into();
+        self.cursor_owner = CursorOwner::EmbeddedInVideo;
+        self.waiting_hint = None;
         self.error = None;
     }
 
@@ -552,12 +566,18 @@ impl ActivePinnedViewer {
         };
 
         #[cfg(target_os = "linux")]
-        let bridge = tokio::runtime::Builder::new_current_thread()
+        let bridge = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .ok()
-            .and_then(|rt| rt.block_on(RuneVideoBridge::new()).ok())
-            .unwrap_or_else(RuneVideoBridge::without_wgpu);
+            .map_err(|e| format!("create tokio runtime: {e}"))
+            .and_then(|rt| rt.block_on(RuneVideoBridge::new()))
+        {
+            Ok(bridge) => bridge,
+            Err(e) => {
+                drop(core.devices_screen_stop(Some(parsed.peer_daemon), Some(parsed.session_id)));
+                return Err(format!("failed to initialize Linux GPU video bridge: {e}"));
+            }
+        };
         #[cfg(not(target_os = "linux"))]
         let bridge = RuneVideoBridge::without_wgpu();
 
@@ -575,6 +595,7 @@ impl ActivePinnedViewer {
         });
 
         let intentional_shutdown = Arc::new(AtomicBool::new(false));
+        let surface_for_observer = surface.clone();
         let host = Arc::new(SomewhereScreenHost {
             surface,
             bridge: Mutex::new(bridge),
@@ -583,9 +604,15 @@ impl ActivePinnedViewer {
             intentional_shutdown: Arc::clone(&intentional_shutdown),
             pending_cursor: Arc::new(Mutex::new(None)),
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
+            first_frame_seen: AtomicBool::new(false),
+            presentation_error_reported: AtomicBool::new(false),
         });
 
         let handle = spawn_pinned_viewer(cfg, host);
+        let handle_for_observer = handle.clone();
+        install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
+            handle_for_observer.frame_presented(frame_id, present_ts_us);
+        });
         input_sink.attach_live(handle.clone());
 
         Ok(Self {
@@ -805,6 +832,35 @@ mod tests {
         assert_eq!(parsed.viewer_grant.control_candidates.len(), 1);
         assert_eq!(parsed.viewer_grant.media_candidates.len(), 1);
         fake.stop();
+    }
+
+    #[test]
+    fn screen_viewer_defaults_to_embedded_cursor_and_blocks_input_until_first_frame() {
+        let mut sv = ScreenViewerState::default();
+        assert_eq!(sv.cursor_owner, CursorOwner::EmbeddedInVideo);
+        assert!(!sv.can_send_input());
+
+        sv.active = true;
+        sv.connecting = false;
+        sv.allow_input = true;
+        sv.input_paused = false;
+        assert!(
+            !sv.can_send_input(),
+            "zero-frame waiting canvas must not forward blind mouse/keyboard input"
+        );
+
+        sv.frames_rendered = 1;
+        assert!(
+            !sv.can_send_input(),
+            "valid stream dimensions are required before forwarding input"
+        );
+
+        sv.width = 1920;
+        sv.height = 1080;
+        assert!(
+            sv.can_send_input(),
+            "interactive session with rendered frames and valid dimensions forwards input"
+        );
     }
 
     #[cfg(feature = "plugged-in-live")]
