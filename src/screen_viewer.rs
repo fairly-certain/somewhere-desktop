@@ -586,7 +586,7 @@ mod tests {
             "answer": {
                 "protocol_version": protocol_version,
                 "session_id": "screen-42",
-                "pin_scheme": "cert_der_sha256_v1",
+                "pin_scheme": "spki_der_sha256_v2",
                 "direction": "viewer_dials_host",
                 "host_node_id": host_ctrl,
                 "host_media_node_id": host_media,
@@ -611,7 +611,7 @@ mod tests {
                 "host_label": "maybe",
                 "host_node_id": "a".repeat(64),
                 "host_media_node_id": "b".repeat(64),
-                "pin_scheme": "cert_der_sha256_v1",
+                "pin_scheme": "spki_der_sha256_v2",
                 "direction": "viewer_dials_host",
                 "permissions": "interactive",
                 "control_candidates": ctrl_candidates,
