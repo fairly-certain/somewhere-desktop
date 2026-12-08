@@ -14,9 +14,55 @@ use rune::{AppHandle, NativeSurface};
 
 use crate::state::AppState;
 
+pub(super) enum VideoBridgeSlot {
+    Ready(RuneVideoBridge),
+    #[cfg(target_os = "linux")]
+    Pending(Option<std::thread::JoinHandle<Result<RuneVideoBridge, String>>>),
+    #[cfg(target_os = "linux")]
+    Failed(String),
+}
+
+impl VideoBridgeSlot {
+    fn resolve(&mut self) -> Result<&mut RuneVideoBridge, String> {
+        #[cfg(target_os = "linux")]
+        if let Self::Pending(handle_opt) = self {
+            let res = match handle_opt.take() {
+                Some(h) => match h.join() {
+                    Ok(Ok(bridge)) => Ok(bridge),
+                    Ok(Err(e)) => Err(format!("failed to initialize Linux GPU video bridge: {e}")),
+                    Err(_) => Err("Linux GPU video bridge init thread panicked".to_owned()),
+                },
+                None => Err("Linux GPU video bridge init handle missing".to_owned()),
+            };
+            match res {
+                Ok(bridge) => *self = Self::Ready(bridge),
+                Err(msg) => *self = Self::Failed(msg),
+            }
+        }
+        match self {
+            Self::Ready(bridge) => Ok(bridge),
+            #[cfg(target_os = "linux")]
+            Self::Failed(msg) => Err(msg.clone()),
+            #[cfg(target_os = "linux")]
+            Self::Pending(_) => Err("Linux GPU video bridge still pending".to_owned()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for VideoBridgeSlot {
+    fn drop(&mut self) {
+        if let Self::Pending(handle_opt) = self
+            && let Some(h) = handle_opt.take()
+        {
+            drop(h.join());
+        }
+    }
+}
+
 pub(super) struct SomewhereScreenHost {
     pub(super) surface: NativeSurface,
-    pub(super) bridge: Mutex<RuneVideoBridge>,
+    pub(super) bridge: Mutex<VideoBridgeSlot>,
     pub(super) app: AppHandle<AppState>,
     pub(super) session_id: String,
     /// Set synchronously before local `PinnedViewerHandle::shutdown` so intentional teardown never
@@ -34,11 +80,14 @@ pub(super) struct SomewhereScreenHost {
 
 impl ScreenShareHost for SomewhereScreenHost {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
-        let mut bridge = self
+        let mut bridge_slot = self
             .bridge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match bridge.push_frame(&self.surface, frame) {
+        let push_res = bridge_slot
+            .resolve()
+            .and_then(|bridge| bridge.push_frame(&self.surface, frame));
+        match push_res {
             Ok(res) => {
                 if !is_warmup && !self.first_frame_seen.swap(true, Ordering::AcqRel) {
                     let sid = self.session_id.clone();
@@ -301,5 +350,160 @@ impl ScreenShareHost for SomewhereScreenHost {
                 s.set_toast(message);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugged_in_platform::{BufferProfile, TrafficClass};
+    use plugged_in_protocol::{
+        CandidateAddr, CandidateKind, PinScheme, ScreenDialDirection, ScreenPermission,
+        ViewerSessionGrant,
+    };
+    use plugged_in_session::{
+        BindLegRole, PinnedViewerConfig, PinnedViewerTransport, SingleUseBindSlot,
+        accept_pinned_leg, generate_session_binding_token, spawn_pinned_viewer,
+    };
+    use plugged_in_transport::{PathKind, QuicPeer};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    #[test]
+    fn dual_channel_viewer_completes_magic_bind_and_drops_cleanly_from_sync_thread() {
+        struct CountingSink {
+            connected: AtomicBool,
+            frames: AtomicU64,
+        }
+        impl ScreenShareHost for CountingSink {
+            fn on_video_frame(&self, _frame: &VideoFrame, _is_warmup: bool) -> FramePresentation {
+                self.frames.fetch_add(1, Ordering::Release);
+                FramePresentation {
+                    presented: true,
+                    zero_copy: false,
+                    used_nv12_renderer: false,
+                    gpu_ms: 0.1,
+                }
+            }
+            fn on_peer_connected(&self, _peer_addr: SocketAddr) {
+                self.connected.store(true, Ordering::Release);
+            }
+        }
+
+        let (transport, advert) = PinnedViewerTransport::bind_for_direction(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ScreenDialDirection::ViewerDialsHost,
+        )
+        .expect("bind dual-channel viewer transport");
+        assert_ne!(
+            advert.control_node_id, advert.media_node_id,
+            "VO and VI viewer endpoints must use distinct ephemeral TLS pins"
+        );
+
+        let host_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("test-host-quic-v2")
+            .enable_all()
+            .build()
+            .expect("host runtime");
+        let (host_ctrl, host_media) = {
+            let _enter = host_rt.enter();
+            let ctrl = QuicPeer::bind_mutual_pinned(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                PathKind::DirectLan,
+                TrafficClass::InteractiveVoice,
+                BufferProfile::Input,
+                advert.control_node_id,
+            )
+            .expect("bind host VO control");
+            let media = QuicPeer::bind_mutual_pinned(
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                PathKind::DirectLan,
+                TrafficClass::InteractiveVideo,
+                BufferProfile::Media,
+                advert.media_node_id,
+            )
+            .expect("bind host VI media");
+            (ctrl, media)
+        };
+        let host_ctrl_addr = host_ctrl.local_addr().expect("host ctrl addr");
+        let host_media_addr = host_media.local_addr().expect("host media addr");
+        let host_ctrl_id = host_ctrl.node_id();
+        let host_media_id = host_media.node_id();
+        let token = generate_session_binding_token().expect("generate token");
+        let slot = Arc::new(SingleUseBindSlot::new("screen-live-v2", &token).expect("bind slot"));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        #[allow(clippy::disallowed_methods)]
+        let host_task = host_rt.spawn(async move {
+            let accepted = tokio::try_join!(
+                accept_pinned_leg(
+                    &host_ctrl,
+                    BindLegRole::Control,
+                    Arc::clone(&slot),
+                    Duration::from_secs(5),
+                ),
+                accept_pinned_leg(
+                    &host_media,
+                    BindLegRole::Media,
+                    Arc::clone(&slot),
+                    Duration::from_secs(5),
+                ),
+            );
+            if let Ok((ctrl_sess, media_sess)) = accepted {
+                drop(stop_rx.await);
+                ctrl_sess.close();
+                media_sess.close();
+            }
+            host_ctrl.close();
+            host_media.close();
+        });
+
+        let grant = ViewerSessionGrant {
+            session_id: "screen-live-v2".into(),
+            host_label: "loopback-host".into(),
+            host_node_id: host_ctrl_id.to_hex(),
+            host_media_node_id: Some(host_media_id.to_hex()),
+            pin_scheme: PinScheme::SpkiDerSha256V2,
+            direction: ScreenDialDirection::ViewerDialsHost,
+            permissions: ScreenPermission::ViewOnly,
+            control_candidates: vec![CandidateAddr {
+                addr: host_ctrl_addr,
+                kind: CandidateKind::DirectLan,
+            }],
+            media_candidates: vec![CandidateAddr {
+                addr: host_media_addr,
+                kind: CandidateKind::DirectLan,
+            }],
+            session_binding_token: token,
+            expires_at_unix_s: 0,
+        };
+        let cfg = PinnedViewerConfig::from_grant(&grant, transport).expect("config from grant");
+
+        let sink = Arc::new(CountingSink {
+            connected: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+        });
+        let handle = spawn_pinned_viewer(cfg, Arc::clone(&sink) as Arc<dyn ScreenShareHost>);
+
+        let mut connected = false;
+        for _ in 0..100 {
+            if sink.connected.load(Ordering::Acquire) {
+                connected = true;
+                break;
+            }
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            connected,
+            "dual-channel VO+VI PinnedViewerTransport must complete mutual TLS + MAGIC_BIND handshake"
+        );
+
+        drop(handle);
+        drop(stop_tx);
+        drop(host_rt.block_on(host_task));
+        drop(host_rt);
     }
 }
