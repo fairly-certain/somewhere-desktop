@@ -339,7 +339,7 @@ impl ActivePinnedViewer {
             VideoBridgeSlot::Pending(Some(handle))
         };
         #[cfg(not(target_os = "linux"))]
-        let bridge_slot = VideoBridgeSlot::Ready(RuneVideoBridge::without_wgpu());
+        let bridge_slot = VideoBridgeSlot::Ready(Box::new(RuneVideoBridge::without_wgpu()));
 
         // Bind both `VO` (InteractiveVoice/Input) and `VI` (InteractiveVideo/Media) client-only
         // endpoints on `plugged-in-session`'s `'static` sync QUIC reactor so endpoint drivers

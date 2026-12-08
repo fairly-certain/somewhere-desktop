@@ -15,7 +15,7 @@ use rune::{AppHandle, NativeSurface};
 use crate::state::AppState;
 
 pub(super) enum VideoBridgeSlot {
-    Ready(RuneVideoBridge),
+    Ready(Box<RuneVideoBridge>),
     #[cfg(target_os = "linux")]
     Pending(Option<std::thread::JoinHandle<Result<RuneVideoBridge, String>>>),
     #[cfg(target_os = "linux")]
@@ -35,12 +35,12 @@ impl VideoBridgeSlot {
                 None => Err("Linux GPU video bridge init handle missing".to_owned()),
             };
             match res {
-                Ok(bridge) => *self = Self::Ready(bridge),
+                Ok(bridge) => *self = Self::Ready(Box::new(bridge)),
                 Err(msg) => *self = Self::Failed(msg),
             }
         }
         match self {
-            Self::Ready(bridge) => Ok(bridge),
+            Self::Ready(bridge) => Ok(bridge.as_mut()),
             #[cfg(target_os = "linux")]
             Self::Failed(msg) => Err(msg.clone()),
             #[cfg(target_os = "linux")]
