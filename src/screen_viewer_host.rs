@@ -19,6 +19,9 @@ pub(super) struct SomewhereScreenHost {
     pub(super) bridge: Mutex<RuneVideoBridge>,
     pub(super) app: AppHandle<AppState>,
     pub(super) session_id: String,
+    /// Set synchronously before local `PinnedViewerHandle::shutdown` so intentional teardown never
+    /// fires a trailing duplicate `DeviceScreenStop` from `on_peer_disconnected`.
+    pub(super) intentional_shutdown: Arc<AtomicBool>,
     /// Latest-wins cursor slot + coalescing flag so 120 Hz `PICR` updates never flood Rune UI.
     pub(super) pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
     pub(super) cursor_update_scheduled: Arc<AtomicBool>,
@@ -74,6 +77,9 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {
+        if self.intentional_shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let sid = self.session_id.clone();
         self.app.update(move |s, _tx| {
             if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {

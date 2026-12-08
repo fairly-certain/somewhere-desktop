@@ -10,6 +10,7 @@ mod machine_controls;
 mod machine_ingress;
 mod machine_tabs;
 mod machines;
+mod notice;
 mod onboarding;
 mod operations;
 mod overview;
@@ -380,6 +381,11 @@ mod tests {
             err_x > METRICS.window_w / 2.0,
             "error banner must be pinned in the top-right corner, not top-left (x={err_x})"
         );
+        let ([card_x, _, card_w, _], _) = rt.presented("error-banner").expect("error-banner rect");
+        assert!(
+            card_x + card_w <= METRICS.window_w - 20.0 + 1.0,
+            "error banner right edge must stay inside viewport margin (x={card_x}, w={card_w})"
+        );
         assert_eq!(
             rt.state.toast, None,
             "set_error must clear any older pending toast"
@@ -389,6 +395,77 @@ mod tests {
         assert_eq!(rt.state.last_error, None);
         assert_eq!(rt.state.toast, None);
         assert!(rt.find("toast-banner").is_none());
+    }
+
+    #[test]
+    fn long_error_banner_wraps_inside_card_and_viewport() {
+        let raw = format!(
+            "Couldn't stop screen sharing: decision-denied: remote screen-sharing stop failed for {} (screen-550e8400-e29b-41d4-a716-446655440000): Nobody answered the ask before its deadline, so it is denied.",
+            "a1b2c3d4e5f60718".repeat(4)
+        );
+        for dark in [true, false] {
+            for (win_w, win_h) in [(METRICS.window_w, METRICS.window_h), (480.0, 640.0)] {
+                let mut rt = Runtime::new(
+                    AppState::scene_machines(),
+                    view,
+                    (win_w, win_h),
+                    Env::new(dark, 2.0),
+                );
+                let raw_c = raw.clone();
+                rt.update(move |s, _tx| {
+                    s.set_error_detailed(raw_c.clone(), raw_c);
+                });
+                rt.frame(0.0);
+
+                let ([cx, cy, cw, ch], _) = rt
+                    .presented("error-banner")
+                    .expect("error-banner presented");
+                let eps = 1.5;
+                assert!(cx >= 0.0 - eps, "card ran off left edge: cx={cx}");
+                assert!(
+                    cx + cw <= win_w - 16.0 + eps,
+                    "card ran off right edge: cx={cx} cw={cw} win_w={win_w}"
+                );
+                assert!(
+                    cw <= METRICS.notice_error_w + eps,
+                    "card exceeded notice_error_w: cw={cw}"
+                );
+
+                let ([mx, my, mw, mh], _) = rt
+                    .presented("notice-message")
+                    .expect("notice-message presented");
+                assert!(
+                    mx >= cx - eps
+                        && mx + mw <= cx + cw + eps
+                        && my >= cy - eps
+                        && my + mh <= cy + ch + eps,
+                    "notice-message overflowed card: msg=({mx},{my},{mw},{mh}) card=({cx},{cy},{cw},{ch})"
+                );
+                assert!(
+                    mh > 22.0 && mh <= 84.0,
+                    "notice-message must wrap (>1 line) and clamp to <=4 lines: mh={mh}"
+                );
+
+                for btn_key in ["dismiss-banner", "copy-error-banner"] {
+                    let ([bx, by, bw, bh], _) = rt.presented(btn_key).expect(btn_key);
+                    assert!(
+                        bx >= cx - eps
+                            && bx + bw <= cx + cw + eps
+                            && by >= cy - eps
+                            && by + bh <= cy + ch + eps,
+                        "{btn_key} overflowed card: btn=({bx},{by},{bw},{bh}) card=({cx},{cy},{cw},{ch})"
+                    );
+                }
+
+                click(&mut rt, "copy-error-banner");
+                assert!(
+                    rt.state.last_error.is_some(),
+                    "Copy must not dismiss last_error"
+                );
+                assert!(rt.state.is_copied("copy-error-banner"));
+                assert_eq!(rt.state.toast, None);
+            }
+        }
     }
 
     #[test]

@@ -124,6 +124,26 @@ pub(crate) fn format_human_error(raw: &str, reason: Option<&str>) -> String {
     if reason == Some("SW_INGRESS_PORT_PINNED") {
         return "Another machine already holds that localhost port. Unpin the other machine first or use the *.sw.localhost URL.".into();
     }
+    if reason == Some("SW_DEVICE_SCREEN_STOP_PARTIAL")
+        || lower.contains("remote screen-sharing stop failed for")
+    {
+        let inner = clean
+            .rfind("): ")
+            .map(|i| clean[i + 3..].trim())
+            .filter(|s| !s.is_empty());
+        if let Some(detail) = inner {
+            let dl = detail.to_ascii_lowercase();
+            if dl.contains("does not own active screen-sharing session")
+                || dl.contains("already inactive")
+            {
+                return "The other device had already ended the screen-sharing session.".into();
+            }
+            return format!(
+                "The other device didn't confirm it stopped sharing ({detail}). It may already have ended. Retry, or stop sharing on that device."
+            );
+        }
+        return "The other device didn't confirm it stopped sharing. It may already have ended. Retry, or stop sharing on that device.".into();
+    }
     if clean.is_empty() {
         return match reason {
             Some(r) => format!("Operation failed ({r}). Open Activity for details."),
@@ -131,6 +151,22 @@ pub(crate) fn format_human_error(raw: &str, reason: Option<&str>) -> String {
         };
     }
     clean
+}
+
+/// Formats a `sw_client_core::CoreError` into `(human_message, raw_detail)` so alerts show calm,
+/// jargon-free copy while the Copy button retains full wire diagnostics (`code`, `reason`, IDs).
+#[must_use]
+pub(crate) fn format_core_error(action: &str, err: &sw_client_core::CoreError) -> (String, String) {
+    let raw = format!("{action}: {err}");
+    match err {
+        sw_client_core::CoreError::Refused {
+            reason, message, ..
+        } => {
+            let human = format_human_error(message, reason.as_deref());
+            (format!("{action}: {human}"), raw)
+        }
+        _ => (raw.clone(), raw),
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +217,38 @@ mod tests {
 
         let unavailable = format_human_error("down", Some("SW_VPN_PROFILE_UNAVAILABLE"));
         assert!(unavailable.contains("fail over"));
+    }
+
+    #[test]
+    fn humanises_screen_stop_partial_without_leaking_wire_codes_or_ids() {
+        let hex64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let uuid = "screen-550e8400-e29b-41d4-a716-446655440000";
+        let raw_msg = format!(
+            "remote screen-sharing stop failed for {hex64} ({uuid}): Nobody answered the ask before its deadline, so it is denied."
+        );
+        let core_err = sw_client_core::CoreError::Refused {
+            status: 403,
+            code: "decision-denied".into(),
+            reason: Some("SW_DEVICE_SCREEN_STOP_PARTIAL".into()),
+            message: raw_msg.clone(),
+            hint: None,
+            body: String::new(),
+        };
+        let (human, raw) = format_core_error("Couldn't stop screen sharing", &core_err);
+        assert!(
+            !human.contains("decision-denied"),
+            "must strip wire code: {human}"
+        );
+        assert!(!human.contains(hex64), "must strip daemon/hex ID: {human}");
+        assert!(!human.contains(uuid), "must strip session UUID: {human}");
+        assert!(
+            human.matches("failed").count() <= 1,
+            "must not repeat 'failed': {human}"
+        );
+        assert!(
+            human.contains("Nobody answered the ask before its deadline"),
+            "must preserve inner reason: {human}"
+        );
+        assert!(raw.contains("decision-denied") && raw.contains(hex64) && raw.contains(uuid));
     }
 }

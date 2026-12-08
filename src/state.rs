@@ -54,6 +54,7 @@ pub(crate) struct AppState {
     pub(crate) initial_load_pending: bool,
     pub(crate) refreshing: bool,
     pub(crate) last_error: Option<String>,
+    pub(crate) last_error_detail: Option<String>,
     pub(crate) toast: Option<String>,
     pub(crate) toast_seq: u64,
     pub(crate) copied_key: Option<(String, u64)>,
@@ -150,6 +151,7 @@ impl Default for AppState {
             initial_load_pending: false,
             refreshing: false,
             last_error: None,
+            last_error_detail: None,
             toast: None,
             toast_seq: 0,
             copied_key: None,
@@ -351,6 +353,14 @@ impl AppState {
     /// Shows an error toast, clearing any older status toast so dismissing never reveals stale state.
     pub(crate) fn set_error(&mut self, msg: impl Into<String>) {
         self.last_error = Some(msg.into());
+        self.last_error_detail = None;
+        self.toast = None;
+    }
+
+    /// Shows a humanised error banner while preserving the raw diagnostic payload for Copy.
+    pub(crate) fn set_error_detailed(&mut self, human: impl Into<String>, raw: impl Into<String>) {
+        self.last_error = Some(human.into());
+        self.last_error_detail = Some(raw.into());
         self.toast = None;
     }
 
@@ -359,6 +369,7 @@ impl AppState {
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toast = Some(msg.into());
         self.last_error = None;
+        self.last_error_detail = None;
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::ScheduleToastExpiry {
                 seq: self.toast_seq,

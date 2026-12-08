@@ -235,6 +235,12 @@ pub(crate) fn push_notice(app: &AppHandle<AppState>, msg: String, is_error: bool
     });
 }
 
+pub(crate) fn push_error_detailed(app: &AppHandle<AppState>, (human, raw): (String, String)) {
+    app.update(move |s, _tx| {
+        s.set_error_detailed(human, raw);
+    });
+}
+
 pub(crate) fn apply_view_page(
     app: &AppHandle<AppState>,
     view_name: &str,

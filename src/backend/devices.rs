@@ -9,7 +9,8 @@ use std::thread::JoinHandle;
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::Core;
 
-use super::push_notice;
+use super::{push_error_detailed, push_notice};
+use crate::errors::format_core_error;
 use crate::screen_viewer::ActivePinnedViewer;
 use crate::state::AppState;
 
@@ -210,7 +211,7 @@ fn run_device_loop(
                 }
                 Err(err) => {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
-                    push_notice(&app, format!("Share failed: {err}"), true);
+                    push_error_detailed(&app, format_core_error("Couldn't share mouse", &err));
                     refresh_sync(&core, &app);
                 }
             },
@@ -227,7 +228,7 @@ fn run_device_loop(
                 }
                 Err(err) => {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
-                    push_notice(&app, format!("Stop failed: {err}"), true);
+                    push_error_detailed(&app, format_core_error("Couldn't stop sharing", &err));
                     refresh_sync(&core, &app);
                 }
             },
@@ -244,7 +245,9 @@ fn run_device_loop(
                     );
                     refresh_sync(&core, &app);
                 }
-                Err(err) => push_notice(&app, format!("Focus switch failed: {err}"), true),
+                Err(err) => {
+                    push_error_detailed(&app, format_core_error("Couldn't switch focus", &err));
+                }
             },
             DeviceTask::Permission { core, kind } => {
                 let is_reveal = kind == "reveal";
@@ -258,7 +261,10 @@ fn run_device_loop(
                         push_notice(&app, msg, false);
                         refresh_sync(&core, &app);
                     }
-                    Err(err) => push_notice(&app, format!("Permission action failed: {err}"), true),
+                    Err(err) => push_error_detailed(
+                        &app,
+                        format_core_error("Couldn't update permission", &err),
+                    ),
                 }
             }
             DeviceTask::ScreenStart {
@@ -351,7 +357,10 @@ fn run_device_loop(
                         }
                         Err(err) => {
                             app.update(|s, _tx| s.devices.screen_busy = false);
-                            push_notice(&app, format!("Stop screen sharing failed: {err}"), true);
+                            push_error_detailed(
+                                &app,
+                                format_core_error("Couldn't stop screen sharing", &err),
+                            );
                             refresh_sync(&core, &app);
                         }
                     }

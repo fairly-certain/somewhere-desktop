@@ -5,9 +5,8 @@ use rune::{El, col, row, text};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
-use crate::ui::shared::{
-    mount_confirm_dialog, notice_banner, offline_banner, overlay_toast_region, scroll_pane,
-};
+use crate::ui::notice::{notice_banner, overlay_toast_region};
+use crate::ui::shared::{mount_confirm_dialog, offline_banner, scroll_pane};
 use crate::ui::{
     decisions, devices, machines, operations, overview, routing, secrets_modals, settings,
     settings_secrets, sharing, vpn, vpn_discover, workspace_scope,
@@ -52,9 +51,9 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         || state.secrets.binding_form.open;
     let mut overlays = Vec::new();
     if let Some(err) = &state.last_error {
-        overlays.push(notice_banner(err, true, p));
+        overlays.push(notice_banner(state, err, true, p));
     } else if !any_modal_open && let Some(toast) = &state.toast {
-        overlays.push(notice_banner(toast, false, p));
+        overlays.push(notice_banner(state, toast, false, p));
     }
     if !overlays.is_empty() {
         layer.push(overlay_toast_region(overlays));

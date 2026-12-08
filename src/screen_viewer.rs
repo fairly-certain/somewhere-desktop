@@ -11,7 +11,7 @@ use std::fmt;
 #[cfg(feature = "plugged-in-live")]
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "plugged-in-live")]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "plugged-in-live")]
 use std::sync::{Arc, Mutex};
 
@@ -436,6 +436,7 @@ pub(crate) struct ActivePinnedViewer {
     handle: PinnedViewerHandle,
     session_id: String,
     peer_daemon: String,
+    intentional_shutdown: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "plugged-in-live")]
@@ -526,11 +527,13 @@ impl ActivePinnedViewer {
                 .mark_negotiated(sid_ui, peer_ui, label_ui, mode_ui, allow_ui);
         });
 
+        let intentional_shutdown = Arc::new(AtomicBool::new(false));
         let host = Arc::new(SomewhereScreenHost {
             surface,
             bridge: Mutex::new(bridge),
             app: app.clone(),
             session_id: parsed.session_id.clone(),
+            intentional_shutdown: Arc::clone(&intentional_shutdown),
             pending_cursor: Arc::new(Mutex::new(None)),
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
         });
@@ -541,6 +544,7 @@ impl ActivePinnedViewer {
             handle,
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
+            intentional_shutdown,
         })
     }
 
@@ -561,7 +565,15 @@ impl ActivePinnedViewer {
 
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
     pub(crate) fn shutdown(&self) {
+        self.intentional_shutdown.store(true, Ordering::Release);
         self.handle.shutdown();
+    }
+}
+
+#[cfg(feature = "plugged-in-live")]
+impl Drop for ActivePinnedViewer {
+    fn drop(&mut self) {
+        self.intentional_shutdown.store(true, Ordering::Release);
     }
 }
 

@@ -127,3 +127,9 @@ pub(crate) static DEVICES: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="1.75" y="3" width="7.25" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><rect x="8.5" y="6.5" width="5.75" height="6.5" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M4.25 11.75H6.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
+
+pub(crate) static CLOSE: Icon = Icon {
+    name: "sw-close",
+    view: 16.0,
+    body: r#"<path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};

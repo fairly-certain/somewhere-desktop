@@ -1,0 +1,160 @@
+//! Floating top-right notification & error alert overlay (`notice_banner` and `overlay_toast_region`).
+//!
+//! Uses an explicit `.shrink()` column + `.wrap_anywhere().max_lines(4)` so arbitrarily long
+//! daemon refusal strings, hex IDs, or UUIDs never overflow past the card or viewport bounds.
+
+use rune::{El, LiveRegion, col, el, row, text};
+use rune_kit::{Button, ButtonVariant};
+
+use crate::state::AppState;
+use crate::theme::{METRICS, Paint};
+use crate::ui::icons;
+use crate::ui::shared::copy_button;
+
+const MAX_SPLIT_TITLE_CHARS: usize = 48;
+
+/// Splits `"Action title: detailed body"` when the prefix before `": "` is concise (`<= 48` chars).
+#[must_use]
+fn split_notice_title_body(message: &str, is_error: bool) -> (Option<&str>, &str) {
+    if let Some((head, tail)) = message.split_once(": ") {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty() && !tail.is_empty() && head.chars().count() <= MAX_SPLIT_TITLE_CHARS {
+            return (Some(head), tail);
+        }
+    }
+    if is_error {
+        (Some("Something went wrong"), message)
+    } else {
+        (None, message)
+    }
+}
+
+/// Floating top-right overlay container pinned on both left and right edges so cards stay
+/// bounded inside narrow viewports (`pin` signature is `left, top, right, bottom`).
+#[must_use]
+pub(crate) fn overlay_toast_region(items: Vec<El>) -> El {
+    col()
+        .key("overlay-toast-region")
+        .role("region")
+        .label("Notifications")
+        .pin(
+            Some(METRICS.notice_inset),
+            Some(METRICS.notice_inset),
+            Some(20.0),
+            None,
+        )
+        .items_end()
+        .gap(METRICS.gap_xs)
+        .children(items)
+}
+
+/// Elevated top-right notification or error alert card.
+#[must_use]
+pub(crate) fn notice_banner(state: &AppState, message: &str, is_error: bool, p: Paint) -> El {
+    let colors = if is_error {
+        p.danger_colors()
+    } else {
+        p.info_colors()
+    };
+    let (title, body) = split_notice_title_body(message, is_error);
+
+    let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0);
+    if let Some(title_str) = title {
+        text_col = text_col.child(
+            text(title_str)
+                .key("notice-title")
+                .font(p.k.ty.ui_medium)
+                .color(colors.fg)
+                .truncate()
+                .w_full(),
+        );
+    }
+    text_col = text_col.child(
+        text(body)
+            .key("notice-message")
+            .font(p.k.ty.small)
+            .color(p.text())
+            .wrap_anywhere()
+            .max_lines(4)
+            .selectable(true)
+            .w_full(),
+    );
+
+    let dismiss_btn = Button::new("")
+        .variant(ButtonVariant::Ghost)
+        .icon(&icons::CLOSE)
+        .on_press(move |s: &mut AppState| {
+            if is_error {
+                s.last_error = None;
+                s.last_error_detail = None;
+            } else {
+                s.toast = None;
+            }
+        })
+        .build(p.k)
+        .key("dismiss-banner")
+        .label("Dismiss notification");
+
+    let top_row = row()
+        .key("notice-top")
+        .w_full()
+        .min_w(0.0)
+        .gap(METRICS.gap_sm)
+        .items_start()
+        .child(
+            el().w(METRICS.accent_bar_w)
+                .self_stretch()
+                .min_h(16.0)
+                .radius(2.0)
+                .fill(colors.fg),
+        )
+        .child(text_col)
+        .child(dismiss_btn);
+
+    let mut card = col()
+        .key(if is_error {
+            "error-banner"
+        } else {
+            "toast-banner"
+        })
+        .role(if is_error { "alert" } else { "status" })
+        .live_region(if is_error {
+            LiveRegion::Assertive
+        } else {
+            LiveRegion::Polite
+        })
+        .label(message)
+        .min_w(0.0)
+        .padding(METRICS.gap_md)
+        .gap(METRICS.gap_sm)
+        .radius(p.k.radius.md)
+        .fill(p.bg_elevated())
+        .border(1.0, colors.border);
+
+    card = if is_error {
+        card.w_full().max_w(METRICS.notice_error_w)
+    } else {
+        card.w_fit().max_w(METRICS.notice_info_w)
+    };
+    card = card.child(top_row);
+
+    if is_error {
+        let copy_payload = state
+            .last_error_detail
+            .as_deref()
+            .unwrap_or(message)
+            .to_owned();
+        let actions = row()
+            .key("notice-actions")
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .gap(METRICS.gap_sm)
+            .pl(METRICS.accent_bar_w + METRICS.gap_sm)
+            .child(copy_button(state, "copy-error-banner", copy_payload, p));
+        card = card.child(actions);
+    }
+
+    p.k.elevate(card, &p.k.elevation.floating)
+}

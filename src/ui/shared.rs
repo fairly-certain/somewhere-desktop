@@ -183,69 +183,6 @@ pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
     if active { bar.fill(p.accent()) } else { bar }
 }
 
-/// Compact top-right notification toast (never shifts layout or covers bottom-right buttons).
-#[must_use]
-pub(crate) fn notice_banner(message: &str, is_error: bool, p: Paint) -> El {
-    let colors = if is_error {
-        p.danger_colors()
-    } else {
-        p.info_colors()
-    };
-    let max_width = if is_error { 440.0 } else { 340.0 };
-    let mut card = row()
-        .key(if is_error {
-            "error-banner"
-        } else {
-            "toast-banner"
-        })
-        .role("status")
-        .live_region(LiveRegion::Polite)
-        .w_fit()
-        .max_w(max_width)
-        .px(METRICS.gap_md)
-        .py(METRICS.gap_xs)
-        .gap(METRICS.gap_sm)
-        .items_center()
-        .radius(p.k.radius.md)
-        .fill(colors.bg)
-        .border(1.0, colors.border)
-        .child(
-            text(message)
-                .font(p.k.ty.small)
-                .color(colors.fg)
-                .wrap()
-                .min_w(0.0),
-        );
-    if is_error {
-        let err_copy = message.to_owned();
-        card = card.child(
-            Button::new("Copy")
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::COPY)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                    tx.copy(err_copy.clone());
-                    s.set_toast("Copied error message");
-                })
-                .build(p.k)
-                .key("copy-error-banner"),
-        );
-    }
-    card = card.child(
-        Button::new("Dismiss")
-            .variant(ButtonVariant::Outline)
-            .on_press(move |s: &mut AppState| {
-                if is_error {
-                    s.last_error = None;
-                } else {
-                    s.toast = None;
-                }
-            })
-            .build(p.k)
-            .key("dismiss-banner"),
-    );
-    p.k.elevate(card, &p.k.elevation.floating)
-}
-
 /// Static warning banner for inline card state (e.g. unreachable host inside machine details).
 #[must_use]
 pub(crate) fn warning_banner(key: impl Into<String>, message: &str, p: Paint) -> El {
@@ -491,19 +428,6 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
         .child(footer)
         .on_close(|s: &mut AppState| s.confirm_action = None)
         .build(p.k, layer);
-}
-
-/// Floating top-right overlay container for notifications (pin signature is left, top, right, bottom).
-#[must_use]
-pub(crate) fn overlay_toast_region(items: Vec<El>) -> El {
-    col()
-        .key("overlay-toast-region")
-        .role("region")
-        .label("Notifications")
-        .pin(None, Some(16.0), Some(20.0), None)
-        .items_end()
-        .gap(METRICS.gap_xs)
-        .children(items)
 }
 
 /// Tailscale Admin Console URL for managing node key expiry on unattended hosts.

@@ -27,6 +27,9 @@ pub(crate) struct Metrics {
     pub(crate) nav_row_h: f32,
     pub(crate) dot_size: f32,
     pub(crate) accent_bar_w: f32,
+    pub(crate) notice_error_w: f32,
+    pub(crate) notice_info_w: f32,
+    pub(crate) notice_inset: f32,
 }
 
 pub(crate) const METRICS: Metrics = Metrics {
@@ -46,6 +49,9 @@ pub(crate) const METRICS: Metrics = Metrics {
     nav_row_h: 32.0,
     dot_size: 8.0,
     accent_bar_w: 3.0,
+    notice_error_w: 420.0,
+    notice_info_w: 360.0,
+    notice_inset: 16.0,
 };
 
 /// Resolved theme tokens for a single frame.
