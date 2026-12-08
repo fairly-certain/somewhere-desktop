@@ -132,10 +132,12 @@ pub(crate) fn run_worker(
     let mut presleep_woke = false;
 
     loop {
-        // First connection to `swd`: clear a drain this host signalled before the desktop quit.
+        // First connection to `swd`: clear a drain this host signalled before the desktop quit,
+        // and warm-populate local device permissions + federated peers before opening Devices.
         if !presleep_woke && let Some(core) = core_slot.as_ref() {
             presleep_woke = true;
             device_worker.enqueue_presleep(Arc::clone(core), "wake", "desktop-active");
+            device_worker.enqueue_refresh(Arc::clone(core));
         }
         let now = now_monotonic();
         if now >= devices_poll_at {

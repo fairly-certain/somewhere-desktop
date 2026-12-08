@@ -22,12 +22,16 @@ pub(crate) fn dispatch_permission(s: &mut AppState, kind: PermissionKind) {
     }
 }
 
-fn permission_row(entry: &PermissionEntry, p: Paint) -> El {
+fn permission_row(entry: &PermissionEntry, agent_unprobed: bool, p: Paint) -> El {
     let kind = entry.kind;
-    let (pill_label, pill_colors) = match entry.status {
-        PermissionStatus::Granted => ("Granted", p.success_colors()),
-        PermissionStatus::Missing => ("Action Needed", p.warning_colors()),
-        PermissionStatus::NotApplicable => ("N/A", p.info_colors()),
+    let (pill_label, pill_colors) = if agent_unprobed {
+        ("Agent Offline", p.warning_colors())
+    } else {
+        match entry.status {
+            PermissionStatus::Granted => ("Granted", p.success_colors()),
+            PermissionStatus::Missing => ("Action Needed", p.warning_colors()),
+            PermissionStatus::NotApplicable => ("N/A", p.info_colors()),
+        }
     };
 
     let mut header = row()
@@ -84,6 +88,22 @@ fn permission_row(entry: &PermissionEntry, p: Paint) -> El {
 
 pub(crate) fn permissions_card(state: &AppState, p: Paint) -> El {
     let report = &state.devices.permissions;
+    let agent_unprobed = !state.devices.local_agent_running
+        && !state.devices.scene_preview
+        && report.os_label == "Unknown OS";
+    let subtitle = if agent_unprobed {
+        match state.devices.local_agent_error.as_deref() {
+            Some(err) => format!(
+                "Cannot read macOS/Linux permissions while Plugged-In Agent is unreachable ({err})."
+            ),
+            None => "Waiting for local Plugged-In Agent to report permission statuses...".into(),
+        }
+    } else {
+        format!(
+            "{} · Permissions belong to the single-owner Plugged-In Agent so sharing works even with app windows closed.",
+            report.os_label
+        )
+    };
     let mut card_el = card(p)
         .key("devices-permissions-card")
         .child(
@@ -100,14 +120,15 @@ pub(crate) fn permissions_card(state: &AppState, p: Paint) -> El {
                 .child(neutral_badge(&report.responsible_app, p)),
         )
         .child(
-            text(format!(
-                "{} · Permissions belong to the single-owner Plugged-In Agent so sharing works even with app windows closed.",
-                report.os_label
-            ))
-            .font(p.k.ty.small)
-            .color(p.muted())
-            .wrap()
-            .w_full(),
+            text(subtitle)
+                .font(p.k.ty.small)
+                .color(if agent_unprobed {
+                    p.warning_colors().fg
+                } else {
+                    p.muted()
+                })
+                .wrap()
+                .w_full(),
         )
         .child(
             row()
@@ -144,7 +165,7 @@ pub(crate) fn permissions_card(state: &AppState, p: Paint) -> El {
         );
 
     for entry in &report.entries {
-        card_el = card_el.child(permission_row(entry, p));
+        card_el = card_el.child(permission_row(entry, agent_unprobed, p));
     }
     card_el
 }
