@@ -4125,7 +4125,7 @@ dependencies = [
 [[package]]
 name = "sw-client-core"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=12eefda66babb7683c03966b7c8e8ff1a7925cd3#12eefda66babb7683c03966b7c8e8ff1a7925cd3"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c10ca70a069c31978f1504f6d1e2f13a1acca620#c10ca70a069c31978f1504f6d1e2f13a1acca620"
 dependencies = [
  "rand 0.10.1",
  "rusqlite",
@@ -4144,7 +4144,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=12eefda66babb7683c03966b7c8e8ff1a7925cd3#12eefda66babb7683c03966b7c8e8ff1a7925cd3"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c10ca70a069c31978f1504f6d1e2f13a1acca620#c10ca70a069c31978f1504f6d1e2f13a1acca620"
 dependencies = [
  "jiff",
  "regress",
@@ -4155,7 +4155,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=12eefda66babb7683c03966b7c8e8ff1a7925cd3#12eefda66babb7683c03966b7c8e8ff1a7925cd3"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c10ca70a069c31978f1504f6d1e2f13a1acca620#c10ca70a069c31978f1504f6d1e2f13a1acca620"
 dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -4164,12 +4164,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=12eefda66babb7683c03966b7c8e8ff1a7925cd3#12eefda66babb7683c03966b7c8e8ff1a7925cd3"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c10ca70a069c31978f1504f6d1e2f13a1acca620#c10ca70a069c31978f1504f6d1e2f13a1acca620"
 
 [[package]]
 name = "sw-store"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=12eefda66babb7683c03966b7c8e8ff1a7925cd3#12eefda66babb7683c03966b7c8e8ff1a7925cd3"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c10ca70a069c31978f1504f6d1e2f13a1acca620#c10ca70a069c31978f1504f6d1e2f13a1acca620"
 dependencies = [
  "jiff",
  "rusqlite",

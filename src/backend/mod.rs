@@ -91,6 +91,7 @@ pub(crate) enum BackendCommand {
         instance: Option<String>,
         open_in_browser: bool,
     },
+    ReauthTailscale,
     RefreshDeviceSeats,
     DeviceShare {
         peer: String,

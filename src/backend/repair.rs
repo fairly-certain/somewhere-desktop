@@ -390,6 +390,57 @@ pub(crate) fn handle_resolve_preview(
     }
 }
 
+/// Triggers host Tailscale LocalAPI `login-interactive` via `POST /v1/host/tailscale/reauth`
+/// and opens the returned ephemeral `https://` `auth_url` in the system browser.
+pub(crate) fn handle_reauth_tailscale(
+    core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    worker_tx: &std::sync::mpsc::Sender<BackendCommand>,
+) {
+    match core.host_tailscale_reauth() {
+        Ok(raw) => {
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
+            let auth_url = parsed
+                .as_ref()
+                .and_then(|v| v.get("auth_url"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            if !auth_url.starts_with("https://") {
+                app.update(|s, _tx| s.tailscale_reauth_busy = false);
+                push_notice(
+                    app,
+                    "Tailscale did not return a valid https:// login URL; try `sudo tailscale up --force-reauth` in a terminal."
+                        .into(),
+                    true,
+                );
+                return;
+            }
+            app.update(move |s, tx| {
+                s.tailscale_reauth_busy = false;
+                if crate::ingress::open_validated_url(s, tx, &auth_url) {
+                    s.set_toast(
+                        "Opened Tailscale login in your browser. Complete sign-in, then click Check daemon.",
+                    );
+                }
+            });
+            drop(worker_tx.send(BackendCommand::RefreshReadiness {
+                subject: "daemon".into(),
+                instance: None,
+            }));
+        }
+        Err(err) => {
+            app.update(|s, _tx| s.tailscale_reauth_busy = false);
+            push_notice(
+                app,
+                format!("Tailscale re-authentication failed: {err}"),
+                true,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

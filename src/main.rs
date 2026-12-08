@@ -31,6 +31,7 @@ mod secrets;
 mod secrets_actions;
 mod state;
 mod state_activity;
+mod state_logs;
 mod theme;
 mod ui;
 mod vpn_discover;
