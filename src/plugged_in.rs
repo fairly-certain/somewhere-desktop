@@ -172,6 +172,13 @@ impl FederatedDevicePeer {
         self.roles.iter().any(|r| r == "screen_source")
     }
 
+    /// Returns true when this peer can accept remote input (advertises `input_sink`, or omitted
+    /// role metadata on older daemons where the host still enforces its own policy).
+    #[must_use]
+    pub(crate) fn supports_input_sink(&self) -> bool {
+        self.roles.is_empty() || self.roles.iter().any(|r| r == "input_sink")
+    }
+
     /// Folds the diagnostics fields of a `GET /v1/devices/status` (or seats) peer row.
     fn apply_status_row(&mut self, row: &Value) {
         if let Some(draining) = row.get("draining").and_then(Value::as_bool) {
@@ -204,6 +211,8 @@ pub(crate) struct DevicesState {
     pub(crate) permissions: PermissionReport,
     pub(crate) sharing_busy: bool,
     pub(crate) screen_busy: bool,
+    /// Whether new **View Screen** / **Sidecar Display** sessions request interactive control.
+    pub(crate) screen_interactive_requested: bool,
     /// This host signalled a pre-sleep drain (`local.draining` on `GET /v1/devices/status`).
     pub(crate) local_draining: bool,
     /// Peers whose remediation hint list is expanded inline.
@@ -228,6 +237,7 @@ impl Default for DevicesState {
             permissions: PermissionReport::default(),
             sharing_busy: false,
             screen_busy: false,
+            screen_interactive_requested: true,
             local_draining: false,
             expanded_hint_peers: BTreeSet::new(),
             scene_preview: false,

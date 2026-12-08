@@ -22,7 +22,7 @@ use plugged_in_protocol::{
     CandidateAddr, CandidateKind, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
     ScreenShareAnswer, ViewerSessionGrant, is_valid_session_binding_token,
 };
-use plugged_in_protocol::{CursorOwner, CursorShape};
+use plugged_in_protocol::{CursorOwner, CursorShape, InputKind};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, spawn_pinned_viewer,
@@ -32,6 +32,7 @@ use rune::{AppHandle, NativeSurface};
 use serde_json::Value;
 use sw_client_core::Core;
 
+use crate::screen_input::ScreenInputSink;
 #[cfg(feature = "plugged-in-live")]
 use crate::screen_viewer_host::SomewhereScreenHost;
 use crate::state::AppState;
@@ -50,6 +51,8 @@ pub(crate) struct ScreenViewerState {
     pub(crate) peer_label: String,
     pub(crate) source_mode: String,
     pub(crate) allow_input: bool,
+    pub(crate) input_paused: bool,
+    pub(crate) input_sink: ScreenInputSink,
     pub(crate) status_label: String,
     pub(crate) transport_label: String,
     pub(crate) width: u32,
@@ -83,6 +86,8 @@ impl Default for ScreenViewerState {
             peer_label: String::new(),
             source_mode: "display".into(),
             allow_input: false,
+            input_paused: false,
+            input_sink: ScreenInputSink::new(),
             status_label: "Idle".into(),
             transport_label: "Negotiating".into(),
             width: 0,
@@ -119,6 +124,38 @@ impl ScreenViewerState {
         source_mode_label(&self.source_mode)
     }
 
+    /// True when live in-window mouse/keyboard/scroll events should be forwarded to the host.
+    #[must_use]
+    pub(crate) fn can_send_input(&self) -> bool {
+        self.active && !self.connecting && self.allow_input && !self.input_paused
+    }
+
+    /// Pauses or resumes live remote input forwarding; pausing immediately sends `ReleaseAll`.
+    pub(crate) fn set_input_paused(&mut self, paused: bool) {
+        let was_paused = self.input_paused;
+        self.input_paused = paused;
+        if !was_paused && paused && self.active && self.allow_input {
+            self.input_sink.release_all_now();
+        }
+    }
+
+    /// Forwards one input event when `can_send_input()` holds; returns true when dispatched.
+    pub(crate) fn send_input(&self, kind: InputKind, code: u16, val_a: i32, val_b: i32) -> bool {
+        if !self.can_send_input() {
+            return false;
+        }
+        let _ev = self.input_sink.forward_kind(kind, code, val_a, val_b);
+        true
+    }
+
+    /// Ungated `ReleaseAll` burst for `FocusLost` safety (fires even if `input_paused` was just
+    /// toggled, while staying a no-op for view-only or inactive sessions).
+    pub(crate) fn release_all_ungated(&self) {
+        if self.active && self.allow_input {
+            self.input_sink.release_all_now();
+        }
+    }
+
     /// Marks the viewer as connecting to a peer before `swd` signaling returns.
     pub(crate) fn begin_connecting(
         &mut self,
@@ -134,6 +171,8 @@ impl ScreenViewerState {
         self.peer_label = peer_label;
         self.source_mode = source_mode;
         self.allow_input = allow_input;
+        self.input_paused = false;
+        self.input_sink = ScreenInputSink::new();
         self.status_label = "Connecting".into();
         self.transport_label = "Negotiating".into();
         self.width = 0;
@@ -156,6 +195,7 @@ impl ScreenViewerState {
         peer_label: String,
         source_mode: String,
         allow_input: bool,
+        input_sink: ScreenInputSink,
     ) {
         self.active = true;
         self.connecting = true;
@@ -164,12 +204,16 @@ impl ScreenViewerState {
         self.peer_label = peer_label;
         self.source_mode = source_mode;
         self.allow_input = allow_input;
+        self.input_paused = false;
+        self.input_sink = input_sink;
         self.status_label = "Connecting".into();
         self.error = None;
     }
 
     /// Resets live viewer telemetry while preserving the shared GPU [`NativeSurface`].
     pub(crate) fn reset(&mut self, error: Option<String>) {
+        #[cfg(feature = "plugged-in-live")]
+        self.input_sink.detach_live();
         let surface = self.surface.clone();
         let viewport_size = self.viewport_size;
         *self = Self {
@@ -434,6 +478,7 @@ impl ActivePinnedViewer {
 #[cfg(feature = "plugged-in-live")]
 pub(crate) struct ActivePinnedViewer {
     handle: PinnedViewerHandle,
+    input_sink: ScreenInputSink,
     session_id: String,
     peer_daemon: String,
     intentional_shutdown: Arc<AtomicBool>,
@@ -516,6 +561,8 @@ impl ActivePinnedViewer {
         #[cfg(not(target_os = "linux"))]
         let bridge = RuneVideoBridge::without_wgpu();
 
+        let input_sink = ScreenInputSink::new();
+        let sink_ui = input_sink.clone();
         let sid_ui = parsed.session_id.clone();
         let peer_ui = parsed.peer_daemon.clone();
         let label_ui = parsed.peer_label.clone();
@@ -524,7 +571,7 @@ impl ActivePinnedViewer {
         app.update(move |s, _tx| {
             s.devices
                 .screen_viewer
-                .mark_negotiated(sid_ui, peer_ui, label_ui, mode_ui, allow_ui);
+                .mark_negotiated(sid_ui, peer_ui, label_ui, mode_ui, allow_ui, sink_ui);
         });
 
         let intentional_shutdown = Arc::new(AtomicBool::new(false));
@@ -539,9 +586,11 @@ impl ActivePinnedViewer {
         });
 
         let handle = spawn_pinned_viewer(cfg, host);
+        input_sink.attach_live(handle.clone());
 
         Ok(Self {
             handle,
+            input_sink,
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
             intentional_shutdown,
@@ -566,6 +615,7 @@ impl ActivePinnedViewer {
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
     pub(crate) fn shutdown(&self) {
         self.intentional_shutdown.store(true, Ordering::Release);
+        self.input_sink.detach_live();
         self.handle.shutdown();
     }
 }
@@ -574,6 +624,7 @@ impl ActivePinnedViewer {
 impl Drop for ActivePinnedViewer {
     fn drop(&mut self) {
         self.intentional_shutdown.store(true, Ordering::Release);
+        self.input_sink.detach_live();
     }
 }
 

@@ -5,6 +5,7 @@ mod devices;
 mod devices_diagnostics;
 mod devices_permissions;
 mod devices_screen;
+mod devices_screen_input;
 mod icons;
 mod machine_controls;
 mod machine_ingress;
@@ -2112,5 +2113,323 @@ mod tests {
         assert_eq!(rt.state.filtered_operations().len(), 1);
         assert_eq!(rt.state.filtered_operations()[0].id, "op_2");
         assert!(rt.a11y_json().contains("1 of 2 · default"));
+    }
+
+    #[test]
+    fn screen_share_defaults_interactive_respects_mode_toggle_and_enables_control() {
+        let mut rt = Runtime::new(
+            AppState::scene_devices(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.state.devices.screen_interactive_requested);
+        assert!(
+            rt.find("devices-screen-request-interactive-toggle")
+                .is_some()
+        );
+
+        // Starting View Screen requests interactive control by default.
+        click(
+            &mut rt,
+            "devices-peer-view-screen-01MAYBEPEER0000000000000000",
+        );
+        assert!(rt.state.devices.screen_viewer.active);
+        assert!(rt.state.devices.screen_viewer.allow_input);
+        assert!(!rt.state.devices.screen_viewer.input_paused);
+        assert!(rt.state.devices.screen_viewer.can_send_input());
+        assert!(rt.find("devices-screen-toggle-control").is_some());
+        assert!(rt.a11y_json().contains("Control: On"));
+
+        // Stop, toggle to View-Only, and start Sidecar Display -> view-only session.
+        click(&mut rt, "devices-screen-stop-viewing");
+        click(&mut rt, "devices-screen-request-interactive-toggle");
+        assert!(!rt.state.devices.screen_interactive_requested);
+        click(&mut rt, "devices-peer-sidecar-01MAYBEPEER0000000000000000");
+        assert!(rt.state.devices.screen_viewer.active);
+        assert_eq!(rt.state.devices.screen_viewer.source_mode, "virtual");
+        assert!(!rt.state.devices.screen_viewer.allow_input);
+        assert!(!rt.state.devices.screen_viewer.can_send_input());
+        assert!(rt.a11y_json().contains("Enable Control"));
+
+        // Clicking Enable Control cleanly restarts the active virtual session as Interactive.
+        click(&mut rt, "devices-screen-toggle-control");
+        assert!(rt.state.devices.screen_viewer.active);
+        assert_eq!(rt.state.devices.screen_viewer.source_mode, "virtual");
+        assert!(rt.state.devices.screen_viewer.allow_input);
+        assert!(rt.state.devices.screen_viewer.can_send_input());
+        assert!(rt.a11y_json().contains("Control: On"));
+    }
+
+    #[test]
+    fn screen_control_pause_fires_release_all_suppresses_input_and_honors_focus_lost() {
+        use plugged_in_protocol::InputKind;
+        use rune::{PhysicalInput, PhysicalKeyCode, WheelEvent};
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        // Second frame commits on_layout viewport_size on devices-screen-canvas.
+        rt.frame(0.0);
+        let (cx, cy) = rt.find("devices-screen-canvas").expect("canvas center");
+        click(&mut rt, "devices-screen-canvas");
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        let rel_before_pause = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .release_all_count();
+
+        // Pausing control fires ReleaseAll immediately.
+        click(&mut rt, "devices-screen-toggle-control");
+        assert!(rt.state.devices.screen_viewer.input_paused);
+        assert!(!rt.state.devices.screen_viewer.can_send_input());
+        assert!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count()
+                > rel_before_pause,
+            "pausing live control must fire ReleaseAll"
+        );
+        assert!(rt.a11y_json().contains("Control: Paused"));
+
+        // While paused, pointer/click/wheel/key events are suppressed.
+        let fwd_paused = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .input_events_forwarded();
+        rt.pointer_move(cx + 10.0, cy + 5.0);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.wheel_event(WheelEvent::new(0.0, -3.0).at(cx, cy).precise(false));
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyA,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .input_events_forwarded(),
+            fwd_paused,
+            "input must remain suppressed while control is paused"
+        );
+
+        // Resume control, re-focus canvas, then pause in-place and fire FocusLost:
+        // FocusLost must STILL emit an ungated ReleaseAll burst.
+        click(&mut rt, "devices-screen-toggle-control");
+        assert!(!rt.state.devices.screen_viewer.input_paused);
+        click(&mut rt, "devices-screen-canvas");
+        rt.update(|s, _tx| s.devices.screen_viewer.input_paused = true);
+        rt.frame(0.0);
+        let rel_before_focus_lost = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .release_all_count();
+        rt.physical_input(PhysicalInput::FocusLost);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            rel_before_focus_lost + 1,
+            "FocusLost must unconditionally fire ReleaseAll even when input_paused is true"
+        );
+        let last = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .last_event()
+            .expect("ReleaseAll event");
+        assert_eq!(last.kind, InputKind::ReleaseAll);
+        assert_ne!(last.seq, 0);
+    }
+
+    #[test]
+    fn screen_canvas_forwards_all_input_kinds_when_interactive_and_blocks_view_only() {
+        use plugged_in_protocol::{InputKind, ScrollPhase, hid};
+        use rune::{GesturePhase, PhysicalInput, PhysicalKeyCode, PointerButton, WheelEvent};
+
+        // 1. Interactive canvas forwards move, primary/secondary/middle clicks, continuous &
+        //    discrete scroll, physical keys, and FocusLost.
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (cx, cy) = rt.find("devices-screen-canvas").expect("canvas center");
+
+        // Pointer move maps center of canvas to ~32768 and updates local cursor feedback.
+        rt.pointer_move(cx, cy);
+        rt.frame(0.0);
+        let move_ev = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .last_event()
+            .expect("MouseAbs forwarded");
+        assert_eq!(move_ev.kind, InputKind::MouseAbs);
+        assert!(move_ev.val_a.abs_diff(32768) <= 64);
+        assert!(move_ev.val_b.abs_diff(32768) <= 64);
+        assert!(rt.state.devices.screen_viewer.cursor_visible);
+        assert!((rt.state.devices.screen_viewer.cursor_x - 0.5).abs() < 0.02);
+        assert!((rt.state.devices.screen_viewer.cursor_y - 0.5).abs() < 0.02);
+
+        // Primary click, right-click, and middle-click.
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.secondary_down(cx, cy);
+        rt.secondary_up(cx, cy);
+        rt.button_down(cx, cy, PointerButton::Middle);
+        rt.button_up(cx, cy, PointerButton::Middle);
+        rt.frame(0.0);
+        let btn_events: Vec<(u16, i32)> = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .recorded_events()
+            .into_iter()
+            .filter(|e| e.kind == InputKind::MouseButton)
+            .map(|e| (e.code, e.val_a))
+            .collect();
+        assert_eq!(
+            btn_events,
+            vec![(0, 1), (0, 0), (1, 1), (1, 0), (2, 1), (2, 0)],
+            "expected left, right, and middle down/up pairs"
+        );
+
+        // Trackpad continuous scroll (256x fixed-point) + notched discrete wheel (120x v120).
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.wheel_event(
+            WheelEvent::new(2.0, -4.0)
+                .at(cx, cy)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        rt.wheel_event(WheelEvent::new(0.0, -2.0).at(cx, cy).precise(false));
+        rt.frame(0.0);
+        let scroll_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert_eq!(scroll_events.len(), 2);
+        assert_eq!(scroll_events[0].kind, InputKind::ScrollContinuous);
+        assert_eq!(scroll_events[0].code, ScrollPhase::Changed as u16);
+        assert_eq!(scroll_events[0].val_a, 512);
+        assert_eq!(scroll_events[0].val_b, -1024);
+        assert_eq!(scroll_events[1].kind, InputKind::ScrollDiscrete);
+        assert_eq!(scroll_events[1].val_a, 0);
+        assert_eq!(scroll_events[1].val_b, -240);
+
+        // Physical key down/up + FocusLost while canvas is focused.
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyA,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyA,
+            mods: Mods::default(),
+            pressed: false,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::FocusLost);
+        rt.frame(0.0);
+        let key_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert_eq!(key_events.len(), 3);
+        assert_eq!(key_events[0].kind, InputKind::KeyDown);
+        assert_eq!(key_events[0].code, u16::from(hid::KEY_A));
+        assert_eq!(key_events[0].val_a, 1);
+        assert_eq!(key_events[1].kind, InputKind::KeyUp);
+        assert_eq!(key_events[1].code, u16::from(hid::KEY_A));
+        assert_eq!(key_events[1].val_a, 0);
+        assert_eq!(key_events[2].kind, InputKind::ReleaseAll);
+        assert_ne!(key_events[2].seq, 0);
+
+        // 2. View-Only canvas blocks every pointer, button, wheel, key, and FocusLost event.
+        let mut vo_state = AppState::scene_devices_screen();
+        vo_state.devices.screen_viewer.allow_input = false;
+        let mut vo = Runtime::new(
+            vo_state,
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        vo.frame(0.0);
+        vo.frame(0.0);
+        let (vx, vy) = vo.find("devices-screen-canvas").expect("view-only canvas");
+        vo.pointer_move(vx, vy);
+        vo.pointer_down(vx, vy);
+        vo.pointer_up(vx, vy);
+        vo.secondary_down(vx, vy);
+        vo.secondary_up(vx, vy);
+        vo.button_down(vx, vy, PointerButton::Middle);
+        vo.button_up(vx, vy, PointerButton::Middle);
+        vo.wheel_event(WheelEvent::new(1.0, -2.0).at(vx, vy).precise(true));
+        vo.wheel_event(WheelEvent::new(0.0, -1.0).at(vx, vy).precise(false));
+        vo.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyA,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        vo.physical_input(PhysicalInput::FocusLost);
+        vo.frame(0.0);
+        assert_eq!(
+            vo.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .input_events_forwarded(),
+            0
+        );
+        assert_eq!(
+            vo.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            0
+        );
+        assert!(
+            vo.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .recorded_events()
+                .is_empty()
+        );
     }
 }

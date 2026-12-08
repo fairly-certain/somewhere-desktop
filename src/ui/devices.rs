@@ -15,6 +15,7 @@ use crate::ui::devices_diagnostics::{
 };
 use crate::ui::devices_permissions::{dispatch_permission, permissions_card};
 use crate::ui::devices_screen::{host_screen_banner, peer_screen_actions, screen_viewer_card};
+use crate::ui::devices_screen_input::screen_mode_request_toggle;
 use crate::ui::shared::{card, kv_row, neutral_badge, status_pill};
 
 fn metric_tile(label: &str, value: String, detail: &str, p: Paint) -> El {
@@ -418,6 +419,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         row()
             .w_full()
             .items_center()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 text("Federated Devices (Tailscale)")
@@ -425,6 +427,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     .color(p.text())
                     .grow(1.0),
             )
+            .child(screen_mode_request_toggle(state, p))
             .child(neutral_badge(
                 &format!("{} peer(s)", state.devices.federated_peers.len()),
                 p,

@@ -9,9 +9,14 @@ use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
 use crate::plugged_in::FederatedDevicePeer;
+use crate::screen_input::fit_rect;
 use crate::screen_viewer::{ScreenViewerState, source_mode_label};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+use crate::ui::devices_screen_input::{
+    attach_canvas_input_handlers, control_status_badge, dispatch_screen_start,
+    screen_control_header_button, should_request_interactive,
+};
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
 const VIEWER_CANVAS_H: f32 = 460.0;
@@ -29,15 +34,12 @@ fn fitted_canvas_rect(
     } else {
         VIEWER_CANVAS_H
     };
-    if stream_w == 0 || stream_h == 0 {
-        return (0.0, 0.0, vw, vh);
+    let r = fit_rect(vw, vh, stream_w, stream_h);
+    if r.w <= 0.0 || r.h <= 0.0 {
+        (0.0, 0.0, vw, vh)
+    } else {
+        (r.x, r.y, r.w, r.h)
     }
-    let sw = stream_w as f32;
-    let sh = stream_h as f32;
-    let scale = (vw / sw).min(vh / sh);
-    let draw_w = sw * scale;
-    let draw_h = sh * scale;
-    ((vw - draw_w) * 0.5, (vh - draw_h) * 0.5, draw_w, draw_h)
 }
 
 /// Prominent warning/active banner shown at the top of the Devices pane whenever this
@@ -257,6 +259,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
                 .role("status")
                 .label(format!("Transport: {}", sv.transport_label)),
         )
+        .child(screen_control_header_button(state, p))
         .child(
             Button::new("Refresh Keyframe")
                 .variant(ButtonVariant::Neutral)
@@ -336,23 +339,15 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         .child(telemetry_item("RTT", rtt_value, p))
         .child(telemetry_item("Frames", sv.frames_rendered.to_string(), p))
         .child(zero_copy_badge)
-        .child(neutral_badge(
-            if sv.allow_input {
-                "Interactive"
-            } else {
-                "View-Only"
-            },
-            p,
-        ));
+        .child(control_status_badge(sv, p));
 
-    let mut canvas = el()
+    let canvas = el()
         .key("devices-screen-canvas")
         .role("img")
         .label(format!("Remote screen from {}", sv.peer_label))
         .w_full()
         .h(VIEWER_CANVAS_H)
         .fill(p.bg_shell())
-        .border(1.0, p.border())
         .radius(p.k.radius.sm)
         .on_layout(|s: &mut AppState, rect: [f32; 4]| {
             let next = [rect[2], rect[3]];
@@ -362,6 +357,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
                 s.devices.screen_viewer.viewport_size = next;
             }
         });
+    let mut canvas = attach_canvas_input_handlers(canvas, sv, p);
 
     if let Some(ref surface) = sv.surface {
         canvas = canvas.child(
@@ -417,63 +413,13 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
     Some(viewer_card.child(canvas))
 }
 
-fn dispatch_screen_start(
-    s: &mut AppState,
-    peer_id: &str,
-    peer_name: &str,
-    source_mode: &str,
-    allow_input: bool,
-) {
-    if let Some(worker) = &s.backend {
-        s.devices.screen_busy = true;
-        s.devices.screen_viewer.begin_connecting(
-            peer_id.to_owned(),
-            peer_name.to_owned(),
-            source_mode.to_owned(),
-            allow_input,
-        );
-        worker.send(BackendCommand::DeviceScreenStart {
-            peer: peer_id.to_owned(),
-            peer_label: peer_name.to_owned(),
-            source_mode: source_mode.to_owned(),
-            allow_input,
-        });
-        s.set_toast(format!(
-            "Opening {} from {peer_name}...",
-            source_mode_label(source_mode)
-        ));
-    } else if s.devices.scene_preview {
-        let sv = &mut s.devices.screen_viewer;
-        sv.active = true;
-        sv.connecting = false;
-        sv.session_id = Some(format!("screen-preview-{peer_id}"));
-        sv.peer_daemon = Some(peer_id.to_owned());
-        sv.peer_label = peer_name.to_owned();
-        sv.source_mode = source_mode.to_owned();
-        sv.allow_input = allow_input;
-        sv.status_label = "Live".into();
-        sv.transport_label = "Direct LAN".into();
-        sv.width = 1920;
-        sv.height = 1080;
-        sv.fps = 60.0;
-        sv.bitrate_mbps = 14.8;
-        sv.rtt_ms = 1.4;
-        sv.zero_copy = true;
-        sv.frames_rendered = 60;
-        sv.error = None;
-        s.set_toast(format!(
-            "Viewing {} on {peer_name} (preview)",
-            source_mode_label(source_mode)
-        ));
-    }
-}
-
 /// 1-click **View Screen** / **Sidecar Display** (or **Stop Viewing**) buttons for one peer row.
 #[must_use]
 pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
     let viewing_this = state.devices.screen_viewer.is_viewing_peer(&peer.daemon);
     let can_view = !state.devices.screen_busy
         && ((peer.reachable && peer.agent_running) || state.devices.scene_preview);
+    let request_interactive = should_request_interactive(state, peer);
 
     if viewing_this {
         let stop_peer = Some(peer.daemon.clone());
@@ -508,7 +454,7 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
         .variant(ButtonVariant::Neutral)
         .disabled(!can_view)
         .on_press(move |s: &mut AppState| {
-            dispatch_screen_start(s, &p_view, &n_view, "display", false);
+            dispatch_screen_start(s, &p_view, &n_view, "display", request_interactive);
         })
         .build(p.k)
         .key(format!("devices-peer-view-screen-{}", peer.daemon))
@@ -520,7 +466,7 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
         .variant(ButtonVariant::Neutral)
         .disabled(!can_view)
         .on_press(move |s: &mut AppState| {
-            dispatch_screen_start(s, &p_sidecar, &n_sidecar, "virtual", false);
+            dispatch_screen_start(s, &p_sidecar, &n_sidecar, "virtual", request_interactive);
         })
         .build(p.k)
         .key(format!("devices-peer-sidecar-{}", peer.daemon))
