@@ -18,8 +18,8 @@ if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
   TARGET_SUBDIR="debug"
 fi
 
-echo "Building somewhere-desktop ($PROFILE)..."
-cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" "${CARGO_FLAGS[@]}"
+echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
+cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
 
 mkdir -p "$BIN_DIR" "$APP_DIR"
 install -m 0755 "$DESKTOP_DIR/target/$TARGET_SUBDIR/somewhere-desktop" "$BIN_DIR/somewhere-desktop"
