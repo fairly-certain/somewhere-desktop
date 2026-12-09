@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, OperationRecord, ViewPage, default_config};
 
+pub(crate) use custody::SeatCommand;
+
 use crate::model::{DaemonStatus, ProxyStatusView, ResolvedPreview};
 use crate::prefs::DesktopPrefs;
 use crate::state::AppState;
@@ -124,13 +126,8 @@ pub(crate) enum BackendCommand {
         action: String,
         reason: Option<String>,
     },
-    /// Emergency Seat Lockdown: close every seat and screen session on this host and revoke
-    /// unattended leases (`POST /v1/devices/seat/lockdown`, ADR-006).
-    DeviceSeatLockdown,
-    /// Redeem a verified `sw://pair?...` controller pairing link.
-    DevicePairRedeem {
-        uri: crate::seat_custody::PairUri,
-    },
+    /// Zero-trust seat custody and live stress commands (ADR-006, Wave 6).
+    DeviceSeat(SeatCommand),
     Shutdown,
 }
 

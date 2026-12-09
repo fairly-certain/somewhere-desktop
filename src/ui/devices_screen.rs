@@ -8,6 +8,7 @@ use rune::{El, LiveRegion, SurfaceFit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
+use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_input::fit_rect;
 use crate::screen_viewer::{ScreenViewerState, source_mode_label};
@@ -78,7 +79,12 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
         source_mode_label(&sess.source_mode),
         input_scope,
     );
-    let metrics_text = format!("{dims} · {} frames · {mbps:.1} Mbps", sess.frames_sent);
+    let route = LinkRoute::from_active_session(sess);
+    let carrier = route.map_or(String::new(), |r| format!(" · {}", r.label()));
+    let metrics_text = format!(
+        "{dims} · {} frames · {mbps:.1} Mbps{carrier}",
+        sess.frames_sent
+    );
 
     let stop_sid = Some(sess.session_id.clone());
 
@@ -95,6 +101,11 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
             .fill(warn.bg)
             .border(1.0, warn.border)
             .child(status_pill("Screen Shared", warn, p))
+            .children(
+                route
+                    .and_then(|r| relayed_pill(r, p))
+                    .map(|pill| pill.key("devices-host-relayed-pill")),
+            )
             .child(
                 col()
                     .grow(1.0)

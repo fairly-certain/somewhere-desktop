@@ -47,6 +47,8 @@ enum DeviceTask {
         session_id: Option<String>,
     },
     ScreenForceKeyframe,
+    ScreenStress(plugged_in_protocol::StressDirective),
+    ScreenExportFlightBundle,
     Presleep {
         core: Arc<Core>,
         action: String,
@@ -146,6 +148,14 @@ impl DeviceWorker {
 
     pub(super) fn enqueue_screen_force_keyframe(&self) {
         drop(self.tx.send(DeviceTask::ScreenForceKeyframe));
+    }
+
+    pub(super) fn enqueue_screen_stress(&self, directive: plugged_in_protocol::StressDirective) {
+        drop(self.tx.send(DeviceTask::ScreenStress(directive)));
+    }
+
+    pub(super) fn enqueue_screen_export_flight_bundle(&self) {
+        drop(self.tx.send(DeviceTask::ScreenExportFlightBundle));
     }
 
     /// Queues a best-effort lifecycle `POST /v1/devices/presleep` (`sleep` / `wake`).
@@ -375,6 +385,24 @@ fn run_device_loop(
                     push_notice(&app, "Requested fresh video keyframe".into(), false);
                 }
             }
+            DeviceTask::ScreenStress(directive) => {
+                let sent = active_viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.send_stress(directive));
+                if !sent {
+                    app.update(|s, _tx| {
+                        let _directive = s.devices.screen_viewer.waterfall.stop_stress();
+                    });
+                    push_notice(
+                        &app,
+                        "Stress needs a live screen session with its control channel up".into(),
+                        true,
+                    );
+                }
+            }
+            DeviceTask::ScreenExportFlightBundle => {
+                export_flight_bundle(&app, active_viewer.as_ref())
+            }
             DeviceTask::Presleep {
                 core,
                 action,
@@ -391,6 +419,30 @@ fn run_device_loop(
     if let Some(ref surf) = surface {
         surf.clear();
     }
+}
+
+/// Writes the live viewer's flight-recorder bundle next to the system temp files.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "debt(files): user-requested diagnostics export of a flight-recorder JSON bundle to the temp dir"
+)]
+fn export_flight_bundle(app: &AppHandle<AppState>, viewer: Option<&ActivePinnedViewer>) {
+    let note = match viewer.map(ActivePinnedViewer::export_flight_bundle_json) {
+        None => "Flight-recorder export needs a live screen session".to_owned(),
+        Some(json) => {
+            let path = std::env::temp_dir().join(format!(
+                "somewhere-flight-{}.json",
+                viewer.map_or("session", ActivePinnedViewer::session_id)
+            ));
+            match std::fs::write(&path, json) {
+                Ok(()) => format!("Flight-recorder bundle saved to {}", path.display()),
+                Err(e) => format!("Couldn't save the flight-recorder bundle: {e}"),
+            }
+        }
+    };
+    let toast = note.clone();
+    app.update(move |s, _tx| s.devices.screen_viewer.waterfall.last_export = Some(note));
+    push_notice(app, toast, false);
 }
 
 fn extract_message(raw: &str, fallback: &str) -> String {
@@ -423,10 +475,15 @@ fn refresh_sync(core: &Core, app: &AppHandle<AppState>) {
             // `GET /v1/devices/status` is newer than seats: an older `swd` that refuses it
             // leaves the seats refresh intact and the route fields at their last value.
             let status = core.devices_status_json().ok();
+            // `GET /v1/devices/seat/list` is Wave 6: an older `swd` keeps the last grants.
+            let seat_list = core.devices_seat_list_json().ok();
             app.update(move |s, _tx| {
                 s.devices.apply_daemon_seats_json(&raw);
                 if let Some(status) = status {
                     s.devices.apply_daemon_status_json(&status);
+                }
+                if let Some(list) = seat_list {
+                    drop(s.devices.custody.apply_seat_list_json(&list));
                 }
             });
         }

@@ -45,7 +45,9 @@ fn fixture_custody() -> SeatCustodyState {
     let _prev = custody.grants.insert(
         "01STUDIOMAC0000000000000000".into(),
         DeviceGrant {
+            grant_id: Some("sgr_studio_view".into()),
             controller_id: "p256:3f9a1c0d7be24e5a".into(),
+            label: "studio-mac".into(),
             status: GrantStatus::ViewOnly,
             lease_expires_at_unix_s: None,
         },
@@ -161,6 +163,7 @@ impl AppState {
                 draining: false,
                 network_path: PeerNetworkPath::DirectLan,
                 remediation_hints: Vec::new(),
+                sources: Vec::new(),
             }],
             selected_edges,
             permissions: PermissionReport {
@@ -230,6 +233,7 @@ impl AppState {
             bitrate_kbps: 18_400,
             width: 2560,
             height: 1440,
+            ..ActiveScreenSession::default()
         });
 
         s.devices.screen_viewer = ScreenViewerState {
@@ -278,6 +282,7 @@ impl AppState {
             draining: false,
             network_path: PeerNetworkPath::TailscaleDirect,
             remediation_hints: Vec::new(),
+            sources: Vec::new(),
         });
         s.devices.federated_peers.push(FederatedDevicePeer {
             daemon: "01LINUXLAPTOP00000000000000".into(),
@@ -294,6 +299,7 @@ impl AppState {
             // Online with no recent traffic: a healthy `idle` route never carries hints.
             network_path: PeerNetworkPath::Idle,
             remediation_hints: Vec::new(),
+            sources: Vec::new(),
         });
         s.devices.log_tail.push(
             "[plugged-in-agent] Zero-copy HEVC NV12 viewer streaming maybe (1920x1080 @ 60fps, Direct LAN)"
@@ -310,7 +316,7 @@ impl AppState {
         s.devices.active_screen_session = None;
         let sv = &mut s.devices.screen_viewer;
         sv.transport_label = "Tailscale DERP".into();
-        sv.route = LinkRoute::new(CarrierTier::Tailnet, true);
+        sv.route = LinkRoute::new(CarrierTier::TailscaleRelay, true);
         sv.fps = 30.0;
         sv.bitrate_mbps = 1.42;
         sv.rtt_ms = 46.0;

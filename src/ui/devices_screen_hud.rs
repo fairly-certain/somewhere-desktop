@@ -4,8 +4,12 @@
 use rune::{El, LiveRegion, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
+use plugged_in_protocol::StressPreset;
+
+use crate::backend::{BackendCommand, SeatCommand};
 use crate::link_hud::{
-    CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, CarrierTier, LinkRoute, WaterfallSample,
+    CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, CarrierTier, LinkRoute, STRESS_PRESETS,
+    WaterfallSample, stress_preset_label,
 };
 use crate::screen_viewer::ScreenViewerState;
 use crate::state::AppState;
@@ -15,7 +19,8 @@ use crate::ui::shared::{neutral_badge, status_pill};
 const LANE_PX: f32 = 28.0;
 const BAR_W: f32 = 4.0;
 
-/// Carrier tier badge (`Direct LAN` / `Tailnet` / `Iroh P2P` / `Iroh Relay`), or a neutral
+/// Carrier tier badge (`Direct LAN` / `Tailscale Direct` / `Tailscale Relay` / `Iroh Direct` /
+/// `Iroh Relay`, from the `plugged-in` 0.2.0 [`CarrierTier`]), or a neutral
 /// `Negotiating` badge before the transport is known.
 #[must_use]
 pub(crate) fn carrier_badge(sv: &ScreenViewerState, p: Paint) -> El {
@@ -27,7 +32,7 @@ pub(crate) fn carrier_badge(sv: &ScreenViewerState, p: Paint) -> El {
         (_, true) => p.warning_colors(),
         _ => p.info_colors(),
     };
-    let label = sv.route.tier.label();
+    let label = sv.route.label();
     status_pill(label, colors, p)
         .role("status")
         .label(format!("Carrier: {label}"))
@@ -72,6 +77,86 @@ pub(crate) fn waterfall_toggle(sv: &ScreenViewerState, p: Paint) -> El {
         .build(p.k)
         .key("devices-screen-waterfall-toggle")
         .label(a11y)
+}
+
+/// Start `preset` on the live session (host `STRS` directive plus the local controller).
+fn start_stress(s: &mut AppState, preset: StressPreset) {
+    let directive = s.devices.screen_viewer.waterfall.start_stress(preset);
+    if let Some(worker) = &s.backend {
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::Stress(directive)));
+    }
+    s.set_toast(format!("Stress preset {} started", preset.as_str()));
+}
+
+fn stop_stress(s: &mut AppState) {
+    let directive = s.devices.screen_viewer.waterfall.stop_stress();
+    if let Some(worker) = &s.backend {
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::Stress(directive)));
+    }
+    s.set_toast("Stress stopped");
+}
+
+fn export_flight_bundle(s: &mut AppState) {
+    if let Some(worker) = &s.backend {
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::ExportFlightBundle));
+        s.set_toast("Exporting flight-recorder bundle...");
+    } else {
+        s.devices.screen_viewer.waterfall.last_export =
+            Some("Preview: flight-recorder export needs a live session".into());
+    }
+}
+
+/// Stress Suite presets (`path_roam`, `netem_loss_2pct`, `abr_keyframe_sweep`), stop, and
+/// flight-recorder bundle export.
+fn stress_controls(sv: &ScreenViewerState, p: Paint) -> El {
+    let running = sv.waterfall.stress;
+    let mut controls = row()
+        .key("devices-screen-stress-controls")
+        .role("group")
+        .label("Stress presets")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_xs);
+    for preset in STRESS_PRESETS {
+        let active = running == Some(preset);
+        controls = controls.child(
+            Button::new(stress_preset_label(preset))
+                .variant(if active {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .disabled(!sv.active)
+                .on_press(move |s: &mut AppState| start_stress(s, preset))
+                .build(p.k)
+                .key(format!("devices-screen-stress-{}", preset.as_str()))
+                .label(format!(
+                    "Run the {} stress preset ({})",
+                    stress_preset_label(preset),
+                    preset.as_str()
+                )),
+        );
+    }
+    controls
+        .child(
+            Button::new("Stop Stress")
+                .variant(ButtonVariant::Outline)
+                .disabled(running.is_none())
+                .on_press(stop_stress)
+                .build(p.k)
+                .key("devices-screen-stress-stop")
+                .label("Stop the running stress preset"),
+        )
+        .child(
+            Button::new("Export Flight Bundle")
+                .variant(ButtonVariant::Neutral)
+                .on_press(export_flight_bundle)
+                .build(p.k)
+                .key("devices-screen-flight-export")
+                .label("Export the flight-recorder bundle as JSON"),
+        )
 }
 
 fn bar_height(value: f64, full_scale: f64) -> f32 {
@@ -219,6 +304,16 @@ pub(crate) fn waterfall_panel(sv: &ScreenViewerState, p: Paint) -> Option<El> {
                     .color(p.text())
                     .wrap()
                     .w_full(),
-            ),
+            )
+            .child(stress_controls(sv, p))
+            .children(sv.waterfall.last_export.clone().map(|note| {
+                text(note)
+                    .key("devices-screen-flight-export-note")
+                    .role("status")
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full()
+            })),
     )
 }

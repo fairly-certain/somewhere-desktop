@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::VideoFrame;
+use plugged_in_protocol::CarrierTier;
 use plugged_in_session::{
-    CursorUpdate, FramePresentation, ScreenShareHost, SessionLinkStatus, SessionStats,
-    SessionTransportKind,
+    CursorUpdate, FramePresentation, PinnedViewerHandle, ScreenShareHost, SessionFlightRecorder,
+    SessionLinkStatus, SessionStats, SessionTransportKind,
 };
 use rune::{AppHandle, NativeSurface};
 
@@ -62,6 +63,10 @@ impl Drop for VideoBridgeSlot {
 }
 
 pub(super) struct SomewhereScreenHost {
+    /// Session flight recorder fed one 10 Hz waterfall snapshot per stats tick.
+    pub(super) recorder: Arc<SessionFlightRecorder>,
+    /// The viewer handle, set right after spawn, for its live carrier tier and network path.
+    pub(super) viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
     pub(super) surface: NativeSurface,
     pub(super) bridge: Mutex<VideoBridgeSlot>,
     pub(super) app: AppHandle<AppState>,
@@ -203,6 +208,18 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_stats(&self, stats: SessionStats) {
+        // The live carrier (`IrohRelay`, DERP …) wins over the transport-discovery label once
+        // the media leg reports one.
+        let live_route = self
+            .viewer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|h| match h.carrier_tier() {
+                CarrierTier::Idle | CarrierTier::Unavailable => None,
+                tier => Some(LinkRoute::from_carrier(tier, &h.network_path())),
+            });
+        let recorder = Arc::clone(&self.recorder);
         let status_label = match stats.status {
             SessionLinkStatus::Waiting => "Waiting for video",
             SessionLinkStatus::Live => "Live",
@@ -223,13 +240,19 @@ impl ScreenShareHost for SomewhereScreenHost {
             }
             sv.fps = stats.fps;
             sv.bitrate_mbps = stats.bitrate_mbps;
-            let _stored = sv.waterfall.record(WaterfallSample {
+            if let Some(route) = live_route {
+                sv.route = route;
+                sv.transport_label = route.label().to_owned();
+            }
+            let sample = WaterfallSample {
                 at_ms: wall_clock_ms(),
                 fps: stats.fps,
                 bitrate_mbps: stats.bitrate_mbps,
                 rtt_ms: sv.rtt_ms,
                 capped: sv.route.capped_recovery(),
-            });
+            };
+            let _stored = sv.waterfall.record(sample);
+            let _recorded = recorder.record_waterfall(sample.snapshot(sv.route));
             sv.zero_copy = stats.zero_copy;
             sv.frames_rendered = stats.frames_rendered;
             if stats.frames_rendered > 0 {
@@ -487,6 +510,7 @@ mod tests {
             }],
             session_binding_token: token,
             expires_at_unix_s: 0,
+            ..ViewerSessionGrant::default()
         };
         let cfg = PinnedViewerConfig::from_grant(&grant, transport).expect("config from grant");
 

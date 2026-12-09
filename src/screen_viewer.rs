@@ -19,10 +19,12 @@ use std::sync::{Arc, Mutex};
 use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::ScreenDialDirection;
+use plugged_in_protocol::StressDirective;
 use plugged_in_protocol::{CursorOwner, CursorShape, InputKind};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::{
-    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, spawn_pinned_viewer,
+    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, SessionFlightRecorder,
+    StressController, spawn_pinned_viewer,
 };
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::Core;
@@ -253,6 +255,7 @@ pub(crate) fn source_mode_label(mode: &str) -> &'static str {
     match mode {
         "virtual" => "Sidecar Display",
         "synthetic" => "Test Signal",
+        "auto" => "Auto",
         _ => "Display",
     }
 }
@@ -288,6 +291,13 @@ impl ActivePinnedViewer {
         match self.0 {}
     }
     pub(crate) fn force_keyframe(&self) {}
+    pub(crate) fn send_stress(&self, _directive: StressDirective) -> bool {
+        match self.0 {}
+    }
+    #[must_use]
+    pub(crate) fn export_flight_bundle_json(&self) -> String {
+        match self.0 {}
+    }
     pub(crate) fn shutdown(&self) {}
 }
 
@@ -295,6 +305,10 @@ impl ActivePinnedViewer {
 #[cfg(feature = "plugged-in-live")]
 pub(crate) struct ActivePinnedViewer {
     handle: PinnedViewerHandle,
+    /// 10 Hz waterfall ring + stress state for the flight-recorder bundle.
+    recorder: Arc<SessionFlightRecorder>,
+    /// The host adapter's handle slot, cleared on shutdown so no handle outlives the session.
+    viewer_slot: Arc<Mutex<Option<PinnedViewerHandle>>>,
     input_sink: ScreenInputSink,
     session_id: String,
     peer_daemon: String,
@@ -407,7 +421,16 @@ impl ActivePinnedViewer {
 
         let intentional_shutdown = Arc::new(AtomicBool::new(false));
         let surface_for_observer = surface.clone();
+        // The viewer's legs run through the process-wide stress controller, so the recorder
+        // shares it: a preset started here masks and drops on this side too.
+        let recorder = Arc::new(SessionFlightRecorder::new(
+            "viewer",
+            Arc::clone(StressController::global()),
+        ));
+        let viewer_slot: Arc<Mutex<Option<PinnedViewerHandle>>> = Arc::new(Mutex::new(None));
         let host = Arc::new(SomewhereScreenHost {
+            recorder: Arc::clone(&recorder),
+            viewer: Arc::clone(&viewer_slot),
             surface,
             bridge: Mutex::new(bridge_slot),
             app: app.clone(),
@@ -420,6 +443,9 @@ impl ActivePinnedViewer {
         });
 
         let handle = spawn_pinned_viewer(cfg, host);
+        *viewer_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.clone());
         let handle_for_observer = handle.clone();
         install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
             handle_for_observer.frame_presented(frame_id, present_ts_us);
@@ -428,6 +454,8 @@ impl ActivePinnedViewer {
 
         Ok(Self {
             handle,
+            recorder,
+            viewer_slot,
             input_sink,
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
@@ -450,11 +478,48 @@ impl ActivePinnedViewer {
         self.handle.force_keyframe();
     }
 
+    /// Applies `directive` to the local stress controller and sends it to the host as an `STRS`
+    /// datagram (the host applies it only with `diagnostics_stress`). `false` before `VO` is up.
+    pub(crate) fn send_stress(&self, directive: StressDirective) -> bool {
+        let now_us = crate::link_hud::wall_clock_ms().saturating_mul(1_000);
+        // The local apply is pre-authorized, so it cannot be refused.
+        if self
+            .recorder
+            .stress()
+            .apply_directive(directive, true, now_us)
+            .is_err()
+        {
+            return false;
+        }
+        self.handle.send_stress_directive(&directive)
+    }
+
+    /// The `schema_version: 1` flight-recorder bundle for this session.
+    #[must_use]
+    pub(crate) fn export_flight_bundle_json(&self) -> String {
+        self.recorder.export_bundle_json(
+            Some(&self.session_id),
+            self.handle.network_path(),
+            self.handle.carrier_tier(),
+            0,
+        )
+    }
+
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
     pub(crate) fn shutdown(&self) {
         self.intentional_shutdown.store(true, Ordering::Release);
         self.input_sink.detach_live();
+        self.clear_viewer_slot();
         self.handle.shutdown();
+    }
+
+    fn clear_viewer_slot(&self) {
+        drop(
+            self.viewer_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
     }
 }
 
@@ -463,6 +528,7 @@ impl Drop for ActivePinnedViewer {
     fn drop(&mut self) {
         self.intentional_shutdown.store(true, Ordering::Release);
         self.input_sink.detach_live();
+        self.clear_viewer_slot();
     }
 }
 

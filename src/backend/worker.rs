@@ -588,11 +588,10 @@ pub(crate) fn run_worker(
                     device_worker.enqueue_presleep_owned(core, action, reason);
                 }
             }
-            BackendCommand::DeviceSeatLockdown => {
+            BackendCommand::DeviceSeat(cmd) => {
                 let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
-                custody::lockdown(&device_worker, core, &app);
+                custody::handle(cmd, &device_worker, core, &app, &config.store_path);
             }
-            BackendCommand::DevicePairRedeem { uri } => custody::pair_redeem(&app, uri),
             BackendCommand::Shutdown => break,
         }
     }

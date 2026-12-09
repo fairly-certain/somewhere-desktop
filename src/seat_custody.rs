@@ -1,36 +1,44 @@
-//! Zero-trust seat custody state for the Devices pane (ADR-006):
-//! - Source Mode selector (`Auto (Unattended)`, `Physical Display`, `Virtual Display`)
-//! - Per-source readiness badges (`Ready`, `Display Asleep → Auto Virtual`, `Needs Consent`, `Locked`)
-//! - Per-device grant status (`Unattended 90d/30d sliding`, `View Only`, `Interactive`)
-//! - `sw://pair?...` pairing URI redemption and SSH pairing command
-//! - Emergency Seat Lockdown (`POST /v1/devices/seat/lockdown`)
+//! Zero-trust seat custody state for the Devices pane (ADR-006, Wave 6):
+//! - Source Mode selector (`Auto (Unattended)`, `Physical Display`, `Virtual Display`), sent as
+//!   `source_mode` (`auto` | `display` | `virtual`) on every screen start
+//! - Per-source readiness from `SeatDescriptor.sources` (`ready`, `display_asleep`, `locked`,
+//!   `needs_consent`, `token_persisted`) resolved with `plugged-in`'s `resolve_source_mode`
+//! - Grants on this host from `GET /v1/devices/seat/list` (`Unattended 90d/30d sliding`,
+//!   `View Only`, `Interactive`), revoked with `POST /v1/devices/seat/revoke`
+//! - `sw://pair?daemon=…&token=…&tls_pin=…&addrs=…&iroh=…&relays=…` minting and redemption
+//!   through `sw-client-core`'s `seat_auth`
+//! - Emergency Seat Lockdown (`POST /v1/devices/seat/lockdown`): closes every session and
+//!   revokes every unattended lease on `swd`
 //!
-//! Pure state: no I/O. Callers pass `now_unix_s` (UI handlers read it once via [`now_unix_s`]).
+//! Pure state: no I/O. The backend decodes daemon answers into it.
 
 use std::collections::BTreeMap;
 
+use plugged_in_protocol::{
+    SourceMode as WireSourceMode, SourceReadiness as WireReadiness, SourceResolution,
+    resolve_source_mode,
+};
 use rune::TextEdit;
+use serde_json::{Value, json};
+use sw_client_core::SeatPairUri;
+use sw_client_core::seat_auth::parse_seat_pair_uri;
 
 use crate::plugged_in::FederatedDevicePeer;
 
 /// `swd` endpoint that tears down every seat and revokes every unattended lease in `< 1 s`.
 pub(crate) const LOCKDOWN_ENDPOINT: &str = "/v1/devices/seat/lockdown";
-/// Live lockdown summary while the pinned client can only close sessions, not revoke leases.
-pub(crate) const LOCKDOWN_PARTIAL_SUMMARY: &str = "Closed every seat and screen session on this host. Lease revocation needs a Somewhere daemon that serves POST /v1/devices/seat/lockdown.";
-/// Live pairing redemption message while the daemon has no pairing endpoint.
-pub(crate) const PAIR_REDEEM_UNSUPPORTED: &str = "link verified, but this Somewhere daemon cannot redeem pairing links yet; update swd and try again";
 /// Sliding unattended lease window for personal hosts.
 pub(crate) const PERSONAL_LEASE_DAYS: u64 = 90;
 /// Sliding unattended lease window for organisation hosts.
 pub(crate) const ORG_LEASE_DAYS: u64 = 30;
 const SECONDS_PER_DAY: u64 = 86_400;
-/// Pairing codes are single-use and live at most 10 minutes.
-pub(crate) const PAIR_CODE_MAX_TTL_S: u64 = 600;
+/// Pairing links this desktop mints live 10 minutes (`swd` allows up to an hour).
+pub(crate) const PAIR_TTL_S: i64 = 600;
 
-/// Wall-clock seconds for pairing expiry and lease display (UI handlers only).
+/// Wall-clock seconds for signed pairing redemption and lease display (UI handlers only).
 #[expect(
     clippy::disallowed_methods,
-    reason = "debt(time): display-side pairing expiry and lease countdown in the desktop UI"
+    reason = "debt(time): signed pairing redemption timestamp and lease countdown in the desktop UI"
 )]
 #[must_use]
 pub(crate) fn now_unix_s() -> u64 {
@@ -42,7 +50,7 @@ pub(crate) fn now_unix_s() -> u64 {
 /// Which screen the host captures for a remote session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SourceMode {
-    /// Physical display when awake, virtual display when asleep or headless. No host clicks.
+    /// The host picks: physical display when awake, virtual display when asleep or headless.
     #[default]
     Auto,
     PhysicalDisplay,
@@ -69,15 +77,35 @@ impl SourceMode {
             Self::VirtualDisplay => "devices-source-mode-virtual",
         }
     }
+
+    /// The `plugged-in` wire mode.
+    #[must_use]
+    pub(crate) const fn to_wire(self) -> WireSourceMode {
+        match self {
+            Self::Auto => WireSourceMode::Auto,
+            Self::PhysicalDisplay => WireSourceMode::Display,
+            Self::VirtualDisplay => WireSourceMode::Virtual,
+        }
+    }
+
+    /// `source_mode` for `POST /v1/devices/screen/start`.
+    #[must_use]
+    pub(crate) const fn wire(self) -> &'static str {
+        self.to_wire().as_str()
+    }
 }
 
 /// Readiness of a peer's screen source for the selected [`SourceMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceReadiness {
     Ready,
+    /// `Auto` will capture a virtual display because the physical one is not ready.
     DisplayAsleepAutoVirtual,
+    DisplayAsleep,
     NeedsConsent,
     Locked,
+    NoGuiSession,
+    Unsupported,
 }
 
 impl SourceReadiness {
@@ -86,12 +114,28 @@ impl SourceReadiness {
         match self {
             Self::Ready => "Ready",
             Self::DisplayAsleepAutoVirtual => "Display Asleep → Auto Virtual",
+            Self::DisplayAsleep => "Display Asleep",
             Self::NeedsConsent => "Needs Consent",
             Self::Locked => "Locked",
+            Self::NoGuiSession => "No GUI Session",
+            Self::Unsupported => "Unsupported",
         }
     }
 
-    /// Derive readiness from the peer row, the selected mode and the custody state.
+    const fn from_wire(readiness: WireReadiness) -> Self {
+        match readiness {
+            WireReadiness::Ready => Self::Ready,
+            WireReadiness::NeedsConsent => Self::NeedsConsent,
+            WireReadiness::DisplayAsleep => Self::DisplayAsleep,
+            WireReadiness::Locked => Self::Locked,
+            WireReadiness::NoGuiSession => Self::NoGuiSession,
+            WireReadiness::Unsupported => Self::Unsupported,
+        }
+    }
+
+    /// Derive readiness from the peer row, the selected mode and the custody state. A peer
+    /// that reports `sources` is resolved exactly as its host will; an older one falls back
+    /// to its seat readiness and drain flag.
     #[must_use]
     pub(crate) fn for_peer(
         peer: &FederatedDevicePeer,
@@ -105,6 +149,15 @@ impl SourceReadiness {
         {
             return Self::Locked;
         }
+        if !peer.sources.is_empty() {
+            return match resolve_source_mode(mode.to_wire(), &peer.sources, false) {
+                SourceResolution::Use(WireSourceMode::Virtual) if mode == SourceMode::Auto => {
+                    Self::DisplayAsleepAutoVirtual
+                }
+                SourceResolution::Use(_) => Self::Ready,
+                SourceResolution::Refuse(readiness) => Self::from_wire(readiness),
+            };
+        }
         if peer.readiness == "needs_consent" || !peer.supports_screen_source() {
             return Self::NeedsConsent;
         }
@@ -114,15 +167,13 @@ impl SourceReadiness {
         Self::Ready
     }
 
-    /// Wire `source_mode` for `POST /v1/devices/screen/start`, or `None` when locked.
+    /// Wire `source_mode` for `POST /v1/devices/screen/start`, or `None` when locked. `Auto`
+    /// stays `auto`: the host resolves it against its own live sources.
     #[must_use]
     pub(crate) const fn wire_source(self, mode: SourceMode) -> Option<&'static str> {
-        match (self, mode) {
-            (Self::Locked, _) => None,
-            (_, SourceMode::VirtualDisplay) | (Self::DisplayAsleepAutoVirtual, _) => {
-                Some("virtual")
-            }
-            _ => Some("display"),
+        match self {
+            Self::Locked => None,
+            _ => Some(mode.wire()),
         }
     }
 }
@@ -142,9 +193,17 @@ impl LeaseScope {
             Self::Org => ORG_LEASE_DAYS,
         }
     }
+
+    fn from_context(context_kind: &str) -> Self {
+        if context_kind == "org" {
+            Self::Org
+        } else {
+            Self::Personal
+        }
+    }
 }
 
-/// Per-device grant held by this controller.
+/// A grant's status on the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GrantStatus {
     Unattended(LeaseScope),
@@ -166,10 +225,13 @@ impl GrantStatus {
     }
 }
 
-/// One grant: a `p256:<sha256(SPKI)>` controller bound to a host device.
+/// One grant: a `p256:<sha256(SPKI)>` controller (or a daemon) bound to a seat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeviceGrant {
+    /// `sgr_…` on the host, `None` for a grant this desktop only knows locally.
+    pub(crate) grant_id: Option<String>,
     pub(crate) controller_id: String,
+    pub(crate) label: String,
     pub(crate) status: GrantStatus,
     pub(crate) lease_expires_at_unix_s: Option<u64>,
 }
@@ -178,7 +240,9 @@ impl DeviceGrant {
     #[must_use]
     pub(crate) fn unattended(controller_id: &str, scope: LeaseScope, now_unix_s: u64) -> Self {
         let mut g = Self {
+            grant_id: None,
             controller_id: controller_id.to_owned(),
+            label: String::new(),
             status: GrantStatus::Unattended(scope),
             lease_expires_at_unix_s: None,
         };
@@ -193,101 +257,153 @@ impl DeviceGrant {
                 Some(now_unix_s.saturating_add(scope.window_days() * SECONDS_PER_DAY));
         }
     }
-}
 
-/// Parsed `sw://pair?host=<device_id>&code=<base32>&exp=<unix_s>&fp=<sha256-prefix>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PairUri {
-    pub(crate) host: String,
-    pub(crate) code: String,
-    pub(crate) exp_unix_s: u64,
-    pub(crate) fingerprint: String,
-}
-
-impl PairUri {
-    /// Parse and validate a pairing URI against `now_unix_s`.
-    pub(crate) fn parse(raw: &str, now_unix_s: u64) -> Result<Self, String> {
-        let query = raw
-            .trim()
-            .strip_prefix("sw://pair?")
-            .ok_or_else(|| "Pairing link must start with sw://pair?".to_owned())?;
-        let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
-        for pair in query.split('&').filter(|p| !p.is_empty()) {
-            let (k, v) = pair
-                .split_once('=')
-                .ok_or_else(|| format!("Malformed pairing field {pair:?}"))?;
-            if fields.insert(k, v).is_some() {
-                return Err(format!("Duplicate pairing field {k:?}"));
-            }
-        }
-        let field = |k: &str| {
-            fields
-                .get(k)
-                .copied()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("Pairing link is missing {k}"))
+    /// Decodes one `GET /v1/devices/seat/list` grant row, keyed by its principal.
+    fn from_list_row(row: &Value) -> Option<(String, Self)> {
+        let principal = row.get("principal_id").and_then(Value::as_str)?.to_owned();
+        let str_of = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or_default();
+        let unix = |k: &str| {
+            row.get(k)
+                .and_then(Value::as_i64)
+                .and_then(|v| u64::try_from(v).ok())
         };
-        let host = field("host")?;
-        if !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err("Pairing host must be a device id".into());
-        }
-        let code = field("code")?;
-        if code.len() < 8
-            || !code
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c))
-        {
-            return Err("Pairing code must be at least 8 base32 characters".into());
-        }
-        let exp_unix_s: u64 = field("exp")?
-            .parse()
-            .map_err(|_| "Pairing expiry must be a unix timestamp".to_owned())?;
-        if exp_unix_s <= now_unix_s {
-            return Err("Pairing link has expired; ask the host for a new one".into());
-        }
-        if exp_unix_s > now_unix_s.saturating_add(PAIR_CODE_MAX_TTL_S) {
-            return Err("Pairing link expiry is too far in the future (max 10 minutes)".into());
-        }
-        let fingerprint = field("fp")?;
-        if fingerprint.len() < 8 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err("Pairing fingerprint must be at least 8 hex characters".into());
-        }
-        Ok(Self {
-            host: host.to_owned(),
-            code: code.to_owned(),
-            exp_unix_s,
-            fingerprint: fingerprint.to_ascii_lowercase(),
-        })
-    }
-
-    /// Canonical link text (used to round-trip parsing in tests).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn to_uri(&self) -> String {
-        format!(
-            "sw://pair?host={}&code={}&exp={}&fp={}",
-            self.host, self.code, self.exp_unix_s, self.fingerprint
-        )
+        let active = row.get("active").and_then(Value::as_bool).unwrap_or(true);
+        let input = row
+            .pointer("/capabilities/input")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let status = if !active || unix("revoked_at_unix_s").is_some() {
+            GrantStatus::Revoked
+        } else if str_of("presence") == "standing_unattended" {
+            GrantStatus::Unattended(LeaseScope::from_context(str_of("context_kind")))
+        } else if input {
+            GrantStatus::Interactive
+        } else {
+            GrantStatus::ViewOnly
+        };
+        let hard = unix("hard_expires_at_unix_s");
+        let lease_expires_at_unix_s = match status {
+            GrantStatus::Revoked => None,
+            GrantStatus::Unattended(_) => match (unix("lease_expires_at_unix_s"), hard) {
+                (Some(lease), Some(hard)) => Some(lease.min(hard)),
+                (lease, hard) => lease.or(hard),
+            },
+            GrantStatus::Interactive | GrantStatus::ViewOnly => hard,
+        };
+        let grant = Self {
+            grant_id: row
+                .get("grant_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            controller_id: principal.clone(),
+            label: str_of("label").to_owned(),
+            status,
+            lease_expires_at_unix_s,
+        };
+        Some((principal, grant))
     }
 }
 
-/// SSH pairing command that mints a `sw://pair?...` link on `host` over an authenticated channel.
+/// SSH command that mints a `sw://pair?...` link on `host` over an authenticated channel.
 #[must_use]
 pub(crate) fn ssh_pair_command(host: &str) -> String {
-    format!("sw devices pair --ssh {host}")
+    format!("ssh {host} sw admin seat pair")
 }
 
-/// Pairing modal (redeem a link or copy the SSH command).
+/// Body of `POST /v1/devices/seat/pair` for a link this desktop mints.
+#[must_use]
+pub(crate) fn pair_request_json(caps_preset: &str) -> String {
+    json!({
+        "seat": "host",
+        "caps_preset": caps_preset,
+        "presence": "standing_unattended",
+        "ttl_s": PAIR_TTL_S,
+    })
+    .to_string()
+}
+
+/// Body of `POST /v1/devices/seat/revoke` for one grant.
+#[must_use]
+pub(crate) fn revoke_request_json(grant_id: &str) -> String {
+    json!({ "grant_id": grant_id }).to_string()
+}
+
+/// A pairing link minted on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MintedPair {
+    pub(crate) uri: String,
+    pub(crate) expires_at_unix_s: i64,
+}
+
+impl MintedPair {
+    /// Decodes a `POST /v1/devices/seat/pair` answer.
+    pub(crate) fn from_answer(raw: &str) -> Result<Self, String> {
+        let v: Value =
+            serde_json::from_str(raw).map_err(|e| format!("unreadable pairing answer: {e}"))?;
+        let uri = v
+            .get("pair_uri")
+            .and_then(Value::as_str)
+            .ok_or("the pairing answer has no pair_uri")?;
+        parse_seat_pair_uri(uri.to_owned())
+            .map_err(|e| format!("swd minted an invalid pairing link: {e}"))?;
+        Ok(Self {
+            uri: uri.to_owned(),
+            expires_at_unix_s: v
+                .get("expires_at_unix_s")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// Pairing modal: mint a link on this host, redeem a pasted one, or copy the SSH command.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PairingModal {
     pub(crate) open: bool,
+    pub(crate) busy: bool,
     pub(crate) uri_input: TextEdit,
     pub(crate) ssh_host: Option<String>,
-    pub(crate) verified: Option<PairUri>,
+    pub(crate) verified: Option<SeatPairUri>,
+    pub(crate) minted: Option<MintedPair>,
     pub(crate) error: Option<String>,
+    pub(crate) notice: Option<String>,
+}
+
+/// What `swd` reported for a lockdown call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LockdownOutcome {
+    pub(crate) locked: bool,
+    pub(crate) sessions_closed: u64,
+    pub(crate) leases_revoked: u64,
+}
+
+impl LockdownOutcome {
+    /// Decodes `{ locked, sessions_closed, leases_revoked }`.
+    pub(crate) fn from_answer(raw: &str) -> Result<Self, String> {
+        let v: Value =
+            serde_json::from_str(raw).map_err(|e| format!("unreadable lockdown answer: {e}"))?;
+        let count = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        Ok(Self {
+            locked: v
+                .get("locked")
+                .and_then(Value::as_bool)
+                .ok_or("the lockdown answer has no locked flag")?,
+            sessions_closed: count("sessions_closed"),
+            leases_revoked: count("leases_revoked"),
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn summary(self) -> String {
+        if self.locked {
+            format!(
+                "Closed {} session(s) and revoked {} unattended lease(s). New sessions are refused until the lockdown is cleared.",
+                self.sessions_closed, self.leases_revoked
+            )
+        } else {
+            "Lockdown cleared. Seats accept granted controllers again.".into()
+        }
+    }
 }
 
 /// Emergency Seat Lockdown state.
@@ -302,6 +418,7 @@ pub(crate) struct LockdownState {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeatCustodyState {
     pub(crate) source_mode: SourceMode,
+    /// Grants keyed by principal (`p256:…` controller key ID or peer daemon ID).
     pub(crate) grants: BTreeMap<String, DeviceGrant>,
     pub(crate) pairing: PairingModal,
     pub(crate) lockdown: LockdownState,
@@ -309,13 +426,13 @@ pub(crate) struct SeatCustodyState {
 
 impl SeatCustodyState {
     #[must_use]
-    pub(crate) fn grant_for(&self, daemon: &str) -> Option<&DeviceGrant> {
-        self.grants.get(daemon)
+    pub(crate) fn grant_for(&self, principal: &str) -> Option<&DeviceGrant> {
+        self.grants.get(principal)
     }
 
-    /// Validate the pasted pairing link and keep it for redemption.
-    pub(crate) fn verify_pairing_input(&mut self, now_unix_s: u64) -> bool {
-        match PairUri::parse(&self.pairing.uri_input.text, now_unix_s) {
+    /// Validate the pasted pairing link with `sw-client-core` and keep it for redemption.
+    pub(crate) fn verify_pairing_input(&mut self) -> bool {
+        match parse_seat_pair_uri(self.pairing.uri_input.text.clone()) {
             Ok(uri) => {
                 self.pairing.verified = Some(uri);
                 self.pairing.error = None;
@@ -323,7 +440,7 @@ impl SeatCustodyState {
             }
             Err(err) => {
                 self.pairing.verified = None;
-                self.pairing.error = Some(err);
+                self.pairing.error = Some(format!("Not a valid pairing link: {err}"));
                 false
             }
         }
@@ -335,6 +452,26 @@ impl SeatCustodyState {
             ssh_host,
             ..PairingModal::default()
         };
+    }
+
+    /// Fold a `GET /v1/devices/seat/list` answer: the host's grants and lockdown flag.
+    pub(crate) fn apply_seat_list_json(&mut self, raw: &str) -> Result<(), String> {
+        let v: Value =
+            serde_json::from_str(raw).map_err(|e| format!("unreadable seat list: {e}"))?;
+        self.grants = v
+            .get("grants")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(DeviceGrant::from_list_row).collect())
+            .unwrap_or_default();
+        if !self.lockdown.busy
+            && let Some(locked) = v
+                .get("locked")
+                .or_else(|| v.get("locked_down"))
+                .and_then(Value::as_bool)
+        {
+            self.lockdown.locked = locked;
+        }
+        Ok(())
     }
 
     /// Mark lockdown as in flight (`< 1 s` budget on the host).
@@ -354,15 +491,35 @@ impl SeatCustodyState {
             summary: Some(summary),
         };
     }
+
+    /// Apply what `swd` reported for an engage or a clear.
+    pub(crate) fn apply_lockdown(&mut self, outcome: LockdownOutcome) {
+        if outcome.locked {
+            self.finish_lockdown(outcome.summary());
+        } else {
+            self.lockdown = LockdownState {
+                busy: false,
+                locked: false,
+                summary: Some(outcome.summary()),
+            };
+        }
+    }
+
+    /// A lockdown call failed: nothing changed on the host.
+    pub(crate) fn fail_lockdown(&mut self, error: String) {
+        self.lockdown.busy = false;
+        self.lockdown.summary = Some(error);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugged_in::PeerNetworkPath;
-    use plugged_in_protocol::Edge;
+    use plugged_in_protocol::{Edge, SeatSourceStatus};
 
     const NOW: u64 = 1_796_832_000;
+    const PIN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     fn peer(readiness: &str, draining: bool, screen: bool) -> FederatedDevicePeer {
         FederatedDevicePeer {
@@ -383,27 +540,40 @@ mod tests {
             draining,
             network_path: PeerNetworkPath::DirectLan,
             remediation_hints: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    fn source(mode: WireSourceMode, readiness: WireReadiness, token: bool) -> SeatSourceStatus {
+        SeatSourceStatus {
+            mode,
+            readiness,
+            token_persisted: token,
         }
     }
 
     #[test]
-    fn auto_mode_falls_back_to_virtual_when_display_asleep() {
+    fn source_modes_go_on_the_wire_as_auto_display_virtual() {
+        assert_eq!(SourceMode::default().wire(), "auto");
+        assert_eq!(SourceMode::PhysicalDisplay.wire(), "display");
+        assert_eq!(SourceMode::VirtualDisplay.wire(), "virtual");
         let custody = SeatCustodyState::default();
-        assert_eq!(custody.source_mode, SourceMode::Auto);
+        let ready =
+            SourceReadiness::for_peer(&peer("ready", false, true), SourceMode::Auto, &custody);
+        assert_eq!(ready.wire_source(SourceMode::Auto), Some("auto"));
+        assert_eq!(
+            ready.wire_source(SourceMode::VirtualDisplay),
+            Some("virtual")
+        );
+    }
+
+    #[test]
+    fn legacy_peers_fall_back_to_drain_and_consent() {
+        let custody = SeatCustodyState::default();
         let asleep =
             SourceReadiness::for_peer(&peer("ready", true, true), SourceMode::Auto, &custody);
         assert_eq!(asleep, SourceReadiness::DisplayAsleepAutoVirtual);
-        assert_eq!(asleep.wire_source(SourceMode::Auto), Some("virtual"));
         assert_eq!(asleep.label(), "Display Asleep → Auto Virtual");
-
-        let awake =
-            SourceReadiness::for_peer(&peer("ready", false, true), SourceMode::Auto, &custody);
-        assert_eq!(awake, SourceReadiness::Ready);
-        assert_eq!(awake.wire_source(SourceMode::Auto), Some("display"));
-        assert_eq!(
-            awake.wire_source(SourceMode::VirtualDisplay),
-            Some("virtual")
-        );
         assert_eq!(
             SourceReadiness::for_peer(
                 &peer("ready", true, true),
@@ -412,11 +582,6 @@ mod tests {
             ),
             SourceReadiness::Ready
         );
-    }
-
-    #[test]
-    fn consent_and_lockdown_readiness() {
-        let mut custody = SeatCustodyState::default();
         assert_eq!(
             SourceReadiness::for_peer(
                 &peer("needs_consent", false, true),
@@ -429,7 +594,63 @@ mod tests {
             SourceReadiness::for_peer(&peer("ready", false, false), SourceMode::Auto, &custody),
             SourceReadiness::NeedsConsent
         );
-        custody.finish_lockdown("closed 1".into());
+    }
+
+    #[test]
+    fn reported_sources_resolve_like_the_host() {
+        let custody = SeatCustodyState::default();
+        let mut p = peer("ready", false, true);
+        p.sources = vec![
+            source(WireSourceMode::Display, WireReadiness::DisplayAsleep, false),
+            source(WireSourceMode::Virtual, WireReadiness::Ready, false),
+        ];
+        let at = |mode| SourceReadiness::for_peer(&p, mode, &custody);
+        assert_eq!(
+            at(SourceMode::Auto),
+            SourceReadiness::DisplayAsleepAutoVirtual
+        );
+        assert_eq!(
+            at(SourceMode::PhysicalDisplay),
+            SourceReadiness::DisplayAsleep
+        );
+        assert_eq!(at(SourceMode::VirtualDisplay), SourceReadiness::Ready);
+
+        p.sources = vec![
+            source(WireSourceMode::Display, WireReadiness::Locked, false),
+            source(WireSourceMode::Virtual, WireReadiness::NeedsConsent, true),
+        ];
+        let at = |mode| SourceReadiness::for_peer(&p, mode, &custody);
+        // A persisted portal token makes the virtual source usable unattended.
+        assert_eq!(
+            at(SourceMode::Auto),
+            SourceReadiness::DisplayAsleepAutoVirtual
+        );
+        assert_eq!(at(SourceMode::PhysicalDisplay), SourceReadiness::Locked);
+
+        p.sources = vec![source(
+            WireSourceMode::Display,
+            WireReadiness::NeedsConsent,
+            false,
+        )];
+        assert_eq!(
+            SourceReadiness::for_peer(&p, SourceMode::Auto, &custody),
+            SourceReadiness::NeedsConsent
+        );
+    }
+
+    #[test]
+    fn lockdown_and_revoked_grants_lock_the_source() {
+        let mut custody = SeatCustodyState::default();
+        let _prev = custody.grants.insert(
+            "01HOST".into(),
+            DeviceGrant {
+                grant_id: Some("sgr_1".into()),
+                controller_id: "01HOST".into(),
+                label: String::new(),
+                status: GrantStatus::Revoked,
+                lease_expires_at_unix_s: None,
+            },
+        );
         let locked =
             SourceReadiness::for_peer(&peer("ready", false, true), SourceMode::Auto, &custody);
         assert_eq!(locked, SourceReadiness::Locked);
@@ -448,27 +669,65 @@ mod tests {
         let org = DeviceGrant::unattended("p256:cd", LeaseScope::Org, NOW);
         assert_eq!(org.lease_expires_at_unix_s, Some(NOW + 30 * day));
         assert_eq!(org.status.label(), "Unattended 30d sliding");
-
-        let mut view_only = DeviceGrant {
-            controller_id: "p256:ef".into(),
-            status: GrantStatus::ViewOnly,
-            lease_expires_at_unix_s: None,
-        };
-        view_only.renew(NOW);
-        assert_eq!(view_only.lease_expires_at_unix_s, None);
-        assert_eq!(view_only.status.label(), "View Only");
     }
 
     #[test]
-    fn lockdown_revokes_every_grant() {
+    fn seat_list_rows_become_grants_and_lockdown() {
+        let raw = json!({
+            "locked": false,
+            "grants": [
+                { "grant_id": "sgr_a", "principal_kind": "device", "principal_id": "p256:aa",
+                  "label": "Laptop", "presence": "standing_unattended", "context_kind": "org",
+                  "capabilities": { "view": true, "input": true }, "active": true,
+                  "lease_expires_at_unix_s": 2_000 },
+                { "grant_id": "sgr_b", "principal_kind": "daemon", "principal_id": "dmn_peer",
+                  "presence": "ephemeral", "capabilities": { "view": true, "input": false },
+                  "active": true, "hard_expires_at_unix_s": 900 },
+                { "grant_id": "sgr_c", "principal_id": "p256:cc", "presence": "ask_authority",
+                  "capabilities": { "view": true, "input": true }, "active": true },
+                { "grant_id": "sgr_d", "principal_id": "p256:dd", "active": false,
+                  "revoked_at_unix_s": 5 },
+                { "grant_id": "no-principal" }
+            ]
+        })
+        .to_string();
         let mut custody = SeatCustodyState::default();
-        custody.grants.insert(
+        custody.apply_seat_list_json(&raw).expect("decodes");
+        assert_eq!(custody.grants.len(), 4);
+        let g = |k: &str| custody.grant_for(k).expect(k).clone();
+        assert_eq!(
+            g("p256:aa").status,
+            GrantStatus::Unattended(LeaseScope::Org)
+        );
+        assert_eq!(g("p256:aa").lease_expires_at_unix_s, Some(2_000));
+        assert_eq!(g("p256:aa").grant_id.as_deref(), Some("sgr_a"));
+        assert_eq!(g("dmn_peer").status, GrantStatus::ViewOnly);
+        assert_eq!(g("dmn_peer").lease_expires_at_unix_s, Some(900));
+        assert_eq!(g("p256:cc").status, GrantStatus::Interactive);
+        assert_eq!(g("p256:dd").status, GrantStatus::Revoked);
+        assert!(!custody.lockdown.locked);
+        custody
+            .apply_seat_list_json(r#"{"locked_down": true, "grants": []}"#)
+            .expect("decodes");
+        assert!(custody.lockdown.locked);
+        assert!(custody.grants.is_empty());
+        assert!(custody.apply_seat_list_json("nope").is_err());
+    }
+
+    #[test]
+    fn lockdown_answer_revokes_every_grant() {
+        let mut custody = SeatCustodyState::default();
+        let _prev = custody.grants.insert(
             "a".into(),
             DeviceGrant::unattended("p256:a", LeaseScope::Personal, NOW),
         );
         custody.begin_lockdown();
         assert!(custody.lockdown.busy);
-        custody.finish_lockdown("2 sessions closed".into());
+        let outcome = LockdownOutcome::from_answer(
+            r#"{"locked":true,"locked_down":true,"sessions_closed":2,"leases_revoked":3}"#,
+        )
+        .expect("decodes");
+        custody.apply_lockdown(outcome);
         assert!(!custody.lockdown.busy);
         assert!(custody.lockdown.locked);
         assert!(
@@ -477,68 +736,70 @@ mod tests {
                 .values()
                 .all(|g| g.status == GrantStatus::Revoked && g.lease_expires_at_unix_s.is_none())
         );
+        let summary = custody.lockdown.summary.clone().unwrap_or_default();
+        assert!(summary.contains("Closed 2 session(s)"), "{summary}");
+        assert!(
+            summary.contains("revoked 3 unattended lease(s)"),
+            "{summary}"
+        );
+
+        custody
+            .apply_lockdown(LockdownOutcome::from_answer(r#"{"locked":false}"#).expect("decodes"));
+        assert!(!custody.lockdown.locked);
+        assert!(LockdownOutcome::from_answer("{}").is_err());
         assert_eq!(LOCKDOWN_ENDPOINT, "/v1/devices/seat/lockdown");
     }
 
     #[test]
-    fn pair_uri_roundtrip_and_rejections() {
+    fn wave6_pair_uris_parse_and_old_ones_are_refused() {
         let raw = format!(
-            "sw://pair?host=01HOST&code=ABCD2345&exp={}&fp=DEADBEEF00",
-            NOW + 300
+            "sw://pair?daemon=dmn_01HOST&token=tok123&tls_pin={PIN}&addrs=100.64.0.7:7443,[fd7a::7]:7443&relays=https://relay.example.org"
         );
-        let uri = PairUri::parse(&raw, NOW).expect("valid");
-        assert_eq!(uri.host, "01HOST");
-        assert_eq!(uri.fingerprint, "deadbeef00");
-        assert_eq!(PairUri::parse(&uri.to_uri(), NOW), Ok(uri));
-
-        let cases = [
-            "https://pair?host=a&code=ABCD2345&exp=1&fp=deadbeef".to_owned(),
-            format!(
-                "sw://pair?host=01HOST&code=abc&exp={}&fp=deadbeef",
-                NOW + 60
-            ),
-            format!(
-                "sw://pair?host=01HOST&code=ABCD2345&exp={}&fp=deadbeef",
-                NOW
-            ),
-            format!(
-                "sw://pair?host=01HOST&code=ABCD2345&exp={}&fp=deadbeef",
-                NOW + 3_600
-            ),
-            format!(
-                "sw://pair?host=01HOST&code=ABCD2345&exp={}&fp=xyz",
-                NOW + 60
-            ),
-            format!(
-                "sw://pair?host=a/b&code=ABCD2345&exp={}&fp=deadbeef",
-                NOW + 60
-            ),
-            format!(
-                "sw://pair?host=a&host=b&code=ABCD2345&exp={}&fp=deadbeef",
-                NOW + 60
-            ),
-            "sw://pair?host=01HOST&code=ABCD2345&fp=deadbeef".to_owned(),
-        ];
-        for case in cases {
-            assert!(PairUri::parse(&case, NOW).is_err(), "accepted {case}");
-        }
-        assert_eq!(ssh_pair_command("maybe"), "sw devices pair --ssh maybe");
-    }
-
-    #[test]
-    fn verify_pairing_input_sets_error_or_verified() {
         let mut custody = SeatCustodyState::default();
         custody.open_pairing(Some("maybe".into()));
         assert!(custody.pairing.open);
-        custody.pairing.uri_input = TextEdit::new("nope");
-        assert!(!custody.verify_pairing_input(NOW));
-        assert!(custody.pairing.error.is_some());
-        custody.pairing.uri_input = TextEdit::new(format!(
-            "sw://pair?host=01HOST&code=ABCD2345&exp={}&fp=deadbeef",
-            NOW + 60
-        ));
-        assert!(custody.verify_pairing_input(NOW));
-        assert!(custody.pairing.verified.is_some());
-        assert!(custody.pairing.error.is_none());
+        custody.pairing.uri_input = TextEdit::new(raw);
+        assert!(custody.verify_pairing_input());
+        let uri = custody.pairing.verified.clone().expect("verified");
+        assert_eq!(uri.daemon, "dmn_01HOST");
+        assert_eq!(uri.token, "tok123");
+        assert_eq!(uri.tls_pin.as_deref(), Some(PIN));
+        assert_eq!(uri.addrs.len(), 2);
+        assert_eq!(uri.relays, vec!["https://relay.example.org".to_owned()]);
+
+        for bad in [
+            "nope".to_owned(),
+            "sw://pair?host=01HOST&code=ABCD2345&exp=1&fp=deadbeef".to_owned(),
+            "sw://pair?daemon=dmn_01HOST".to_owned(),
+            "sw://pair?daemon=dmn_01HOST&token=t&tls_pin=xyz".to_owned(),
+        ] {
+            custody.pairing.uri_input = TextEdit::new(bad.clone());
+            assert!(!custody.verify_pairing_input(), "accepted {bad}");
+            assert!(custody.pairing.error.is_some());
+            assert!(custody.pairing.verified.is_none());
+        }
+        assert_eq!(ssh_pair_command("maybe"), "ssh maybe sw admin seat pair");
+    }
+
+    #[test]
+    fn pair_and_revoke_bodies_and_minted_answer() {
+        let pair: Value = serde_json::from_str(&pair_request_json("interactive")).expect("json");
+        assert_eq!(pair["caps_preset"], "interactive");
+        assert_eq!(pair["presence"], "standing_unattended");
+        assert_eq!(pair["ttl_s"], PAIR_TTL_S);
+        let revoke: Value = serde_json::from_str(&revoke_request_json("sgr_a")).expect("json");
+        assert_eq!(revoke["grant_id"], "sgr_a");
+
+        let minted = MintedPair::from_answer(
+            &json!({
+                "pair_uri": format!("sw://pair?daemon=dmn_x&token=t1&tls_pin={PIN}&addrs=&iroh=&relays="),
+                "expires_at_unix_s": 600
+            })
+            .to_string(),
+        )
+        .expect("minted");
+        assert!(minted.uri.starts_with("sw://pair?daemon=dmn_x"));
+        assert_eq!(minted.expires_at_unix_s, 600);
+        assert!(MintedPair::from_answer(r#"{"pair_uri":"sw://pair?host=x"}"#).is_err());
     }
 }

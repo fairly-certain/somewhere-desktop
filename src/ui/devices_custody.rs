@@ -1,15 +1,15 @@
 //! Zero-trust seat custody controls for the Devices pane (ADR-006): Source Mode selector,
-//! per-device readiness and grant badges, `sw://pair?...` pairing dialog, and one-click
-//! Emergency Seat Lockdown.
+//! per-device readiness and grant badges, grants on this host with revoke, the
+//! `sw://pair?...` pairing dialog (mint and redeem), and one-click Emergency Seat Lockdown.
 
 use rune::{El, LiveRegion, col, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, TextInput};
 
-use crate::backend::BackendCommand;
+use crate::backend::{BackendCommand, SeatCommand};
 use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::seat_custody::{
-    DeviceGrant, GrantStatus, LOCKDOWN_ENDPOINT, SourceMode, SourceReadiness, now_unix_s,
+    DeviceGrant, GrantStatus, LOCKDOWN_ENDPOINT, LockdownOutcome, SourceMode, SourceReadiness,
     ssh_pair_command,
 };
 use crate::state::AppState;
@@ -61,8 +61,10 @@ fn readiness_pill(readiness: SourceReadiness, p: Paint) -> El {
     let colors = match readiness {
         SourceReadiness::Ready => p.success_colors(),
         SourceReadiness::DisplayAsleepAutoVirtual => p.info_colors(),
-        SourceReadiness::NeedsConsent => p.warning_colors(),
-        SourceReadiness::Locked => p.danger_colors(),
+        SourceReadiness::NeedsConsent
+        | SourceReadiness::DisplayAsleep
+        | SourceReadiness::NoGuiSession => p.warning_colors(),
+        SourceReadiness::Locked | SourceReadiness::Unsupported => p.danger_colors(),
     };
     status_pill(readiness.label(), colors, p)
 }
@@ -117,7 +119,9 @@ fn device_custody_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) ->
 pub(crate) fn dispatch_lockdown(s: &mut AppState) {
     if let Some(worker) = &s.backend {
         s.devices.custody.begin_lockdown();
-        worker.send(BackendCommand::DeviceSeatLockdown);
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::Lockdown {
+            locked: true,
+        }));
         s.set_toast("Emergency lockdown requested...");
     } else if s.devices.scene_preview {
         let sessions = usize::from(s.devices.screen_viewer.active)
@@ -138,6 +142,80 @@ pub(crate) fn dispatch_lockdown(s: &mut AppState) {
         ));
         s.set_toast("Emergency lockdown complete (preview)");
     }
+}
+
+/// Clears the lockdown (only this host's local socket may).
+fn dispatch_clear_lockdown(s: &mut AppState) {
+    if let Some(worker) = &s.backend {
+        s.devices.custody.begin_lockdown();
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::Lockdown {
+            locked: false,
+        }));
+        s.set_toast("Clearing the seat lockdown...");
+    } else if s.devices.scene_preview {
+        s.devices.custody.apply_lockdown(LockdownOutcome {
+            locked: false,
+            sessions_closed: 0,
+            leases_revoked: 0,
+        });
+    }
+}
+
+fn revoke_grant(s: &mut AppState, grant_id: &str) {
+    if let Some(worker) = &s.backend {
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::Revoke {
+            grant_id: grant_id.to_owned(),
+        }));
+        s.set_toast(format!("Revoking {grant_id}..."));
+    } else if s.devices.scene_preview
+        && let Some(grant) = s
+            .devices
+            .custody
+            .grants
+            .values_mut()
+            .find(|g| g.grant_id.as_deref() == Some(grant_id))
+    {
+        grant.status = GrantStatus::Revoked;
+        grant.lease_expires_at_unix_s = None;
+    }
+}
+
+/// One grant held on this host, with its revoke button.
+fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
+    let name = if grant.label.is_empty() {
+        grant.controller_id.clone()
+    } else {
+        format!("{} · {}", grant.label, grant.controller_id)
+    };
+    let mut line = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_xs)
+        .child(
+            text(name)
+                .font(p.k.ty.mono)
+                .color(p.text())
+                .grow(1.0)
+                .wrap(),
+        )
+        .child(grant_pill(Some(grant), p));
+    if let Some(grant_id) = grant.grant_id.clone()
+        && grant.status != GrantStatus::Revoked
+    {
+        let key = format!("devices-grant-revoke-{grant_id}");
+        let label = format!("Revoke grant {grant_id} for {}", grant.controller_id);
+        line = line.child(
+            Button::new("Revoke")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut AppState| revoke_grant(s, &grant_id))
+                .build(p.k)
+                .key(key)
+                .label(label),
+        );
+    }
+    line
 }
 
 /// Seat custody card: source mode, per-device grants and readiness, pairing and lockdown.
@@ -197,7 +275,16 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
                 .label(format!(
                     "Emergency seat lockdown: close every session and revoke unattended leases ({LOCKDOWN_ENDPOINT})"
                 )),
-        );
+        )
+        .children(custody.lockdown.locked.then(|| {
+            Button::new("Clear Lockdown")
+                .variant(ButtonVariant::Outline)
+                .disabled(custody.lockdown.busy)
+                .on_press(dispatch_clear_lockdown)
+                .build(p.k)
+                .key("devices-seat-lockdown-clear")
+                .label("Clear the seat lockdown on this host")
+        }));
 
     let mut body = card(p)
         .key("devices-seat-custody")
@@ -212,6 +299,36 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
         .child(source_mode_selector(state, p));
     for peer in &state.devices.federated_peers {
         body = body.child(device_custody_row(state, peer, p));
+    }
+    let peer_ids: Vec<&str> = state
+        .devices
+        .federated_peers
+        .iter()
+        .map(|peer| peer.daemon.as_str())
+        .collect();
+    let host_grants: Vec<&DeviceGrant> = custody
+        .grants
+        .iter()
+        .filter(|(principal, _)| !peer_ids.contains(&principal.as_str()))
+        .map(|(_, grant)| grant)
+        .collect();
+    if !host_grants.is_empty() {
+        let mut list = col()
+            .key("devices-host-grants")
+            .role("list")
+            .label("Controllers granted on this host")
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_xs)
+            .child(
+                text("Controllers granted on this host")
+                    .font(p.field_label())
+                    .color(p.text()),
+            );
+        for grant in host_grants {
+            list = list.child(host_grant_row(grant, p));
+        }
+        body = body.child(list);
     }
     if let Some(summary) = &custody.lockdown.summary {
         body = body.child(
@@ -228,26 +345,53 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
 }
 
 fn redeem_pairing(s: &mut AppState) {
-    if !s.devices.custody.verify_pairing_input(now_unix_s()) {
+    if !s.devices.custody.verify_pairing_input() {
         return;
     }
     let Some(uri) = s.devices.custody.pairing.verified.clone() else {
         return;
     };
     if let Some(worker) = &s.backend {
-        worker.send(BackendCommand::DevicePairRedeem { uri: uri.clone() });
-        s.set_toast(format!("Redeeming pairing link for {}...", uri.host));
+        let host = if s.devices.local_host_name.is_empty() {
+            "desktop"
+        } else {
+            s.devices.local_host_name.as_str()
+        };
+        let label = format!("Somewhere.app on {host}");
+        s.devices.custody.pairing.busy = true;
+        s.devices.custody.pairing.notice = None;
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::Redeem {
+            uri: uri.clone(),
+            label,
+        }));
+        s.set_toast(format!("Redeeming pairing link for {}...", uri.daemon));
     } else if s.devices.scene_preview {
         let _prev = s.devices.custody.grants.insert(
-            uri.host.clone(),
+            uri.daemon.clone(),
             DeviceGrant {
-                controller_id: format!("p256:{}", uri.fingerprint),
+                grant_id: None,
+                controller_id: uri.daemon.clone(),
+                label: "preview".into(),
                 status: GrantStatus::Interactive,
                 lease_expires_at_unix_s: None,
             },
         );
         s.devices.custody.pairing.open = false;
-        s.set_toast(format!("Paired with {} (preview)", uri.host));
+        s.set_toast(format!("Paired with {} (preview)", uri.daemon));
+    }
+}
+
+/// Mints a single-use link on this host for another controller to redeem.
+fn mint_pairing(s: &mut AppState) {
+    if let Some(worker) = &s.backend {
+        s.devices.custody.pairing.busy = true;
+        s.devices.custody.pairing.error = None;
+        worker.send(BackendCommand::DeviceSeat(SeatCommand::Pair {
+            caps_preset: "interactive".into(),
+        }));
+    } else if s.devices.scene_preview {
+        s.devices.custody.pairing.error =
+            Some("Preview: minting a link needs a running Somewhere daemon".into());
     }
 }
 
@@ -258,7 +402,7 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
         .min_w(0.0)
         .gap(METRICS.gap_sm)
         .child(
-            text("Paste or scan a one-time pairing link from the host. Links are single-use and expire within 10 minutes.")
+            text("Paste or scan a one-time pairing link from the host. Links are single-use and expire within 10 minutes. Redeeming signs it with this desktop's P-256 controller key.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
@@ -267,7 +411,7 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
         .child(
             TextInput::new(&pairing.uri_input)
                 .label("Pairing link")
-                .placeholder("sw://pair?host=…&code=…&exp=…&fp=…")
+                .placeholder("sw://pair?daemon=…&token=…&tls_pin=…&addrs=…")
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.devices.custody.pairing.uri_input)
                 .build(p.k)
@@ -283,17 +427,56 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
                 .wrap()
                 .w_full(),
         );
-    } else if let Some(uri) = &pairing.verified {
+    } else if let Some(note) = &pairing.notice {
         body = body.child(
-            text(format!(
-                "Verified host {} (fingerprint {}…)",
-                uri.host,
-                uri.fingerprint.get(..8).unwrap_or(&uri.fingerprint)
-            ))
-            .font(p.k.ty.small)
-            .color(p.success_colors().fg)
-            .wrap()
-            .w_full(),
+            text(note.clone())
+                .role("status")
+                .font(p.k.ty.small)
+                .color(p.success_colors().fg)
+                .wrap()
+                .w_full(),
+        );
+    } else if let Some(uri) = &pairing.verified {
+        let pin = uri
+            .tls_pin
+            .as_deref()
+            .map_or("no TLS pin".to_owned(), |pin| {
+                format!("TLS pin {}…", pin.get(..12).unwrap_or(pin))
+            });
+        let route = if uri.addrs.is_empty() {
+            uri.iroh
+                .as_ref()
+                .map_or("no route".to_owned(), |_| "iroh".to_owned())
+        } else {
+            uri.addrs.join(", ")
+        };
+        body = body.child(
+            text(format!("Verified daemon {} · {pin} · {route}", uri.daemon))
+                .font(p.k.ty.small)
+                .color(p.success_colors().fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if let Some(minted) = &pairing.minted {
+        body = body.child(
+            col()
+                .key("devices-pairing-minted")
+                .w_full()
+                .min_w(0.0)
+                .gap(METRICS.gap_xs)
+                .child(
+                    text("Single-use link for another controller (expires in 10 minutes):")
+                        .font(p.field_label())
+                        .color(p.text()),
+                )
+                .child(
+                    text(minted.uri.clone())
+                        .font(p.k.ty.mono)
+                        .color(p.text())
+                        .wrap()
+                        .w_full(),
+                ),
         );
     }
     let ssh_host = pairing.ssh_host.as_deref().unwrap_or("<host>");
@@ -322,8 +505,18 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
                     .key("devices-pairing-close"),
             )
             .child(
+                Button::new("Mint Link on This Host")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(pairing.busy)
+                    .on_press(mint_pairing)
+                    .build(p.k)
+                    .key("devices-pairing-mint")
+                    .label("Mint a single-use pairing link on this host"),
+            )
+            .child(
                 Button::new("Verify & Pair")
                     .variant(ButtonVariant::Contrast)
+                    .disabled(pairing.busy)
                     .on_press(redeem_pairing)
                     .build(p.k)
                     .key("devices-pairing-redeem")

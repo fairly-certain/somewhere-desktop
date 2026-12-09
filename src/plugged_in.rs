@@ -8,7 +8,7 @@ use std::sync::Arc;
 use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_protocol::{
     ActiveScreenSession, ActiveSeatSession, Edge, PermissionKind, PermissionReport,
-    PermissionStatus, SeatDescriptor,
+    PermissionStatus, SeatDescriptor, SeatSourceStatus,
 };
 use serde_json::Value;
 
@@ -146,6 +146,20 @@ fn decode_remediation_hints(row: &Value, path: &PeerNetworkPath) -> Vec<PeerReme
     hints
 }
 
+/// Decodes `SeatDescriptor.sources` from a peer row (`sources`, or `descriptor.sources`),
+/// skipping entries this build cannot read.
+fn decode_seat_sources(row: &Value) -> Vec<SeatSourceStatus> {
+    row.get("sources")
+        .or_else(|| row.get("descriptor").and_then(|d| d.get("sources")))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One enrolled remote Tailscale peer discovered through `swd` (`GET /v1/devices/seats`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FederatedDevicePeer {
@@ -164,6 +178,9 @@ pub(crate) struct FederatedDevicePeer {
     pub(crate) network_path: PeerNetworkPath,
     /// Priority-ordered; always empty unless `network_path.is_degraded()`.
     pub(crate) remediation_hints: Vec<PeerRemediationHint>,
+    /// Per-source readiness (`display` / `virtual`) from the peer's `SeatDescriptor.sources`;
+    /// empty for a daemon that does not report it.
+    pub(crate) sources: Vec<SeatSourceStatus>,
 }
 
 impl FederatedDevicePeer {
@@ -519,6 +536,7 @@ impl DevicesState {
                     draining,
                     network_path,
                     remediation_hints,
+                    sources: decode_seat_sources(row),
                 };
                 peer.apply_status_row(row);
                 self.selected_edges
