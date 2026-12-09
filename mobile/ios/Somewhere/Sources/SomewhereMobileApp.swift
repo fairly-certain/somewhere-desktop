@@ -1,5 +1,7 @@
 import Foundation
+import SomewhereAppFFI
 import SwiftUI
+import UIKit
 
 @main
 struct SomewhereMobileApp: App {
@@ -11,26 +13,34 @@ struct SomewhereMobileApp: App {
                 WorkspaceAndSeatPickerView()
             }
             .environmentObject(model)
-            .onOpenURL { url in model.handleIncoming(url: url) }
+            .onOpenURL { url in model.acceptPairLink(url.absoluteString) }
             .task { await model.refresh() }
         }
     }
 }
 
-/// App-wide state: controller identity, enrolled hosts, pairing and lockdown.
+/// App-wide state: the Secure Enclave controller key, the paired host and its route, seats,
+/// running workspaces, pairing and Emergency Seat Lockdown.
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var hosts: [EnrolledHost] = []
+    @Published private(set) var pairedHost: PairedHost? = PairedHost.load()
+    @Published private(set) var route: ActiveRoute?
+    @Published private(set) var busy = false
+    @Published private(set) var seats: SeatsSnapshot?
+    @Published private(set) var machines: [Machine] = []
     @Published var sourceMode: SourceMode = .auto
     @Published var interactive = true
+    @Published var transport: TransportPreference {
+        didSet { UserDefaults.standard.set(transport.rawValue, forKey: "transport") }
+    }
     @Published var pendingPair: PairURI?
     @Published var pairingError: String?
-    @Published var lockdownSummary: String?
+    @Published private(set) var lockdownSummary: String?
     @Published var lastError: String?
-    @Published var lockdownBusy = false
+    @Published private(set) var lockdownBusy = false
 
     let signer: SecureEnclaveP256Signer?
-    let api: SomewhereAPI
+    let remote: SomewhereRemote?
 
     static var buildDescription: String {
         let info = Bundle.main.infoDictionary ?? [:]
@@ -40,42 +50,86 @@ final class AppModel: ObservableObject {
         return "Somewhere \(version) (\(build), \(sha))"
     }
 
-    init(api: SomewhereAPI? = nil) {
-        if let api {
-            self.api = api
-        } else if let raw = UserDefaults.standard.string(forKey: "gatewayURL"), let url = URL(string: raw) {
-            self.api = HTTPSomewhereAPI(gateway: url)
-        } else {
-            self.api = FixtureSomewhereAPI()
-        }
+    init() {
+        transport = TransportPreference(rawValue: UserDefaults.standard.string(forKey: "transport") ?? "") ?? .automatic
+        var signer: SecureEnclaveP256Signer?
+        var remote: SomewhereRemote?
         do {
-            signer = try SecureEnclaveP256Signer()
+            let key = try SecureEnclaveP256Signer()
+            signer = key
+            remote = try SomewhereRemote(signer: key)
         } catch {
-            signer = nil
-            lastError = "Controller key unavailable: \(error.localizedDescription)"
+            lastError = "Controller key unavailable: \(SomewhereRemote.describe(error))"
         }
+        self.signer = signer
+        self.remote = remote
     }
 
     var controllerSummary: String {
-        guard let signer else { return "No controller key" }
+        guard let signer, let remote else { return "No controller key" }
         let custody = signer.custody == .secureEnclave ? "Secure Enclave" : "Software (Simulator)"
-        return "\(signer.controllerId.prefix(21))… · \(custody)"
+        return "\(remote.controllerKeyId.prefix(21))… · \(custody)"
     }
 
-    func refresh() async {
-        do {
-            hosts = try await api.hosts()
-            lastError = nil
-        } catch {
-            lastError = error.localizedDescription
+    /// The daemon id a host-seat session targets: the paired host's own id for `local`.
+    func targetDaemon(for seat: Seat) -> String {
+        seat.isSelf ? (pairedHost?.daemon ?? seat.daemon) : seat.daemon
+    }
+
+    /// Running workspaces owned by `seat`'s daemon (unowned rows go to the paired host).
+    func workspaces(on seat: Seat) -> [Machine] {
+        let known = Set(seats?.all.map(\.daemon) ?? [])
+        return machines.filter { m in
+            if let owner = m.owner, known.contains(owner) { return owner == seat.daemon }
+            return seat.isSelf
         }
     }
 
-    /// `sw://pair?...` deep links and pasted links both land here.
-    func handleIncoming(url: URL) {
-        acceptPairLink(url.absoluteString)
+    // MARK: Connection
+
+    func connect() async {
+        guard let remote, let host = pairedHost else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            route = try await remote.connect(to: host, preference: transport)
+            lastError = nil
+        } catch {
+            route = nil
+            lastError = SomewhereRemote.describe(error)
+        }
     }
 
+    func refresh() async {
+        guard let remote, pairedHost != nil else { return }
+        if route == nil {
+            await connect()
+            guard route != nil else { return }
+        }
+        do {
+            let seatsJson = try await remote.run { try $0.listSeatsJson() }
+            seats = try SeatsSnapshot.decode(seatsJson)
+            let machinesJson = try await remote.run { try $0.listMachinesJson() }
+            machines = (try? Machine.decodeAll(machinesJson)) ?? []
+            lastError = nil
+        } catch {
+            lastError = SomewhereRemote.describe(error)
+            if case .NotConnected? = error as? RemoteFfiError { route = nil }
+        }
+    }
+
+    func forgetHost() async {
+        _ = try? await remote?.run { $0.disconnect() }
+        PairedHost.forget()
+        pairedHost = nil
+        route = nil
+        seats = nil
+        machines = []
+    }
+
+    // MARK: Pairing
+
+    /// `sw://pair?...` deep links, scans and pastes all land here.
     func acceptPairLink(_ raw: String) {
         do {
             pendingPair = try PairURI.parse(raw)
@@ -86,34 +140,70 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Redeem the pending link with a signed body (`RemoteSomewhereController.redeemPairUri`).
     func redeemPendingPair() async {
-        guard let uri = pendingPair, let signer else { return }
+        guard let uri = pendingPair, let remote else { return }
+        busy = true
+        defer { busy = false }
+        let label = "Somewhere on \(UIDevice.current.name)"
         do {
-            _ = try await api.redeemPairing(uri, controllerId: signer.controllerId, spki: signer.publicKeySPKI)
+            _ = try await remote.run { try $0.redeemPairUri(pairUri: uri.raw, label: label) }
+            let host = uri.pairedHost
+            host.save()
+            pairedHost = host
             pendingPair = nil
+            pairingError = nil
+            route = nil
             await refresh()
         } catch {
-            pairingError = error.localizedDescription
+            pairingError = SomewhereRemote.describe(error)
         }
     }
 
-    /// Emergency Seat Lockdown on `host` (`POST /v1/devices/seat/lockdown`).
-    func lockdown(host: EnrolledHost) async {
-        guard let signer else { return }
+    // MARK: Screen sessions
+
+    /// Signs a 60 s seat request over the viewer's `VO` / `VI` pins and starts the session.
+    func startScreen(_ target: SeatTarget, viewerVoPin: String, viewerViPin: String) async throws -> ScreenStart {
+        guard let remote else { throw SomewhereRemote.Failure.unreachable([]) }
+        if route == nil { await connect() }
+        let mode = sourceMode.rawValue
+        let interactive = interactive
+        let reply = try await remote.run {
+            try $0.startScreenSignedJson(
+                targetDaemon: target.daemon,
+                targetSeat: target.seat,
+                sourceMode: mode,
+                interactive: interactive,
+                viewerVoPin: viewerVoPin,
+                viewerViPin: viewerViPin,
+                viewerIrohJson: nil
+            )
+        }
+        return try ScreenStart.decode(reply)
+    }
+
+    func stopScreen(sessionId: String) async {
+        guard let remote, !sessionId.isEmpty else { return }
+        do {
+            _ = try await remote.run { try $0.stopScreenJson(sessionId: sessionId) }
+        } catch {
+            lastError = "Stop failed: \(SomewhereRemote.describe(error))"
+        }
+    }
+
+    /// Emergency Seat Lockdown: a signed `sw-seat-lockdown-v1` request that closes every session
+    /// and revokes every unattended lease on the host. Only the host's local socket clears it.
+    func lockdown() async {
+        guard let remote else { return }
         lockdownBusy = true
         defer { lockdownBusy = false }
         do {
-            let request = try signer.signedSeatRequest(
-                hostDeviceId: host.id,
-                workspaceId: nil,
-                sourceMode: sourceMode,
-                interactive: true,
-                sessionBindingToken: SecureEnclaveP256Signer.randomHex(bytes: 16)
-            )
-            lockdownSummary = try await api.lockdown(hostDeviceId: host.id, request: request)
+            if route == nil { await connect() }
+            let reply = try await remote.run { try $0.lockdownSeatJson() }
+            lockdownSummary = JSON.pretty(reply)
             await refresh()
         } catch {
-            lastError = "Lockdown failed: \(error.localizedDescription)"
+            lastError = "Lockdown failed: \(SomewhereRemote.describe(error))"
         }
     }
 }

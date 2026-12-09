@@ -16,7 +16,7 @@ struct PairUriScannerView: View {
     var body: some View {
         Form {
             Section {
-                TextField("sw://pair?host=…&code=…&exp=…&fp=…", text: $input, axis: .vertical)
+                TextField("sw://pair?daemon=…&token=…&tls_pin=…&addrs=…", text: $input, axis: .vertical)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.system(.body, design: .monospaced))
@@ -38,7 +38,7 @@ struct PairUriScannerView: View {
             } header: {
                 Text("Pairing link")
             } footer: {
-                Text("Links are single-use and expire within 10 minutes. On the host, run `sw devices pair --ssh <host>` to mint one.")
+                Text("On a machine that can reach the host, run `ssh <host> sw admin seat pair` and paste or scan the single-use link it prints.")
             }
 
             if let error = model.pairingError {
@@ -46,18 +46,31 @@ struct PairUriScannerView: View {
             }
 
             if let uri = model.pendingPair {
-                Section("Verified") {
-                    LabeledContent("Host", value: uri.host)
-                    LabeledContent("Fingerprint", value: String(uri.fingerprint.prefix(16)) + "…")
-                    LabeledContent("Expires", value: uri.expiresAt.formatted(date: .omitted, time: .shortened))
+                Section("Host") {
+                    LabeledContent("Daemon", value: uri.daemon)
+                    if let pin = uri.tlsPin {
+                        LabeledContent("TLS pin", value: String(pin.prefix(16)) + "…")
+                    }
+                    if !uri.addrs.isEmpty {
+                        LabeledContent("Direct", value: uri.addrs.joined(separator: ", "))
+                    }
+                    if let iroh = uri.iroh {
+                        LabeledContent("Iroh", value: String(iroh.prefix(16)) + "…")
+                    }
+                    if !uri.relays.isEmpty {
+                        LabeledContent("Relays", value: uri.relays.joined(separator: ", "))
+                    }
                     LabeledContent("Controller", value: model.controllerSummary)
-                    Button("Pair This Device") {
+                    Button {
                         Task {
                             await model.redeemPendingPair()
                             if model.pairingError == nil { dismiss() }
                         }
+                    } label: {
+                        if model.busy { ProgressView() } else { Text("Pair This Device") }
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(model.busy)
                 }
             }
         }

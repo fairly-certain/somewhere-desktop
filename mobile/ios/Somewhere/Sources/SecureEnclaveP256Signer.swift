@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import SomewhereAppFFI
 
 /// Where the controller's `P-256` key lives.
 enum KeyCustody: String, Sendable {
@@ -10,7 +11,10 @@ enum KeyCustody: String, Sendable {
     case software
 }
 
-/// Hardware-bound `P-256` controller identity (ADR-006 §1).
+/// Hardware-bound `P-256` controller identity (ADR-006 §1), handed to Rust as the
+/// `HardwareP256SignerFfi` behind `RemoteSomewhereController.newWithHardwareSigner(signer:)`.
+/// Rust builds and signs every seat request, pairing redemption, lockdown and RFC 9266 exporter
+/// binding; this class only returns the SPKI and signs the bytes it is given.
 ///
 /// - On devices with a Secure Enclave the private key never leaves it. The Keychain stores only
 ///   the enclave's wrapped `dataRepresentation`, which is useless on any other device.
@@ -19,7 +23,7 @@ enum KeyCustody: String, Sendable {
 ///   can refuse it for interactive grants.
 ///
 /// Controller id: `p256:<64-hex sha256(SubjectPublicKeyInfo DER)>`.
-final class SecureEnclaveP256Signer: @unchecked Sendable {
+final class SecureEnclaveP256Signer: HardwareP256SignerFfi, @unchecked Sendable {
     enum SignerError: LocalizedError {
         case keychain(OSStatus)
         case accessControl
@@ -100,30 +104,19 @@ final class SecureEnclaveP256Signer: @unchecked Sendable {
         }
     }
 
-    /// Build and sign a fresh `SeatSessionRequest` valid for 60 s.
-    func signedSeatRequest(
-        hostDeviceId: String,
-        workspaceId: String?,
-        sourceMode: SourceMode,
-        interactive: Bool,
-        sessionBindingToken: String,
-        now: Date = Date()
-    ) throws -> SeatSessionRequest {
-        let issued = Int64(now.timeIntervalSince1970)
-        var request = SeatSessionRequest(
-            controllerId: controllerId,
-            hostDeviceId: hostDeviceId,
-            workspaceId: workspaceId,
-            sourceMode: sourceMode,
-            requestedAccess: interactive ? "interactive" : "view_only",
-            sessionBindingToken: sessionBindingToken,
-            nonce: Self.randomHex(bytes: 16),
-            issuedAtUnixS: issued,
-            expiresAtUnixS: issued + Int64(SeatSessionRequest.maxLifetime),
-            signature: nil
-        )
-        request.signature = try sign(request.canonicalPayload()).base64EncodedString()
-        return request
+    // MARK: HardwareP256SignerFfi
+
+    func spkiDer() throws -> Data {
+        publicKeySPKI
+    }
+
+    /// ECDSA-P256-SHA256 over `message`: CryptoKit hashes, the Secure Enclave signs (DER out).
+    func signMessage(message: Data) throws -> Data {
+        do {
+            return try sign(message)
+        } catch {
+            throw RemoteFfiError.Signer(detail: "Secure Enclave signing failed: \(error.localizedDescription)")
+        }
     }
 
     static func randomHex(bytes count: Int) -> String {

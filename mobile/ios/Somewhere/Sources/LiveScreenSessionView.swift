@@ -1,79 +1,81 @@
-import Combine
+import Network
 import PluggedInAppleSurface
 import SwiftUI
 
-/// Live zero-copy screen session: `PluggedInAppleSurface` video, carrier badge,
-/// `Relayed · Low-Bandwidth` pill, 10 Hz Waterfall & Stress HUD, and Flight-Recorder export.
+/// Live zero-copy screen session: `PluggedInAppleSurface` video, the plugged-in Waterfall HUD
+/// (carrier tier, `Relayed · Low-Bandwidth` pill, 10 Hz encode / wire / decode / present /
+/// to-vsync waterfall, stress presets, Flight-Recorder bundle export), Wi-Fi <-> cellular rebinds,
+/// and Emergency Seat Lockdown.
 struct LiveScreenSessionView: View {
-    let host: EnrolledHost
-    let workspace: Workspace?
+    let target: SeatTarget
 
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var session = PluggedInViewerSession()
-    @State private var waterfall = WaterfallBuffer()
-    @State private var showWaterfall = false
+    @StateObject private var network = NetworkPathObserver()
+    @State private var showHud = true
     @State private var status = "Connecting…"
-    @State private var flightRecording: URL?
-
-    private let tick = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
-
-    private var route: LinkRoute { LinkRoute(transport: session.stats.transport) }
+    @State private var sessionId: String?
+    @State private var bundle: URL?
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
             PluggedInVideoSurface(session: session)
                 .ignoresSafeArea(edges: .bottom)
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 0) {
                 statusBar
-                if showWaterfall {
-                    WaterfallHUD(buffer: waterfall, route: route)
-                        .transition(.opacity)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                PluggedInWaterfallHudOverlay(session: session, isExpanded: $showHud) { json in
+                    saveBundle(json)
                 }
+                .frame(maxWidth: 460, alignment: .leading)
             }
-            .padding(12)
         }
-        .navigationTitle(workspace?.id ?? host.name)
+        .navigationTitle(target.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    showWaterfall.toggle()
+                    showHud.toggle()
                 } label: {
                     Label("Waterfall", systemImage: "waveform.path.ecg")
                 }
-                Button {
-                    exportFlightRecorder()
-                } label: {
-                    Label("Flight Recorder", systemImage: "square.and.arrow.up")
-                }
                 Button(role: .destructive) {
                     session.stop()
-                    Task { await model.lockdown(host: host) }
+                    sessionId = nil
+                    Task { await model.lockdown() }
+                    status = "Locked down"
                 } label: {
-                    Label("Lockdown", systemImage: "lock.shield")
+                    Label("Emergency Seat Lockdown", systemImage: "lock.shield")
                 }
             }
         }
-        .sheet(item: $flightRecording) { url in
+        .sheet(item: $bundle) { url in
             ShareLink(item: url) {
                 Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
             }
             .presentationDetents([.height(160)])
         }
-        .task { await start() }
-        .onDisappear { session.stop() }
-        .onReceive(tick) { _ in sample() }
+        .task {
+            network.start { kind, interface in
+                session.notifyNetworkChange(kind, interfaceName: interface)
+            }
+            await start()
+        }
+        .onDisappear {
+            network.stop()
+            stop()
+        }
         .onChange(of: scenePhase) { phase in session.handleScenePhase(phase) }
     }
 
     private var statusBar: some View {
         HStack(spacing: 8) {
             Pill(text: status, tint: session.isRunning ? .green : .orange)
-            Pill(text: route.tier.label, tint: route.relayed ? .orange : (route.tier == .directLan ? .green : .blue))
-            if let pill = route.recoveryPill {
-                Pill(text: pill, tint: .orange)
+            if let route = model.route {
+                Pill(text: route.label, tint: .blue)
             }
             Spacer(minLength: 0)
             Text(String(format: "%.0f fps · %.2f Mbps · %.1f ms", session.stats.fps, session.stats.bitrateMbps, session.stats.rttMs))
@@ -82,51 +84,99 @@ struct LiveScreenSessionView: View {
         }
     }
 
-    private func sample() {
-        let stats = session.stats
-        waterfall.record(fps: stats.fps, bitrateMbps: stats.bitrateMbps, rttMs: stats.rttMs, capped: route.cappedRecovery)
-    }
-
     private func start() async {
-        guard let signer = model.signer else {
-            status = "No controller key"
-            return
-        }
+        // Bind the viewer's VO (control) + VI (media) endpoints; their node ids are the pins the
+        // signed seat request carries.
         guard let ready = session.preparePinnedViewer() else {
             status = "Could not bind viewer endpoints"
             return
         }
         do {
-            let request = try signer.signedSeatRequest(
-                hostDeviceId: host.id,
-                workspaceId: workspace?.id,
-                sourceMode: model.sourceMode,
-                interactive: model.interactive,
-                sessionBindingToken: SecureEnclaveP256Signer.randomHex(bytes: 16)
+            let started = try await model.startScreen(
+                target,
+                viewerVoPin: ready.controlNodeId,
+                viewerViPin: ready.mediaNodeId
             )
-            let grantJson = try await model.api.startScreen(request: request, viewerReadyJson: ready.rawJson)
+            sessionId = started.sessionId
             let flight = FileManager.default.temporaryDirectory.appendingPathComponent("somewhere-flight.bin").path
-            status = session.startPinnedViewer(grantJson: grantJson, flightPath: flight) ? "Live" : "Start failed"
+            if session.startPinnedViewer(grantJson: started.grantJson, flightPath: flight) {
+                status = "Live"
+            } else {
+                status = "Viewer failed to start"
+                await model.stopScreen(sessionId: started.sessionId)
+                sessionId = nil
+            }
         } catch {
             session.cancelPreparedPinnedViewer()
-            status = error.localizedDescription
+            status = SomewhereRemote.describe(error)
         }
     }
 
-    private func exportFlightRecorder() {
+    private func stop() {
+        session.stop()
+        if let id = sessionId {
+            sessionId = nil
+            Task { await model.stopScreen(sessionId: id) }
+        }
+    }
+
+    private func saveBundle(_ json: String) {
         let stamp = Int(Date().timeIntervalSince1970)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("somewhere-flight-\(stamp).bin")
-        session.dumpFlightRecorder(to: url.path, reason: "ios_share_sheet")
-        if FileManager.default.fileExists(atPath: url.path) {
-            flightRecording = url
-        } else {
-            status = "Flight recorder is empty"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("somewhere-flight-\(stamp).json")
+        do {
+            try Data(json.utf8).write(to: url, options: .atomic)
+            bundle = url
+        } catch {
+            status = "Export failed: \(error.localizedDescription)"
         }
     }
 }
 
 extension URL: @retroactive Identifiable {
     public var id: String { absoluteString }
+}
+
+/// `NWPathMonitor` → `PluggedInViewerSession.notifyNetworkChange` so a Wi-Fi <-> cellular move
+/// rebinds both the Quinn and iroh media legs at once.
+@MainActor
+final class NetworkPathObserver: ObservableObject {
+    private var monitor: NWPathMonitor?
+    private var last: (PluggedInNetworkKind, String?)?
+
+    func start(_ onChange: @escaping @MainActor (PluggedInNetworkKind, String?) -> Void) {
+        stop()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let kind: PluggedInNetworkKind
+            if path.status != .satisfied {
+                kind = .offline
+            } else if path.usesInterfaceType(.wifi) {
+                kind = .wifi
+            } else if path.usesInterfaceType(.cellular) {
+                kind = .cellular
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                kind = .ethernet
+            } else {
+                kind = .wifi
+            }
+            let interface = path.availableInterfaces.first?.name
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.last = (kind, interface) }
+                // The first callback is the current path, not a change.
+                guard let last = self.last, last.0 != kind || last.1 != interface else { return }
+                onChange(kind, interface)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.fairlycertain.somewhere.path"))
+        self.monitor = monitor
+    }
+
+    func stop() {
+        monitor?.cancel()
+        monitor = nil
+        last = nil
+    }
 }
 
 private struct Pill: View {
@@ -136,55 +186,11 @@ private struct Pill: View {
     var body: some View {
         Text(text)
             .font(.caption.weight(.semibold))
+            .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(tint.opacity(0.2), in: Capsule())
             .overlay(Capsule().stroke(tint.opacity(0.6), lineWidth: 1))
             .foregroundStyle(tint)
-    }
-}
-
-/// 10 Hz Waterfall & Stress HUD: bitrate, frame rate and RTT lanes plus cap verdict.
-private struct WaterfallHUD: View {
-    let buffer: WaterfallBuffer
-    let route: LinkRoute
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Waterfall & Stress").font(.subheadline.weight(.semibold))
-                Spacer()
-                Pill(text: buffer.capBreaches == 0 ? "Caps Held" : "Cap Breach", tint: buffer.capBreaches == 0 ? .green : .red)
-            }
-            if route.cappedRecovery {
-                Text("CappedRecovery on: ≤ 1.5 Mbps · ≤ 30 fps · 0.0 Mbps idle skip · clipboard paused")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            lane("Mbps", scale: route.cappedRecovery ? 2.25 : 25) { $0.bitrateMbps }
-            lane("fps", scale: route.cappedRecovery ? 45 : 120) { $0.fps }
-            lane("RTT ms", scale: 200) { $0.rttMs }
-            Text(String(
-                format: "%d bins · peak %.2f Mbps · RTT p50 %.1f / p99 %.1f ms · idle %d · breaches %d",
-                buffer.samples.count, buffer.peakMbps, buffer.rttPercentile(0.5), buffer.rttPercentile(0.99),
-                buffer.idleBins, buffer.capBreaches
-            ))
-            .font(.caption2.monospacedDigit())
-        }
-        .padding(10)
-        .frame(maxWidth: 420, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func lane(_ title: String, scale: Double, _ metric: @escaping (WaterfallSample) -> Double) -> some View {
-        HStack(alignment: .bottom, spacing: 1) {
-            Text(title).font(.caption2).frame(width: 44, alignment: .leading)
-            ForEach(buffer.samples) { s in
-                Rectangle()
-                    .fill(s.breachesCap ? Color.red : Color.accentColor)
-                    .frame(width: 4, height: max(1, CGFloat(min(metric(s) / scale, 1)) * 24))
-            }
-        }
-        .frame(height: 24, alignment: .bottom)
     }
 }

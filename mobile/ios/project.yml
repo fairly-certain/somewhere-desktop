@@ -1,7 +1,7 @@
 # XcodeGen spec for Somewhere for iPadOS / iOS (0.2.0).
 #
-#   ../scripts/build-mobile-deps.sh --ios   # vendors PluggedInAppleSurface + PluggedInFFI.xcframework
-#   scripts/build-ios.sh                    # xcodegen generate + xcodebuild with numeric build number
+#   ../scripts/build-mobile-deps.sh --ios   # somewhere-app-ffi xcframework + Swift bindings + PluggedInAppleSurface
+#   scripts/build-ios.sh --device --install # xcodegen generate + signed xcodebuild + devicectl install
 #
 # Generated Somewhere.xcodeproj is not committed.
 name: Somewhere
@@ -19,7 +19,7 @@ settings:
     # Overridden by scripts/build-ios.sh with BUILD_NUMBER or `git rev-list --count HEAD`.
     CURRENT_PROJECT_VERSION: "1"
     SW_BUILD_SHA: dev
-    SWIFT_VERSION: "5.9"
+    SWIFT_VERSION: "5.0"
 targets:
   Somewhere:
     type: application
@@ -29,6 +29,10 @@ targets:
     dependencies:
       - package: PluggedInAppleSurface
         product: PluggedInAppleSurface
+      # UniFFI bindings for sw-client-core + sw-client-remote (RemoteSomewhereController), linked
+      # from the same libsomewhere_app_ffi.a as PluggedInAppleSurface.
+      - package: PluggedInAppleSurface
+        product: SomewhereAppFFI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.fairlycertain.somewhere
@@ -38,3 +42,6 @@ targets:
         INFOPLIST_FILE: Somewhere/Info.plist
         SUPPORTS_MACCATALYST: NO
         ENABLE_BITCODE: NO
+        CODE_SIGN_STYLE: Automatic
+        # Overridden by scripts/build-ios.sh (DEVELOPMENT_TEAM or the wildcard profile's team).
+        DEVELOPMENT_TEAM: ""

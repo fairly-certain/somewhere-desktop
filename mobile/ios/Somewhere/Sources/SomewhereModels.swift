@@ -1,254 +1,301 @@
 import Foundation
 
-/// Which screen the host captures (ADR-006). `auto` keeps unattended sessions working when the
-/// physical display sleeps by falling back to a virtual display with no host clicks.
+/// Which screen the host captures (`source_mode` in the Wave 6 daemon contract). `auto` keeps
+/// unattended sessions working when the physical display sleeps by falling back to a virtual one.
 enum SourceMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case auto
-    case physicalDisplay = "physical_display"
-    case virtualDisplay = "virtual_display"
+    case display
+    case virtual
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
         case .auto: return "Auto"
-        case .physicalDisplay: return "Display"
-        case .virtualDisplay: return "Virtual"
+        case .display: return "Display"
+        case .virtual: return "Virtual"
         }
     }
 }
 
-/// Per-host readiness for the selected source mode.
-enum SourceReadiness: String, Codable, Sendable {
-    case ready
-    case displayAsleepAutoVirtual = "display_asleep_auto_virtual"
-    case needsConsent = "needs_consent"
-    case locked
+/// How the controller reaches the host's `swd`.
+enum TransportPreference: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Pinned direct HTTPS (LAN / Tailnet, RFC 9266 exporter-bound) first, then sovereign iroh.
+    case automatic
+    /// Sovereign iroh WAN only, through the host's operator-owned relays.
+    case iroh
+
+    var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .ready: return "Ready"
-        case .displayAsleepAutoVirtual: return "Display Asleep → Auto Virtual"
-        case .needsConsent: return "Needs Consent"
-        case .locked: return "Locked"
+        case .automatic: return "Direct, then Iroh"
+        case .iroh: return "Iroh WAN only"
         }
     }
 }
 
-/// Grant this controller holds on a host.
-enum GrantStatus: String, Codable, Sendable {
-    case unattendedPersonal = "unattended_personal"
-    case unattendedOrg = "unattended_org"
-    case interactive
-    case viewOnly = "view_only"
-    case revoked
-    case none
+/// The control-plane route the controller is connected over.
+enum ActiveRoute: Equatable, Sendable {
+    case directHttps(addr: String)
+    case iroh(endpointId: String)
 
     var label: String {
         switch self {
-        case .unattendedPersonal: return "Unattended 90d sliding"
-        case .unattendedOrg: return "Unattended 30d sliding"
-        case .interactive: return "Interactive"
-        case .viewOnly: return "View Only"
-        case .revoked: return "Revoked"
-        case .none: return "No Grant"
+        case .directHttps(let addr): return "Direct HTTPS · \(addr)"
+        case .iroh(let id): return "Iroh WAN · \(id.prefix(10))…"
         }
     }
 }
 
-/// A running workspace on a host (for example a Firecracker machine such as `int-9709`).
-struct Workspace: Identifiable, Hashable, Codable, Sendable {
-    let id: String
-    let state: String
-}
-
-/// An enrolled `somewhere` host this controller can open a seat on.
-struct EnrolledHost: Identifiable, Hashable, Codable, Sendable {
-    let id: String
-    let name: String
-    let os: String
-    let readiness: SourceReadiness
-    let grant: GrantStatus
-    let networkPath: String
-    let workspaces: [Workspace]
-}
-
-/// Parsed `sw://pair?host=<device_id>&code=<base32>&exp=<unix_s>&fp=<sha256-prefix>`.
+/// Parsed `sw://pair?daemon=<id>&token=<tok>&tls_pin=<64-hex>&addrs=<ip:port,...>&iroh=<id>&relays=<csv>`.
+/// The Rust side (`RemoteSomewhereController.redeemPairUri`) parses it again; this copy only
+/// lets the UI show what the link points at before redeeming it.
 struct PairURI: Equatable, Sendable {
-    static let maxTTL: TimeInterval = 600
+    static let prefix = "sw://pair?"
 
-    let host: String
-    let code: String
-    let expiresAt: Date
-    let fingerprint: String
+    let raw: String
+    let daemon: String
+    let token: String
+    let tlsPin: String?
+    let addrs: [String]
+    let iroh: String?
+    let relays: [String]
 
     enum ParseError: LocalizedError, Equatable {
-        case scheme, malformed(String), missing(String), host, code, expired, tooFarAhead, fingerprint
+        case scheme, missing(String), tlsPin, noRoute
 
         var errorDescription: String? {
             switch self {
             case .scheme: return "Pairing link must start with sw://pair?"
-            case .malformed(let field): return "Malformed pairing field \(field)"
             case .missing(let field): return "Pairing link is missing \(field)"
-            case .host: return "Pairing host must be a device id"
-            case .code: return "Pairing code must be at least 8 base32 characters"
-            case .expired: return "Pairing link has expired; ask the host for a new one"
-            case .tooFarAhead: return "Pairing link expiry is too far in the future (max 10 minutes)"
-            case .fingerprint: return "Pairing fingerprint must be at least 8 hex characters"
+            case .tlsPin: return "tls_pin must be 64 hex digits"
+            case .noRoute: return "Pairing link names no route (addrs with tls_pin, or iroh)"
             }
         }
     }
 
-    static func parse(_ raw: String, now: Date = Date()) throws -> PairURI {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("sw://pair?") else { throw ParseError.scheme }
+    static func parse(_ input: String) throws -> PairURI {
+        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.hasPrefix(prefix) else { throw ParseError.scheme }
         var fields: [String: String] = [:]
-        for pair in trimmed.dropFirst("sw://pair?".count).split(separator: "&") {
+        for pair in raw.dropFirst(prefix.count).split(separator: "&") {
             let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
-            guard parts.count == 2, fields[parts[0]] == nil else {
-                throw ParseError.malformed(String(pair))
-            }
+            guard parts.count == 2 else { continue }
             fields[parts[0]] = parts[1]
         }
-        func field(_ key: String) throws -> String {
-            guard let value = fields[key], !value.isEmpty else { throw ParseError.missing(key) }
-            return value
+        func one(_ key: String) -> String? {
+            fields[key].flatMap { $0.removingPercentEncoding }.flatMap { $0.isEmpty ? nil : $0 }
         }
-        let host = try field("host")
-        guard host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
-            throw ParseError.host
+        func csv(_ key: String) -> [String] {
+            (fields[key] ?? "").split(separator: ",").compactMap { String($0).removingPercentEncoding }.filter { !$0.isEmpty }
         }
-        let code = try field("code")
-        let base32 = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
-        guard code.count >= 8, code.allSatisfy({ base32.contains($0) }) else { throw ParseError.code }
-        guard let exp = TimeInterval(try field("exp")) else { throw ParseError.missing("exp") }
-        let expiresAt = Date(timeIntervalSince1970: exp)
-        guard expiresAt > now else { throw ParseError.expired }
-        guard expiresAt <= now.addingTimeInterval(maxTTL) else { throw ParseError.tooFarAhead }
-        let fp = try field("fp")
-        guard fp.count >= 8, fp.allSatisfy({ $0.isHexDigit }) else { throw ParseError.fingerprint }
-        return PairURI(host: host, code: code, expiresAt: expiresAt, fingerprint: fp.lowercased())
+        guard let daemon = one("daemon") else { throw ParseError.missing("daemon") }
+        guard let token = one("token") else { throw ParseError.missing("token") }
+        let pin = one("tls_pin")?.lowercased()
+        if let pin, pin.count != 64 || !pin.allSatisfy(\.isHexDigit) { throw ParseError.tlsPin }
+        let uri = PairURI(raw: raw, daemon: daemon, token: token, tlsPin: pin, addrs: csv("addrs"),
+                          iroh: one("iroh"), relays: csv("relays"))
+        guard (uri.tlsPin != nil && !uri.addrs.isEmpty) || uri.iroh != nil else { throw ParseError.noRoute }
+        return uri
+    }
+
+    var pairedHost: PairedHost {
+        PairedHost(daemon: daemon, tlsPin: tlsPin, addrs: addrs, iroh: iroh, relays: relays, pairedAt: Date())
     }
 }
 
-/// Signed `SeatSessionRequest` (ADR-006 §2). Valid for at most 60 s.
-struct SeatSessionRequest: Codable, Equatable, Sendable {
-    static let maxLifetime: TimeInterval = 60
+/// The routes of the host this controller paired with. The pairing token is single-use and is
+/// never stored.
+struct PairedHost: Codable, Equatable, Sendable {
+    var daemon: String
+    var tlsPin: String?
+    var addrs: [String]
+    var iroh: String?
+    var relays: [String]
+    var pairedAt: Date
 
-    var schemaVersion = 1
-    var controllerId: String
-    var hostDeviceId: String
-    var workspaceId: String?
-    var sourceMode: SourceMode
-    var requestedAccess: String
-    var sessionBindingToken: String
-    var nonce: String
-    var issuedAtUnixS: Int64
-    var expiresAtUnixS: Int64
-    var signature: String?
+    private static let defaultsKey = "pairedHost.v2"
 
-    enum CodingKeys: String, CodingKey {
-        case schemaVersion = "schema_version"
-        case controllerId = "controller_id"
-        case hostDeviceId = "host_device_id"
-        case workspaceId = "workspace_id"
-        case sourceMode = "source_mode"
-        case requestedAccess = "requested_access"
-        case sessionBindingToken = "session_binding_token"
-        case nonce
-        case issuedAtUnixS = "issued_at_unix_s"
-        case expiresAtUnixS = "expires_at_unix_s"
-        case signature
+    static func load() -> PairedHost? {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey) else { return nil }
+        return try? JSONDecoder().decode(PairedHost.self, from: data)
     }
 
-    /// Canonical bytes the controller signs: sorted-key JSON without `signature`.
-    func canonicalPayload() throws -> Data {
-        var unsigned = self
-        unsigned.signature = nil
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(unsigned)
-    }
-}
-
-/// Media carrier tier (ADR-006 §4).
-enum CarrierTier: String, Sendable {
-    case directLan, tailnet, irohDirect, irohRelay
-
-    var label: String {
-        switch self {
-        case .directLan: return "Direct LAN"
-        case .tailnet: return "Tailnet"
-        case .irohDirect: return "Iroh P2P"
-        case .irohRelay: return "Iroh Relay"
-        }
-    }
-}
-
-/// Carrier plus relay flag; relayed media runs in default-on `CappedRecovery`.
-struct LinkRoute: Equatable, Sendable {
-    static let relayedLowBandwidthLabel = "Relayed · Low-Bandwidth"
-    static let cappedMaxMbps = 1.5
-    static let cappedMaxFps = 30.0
-
-    let tier: CarrierTier
-    let relayed: Bool
-
-    init(tier: CarrierTier, relayed: Bool) {
-        self.tier = tier
-        self.relayed = relayed || tier == .irohRelay
-    }
-
-    /// Map the `transport` string the native viewer reports in its stats.
-    init(transport: String?) {
-        let lower = (transport ?? "").lowercased()
-        if lower.contains("iroh") {
-            self.init(tier: lower.contains("relay") ? .irohRelay : .irohDirect, relayed: false)
-        } else if lower.contains("tailscale") || lower.contains("tailnet") || lower.contains("derp") {
-            self.init(tier: .tailnet, relayed: lower.contains("derp") || lower.contains("relay"))
-        } else {
-            self.init(tier: .directLan, relayed: false)
+    func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
         }
     }
 
-    var cappedRecovery: Bool { relayed }
-    var recoveryPill: String? { relayed ? Self.relayedLowBandwidthLabel : nil }
-}
-
-/// One 100 ms waterfall bin.
-struct WaterfallSample: Identifiable, Equatable, Sendable {
-    let id: UInt64
-    let fps: Double
-    let bitrateMbps: Double
-    let rttMs: Double
-    let capped: Bool
-
-    var breachesCap: Bool {
-        capped && (bitrateMbps > LinkRoute.cappedMaxMbps + 0.05 || fps > LinkRoute.cappedMaxFps + 0.05)
+    static func forget() {
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
     }
 }
 
-/// 10 Hz ring buffer (5 s of history) for the Waterfall & Stress HUD.
-struct WaterfallBuffer: Sendable {
-    static let capacity = 50
-    private(set) var samples: [WaterfallSample] = []
-    private var nextId: UInt64 = 0
+/// One capture source on a seat (`sources: [{ mode, readiness, token_persisted }]`).
+struct SeatSource: Hashable, Sendable {
+    let mode: String
+    let readiness: String
+    let tokenPersisted: Bool
+}
 
-    mutating func record(fps: Double, bitrateMbps: Double, rttMs: Double, capped: Bool) {
-        if samples.count == Self.capacity { samples.removeFirst() }
-        samples.append(WaterfallSample(id: nextId, fps: fps, bitrateMbps: bitrateMbps, rttMs: rttMs, capped: capped))
-        nextId &+= 1
+/// A host seat from `GET /v1/devices/seats`: the paired host (`local`) or a federated peer.
+struct Seat: Identifiable, Hashable, Sendable {
+    let daemon: String
+    let displayName: String
+    let isSelf: Bool
+    let reachable: Bool
+    let agentRunning: Bool
+    let readiness: String?
+    let os: String?
+    let sources: [SeatSource]
+
+    var id: String { daemon }
+}
+
+/// `GET /v1/devices/seats` → `{ local, peers, relay_descriptor, seat_locked_down }`.
+struct SeatsSnapshot: Sendable {
+    let local: Seat?
+    let peers: [Seat]
+    let relayURLs: [String]
+    let relayRegion: String?
+    let lockedDown: Bool
+
+    var all: [Seat] { (local.map { [$0] } ?? []) + peers }
+
+    static func decode(_ json: String) throws -> SeatsSnapshot {
+        let root = try JSON.object(json)
+        let relay = root["relay_descriptor"] as? [String: Any]
+        return SeatsSnapshot(
+            local: (root["local"] as? [String: Any]).map { seat($0, isSelf: true) },
+            peers: (root["peers"] as? [[String: Any]] ?? []).map { seat($0, isSelf: false) },
+            relayURLs: relay?["urls"] as? [String] ?? [],
+            relayRegion: relay?["region"] as? String,
+            lockedDown: root["seat_locked_down"] as? Bool ?? false
+        )
     }
 
-    var capBreaches: Int { samples.filter(\.breachesCap).count }
-    var idleBins: Int { samples.filter { $0.bitrateMbps <= .ulpOfOne }.count }
-    var peakMbps: Double { samples.map(\.bitrateMbps).max() ?? 0 }
+    private static func seat(_ o: [String: Any], isSelf: Bool) -> Seat {
+        let daemon = o["daemon"] as? String ?? (isSelf ? "local" : "?")
+        let sources = (o["sources"] as? [[String: Any]] ?? []).map {
+            SeatSource(
+                mode: $0["mode"] as? String ?? "auto",
+                readiness: JSON.label($0["readiness"]) ?? "unknown",
+                tokenPersisted: $0["token_persisted"] as? Bool ?? false
+            )
+        }
+        return Seat(
+            daemon: daemon,
+            displayName: o["display_name"] as? String ?? (isSelf ? "This host" : daemon),
+            isSelf: isSelf || (o["is_self"] as? Bool ?? false),
+            reachable: o["reachable"] as? Bool ?? isSelf,
+            agentRunning: o["agent_running"] as? Bool ?? false,
+            readiness: JSON.label(o["readiness"]),
+            os: o["os"] as? String,
+            sources: sources
+        )
+    }
+}
 
-    func rttPercentile(_ q: Double) -> Double {
-        let sorted = samples.map(\.rttMs).sorted()
-        guard !sorted.isEmpty else { return 0 }
-        let idx = Int((Double(sorted.count - 1) * q).rounded())
-        return sorted[min(idx, sorted.count - 1)]
+/// A running workspace from the `machines` View (`GET /v1/views/machines`), e.g. `int-9709`.
+struct Machine: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let state: String
+    let provider: String?
+    let owner: String?
+    let platform: String?
+    let previewURL: String?
+
+    static func decodeAll(_ json: String) throws -> [Machine] {
+        let root = try JSON.object(json)
+        return (root["rows"] as? [[String: Any]] ?? []).compactMap { row in
+            guard let current = row["current"] as? [String: Any] else { return nil }
+            let fleet = current["fleet"] as? [String: Any]
+            let preview = (current["preview"] as? [String: Any]) ?? (fleet?["preview"] as? [String: Any])
+            let key = row["key"] as? String ?? UUID().uuidString
+            return Machine(
+                id: key,
+                name: fleet?["name"] as? String ?? current["machine"] as? String ?? key,
+                state: current["observed"] as? String ?? fleet?["state"] as? String ?? "unknown",
+                provider: fleet?["provider"] as? String,
+                owner: row["owner"] as? String ?? row["origin"] as? String,
+                platform: current["platform"] as? String,
+                previewURL: preview?["url"] as? String ?? current["preview_url"] as? String
+            )
+        }
+    }
+}
+
+/// What a screen session opens: the host itself (`target_seat: "host"`) or a workspace on it.
+struct SeatTarget: Hashable, Sendable {
+    let daemon: String
+    let seat: String
+    let title: String
+
+    static func host(_ seat: Seat, daemonOverride: String? = nil) -> SeatTarget {
+        SeatTarget(daemon: daemonOverride ?? seat.daemon, seat: "host", title: seat.displayName)
+    }
+
+    static func workspace(_ machine: Machine, on daemon: String) -> SeatTarget {
+        SeatTarget(daemon: daemon, seat: "machine:\(machine.name)", title: machine.name)
+    }
+}
+
+/// `POST /v1/devices/screen/start` reply: `{ session_id, viewer_grant, message }`.
+struct ScreenStart: Sendable {
+    let sessionId: String
+    /// The `ViewerSessionGrant` JSON for `PluggedInViewerSession.startPinnedViewer`.
+    let grantJson: String
+    let message: String?
+
+    static func decode(_ json: String) throws -> ScreenStart {
+        let root = try JSON.object(json)
+        guard let grant = root["viewer_grant"] as? [String: Any] else {
+            throw JSON.Failure.missing("viewer_grant")
+        }
+        let grantData = try JSONSerialization.data(withJSONObject: grant, options: [.sortedKeys])
+        return ScreenStart(
+            sessionId: root["session_id"] as? String ?? grant["session_id"] as? String ?? "",
+            grantJson: String(decoding: grantData, as: UTF8.self),
+            message: root["message"] as? String
+        )
+    }
+}
+
+/// Lenient JSON helpers for daemon replies (fields can be added without breaking the app).
+enum JSON {
+    enum Failure: LocalizedError {
+        case notObject, missing(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notObject: return "The daemon reply is not a JSON object"
+            case .missing(let key): return "The daemon reply has no \(key)"
+            }
+        }
+    }
+
+    static func object(_ json: String) throws -> [String: Any] {
+        guard let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+            throw Failure.notObject
+        }
+        return object
+    }
+
+    /// A readiness-style value that may be a string or an object with `state` / `status`.
+    static func label(_ value: Any?) -> String? {
+        if let s = value as? String { return s }
+        if let o = value as? [String: Any] { return (o["state"] ?? o["status"] ?? o["label"]) as? String }
+        return nil
+    }
+
+    static func pretty(_ json: String) -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        else { return json }
+        return String(decoding: data, as: UTF8.self)
     }
 }
 
