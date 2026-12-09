@@ -1,30 +1,59 @@
 # Somewhere mobile companions (0.2.0)
 
-Controller apps for iPadOS / iOS and Android. They pair with a host through a one-time
-`sw://pair?...` link, hold a hardware-bound `P-256` controller key, sign every 60 s
-`SeatSessionRequest`, open screen sessions on enrolled hosts and running workspaces (for
-example `int-9709`), and can trigger Emergency Seat Lockdown. See ADR-006 in
-`plugged-in-internal/docs/proposals/`.
+Controller apps for iPadOS / iOS and Android. They pair with a host through a single-use
+`sw://pair?...` link, hold a hardware-bound `P-256` controller key, sign every 60 s seat request,
+open screen sessions on enrolled hosts and running workspaces (for example `int-9709`), and can
+trigger Emergency Seat Lockdown. See ADR-006 in `plugged-in-internal/docs/proposals/`.
 
-Nothing here is part of the desktop Cargo graph. The root `Cargo.toml` excludes `mobile/ffi`, and
-`make check` runs `mobile/scripts/check-mobile-shells.py` to keep that true.
+Both apps drive the host's `swd` through `RemoteSomewhereController` from **`somewhere-app-ffi`**
+(`ffi/`), one native library per platform that folds together:
+
+| Crate | Pinned rev | Gives the apps |
+| --- | --- | --- |
+| `sw-client-core` | somewhere `c96d31dc` | UniFFI client core |
+| `sw-client-remote` | somewhere `c96d31dc` | `RemoteSomewhereController`, `HardwareP256SignerFfi`, `RelayDescriptorFfi` |
+| `plugged-in-ffi` | plugged-in `3fb86fd7` | `plugged_in_ios_*` C ABI and `PluggedInNativeBridge` JNI |
+
+They share one Tokio runtime, one iroh stack and one aws-lc-rs provider (no `ring`), so nothing
+is linked twice.
+
+Nothing here is part of the desktop Cargo graph. The root `Cargo.toml` excludes `mobile/ffi`,
+which has its own `[workspace]` and `Cargo.lock`, and `make check` runs
+`mobile/scripts/check-mobile-shells.py` to keep that true.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
+| `ffi/Cargo.toml` | `somewhere-app-ffi` (`staticlib` + `cdylib`), git `rev` pins only |
+| `ffi/bindgen/` | Host-only `uniffi-bindgen` at the same UniFFI version (`=0.32.2`) |
+| `ffi/linux-stubs/ashpd/` | Stand-in for plugged-in's Linux-only portal crate (see below) |
 | `ios/project.yml` | XcodeGen spec (iOS 16+, iPhone and iPad) |
 | `ios/Somewhere/Info.plist` | `0.2.0`, numeric `CFBundleVersion`, `SWBuildSHA`, Stage Manager / Split View, `sw` scheme |
-| `ios/Somewhere/Sources/` | SwiftUI app, Secure Enclave signer, pairing, host and workspace picker, live session |
-| `ios/scripts/build-ios.sh` | `xcodegen generate` + `xcodebuild` with the numeric build number and SHA |
-| `android/` | Gradle project (AGP 8.7, compileSdk 35, minSdk 30, arm64-v8a) |
-| `android/app/src/main/java/dev/fairlycertain/somewhere/` | Keystore signer, home screen, live viewer, waterfall HUD |
-| `scripts/build-mobile-deps.sh` | Builds and vendors the pinned native libraries |
-| `scripts/check-mobile-shells.py` | Static versioning and packaging guard (`make mobile`) |
+| `ios/Somewhere/Sources/` | SwiftUI app, Secure Enclave signer, `SomewhereRemote`, pairing, seats and workspaces, live session |
+| `ios/scripts/build-ios.sh` | `xcodegen generate` + `xcodebuild`, signing and `devicectl` install |
+| `android/` | Gradle project (AGP 8.7, Kotlin 2.1, compileSdk 35, minSdk 30, arm64-v8a) |
+| `android/app/src/main/java/dev/fairlycertain/somewhere/` | Keystore signer, `SomewhereRemote`, home screen, live viewer |
+| `scripts/build-mobile-deps.sh` | Builds `somewhere-app-ffi`, generates bindings, vendors everything |
+| `scripts/check-mobile-shells.py` | Static versioning, packaging and pin guard (`make mobile`) |
+
+## Wave 6 wiring
+
+| Contract item | iOS / iPadOS | Android |
+| --- | --- | --- |
+| Pairing `sw://pair?daemon&token&tls_pin&addrs&iroh&relays` | `redeemPairUri(pairUri:label:)`; hint `ssh <host> sw admin seat pair` | same |
+| Hardware signer | `SecureEnclaveP256Signer: HardwareP256SignerFfi` | `AndroidKeystoreP256Signer implements HardwareP256SignerFfi` (StrongBox, else TEE) |
+| Transport | `connectDirectHttps(addr, tls_pin)` per address, then `connectIroh(id, relays)`; "Iroh WAN only" toggle | same |
+| Network change | `NWPathMonitor` → `PluggedInViewerSession.notifyNetworkChange` | `ConnectivityManager.NetworkCallback` → `PluggedInNativeBridge.notifyNetworkChange` |
+| Seats and workspaces | `listSeatsJson()` (`local`, `peers`, `sources`, `relay_descriptor`), `listMachinesJson()` | same |
+| Signed screen start | `preparePinnedViewer()` VO / VI node ids → `startScreenSignedJson(...)` → `viewer_grant` → `startPinnedViewer` | same |
+| Stop and lockdown | `stopScreenJson(sessionId)` on leave; `lockdownSeatJson()` (`sw-seat-lockdown-v1`) | same |
+| HUD | `PluggedInWaterfallHudOverlay` (tier, `Relayed · Low-Bandwidth`, waterfall, stress, bundle export) | `PluggedInHudOverlayView` |
 
 ## Versioning (G5)
 
-- Marketing version: `0.2.0` everywhere (`CFBundleShortVersionString`, Android `versionName`).
+- Marketing version: `0.2.0` everywhere (`CFBundleShortVersionString`, Android `versionName`,
+  `somewhere-app-ffi`).
 - Build number: `BUILD_NUMBER` from CI, else `git rev-list --count HEAD`. It is always a positive
   integer (`CFBundleVersion`, Android `versionCode`).
 - Commit: `SWBuildSHA` in `Info.plist`, `BuildConfig.SW_BUILD_SHA` on Android.
@@ -32,18 +61,48 @@ Nothing here is part of the desktop Cargo graph. The root `Cargo.toml` excludes 
 ## Build
 
 ```sh
-# Native libraries from the plugged-in / somewhere revs pinned in ../Cargo.toml
+# somewhere-app-ffi for iOS (device + simulator) and Android, plus bindings and surfaces
 mobile/scripts/build-mobile-deps.sh --ios --android
 
 # iOS / iPadOS (needs Xcode and `brew install xcodegen`)
 mobile/ios/scripts/build-ios.sh --simulator
+mobile/ios/scripts/build-ios.sh --install --udid <device-udid>   # signed, then devicectl install
 
-# Android (needs JDK 17 or 21 and the Android SDK)
+# Android (needs JDK 17 or 21, Gradle 8.9+ and the Android SDK + NDK 27.1)
 cd mobile/android && gradle :app:assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
+`build-ios.sh --install` signs with Apple Development (automatic signing) for `--team`, or the
+team of a local wildcard development profile. Android release builds sign with
+`SW_ANDROID_KEYSTORE` when set, else the local debug keystore.
+
+### Outputs (git-ignored)
+
+- `ios/vendor/PluggedInAppleSurface/`: Swift package with `PluggedInAppleSurface` (from the
+  plugged-in rev), `SomewhereAppFFI` (generated Swift) and `PluggedInFFI.xcframework`
+  (`ios-arm64` + `ios-arm64-simulator` `libsomewhere_app_ffi.a`; clang modules `PluggedInFFI` and
+  `SomewhereAppFFIC`).
+- `android/app/src/main/jniLibs/arm64-v8a/libplugged_in_ffi.so`: the combined library, SONAME
+  `libplugged_in_ffi.so`, loaded once by `PluggedInNativeBridge` (JNI) and by the UniFFI Kotlin
+  bindings (JNA). The script checks 16 KB `LOAD` alignment with `llvm-objdump -p`.
+- `android/app/vendor/`: `dev.pluggedin.surface` sources and `uniffi.sw_client_{core,remote}`.
+
 The Android build keeps JNI libraries uncompressed (`jniLibs.useLegacyPackaging = false`), so AGP
-aligns `libplugged_in_ffi.so` to 16 KB pages for Android 15+ devices.
+aligns them to 16 KB pages for Android 15+ devices.
+
+## Workarounds for the pinned revs
+
+- **`ashpd` stub.** plugged-in-platform depends on `ashpd 0.14` under `cfg(target_os = "linux")`,
+  which needs `tokio >= 1.54.1`, while sw-client-remote pins `tokio = 1.53.3`. Cargo resolves
+  every target, so `ffi/linux-stubs/ashpd` stands in for it. It never builds for iOS or Android.
+- **Seeded lockfile.** `ffi/Cargo.lock` starts from somewhere's lock because somewhere pins
+  `serde = 1.0.229`, which crates.io has yanked.
+- **Generated-code fixes** in `build-mobile-deps.sh`: sw-client-core names a UniFFI argument
+  `signed` (a C keyword) and an error field `message` (clashes with Kotlin `Throwable.message`);
+  the script renames both in the vendored header and Kotlin. Neither changes the ABI.
+- **Android network change.** plugged-in's Android `PluggedInViewerSession` has no public
+  `notifyNetworkChange`, so `ScreenViewerActivity` reads its native handle by reflection.
 
 ## Key custody
 
@@ -53,12 +112,3 @@ aligns `libplugged_in_ffi.so` to 16 KB pages for Android 15+ devices.
 | Android | Keystore EC `secp256r1` in StrongBox | Keystore in the TEE | `strongbox` / `tee` |
 
 Controller id: `p256:<sha256(SubjectPublicKeyInfo DER)>`.
-
-## Not wired yet
-
-- The apps call `swd` over HTTPS (`GET /v1/devices/seats`, `POST /v1/devices/pair`,
-  `POST /v1/devices/screen/start`, `POST /v1/devices/seat/lockdown`). Pairing, lockdown and the
-  signed screen-start body need a `somewhere` daemon that serves ADR-006. With no gateway URL
-  set, both apps show fixture hosts.
-- `somewhere-app-ffi.aar` (sw-client-core UniFFI bindings) is optional until `somewhere` ships
-  an Android packaging script. The deps script says so when it skips it.
