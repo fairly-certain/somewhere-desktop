@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
-use plugged_in_protocol::{CursorOwner, CursorShape, InputKind};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::ScreenDialDirection;
+use plugged_in_protocol::{CursorOwner, CursorShape, InputKind};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, spawn_pinned_viewer,
