@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Static guard for the Somewhere mobile shells under mobile/ (ADR-006 G5 + iPadOS multitasking).
+
+Checks, with no Xcode, Gradle or network:
+- iOS Info.plist: CFBundleShortVersionString equals the root Cargo.toml version, CFBundleVersion
+  comes from a numeric CURRENT_PROJECT_VERSION, SWBuildSHA is present, Stage Manager / Split
+  View multitasking is on, and the `sw` URL scheme is registered.
+- Android app/build.gradle.kts: versionName equals the Cargo version, versionCode is the numeric
+  build number, JNI libraries stay uncompressed (16 KB page alignment), SW_BUILD_SHA is exported,
+  and the manifest handles sw://pair deep links.
+- No Rust crate under mobile/ joins the desktop root workspace.
+"""
+
+from __future__ import annotations
+
+import plistlib
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MOBILE = ROOT / "mobile"
+SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
+IPAD_ORIENTATIONS = {
+    "UIInterfaceOrientationPortrait",
+    "UIInterfaceOrientationPortraitUpsideDown",
+    "UIInterfaceOrientationLandscapeLeft",
+    "UIInterfaceOrientationLandscapeRight",
+}
+IOS_SOURCES = [
+    "SomewhereMobileApp.swift",
+    "SecureEnclaveP256Signer.swift",
+    "PairUriScannerView.swift",
+    "WorkspaceAndSeatPickerView.swift",
+    "LiveScreenSessionView.swift",
+]
+ANDROID_SOURCES = [
+    "AndroidKeystoreP256Signer.java",
+    "MainActivity.java",
+    "ScreenViewerActivity.java",
+]
+
+
+def cargo_version() -> str:
+    with (ROOT / "Cargo.toml").open("rb") as f:
+        return tomllib.load(f)["package"]["version"]
+
+
+def check_ios(version: str) -> list[str]:
+    errors: list[str] = []
+    ios = MOBILE / "ios"
+    plist_path = ios / "Somewhere/Info.plist"
+    with plist_path.open("rb") as f:
+        info = plistlib.load(f)
+    rel = plist_path.relative_to(ROOT)
+    if info.get("CFBundleShortVersionString") != version:
+        errors.append(f"{rel}: CFBundleShortVersionString must be {version!r}")
+    if info.get("CFBundleVersion") != "$(CURRENT_PROJECT_VERSION)":
+        errors.append(f"{rel}: CFBundleVersion must be $(CURRENT_PROJECT_VERSION)")
+    if "SWBuildSHA" not in info:
+        errors.append(f"{rel}: missing SWBuildSHA")
+    if info.get("UIRequiresFullScreen") is not False:
+        errors.append(f"{rel}: UIRequiresFullScreen must be false for Stage Manager / Split View")
+    if set(info.get("UISupportedInterfaceOrientations~ipad", [])) != IPAD_ORIENTATIONS:
+        errors.append(f"{rel}: UISupportedInterfaceOrientations~ipad must list all 4 orientations")
+    if "UIApplicationSceneManifest" not in info:
+        errors.append(f"{rel}: missing UIApplicationSceneManifest")
+    schemes = [s for t in info.get("CFBundleURLTypes", []) for s in t.get("CFBundleURLSchemes", [])]
+    if "sw" not in schemes:
+        errors.append(f"{rel}: CFBundleURLSchemes must include 'sw' for sw://pair links")
+
+    spec = (ios / "project.yml").read_text(encoding="utf-8")
+    m = re.search(r'CURRENT_PROJECT_VERSION:\s*"?(\S+?)"?\s*$', spec, re.MULTILINE)
+    if not m or not m.group(1).isdigit():
+        errors.append("mobile/ios/project.yml: CURRENT_PROJECT_VERSION must be numeric")
+    m = re.search(r'MARKETING_VERSION:\s*"?([^"\s]+)"?', spec)
+    if not m or m.group(1) != version:
+        errors.append(f"mobile/ios/project.yml: MARKETING_VERSION must be {version!r}")
+    if re.search(r"^\s+info:\s*$", spec, re.MULTILINE):
+        errors.append("mobile/ios/project.yml: `info:` would make XcodeGen overwrite Info.plist")
+    for name in IOS_SOURCES:
+        if not (ios / "Somewhere/Sources" / name).is_file():
+            errors.append(f"mobile/ios/Somewhere/Sources/{name}: missing")
+    return errors
+
+
+def check_android(version: str) -> list[str]:
+    errors: list[str] = []
+    app = MOBILE / "android/app"
+    gradle = (app / "build.gradle.kts").read_text(encoding="utf-8")
+    m = re.search(r'val swVersionName = "([^"]+)"', gradle)
+    if not m or m.group(1) != version:
+        errors.append(f"mobile/android/app/build.gradle.kts: versionName must be {version!r}")
+    for needle, why in [
+        ("versionCode = swVersionCode", "versionCode must use the numeric build number"),
+        ('"rev-list", "--count", "HEAD"', "build number must default to git rev-list --count HEAD"),
+        ("useLegacyPackaging = false", "jniLibs.useLegacyPackaging must be false (16 KB alignment)"),
+        ('"SW_BUILD_SHA"', "BuildConfig must export SW_BUILD_SHA"),
+    ]:
+        if needle not in gradle:
+            errors.append(f"mobile/android/app/build.gradle.kts: {why}")
+    manifest = (app / "src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+    if not re.search(r'android:scheme="sw"\s+android:host="pair"', manifest):
+        errors.append("mobile/android/app/src/main/AndroidManifest.xml: missing sw://pair intent filter")
+    src = app / "src/main/java/dev/fairlycertain/somewhere"
+    for name in ANDROID_SOURCES:
+        if not (src / name).is_file():
+            errors.append(f"{(src / name).relative_to(ROOT)}: missing")
+    return errors
+
+
+def check_workspace() -> list[str]:
+    errors: list[str] = []
+    with (ROOT / "Cargo.toml").open("rb") as f:
+        excluded = set(tomllib.load(f).get("workspace", {}).get("exclude", []))
+    for manifest in MOBILE.rglob("Cargo.toml"):
+        rel = manifest.parent.relative_to(ROOT).as_posix()
+        if not any(rel == e or rel.startswith(e + "/") for e in excluded):
+            errors.append(f"{rel}/Cargo.toml: mobile crates must be listed in [workspace] exclude")
+    if "mobile/ffi" not in excluded:
+        errors.append("Cargo.toml: [workspace] exclude must contain 'mobile/ffi'")
+    return errors
+
+
+def main() -> int:
+    version = cargo_version()
+    if not SEMVER.match(version):
+        print(f"check-mobile-shells: Cargo.toml version {version!r} is not MAJOR.MINOR.PATCH", file=sys.stderr)
+        return 1
+    errors = check_ios(version) + check_android(version) + check_workspace()
+    if errors:
+        for err in errors:
+            print(f"check-mobile-shells: {err}", file=sys.stderr)
+        return 1
+    print(f"check-mobile-shells: ok (iOS + Android {version})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

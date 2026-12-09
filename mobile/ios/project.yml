@@ -1,0 +1,40 @@
+# XcodeGen spec for Somewhere for iPadOS / iOS (0.2.0).
+#
+#   ../scripts/build-mobile-deps.sh --ios   # vendors PluggedInAppleSurface + PluggedInFFI.xcframework
+#   scripts/build-ios.sh                    # xcodegen generate + xcodebuild with numeric build number
+#
+# Generated Somewhere.xcodeproj is not committed.
+name: Somewhere
+options:
+  bundleIdPrefix: dev.fairlycertain
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+packages:
+  PluggedInAppleSurface:
+    path: vendor/PluggedInAppleSurface
+settings:
+  base:
+    MARKETING_VERSION: "0.2.0"
+    # Overridden by scripts/build-ios.sh with BUILD_NUMBER or `git rev-list --count HEAD`.
+    CURRENT_PROJECT_VERSION: "1"
+    SW_BUILD_SHA: dev
+    SWIFT_VERSION: "5.9"
+targets:
+  Somewhere:
+    type: application
+    platform: iOS
+    sources:
+      - path: Somewhere/Sources
+    dependencies:
+      - package: PluggedInAppleSurface
+        product: PluggedInAppleSurface
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.fairlycertain.somewhere
+        PRODUCT_NAME: Somewhere
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Somewhere/Info.plist
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO

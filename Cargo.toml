@@ -3,6 +3,9 @@
 [workspace]
 resolver = "3"
 members = ["."]
+# Mobile FFI crates build with their own targets and async stacks; they must never join the
+# desktop root graph (no tokio / quinn / noq / iroh in the default build).
+exclude = ["mobile/ffi"]
 
 [package]
 name = "somewhere-desktop"
