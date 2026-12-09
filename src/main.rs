@@ -18,6 +18,7 @@ mod format;
 mod host_approvals;
 mod host_config;
 mod ingress;
+mod link_hud;
 mod model;
 mod nav;
 mod platform;
@@ -30,6 +31,7 @@ mod screen_viewer;
 mod screen_viewer_grant;
 #[cfg(feature = "plugged-in-live")]
 mod screen_viewer_host;
+mod seat_custody;
 mod secrets;
 mod secrets_actions;
 mod state;
@@ -105,6 +107,9 @@ fn main() {
         ("devices", |s| *s = AppState::scene_devices()),
         ("devices-remote", |s| *s = AppState::scene_devices_remote()),
         ("devices-screen", |s| *s = AppState::scene_devices_screen()),
+        ("devices-relayed", |s| {
+            *s = AppState::scene_devices_relayed()
+        }),
         ("linux-settings", |s| *s = AppState::scene_linux_settings()),
         ("windows-settings", |s| {
             *s = AppState::scene_windows_settings()

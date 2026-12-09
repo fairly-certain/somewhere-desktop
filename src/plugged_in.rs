@@ -13,6 +13,7 @@ use plugged_in_protocol::{
 use serde_json::Value;
 
 use crate::screen_viewer::ScreenViewerState;
+use crate::seat_custody::SeatCustodyState;
 
 /// Canonical six-state route to a peer, as `swd` projects it on `GET /v1/devices/status`
 /// (`network_path: { kind, region? }`) and `sw devices status -o json` prints it.
@@ -206,6 +207,8 @@ pub(crate) struct DevicesState {
     pub(crate) active_session: Option<ActiveSeatSession>,
     pub(crate) active_screen_session: Option<ActiveScreenSession>,
     pub(crate) screen_viewer: ScreenViewerState,
+    /// Zero-trust seat custody: source mode, grants, pairing and lockdown (ADR-006).
+    pub(crate) custody: SeatCustodyState,
     pub(crate) federated_peers: Vec<FederatedDevicePeer>,
     pub(crate) selected_edges: BTreeMap<String, Edge>,
     pub(crate) permissions: PermissionReport,
@@ -232,6 +235,7 @@ impl Default for DevicesState {
             active_session: None,
             active_screen_session: None,
             screen_viewer: ScreenViewerState::default(),
+            custody: SeatCustodyState::default(),
             federated_peers: Vec::new(),
             selected_edges: BTreeMap::new(),
             permissions: PermissionReport::default(),

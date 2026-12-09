@@ -13,6 +13,10 @@ use crate::screen_input::fit_rect;
 use crate::screen_viewer::{ScreenViewerState, source_mode_label};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+use crate::ui::devices_custody::resolved_source;
+use crate::ui::devices_screen_hud::{
+    carrier_badge, relayed_pill, waterfall_panel, waterfall_toggle,
+};
 use crate::ui::devices_screen_input::{
     attach_canvas_input_handlers, control_status_badge, dispatch_screen_start,
     screen_control_header_button, should_request_interactive,
@@ -225,13 +229,6 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         sv.peer_label.as_str()
     };
     let status_colors = viewer_status_colors(sv, p);
-    let transport_colors = if sv.transport_label == "Direct LAN" {
-        p.success_colors()
-    } else if sv.transport_label.starts_with("Tailscale") {
-        p.info_colors()
-    } else {
-        p.warning_colors()
-    };
 
     let stop_peer = sv.peer_daemon.clone();
     let stop_sid = sv.session_id.clone();
@@ -254,11 +251,9 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
                 .role("status")
                 .label(format!("Screen viewer status: {}", sv.status_label)),
         )
-        .child(
-            status_pill(&sv.transport_label, transport_colors, p)
-                .role("status")
-                .label(format!("Transport: {}", sv.transport_label)),
-        )
+        .child(carrier_badge(sv, p))
+        .children(relayed_pill(sv.route, p))
+        .child(waterfall_toggle(sv, p))
         .child(screen_control_header_button(state, p))
         .child(
             Button::new("Refresh Keyframe")
@@ -427,6 +422,9 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         .key("devices-screen-viewer-card")
         .child(header)
         .child(telemetry_strip);
+    if let Some(hud) = waterfall_panel(sv, p) {
+        viewer_card = viewer_card.child(hud);
+    }
 
     if let Some(ref err) = sv.error {
         viewer_card = viewer_card.child(
@@ -478,11 +476,14 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
 
     let p_view = peer.daemon.clone();
     let n_view = peer.display_name.clone();
+    let view_source = resolved_source(state, peer);
     let view_btn = Button::new("View Screen")
         .variant(ButtonVariant::Neutral)
-        .disabled(!can_view)
+        .disabled(!can_view || view_source.is_none())
         .on_press(move |s: &mut AppState| {
-            dispatch_screen_start(s, &p_view, &n_view, "display", request_interactive);
+            if let Some(source) = view_source {
+                dispatch_screen_start(s, &p_view, &n_view, source, request_interactive);
+            }
         })
         .build(p.k)
         .key(format!("devices-peer-view-screen-{}", peer.daemon))
@@ -492,7 +493,7 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
     let n_sidecar = peer.display_name.clone();
     let sidecar_btn = Button::new("Sidecar Display")
         .variant(ButtonVariant::Neutral)
-        .disabled(!can_view)
+        .disabled(!can_view || view_source.is_none())
         .on_press(move |s: &mut AppState| {
             dispatch_screen_start(s, &p_sidecar, &n_sidecar, "virtual", request_interactive);
         })

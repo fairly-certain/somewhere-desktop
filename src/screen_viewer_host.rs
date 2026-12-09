@@ -12,6 +12,7 @@ use plugged_in_session::{
 };
 use rune::{AppHandle, NativeSurface};
 
+use crate::link_hud::{LinkRoute, WaterfallSample, wall_clock_ms};
 use crate::state::AppState;
 
 pub(super) enum VideoBridgeSlot {
@@ -156,6 +157,7 @@ impl ScreenShareHost for SomewhereScreenHost {
         self.app.update(move |s, _tx| {
             if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
                 s.devices.screen_viewer.transport_label = transport_label.to_owned();
+                s.devices.screen_viewer.route = LinkRoute::from_transport_label(transport_label);
             }
         });
     }
@@ -221,6 +223,13 @@ impl ScreenShareHost for SomewhereScreenHost {
             }
             sv.fps = stats.fps;
             sv.bitrate_mbps = stats.bitrate_mbps;
+            let _stored = sv.waterfall.record(WaterfallSample {
+                at_ms: wall_clock_ms(),
+                fps: stats.fps,
+                bitrate_mbps: stats.bitrate_mbps,
+                rtt_ms: sv.rtt_ms,
+                capped: sv.route.capped_recovery(),
+            });
             sv.zero_copy = stats.zero_copy;
             sv.frames_rendered = stats.frames_rendered;
             if stats.frames_rendered > 0 {

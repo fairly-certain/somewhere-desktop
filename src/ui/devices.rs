@@ -10,6 +10,7 @@ use crate::backend::BackendCommand;
 use crate::plugged_in::{FederatedDevicePeer, edge_wire_name};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+use crate::ui::devices_custody::custody_card;
 use crate::ui::devices_diagnostics::{
     draining_badge, local_draining_controls, peer_remediation_section, peer_route_badge,
 };
@@ -512,7 +513,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     }
     root = root.child(status_card);
     if state.capabilities.plugged_in {
-        root = root.child(peers_card).child(permissions_card(state, p));
+        root = root
+            .child(custody_card(state, p))
+            .child(peers_card)
+            .child(permissions_card(state, p));
     }
     root.child(metrics_row).child(log_card)
 }

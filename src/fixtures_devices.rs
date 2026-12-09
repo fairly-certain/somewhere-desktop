@@ -14,9 +14,11 @@ use plugged_in_protocol::{
 };
 use rune::NativeSurface;
 
+use crate::link_hud::{CarrierTier, LinkRoute, WaterfallSample};
 use crate::nav::Section;
 use crate::plugged_in::{DevicesState, FederatedDevicePeer, PeerNetworkPath};
 use crate::screen_viewer::ScreenViewerState;
+use crate::seat_custody::{DeviceGrant, GrantStatus, LeaseScope, SeatCustodyState};
 use crate::state::AppState;
 
 fn local_mac_addr() -> SocketAddr {
@@ -25,6 +27,34 @@ fn local_mac_addr() -> SocketAddr {
 
 fn remote_linux_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 65)), 53420)
+}
+
+/// Fixed fixture clock (2026-12-09T00:00:00Z) so lease fixtures stay deterministic.
+const FIXTURE_NOW_UNIX_S: u64 = 1_796_774_400;
+
+fn fixture_custody() -> SeatCustodyState {
+    let mut custody = SeatCustodyState::default();
+    let _prev = custody.grants.insert(
+        "01MAYBEPEER0000000000000000".into(),
+        DeviceGrant::unattended(
+            "p256:3f9a1c0d7be24e5a",
+            LeaseScope::Personal,
+            FIXTURE_NOW_UNIX_S,
+        ),
+    );
+    let _prev = custody.grants.insert(
+        "01STUDIOMAC0000000000000000".into(),
+        DeviceGrant {
+            controller_id: "p256:3f9a1c0d7be24e5a".into(),
+            status: GrantStatus::ViewOnly,
+            lease_expires_at_unix_s: None,
+        },
+    );
+    let _prev = custody.grants.insert(
+        "01LINUXLAPTOP00000000000000".into(),
+        DeviceGrant::unattended("p256:3f9a1c0d7be24e5a", LeaseScope::Org, FIXTURE_NOW_UNIX_S),
+    );
+    custody
 }
 
 impl AppState {
@@ -111,6 +141,7 @@ impl AppState {
             }),
             active_screen_session: None,
             screen_viewer: ScreenViewerState::default(),
+            custody: fixture_custody(),
             federated_peers: vec![FederatedDevicePeer {
                 daemon: "01MAYBEPEER0000000000000000".into(),
                 display_name: "maybe".into(),
@@ -268,6 +299,41 @@ impl AppState {
             "[plugged-in-agent] Zero-copy HEVC NV12 viewer streaming maybe (1920x1080 @ 60fps, Direct LAN)"
                 .into(),
         );
+        s
+    }
+
+    /// Relayed screen session in default-on `CappedRecovery` (`Relayed · Low-Bandwidth`) with
+    /// the 10 Hz Live Waterfall & Stress Suite HUD open.
+    #[must_use]
+    pub(crate) fn scene_devices_relayed() -> Self {
+        let mut s = Self::scene_devices_screen();
+        s.devices.active_screen_session = None;
+        let sv = &mut s.devices.screen_viewer;
+        sv.transport_label = "Tailscale DERP".into();
+        sv.route = LinkRoute::new(CarrierTier::Tailnet, true);
+        sv.fps = 30.0;
+        sv.bitrate_mbps = 1.42;
+        sv.rtt_ms = 46.0;
+        sv.waterfall.visible = true;
+        for i in 0..40_u64 {
+            let idle = i % 10 >= 7;
+            let _stored = sv.waterfall.record(WaterfallSample {
+                at_ms: i * 100,
+                fps: if idle { 0.0 } else { 30.0 },
+                bitrate_mbps: if idle {
+                    0.0
+                } else {
+                    1.1 + (i % 4) as f64 * 0.1
+                },
+                rtt_ms: 42.0 + (i % 6) as f64,
+                capped: true,
+            });
+        }
+        if let Some(peer) = s.devices.federated_peers.first_mut() {
+            peer.network_path = PeerNetworkPath::TailscaleDerp {
+                region: "lhr".into(),
+            };
+        }
         s
     }
 }

@@ -3,6 +3,7 @@
 //! All socket I/O, View SSE subscriptions, Operation journal streams, and raw log streams
 //! execute off the UI thread. The UI thread never blocks on I/O and never polls.
 
+mod custody;
 pub(crate) mod decode;
 pub(crate) mod decode_ingress;
 mod devices;
@@ -122,6 +123,13 @@ pub(crate) enum BackendCommand {
     DevicePresleep {
         action: String,
         reason: Option<String>,
+    },
+    /// Emergency Seat Lockdown: close every seat and screen session on this host and revoke
+    /// unattended leases (`POST /v1/devices/seat/lockdown`, ADR-006).
+    DeviceSeatLockdown,
+    /// Redeem a verified `sw://pair?...` controller pairing link.
+    DevicePairRedeem {
+        uri: crate::seat_custody::PairUri,
     },
     Shutdown,
 }

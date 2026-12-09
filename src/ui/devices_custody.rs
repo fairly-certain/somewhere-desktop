@@ -1,0 +1,472 @@
+//! Zero-trust seat custody controls for the Devices pane (ADR-006): Source Mode selector,
+//! per-device readiness and grant badges, `sw://pair?...` pairing dialog, and one-click
+//! Emergency Seat Lockdown.
+
+use rune::{El, LiveRegion, col, row, text};
+use rune_kit::{Button, ButtonVariant, Dialog, TextInput};
+
+use crate::backend::BackendCommand;
+use crate::link_hud::LinkRoute;
+use crate::plugged_in::FederatedDevicePeer;
+use crate::seat_custody::{
+    DeviceGrant, GrantStatus, LOCKDOWN_ENDPOINT, SourceMode, SourceReadiness, now_unix_s,
+    ssh_pair_command,
+};
+use crate::state::AppState;
+use crate::theme::{METRICS, Paint};
+use crate::ui::shared::{card, neutral_badge, status_pill};
+
+/// Wire `source_mode` for a View Screen press on `peer`, or `None` when the seat is locked.
+#[must_use]
+pub(crate) fn resolved_source(
+    state: &AppState,
+    peer: &FederatedDevicePeer,
+) -> Option<&'static str> {
+    let custody = &state.devices.custody;
+    SourceReadiness::for_peer(peer, custody.source_mode, custody).wire_source(custody.source_mode)
+}
+
+fn source_mode_selector(state: &AppState, p: Paint) -> El {
+    let current = state.devices.custody.source_mode;
+    let mut selector = row()
+        .key("devices-source-mode")
+        .role("radiogroup")
+        .label("Screen source mode")
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_xs)
+        .child(text("Source").font(p.field_label()).color(p.muted()));
+    for mode in SourceMode::ALL {
+        let active = mode == current;
+        selector = selector.child(
+            Button::new(mode.label())
+                .variant(if active {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut AppState| {
+                    s.devices.custody.source_mode = mode;
+                    s.set_toast(format!("New screen sessions use {}", mode.label()));
+                })
+                .build(p.k)
+                .key(mode.key())
+                .label(format!("Use {} as the screen source", mode.label())),
+        );
+    }
+    selector
+}
+
+fn readiness_pill(readiness: SourceReadiness, p: Paint) -> El {
+    let colors = match readiness {
+        SourceReadiness::Ready => p.success_colors(),
+        SourceReadiness::DisplayAsleepAutoVirtual => p.info_colors(),
+        SourceReadiness::NeedsConsent => p.warning_colors(),
+        SourceReadiness::Locked => p.danger_colors(),
+    };
+    status_pill(readiness.label(), colors, p)
+}
+
+fn grant_pill(grant: Option<&DeviceGrant>, p: Paint) -> El {
+    match grant.map(|g| g.status) {
+        None => neutral_badge("No Grant", p),
+        Some(status @ GrantStatus::Unattended(_)) => {
+            status_pill(status.label(), p.success_colors(), p)
+        }
+        Some(status @ GrantStatus::Interactive) => status_pill(status.label(), p.info_colors(), p),
+        Some(status @ GrantStatus::ViewOnly) => neutral_badge(status.label(), p),
+        Some(status @ GrantStatus::Revoked) => status_pill(status.label(), p.danger_colors(), p),
+    }
+}
+
+fn device_custody_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
+    let custody = &state.devices.custody;
+    let readiness = SourceReadiness::for_peer(peer, custody.source_mode, custody);
+    let grant = custody.grant_for(&peer.daemon);
+    let mut line = row()
+        .key(format!("devices-custody-{}", peer.daemon))
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_xs)
+        .child(
+            text(peer.display_name.clone())
+                .font(p.k.ty.small_medium)
+                .color(p.text())
+                .grow(1.0),
+        )
+        .child(grant_pill(grant, p))
+        .child(readiness_pill(readiness, p));
+    if let Some(label) =
+        LinkRoute::from_peer_path(&peer.network_path).and_then(LinkRoute::recovery_pill)
+    {
+        line = line.child(status_pill(label, p.warning_colors(), p));
+    }
+    if let Some(g) = grant {
+        line = line.child(
+            text(g.controller_id.clone())
+                .font(p.k.ty.mono)
+                .color(p.muted()),
+        );
+    }
+    line
+}
+
+/// Emergency Seat Lockdown: closes every session and revokes every unattended lease.
+pub(crate) fn dispatch_lockdown(s: &mut AppState) {
+    if let Some(worker) = &s.backend {
+        s.devices.custody.begin_lockdown();
+        worker.send(BackendCommand::DeviceSeatLockdown);
+        s.set_toast("Emergency lockdown requested...");
+    } else if s.devices.scene_preview {
+        let sessions = usize::from(s.devices.screen_viewer.active)
+            + usize::from(s.devices.active_session.is_some())
+            + usize::from(s.devices.active_screen_session.is_some());
+        let leases = s
+            .devices
+            .custody
+            .grants
+            .values()
+            .filter(|g| matches!(g.status, GrantStatus::Unattended(_)))
+            .count();
+        s.devices.screen_viewer.reset(None);
+        s.devices.active_session = None;
+        s.devices.active_screen_session = None;
+        s.devices.custody.finish_lockdown(format!(
+            "Preview: closed {sessions} session(s) and revoked {leases} unattended lease(s)."
+        ));
+        s.set_toast("Emergency lockdown complete (preview)");
+    }
+}
+
+/// Seat custody card: source mode, per-device grants and readiness, pairing and lockdown.
+#[must_use]
+pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
+    let custody = &state.devices.custody;
+    let (status_label, status_colors) = if custody.lockdown.locked {
+        ("Locked Down", p.danger_colors())
+    } else if custody.lockdown.busy {
+        ("Locking…", p.warning_colors())
+    } else {
+        ("Hardware-Bound P-256", p.info_colors())
+    };
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            text("Seat Custody (Zero-Trust)")
+                .font(p.card_title())
+                .color(p.text())
+                .grow(1.0),
+        )
+        .child(
+            status_pill(status_label, status_colors, p)
+                .role("status")
+                .label(format!("Seat custody status: {status_label}")),
+        );
+
+    let ssh_host = state
+        .devices
+        .federated_peers
+        .first()
+        .map(|peer| peer.display_name.clone());
+    let actions = row()
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_sm)
+        .child(
+            Button::new("Pair Controller…")
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut AppState| {
+                    s.devices.custody.open_pairing(ssh_host.clone());
+                })
+                .build(p.k)
+                .key("devices-pairing-open")
+                .label("Pair a controller with a sw://pair link or over SSH"),
+        )
+        .child(
+            Button::new("Emergency Seat Lockdown")
+                .variant(ButtonVariant::Danger)
+                .disabled(custody.lockdown.busy)
+                .on_press(dispatch_lockdown)
+                .build(p.k)
+                .key("devices-seat-lockdown")
+                .label(format!(
+                    "Emergency seat lockdown: close every session and revoke unattended leases ({LOCKDOWN_ENDPOINT})"
+                )),
+        );
+
+    let mut body = card(p)
+        .key("devices-seat-custody")
+        .child(header)
+        .child(
+            text("Seats open only for a hardware-bound p256 controller with a signed 60 s request. Same-login trust is off. Unattended leases slide 90 days (personal) or 30 days (org) and renew on every session.")
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        )
+        .child(source_mode_selector(state, p));
+    for peer in &state.devices.federated_peers {
+        body = body.child(device_custody_row(state, peer, p));
+    }
+    if let Some(summary) = &custody.lockdown.summary {
+        body = body.child(
+            text(summary.clone())
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .font(p.k.ty.small)
+                .color(p.danger_colors().fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+    body.child(actions)
+}
+
+fn redeem_pairing(s: &mut AppState) {
+    if !s.devices.custody.verify_pairing_input(now_unix_s()) {
+        return;
+    }
+    let Some(uri) = s.devices.custody.pairing.verified.clone() else {
+        return;
+    };
+    if let Some(worker) = &s.backend {
+        worker.send(BackendCommand::DevicePairRedeem { uri: uri.clone() });
+        s.set_toast(format!("Redeeming pairing link for {}...", uri.host));
+    } else if s.devices.scene_preview {
+        let _prev = s.devices.custody.grants.insert(
+            uri.host.clone(),
+            DeviceGrant {
+                controller_id: format!("p256:{}", uri.fingerprint),
+                status: GrantStatus::Interactive,
+                lease_expires_at_unix_s: None,
+            },
+        );
+        s.devices.custody.pairing.open = false;
+        s.set_toast(format!("Paired with {} (preview)", uri.host));
+    }
+}
+
+fn pairing_body(state: &AppState, p: Paint) -> El {
+    let pairing = &state.devices.custody.pairing;
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(METRICS.gap_sm)
+        .child(
+            text("Paste or scan a one-time pairing link from the host. Links are single-use and expire within 10 minutes.")
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            TextInput::new(&pairing.uri_input)
+                .label("Pairing link")
+                .placeholder("sw://pair?host=…&code=…&exp=…&fp=…")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.devices.custody.pairing.uri_input)
+                .build(p.k)
+                .key("devices-pairing-uri")
+                .w_full(),
+        );
+    if let Some(err) = &pairing.error {
+        body = body.child(
+            text(err.clone())
+                .role("alert")
+                .font(p.k.ty.small)
+                .color(p.danger_colors().fg)
+                .wrap()
+                .w_full(),
+        );
+    } else if let Some(uri) = &pairing.verified {
+        body = body.child(
+            text(format!(
+                "Verified host {} (fingerprint {}…)",
+                uri.host,
+                uri.fingerprint.get(..8).unwrap_or(&uri.fingerprint)
+            ))
+            .font(p.k.ty.small)
+            .color(p.success_colors().fg)
+            .wrap()
+            .w_full(),
+        );
+    }
+    let ssh_host = pairing.ssh_host.as_deref().unwrap_or("<host>");
+    body.child(
+        text("Or mint a link on the host over SSH:")
+            .font(p.field_label())
+            .color(p.text()),
+    )
+    .child(
+        text(ssh_pair_command(ssh_host))
+            .font(p.k.ty.mono)
+            .color(p.text())
+            .wrap()
+            .w_full(),
+    )
+    .child(
+        row()
+            .w_full()
+            .justify_end()
+            .gap(METRICS.gap_sm)
+            .child(
+                Button::new("Close")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState| s.devices.custody.pairing.open = false)
+                    .build(p.k)
+                    .key("devices-pairing-close"),
+            )
+            .child(
+                Button::new("Verify & Pair")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(redeem_pairing)
+                    .build(p.k)
+                    .key("devices-pairing-redeem")
+                    .label("Verify the pairing link and pair this controller"),
+            ),
+    )
+}
+
+/// Mounts the pairing Dialog when open.
+pub(crate) fn mount_pairing_modal(state: &AppState, p: Paint, layer: &mut Vec<El>) {
+    if !state.devices.custody.pairing.open {
+        return;
+    }
+    Dialog::new("devices-pairing-dialog", "Pair a controller")
+        .open(true)
+        .fit()
+        .width(540.0)
+        .child(pairing_body(state, p))
+        .on_close(|s: &mut AppState| s.devices.custody.pairing.open = false)
+        .build(p.k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::link_hud::RELAYED_LOW_BANDWIDTH_LABEL;
+    use crate::seat_custody::{GrantStatus, SourceMode};
+    use crate::state::AppState;
+    use crate::theme::METRICS;
+    use crate::ui::view;
+
+    fn runtime(state: AppState) -> Runtime<AppState> {
+        let mut rt = Runtime::new(state, view, (METRICS.window_w, 2600.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected element key {key:?}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn source_mode_defaults_to_auto_and_selector_switches_modes() {
+        let mut rt = runtime(AppState::scene_devices());
+        assert_eq!(rt.state.devices.custody.source_mode, SourceMode::Auto);
+        for key in [
+            "devices-seat-custody",
+            "devices-source-mode",
+            "devices-custody-01MAYBEPEER0000000000000000",
+            "devices-seat-lockdown",
+            "devices-pairing-open",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        click(&mut rt, "devices-source-mode-virtual");
+        assert_eq!(
+            rt.state.devices.custody.source_mode,
+            SourceMode::VirtualDisplay
+        );
+        click(&mut rt, "devices-source-mode-display");
+        assert_eq!(
+            rt.state.devices.custody.source_mode,
+            SourceMode::PhysicalDisplay
+        );
+    }
+
+    #[test]
+    fn emergency_lockdown_closes_sessions_revokes_leases_and_locks_view_buttons() {
+        let mut rt = runtime(AppState::scene_devices_screen());
+        assert!(rt.state.devices.screen_viewer.active);
+        click(&mut rt, "devices-seat-lockdown");
+        let devices = &rt.state.devices;
+        assert!(devices.custody.lockdown.locked);
+        assert!(!devices.screen_viewer.active);
+        assert!(devices.active_session.is_none());
+        assert!(devices.active_screen_session.is_none());
+        assert!(
+            devices
+                .custody
+                .grants
+                .values()
+                .all(|g| g.status == GrantStatus::Revoked)
+        );
+        let summary = devices.custody.lockdown.summary.clone().unwrap_or_default();
+        assert!(
+            summary.contains("revoked 2 unattended lease(s)"),
+            "{summary}"
+        );
+        let before = rt.state.devices.screen_viewer.clone();
+        click(
+            &mut rt,
+            "devices-peer-view-screen-01STUDIOMAC0000000000000000",
+        );
+        assert_eq!(rt.state.devices.screen_viewer.active, before.active);
+        assert!(!rt.state.devices.screen_viewer.connecting);
+    }
+
+    #[test]
+    fn pairing_dialog_rejects_bad_links() {
+        let mut rt = runtime(AppState::scene_devices());
+        click(&mut rt, "devices-pairing-open");
+        assert!(rt.state.devices.custody.pairing.open);
+        assert!(rt.find("devices-pairing-uri").is_some());
+        click(&mut rt, "devices-pairing-redeem");
+        assert!(rt.state.devices.custody.pairing.error.is_some());
+        assert!(rt.state.devices.custody.pairing.open);
+        click(&mut rt, "devices-pairing-close");
+        assert!(!rt.state.devices.custody.pairing.open);
+    }
+
+    #[test]
+    fn relayed_scene_shows_pill_carrier_and_waterfall_hud() {
+        let mut rt = runtime(AppState::scene_devices_relayed());
+        let sv = &rt.state.devices.screen_viewer;
+        assert_eq!(sv.route.recovery_pill(), Some(RELAYED_LOW_BANDWIDTH_LABEL));
+        assert_eq!(sv.waterfall.summary().cap_breaches, 0);
+        for key in [
+            "devices-screen-relayed-pill",
+            "devices-screen-carrier-tier",
+            "devices-screen-waterfall-hud",
+            "devices-screen-waterfall-bitrate",
+            "devices-screen-waterfall-fps",
+            "devices-screen-waterfall-rtt",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        click(&mut rt, "devices-screen-waterfall-toggle");
+        assert!(!rt.state.devices.screen_viewer.waterfall.visible);
+        assert!(rt.find("devices-screen-waterfall-hud").is_none());
+    }
+
+    #[test]
+    fn direct_scene_has_no_relayed_pill_and_waterfall_starts_hidden() {
+        let rt = runtime(AppState::scene_devices_screen());
+        assert!(rt.find("devices-screen-carrier-tier").is_some());
+        assert!(rt.find("devices-screen-relayed-pill").is_none());
+        assert!(rt.find("devices-screen-waterfall-hud").is_none());
+        assert!(rt.find("devices-screen-waterfall-toggle").is_some());
+    }
+}

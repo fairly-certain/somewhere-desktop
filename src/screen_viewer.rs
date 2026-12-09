@@ -27,6 +27,7 @@ use plugged_in_session::{
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::Core;
 
+use crate::link_hud::{LinkRoute, WaterfallHud};
 use crate::screen_input::ScreenInputSink;
 #[cfg(feature = "plugged-in-live")]
 use crate::screen_viewer_grant::parse_screen_start_response;
@@ -52,6 +53,10 @@ pub(crate) struct ScreenViewerState {
     pub(crate) input_sink: ScreenInputSink,
     pub(crate) status_label: String,
     pub(crate) transport_label: String,
+    /// Carrier tier and relay flag driving the `Relayed · Low-Bandwidth` pill (ADR-006).
+    pub(crate) route: LinkRoute,
+    /// Toggleable 10 Hz Live Waterfall & Stress Suite HUD.
+    pub(crate) waterfall: WaterfallHud,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) fps: f64,
@@ -88,6 +93,8 @@ impl Default for ScreenViewerState {
             input_sink: ScreenInputSink::new(),
             status_label: "Idle".into(),
             transport_label: "Negotiating".into(),
+            route: LinkRoute::default(),
+            waterfall: WaterfallHud::default(),
             width: 0,
             height: 0,
             fps: 0.0,
@@ -182,6 +189,8 @@ impl ScreenViewerState {
         self.input_sink = ScreenInputSink::new();
         self.status_label = "Connecting".into();
         self.transport_label = "Negotiating".into();
+        self.route = LinkRoute::default();
+        self.waterfall.clear();
         self.width = 0;
         self.height = 0;
         self.fps = 0.0;
@@ -227,12 +236,14 @@ impl ScreenViewerState {
         self.input_sink.detach_live();
         let surface = self.surface.clone();
         let viewport_size = self.viewport_size;
+        let waterfall_visible = self.waterfall.visible;
         *self = Self {
             surface,
             error,
             viewport_size,
             ..Self::default()
         };
+        self.waterfall.visible = waterfall_visible;
     }
 }
 

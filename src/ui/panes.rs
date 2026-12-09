@@ -8,8 +8,8 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::notice::{notice_banner, overlay_toast_region};
 use crate::ui::shared::{mount_confirm_dialog, offline_banner, scroll_pane};
 use crate::ui::{
-    decisions, devices, machines, operations, overview, routing, secrets_modals, settings,
-    settings_secrets, sharing, vpn, vpn_discover, workspace_scope,
+    decisions, devices, devices_custody, machines, operations, overview, routing, secrets_modals,
+    settings, settings_secrets, sharing, vpn, vpn_discover, workspace_scope,
 };
 
 pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
@@ -48,7 +48,8 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
         || state.vpn_discover.open
         || state.secrets.discovery.open
         || state.secrets.provider_form.open
-        || state.secrets.binding_form.open;
+        || state.secrets.binding_form.open
+        || state.devices.custody.pairing.open;
     let mut overlays = Vec::new();
     if let Some(err) = &state.last_error {
         overlays.push(notice_banner(state, err, true, p));
@@ -63,6 +64,7 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
     // and destructive confirmation dialogs on top of everything.
     vpn_discover::mount_vpn_modals(state, p, layer);
     secrets_modals::mount_secret_modals(state, p, layer);
+    devices_custody::mount_pairing_modal(state, p, layer);
     mount_confirm_dialog(state, p, layer);
 
     // Machines manages its own independent master & detail scroll panes; other sections use a single scrollable body.

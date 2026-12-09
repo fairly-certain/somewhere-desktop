@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 
+use crate::backend::custody;
 use crate::backend::listeners::{RawLogListener, ViewListener};
 use crate::backend::repair;
 use crate::backend::worker_submit::{clear_pending_submit, handle_submit_intent};
@@ -587,6 +588,11 @@ pub(crate) fn run_worker(
                     device_worker.enqueue_presleep_owned(core, action, reason);
                 }
             }
+            BackendCommand::DeviceSeatLockdown => {
+                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                custody::lockdown(&device_worker, core, &app);
+            }
+            BackendCommand::DevicePairRedeem { uri } => custody::pair_redeem(&app, uri),
             BackendCommand::Shutdown => break,
         }
     }

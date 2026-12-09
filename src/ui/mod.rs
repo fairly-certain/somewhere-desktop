@@ -2,9 +2,11 @@
 
 mod decisions;
 mod devices;
+mod devices_custody;
 mod devices_diagnostics;
 mod devices_permissions;
 mod devices_screen;
+mod devices_screen_hud;
 mod devices_screen_input;
 mod icons;
 mod machine_controls;
@@ -1510,8 +1512,14 @@ mod tests {
             st
         };
 
+        let make_devices_pairing = || {
+            let mut st = AppState::scene_devices();
+            st.devices.custody.open_pairing(Some("maybe".into()));
+            st
+        };
+
         type SceneFactory = (&'static str, fn() -> AppState);
-        let scenes: [SceneFactory; 15] = [
+        let scenes: [SceneFactory; 17] = [
             ("overview", AppState::scene_overview),
             ("machines", AppState::scene_machines),
             ("machines-controls", AppState::scene_machines_controls),
@@ -1524,6 +1532,8 @@ mod tests {
             ("devices", AppState::scene_devices),
             ("devices-remote", AppState::scene_devices_remote),
             ("devices-screen", AppState::scene_devices_screen),
+            ("devices-relayed", AppState::scene_devices_relayed),
+            ("devices-pairing", make_devices_pairing),
             ("linux-settings", AppState::scene_linux_settings),
             ("windows-settings", AppState::scene_windows_settings),
             ("offline", AppState::scene_offline),
@@ -1540,7 +1550,8 @@ mod tests {
                 );
                 rt.frame(0.0);
                 let tree = rt.accessibility_tree();
-                let is_modal = matches!(scene_name, "vpn-form" | "vpn-discover");
+                let is_modal =
+                    matches!(scene_name, "vpn-form" | "vpn-discover" | "devices-pairing");
                 if is_modal {
                     let has_dialog = tree.nodes.iter().any(|(_, node)| {
                         node.role() == rune::accesskit::Role::Dialog
