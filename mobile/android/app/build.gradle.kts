@@ -1,5 +1,6 @@
 plugins {
     id("com.android.application")
+    id("org.jetbrains.kotlin.android")
 }
 
 // G5 (ADR-006): versionName is strict semver; versionCode is a positive, monotonic integer
@@ -41,14 +42,45 @@ android {
         buildConfig = true
     }
 
+    // Local installs sign release builds with SW_ANDROID_KEYSTORE (+ _PASSWORD, _ALIAS,
+    // _KEY_PASSWORD) when set, else with the Android debug keystore.
+    signingConfigs {
+        create("local") {
+            val keystore = System.getenv("SW_ANDROID_KEYSTORE")
+            if (keystore != null) {
+                storeFile = file(keystore)
+                storePassword = System.getenv("SW_ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("SW_ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("SW_ANDROID_KEY_PASSWORD")
+            } else {
+                storeFile = file("${System.getProperty("user.home")}/.android/debug.keystore")
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("local")
+        }
+    }
+
+    // Vendored by ../scripts/build-mobile-deps.sh --android (git-ignored):
+    //   vendor/pluggedin-surface   dev.pluggedin.surface (PluggedInSurfaceView, HUD, NativeBridge)
+    //   vendor/uniffi              uniffi.sw_client_core + uniffi.sw_client_remote Kotlin
+    //   src/main/jniLibs           libplugged_in_ffi.so = somewhere-app-ffi (JNI + UniFFI in one)
+    sourceSets {
+        getByName("main") {
+            java.srcDir("vendor/pluggedin-surface")
+            kotlin.srcDir("vendor/uniffi")
         }
     }
 
     // Keep JNI libraries uncompressed and page-aligned in the APK so the loader maps
-    // libplugged_in_ffi.so / libsw_client_core.so straight from it (16 KB page-size devices).
+    // libplugged_in_ffi.so straight from it (16 KB page-size devices).
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -59,10 +91,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
 }
 
 dependencies {
-    // plugged-in-android-surface.aar: PluggedInSurfaceView + libplugged_in_ffi.so (plugged-in pin).
-    // somewhere-app-ffi.aar: sw-client-core UniFFI bindings + libsw_client_core.so (somewhere pin).
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    // UniFFI's Kotlin bindings call libplugged_in_ffi.so through JNA.
+    implementation("net.java.dev.jna:jna:5.14.0@aar")
 }

@@ -16,12 +16,14 @@ import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.spec.ECGenParameterSpec;
-import java.util.Base64;
-import java.util.Map;
-import java.util.TreeMap;
+
+import uniffi.sw_client_remote.HardwareP256SignerFfi;
 
 /**
- * Hardware-bound {@code P-256} controller identity (ADR-006 §1).
+ * Hardware-bound {@code P-256} controller identity (ADR-006 §1), handed to Rust as the
+ * {@link HardwareP256SignerFfi} behind {@code RemoteSomewhereController.newWithHardwareSigner}.
+ * Rust builds and signs every seat request, pairing redemption, lockdown and RFC 9266 exporter
+ * binding; this class only returns the SPKI and signs the bytes it is given.
  *
  * <p>The key is generated inside Android Keystore with {@link KeyGenParameterSpec} (EC
  * {@code secp256r1}, {@code PURPOSE_SIGN}, {@code SHA-256}). It prefers StrongBox and falls back
@@ -30,7 +32,7 @@ import java.util.TreeMap;
  *
  * <p>Controller id: {@code p256:<64-hex sha256(SubjectPublicKeyInfo DER)>}.
  */
-public final class AndroidKeystoreP256Signer {
+public final class AndroidKeystoreP256Signer implements HardwareP256SignerFfi {
     /** Where the private key lives. */
     public enum Custody {
         STRONGBOX("strongbox"),
@@ -133,31 +135,23 @@ public final class AndroidKeystoreP256Signer {
         return sig.sign();
     }
 
+    /** {@link HardwareP256SignerFfi}: the public key as SPKI DER. */
+    @Override
+    public byte[] spkiDer() {
+        return publicKeySpki();
+    }
+
     /**
-     * Build and sign a fresh {@code SeatSessionRequest} (ADR-006 §2), valid for 60 s. Returns the
-     * canonical JSON including {@code signature}.
+     * {@link HardwareP256SignerFfi}: ECDSA-P256-SHA256 over {@code message}; the Keystore hashes.
+     * A failure surfaces in Rust as {@code RemoteFfiError::Signer}.
      */
-    public String signedSeatRequest(
-            String hostDeviceId,
-            String workspaceId,
-            String sourceMode,
-            boolean interactive,
-            String sessionBindingToken,
-            long nowUnixS) throws GeneralSecurityException {
-        TreeMap<String, Object> fields = new TreeMap<>();
-        fields.put("schema_version", 1);
-        fields.put("controller_id", controllerId());
-        fields.put("host_device_id", hostDeviceId);
-        fields.put("workspace_id", workspaceId);
-        fields.put("source_mode", sourceMode);
-        fields.put("requested_access", interactive ? "interactive" : "view_only");
-        fields.put("session_binding_token", sessionBindingToken);
-        fields.put("nonce", randomHex(16));
-        fields.put("issued_at_unix_s", nowUnixS);
-        fields.put("expires_at_unix_s", nowUnixS + 60);
-        byte[] canonical = canonicalJson(fields).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        fields.put("signature", Base64.getEncoder().encodeToString(sign(canonical)));
-        return canonicalJson(fields);
+    @Override
+    public byte[] signMessage(byte[] message) {
+        try {
+            return sign(message);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("Android Keystore signing failed: " + e.getMessage(), e);
+        }
     }
 
     public static String randomHex(int bytes) {
@@ -172,59 +166,5 @@ public final class AndroidKeystoreP256Signer {
             sb.append(String.format("%02x", b & 0xff));
         }
         return sb.toString();
-    }
-
-    /** Sorted-key JSON for flat maps of strings, numbers, booleans and nulls. */
-    static String canonicalJson(Map<String, Object> fields) {
-        StringBuilder sb = new StringBuilder("{");
-        boolean first = true;
-        for (Map.Entry<String, Object> e : new TreeMap<>(fields).entrySet()) {
-            if (!first) {
-                sb.append(',');
-            }
-            first = false;
-            appendString(sb, e.getKey());
-            sb.append(':');
-            Object v = e.getValue();
-            if (v == null) {
-                sb.append("null");
-            } else if (v instanceof Number || v instanceof Boolean) {
-                sb.append(v);
-            } else {
-                appendString(sb, v.toString());
-            }
-        }
-        return sb.append('}').toString();
-    }
-
-    private static void appendString(StringBuilder sb, String s) {
-        sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '"':
-                    sb.append("\\\"");
-                    break;
-                case '\\':
-                    sb.append("\\\\");
-                    break;
-                case '\n':
-                    sb.append("\\n");
-                    break;
-                case '\r':
-                    sb.append("\\r");
-                    break;
-                case '\t':
-                    sb.append("\\t");
-                    break;
-                default:
-                    if (c < 0x20) {
-                        sb.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
-            }
-        }
-        sb.append('"');
     }
 }

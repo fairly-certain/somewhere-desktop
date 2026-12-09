@@ -5,6 +5,10 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -22,42 +26,50 @@ import android.widget.TextView;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
+import dev.pluggedin.surface.PluggedInHudOverlayView;
+import dev.pluggedin.surface.PluggedInNativeBridge;
 import dev.pluggedin.surface.PluggedInSurfaceView;
 import dev.pluggedin.surface.PluggedInViewerSession;
 
 /**
- * Live screen session: {@link PluggedInSurfaceView} at the display's highest refresh rate
- * (120 Hz where available), carrier badge, {@code Relayed · Low-Bandwidth} pill, 10 Hz
- * Waterfall & Stress HUD, and Flight-Recorder export through the share sheet.
+ * Live screen session: {@link PluggedInSurfaceView} at the display's highest refresh rate,
+ * {@link PluggedInHudOverlayView} (carrier tier, {@code Relayed · Low-Bandwidth} pill, 10 Hz
+ * wire / decode / present waterfall, stress presets, Flight-Recorder bundle export), signed
+ * screen start / stop through {@code RemoteSomewhereController}, Wi-Fi <-> cellular rebinds,
+ * and Emergency Seat Lockdown.
  */
 public final class ScreenViewerActivity extends Activity {
-    private static final long HUD_TICK_MS = 100;
+    private static final long STATS_TICK_MS = 500;
+    private static final int GREEN = Color.rgb(34, 197, 94);
+    private static final int RED = Color.rgb(239, 68, 68);
+    private static final int AMBER = Color.rgb(245, 158, 11);
 
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
 
+    private SomewhereRemote remote;
     private PluggedInSurfaceView surfaceView;
     private PluggedInViewerSession session;
-    private WaterfallView waterfall;
+    private PluggedInHudOverlayView hud;
     private TextView statusPill;
-    private TextView carrierPill;
-    private TextView relayedPill;
     private TextView metrics;
-    private boolean hudTicking;
+    private volatile String sessionId;
+    private boolean ticking;
+    private ConnectivityManager connectivity;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private int lastNetworkKind = -1;
+    private String lastNetworkId;
 
-    private final Runnable hudTick = new Runnable() {
+    private final Runnable statsTick = new Runnable() {
         @Override
         public void run() {
             sampleStats();
-            if (hudTicking) {
-                main.postDelayed(this, HUD_TICK_MS);
+            if (ticking) {
+                main.postDelayed(this, STATS_TICK_MS);
             }
         }
     };
@@ -66,6 +78,7 @@ public final class ScreenViewerActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         PluggedInSurfaceView.applyPreferredHighRefreshRate(getWindow());
+        float density = getResources().getDisplayMetrics().density;
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -73,61 +86,84 @@ public final class ScreenViewerActivity extends Activity {
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        LinearLayout hud = new LinearLayout(this);
-        hud.setOrientation(LinearLayout.VERTICAL);
-        int pad = Math.round(12 * getResources().getDisplayMetrics().density);
-        hud.setPadding(pad, pad, pad, pad);
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(12 * density);
+        overlay.setPadding(pad, pad, pad, pad);
 
         LinearLayout pills = new LinearLayout(this);
         pills.setOrientation(LinearLayout.HORIZONTAL);
         pills.setGravity(Gravity.CENTER_VERTICAL);
-        statusPill = pill("Connecting…", Color.rgb(245, 158, 11));
-        carrierPill = pill("Negotiating", Color.GRAY);
-        relayedPill = pill(WaterfallView.RELAYED_LOW_BANDWIDTH, Color.rgb(245, 158, 11));
-        relayedPill.setVisibility(View.GONE);
+        statusPill = pill("Connecting…", AMBER);
         pills.addView(statusPill);
-        pills.addView(carrierPill);
-        pills.addView(relayedPill);
-        pills.addView(smallButton("Waterfall", v -> toggleWaterfall()));
-        pills.addView(smallButton("Flight Recorder", v -> exportFlightRecorder()));
-        hud.addView(pills);
+        try {
+            remote = SomewhereRemote.get(this);
+            if (remote.routeLabel() != null) {
+                pills.addView(pill(remote.routeLabel(), Color.rgb(96, 165, 250)));
+            }
+        } catch (Throwable e) {
+            statusPill.setText(SomewhereRemote.describe(e));
+        }
+        pills.addView(smallButton("HUD", v -> hud.setVisibility(
+                hud.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE)));
+        Button lockdown = smallButton("Lockdown", v -> lockdown());
+        lockdown.setTextColor(RED);
+        pills.addView(lockdown);
+        overlay.addView(pills);
 
         metrics = new TextView(this);
         metrics.setTextColor(Color.WHITE);
-        hud.addView(metrics);
+        overlay.addView(metrics);
 
-        waterfall = new WaterfallView(this);
-        waterfall.setVisibility(View.GONE);
-        hud.addView(waterfall);
+        hud = new PluggedInHudOverlayView(this);
+        overlay.addView(hud, new LinearLayout.LayoutParams(Math.round(380 * density), Math.round(140 * density)));
 
-        root.addView(hud, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+        root.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
         setContentView(root);
 
         session = new PluggedInViewerSession(surfaceView);
-        startSession();
+        hud.setSession(session);
+        hud.setExportListener(this::exportBundle);
+        String title = getIntent().getStringExtra(MainActivity.EXTRA_TITLE);
+        setTitle(title == null ? "Somewhere" : title);
+        if (remote != null) {
+            startSession();
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        registerNetworkCallback();
+    }
+
+    @Override
+    protected void onStop() {
+        unregisterNetworkCallback();
+        super.onStop();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        hudTicking = true;
-        main.post(hudTick);
+        ticking = true;
+        main.post(statsTick);
     }
 
     @Override
     protected void onPause() {
-        hudTicking = false;
-        main.removeCallbacks(hudTick);
+        ticking = false;
+        main.removeCallbacks(statsTick);
         session.releaseAllInputs();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        io.shutdownNow();
         session.close();
         surfaceView.release();
+        stopRemoteSession();
         super.onDestroy();
     }
 
@@ -138,100 +174,191 @@ public final class ScreenViewerActivity extends Activity {
 
     private void startSession() {
         Intent in = getIntent();
-        String hostId = in.getStringExtra(MainActivity.EXTRA_HOST_ID);
-        String workspaceId = in.getStringExtra(MainActivity.EXTRA_WORKSPACE_ID);
-        String sourceMode = in.getStringExtra(MainActivity.EXTRA_SOURCE_MODE);
+        String daemon = in.getStringExtra(MainActivity.EXTRA_TARGET_DAEMON);
+        String seat = in.getStringExtra(MainActivity.EXTRA_TARGET_SEAT);
+        String mode = in.getStringExtra(MainActivity.EXTRA_SOURCE_MODE);
         boolean interactive = in.getBooleanExtra(MainActivity.EXTRA_INTERACTIVE, true);
-        String gateway = getSharedPreferences("somewhere", MODE_PRIVATE)
-                .getString(MainActivity.PREF_GATEWAY, null);
-        SomewhereApi api = new SomewhereApi(gateway);
 
+        // Bind the viewer's VO (control) + VI (media) endpoints; their node ids are the pins the
+        // signed 60 s seat request carries.
         PluggedInViewerSession.PreparedPinnedSession prepared = session.preparePinnedViewer();
         if (prepared == null) {
-            setStatus("Could not bind viewer endpoints", Color.rgb(239, 68, 68));
+            setStatus("Could not bind viewer endpoints ("
+                    + (PluggedInNativeBridge.isLoaded() ? "prepare failed" : "native library not loaded") + ")", RED);
+            return;
+        }
+        String voPin;
+        String viPin;
+        try {
+            JSONObject ready = new JSONObject(prepared.getReadyJson());
+            voPin = ready.getString("control_node_id");
+            viPin = ready.getString("media_node_id");
+        } catch (Exception e) {
+            prepared.cancel();
+            setStatus("Bad PINNED_READY: " + e.getMessage(), RED);
             return;
         }
         File flight = new File(getCacheDir(), "somewhere-flight.bin");
-        io.execute(() -> {
-            try {
-                AndroidKeystoreP256Signer signer =
-                        AndroidKeystoreP256Signer.loadOrCreate(AndroidKeystoreP256Signer.DEFAULT_ALIAS);
-                String request = signer.signedSeatRequest(hostId, workspaceId,
-                        sourceMode == null ? "auto" : sourceMode, interactive,
-                        AndroidKeystoreP256Signer.randomHex(16), System.currentTimeMillis() / 1000);
-                String grant = api.startScreen(request, prepared.getReadyJson());
-                boolean ok = session.startPinnedViewer(prepared, grant, null, flight.getAbsolutePath());
-                main.post(() -> setStatus(ok ? "Live" : "Start failed",
-                        ok ? Color.rgb(34, 197, 94) : Color.rgb(239, 68, 68)));
-            } catch (Exception e) {
+        remote.submit(c -> {
+            remote.ensureConnected(c);
+            return SeatsModel.parseScreenStart(c.startScreenSignedJson(daemon, seat,
+                    mode == null ? "auto" : mode, interactive, voPin, viPin, null));
+        }, (started, error) -> {
+            if (error != null) {
                 prepared.cancel();
-                main.post(() -> setStatus(e.getMessage(), Color.rgb(239, 68, 68)));
+                setStatus(SomewhereRemote.describe(error), RED);
+                return;
+            }
+            if (isFinishing() || isDestroyed()) {
+                prepared.cancel();
+                stopRemote(started.sessionId);
+                return;
+            }
+            sessionId = started.sessionId;
+            boolean ok = session.startPinnedViewer(prepared, started.grantJson, null, flight.getAbsolutePath());
+            if (ok) {
+                setStatus("Live", GREEN);
+            } else {
+                setStatus("Viewer failed to start", RED);
+                stopRemoteSession();
             }
         });
+    }
+
+    private void stopRemoteSession() {
+        String id = sessionId;
+        sessionId = null;
+        if (id != null && !id.isEmpty()) {
+            stopRemote(id);
+        }
+    }
+
+    private void stopRemote(String id) {
+        if (remote != null) {
+            remote.submit(c -> c.stopScreenJson(id));
+        }
+    }
+
+    private void lockdown() {
+        if (remote == null) {
+            return;
+        }
+        session.stop();
+        sessionId = null;
+        setStatus("Locking down…", AMBER);
+        remote.submit(c -> {
+            remote.ensureConnected(c);
+            return c.lockdownSeatJson();
+        }, (reply, error) -> setStatus(error == null ? "Locked down" : "Lockdown failed: "
+                + SomewhereRemote.describe(error), error == null ? GREEN : RED));
     }
 
     private void sampleStats() {
         try {
             JSONObject stats = new JSONObject(session.getStatsJson());
-            double fps = stats.optDouble("fps", 0);
-            double mbps = stats.optDouble("bitrate_mbps", 0);
-            double rtt = stats.optDouble("rtt_ms", 0);
-            String transport = stats.optString("transport", "").toLowerCase(Locale.ROOT);
-            boolean iroh = transport.contains("iroh");
-            boolean relayed = transport.contains("derp") || transport.contains("relay");
-            String carrier = iroh ? (relayed ? "Iroh Relay" : "Iroh P2P")
-                    : (transport.contains("tailscale") || transport.contains("derp") ? "Tailnet"
-                    : (transport.isEmpty() ? "Negotiating" : "Direct LAN"));
-            carrierPill.setText(carrier);
-            relayedPill.setVisibility(relayed ? View.VISIBLE : View.GONE);
-            metrics.setText(String.format(Locale.ROOT, "%.0f fps · %.2f Mbps · %.1f ms RTT", fps, mbps, rtt));
-            waterfall.record(fps, mbps, rtt, relayed);
+            metrics.setText(String.format(Locale.ROOT, "%.0f fps · %.2f Mbps · %.1f ms RTT",
+                    stats.optDouble("fps", 0), stats.optDouble("bitrate_mbps", 0), stats.optDouble("rtt_ms", 0)));
         } catch (Exception ignored) {
-            // Stats JSON is best effort; the next 100 ms tick retries.
+            // Stats JSON is best effort; the next tick retries.
         }
     }
 
-    private void toggleWaterfall() {
-        waterfall.setVisibility(waterfall.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+    // ConnectivityManager.NetworkCallback -> PluggedInNativeBridge.notifyNetworkChange, so a
+    // Wi-Fi <-> cellular move rebinds both the Quinn and iroh media legs at once.
+
+    private void registerNetworkCallback() {
+        connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity == null) {
+            return;
+        }
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                int kind = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? PluggedInNativeBridge.NETWORK_WIFI
+                        : caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? PluggedInNativeBridge.NETWORK_CELLULAR
+                        : caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ? PluggedInNativeBridge.NETWORK_ETHERNET
+                        : PluggedInNativeBridge.NETWORK_WIFI;
+                LinkProperties link = connectivity.getLinkProperties(network);
+                String id = link != null && link.getInterfaceName() != null ? link.getInterfaceName() : network.toString();
+                main.post(() -> onNetwork(kind, id));
+            }
+
+            @Override
+            public void onLost(Network network) {
+                main.post(() -> onNetwork(PluggedInNativeBridge.NETWORK_OFFLINE, null));
+            }
+        };
+        connectivity.registerDefaultNetworkCallback(networkCallback);
     }
 
-    /** Dump the flight recorder, copy it to Downloads, and offer it through the share sheet. */
-    private void exportFlightRecorder() {
-        File dump = new File(getCacheDir(), "somewhere-flight-" + System.currentTimeMillis() + ".bin");
-        session.dumpFlightRecorder(dump.getAbsolutePath(), "android_share_sheet");
-        io.execute(() -> {
+    private void unregisterNetworkCallback() {
+        if (connectivity != null && networkCallback != null) {
             try {
-                if (!dump.isFile()) {
-                    throw new IllegalStateException("flight recorder is empty");
-                }
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, dump.getName());
-                values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
-                ContentResolver resolver = getContentResolver();
-                Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (uri == null) {
-                    throw new IllegalStateException("could not create download");
-                }
-                try (InputStream src = new FileInputStream(dump);
-                        OutputStream dst = resolver.openOutputStream(uri)) {
-                    if (dst == null) {
-                        throw new IllegalStateException("could not open download");
-                    }
-                    byte[] buf = new byte[64 * 1024];
-                    int n;
-                    while ((n = src.read(buf)) > 0) {
-                        dst.write(buf, 0, n);
-                    }
-                }
-                Intent share = new Intent(Intent.ACTION_SEND)
-                        .setType("application/octet-stream")
-                        .putExtra(Intent.EXTRA_STREAM, uri)
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                main.post(() -> startActivity(Intent.createChooser(share, "Share flight recorder")));
-            } catch (Exception e) {
-                main.post(() -> setStatus("Export failed: " + e.getMessage(), Color.rgb(239, 68, 68)));
+                connectivity.unregisterNetworkCallback(networkCallback);
+            } catch (IllegalArgumentException ignored) {
+                // Already unregistered.
             }
-        });
+        }
+        networkCallback = null;
+        lastNetworkKind = -1;
+        lastNetworkId = null;
+    }
+
+    private void onNetwork(int kind, String id) {
+        boolean first = lastNetworkKind == -1;
+        boolean changed = kind != lastNetworkKind || (id != null && !id.equals(lastNetworkId));
+        lastNetworkKind = kind;
+        lastNetworkId = id;
+        // The first callback is the current network, not a change.
+        if (first || !changed) {
+            return;
+        }
+        long handle = nativeHandle(session);
+        if (handle != 0L) {
+            PluggedInNativeBridge.notifyNetworkChange(handle, kind, id);
+        }
+    }
+
+    /**
+     * {@code PluggedInViewerSession} (plugged-in 3fb86fd) has no public network-change hook on
+     * Android, so read its live native handle for {@link PluggedInNativeBridge#notifyNetworkChange}.
+     */
+    private static long nativeHandle(PluggedInViewerSession session) {
+        try {
+            Field f = PluggedInViewerSession.class.getDeclaredField("nativeHandle");
+            f.setAccessible(true);
+            return f.getLong(session);
+        } catch (ReflectiveOperationException e) {
+            return 0L;
+        }
+    }
+
+    /** Save the SCHEMA.md flight-recorder bundle to Downloads and offer it to the share sheet. */
+    private void exportBundle(String json) {
+        String name = "somewhere-flight-" + System.currentTimeMillis() + ".json";
+        try {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            values.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+            ContentResolver resolver = getContentResolver();
+            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                throw new IllegalStateException("could not create download");
+            }
+            try (OutputStream out = resolver.openOutputStream(uri)) {
+                if (out == null) {
+                    throw new IllegalStateException("could not open download");
+                }
+                out.write(json.getBytes(StandardCharsets.UTF_8));
+            }
+            Intent share = new Intent(Intent.ACTION_SEND)
+                    .setType("application/json")
+                    .putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(share, "Share flight recorder bundle"));
+        } catch (Exception e) {
+            setStatus("Export failed: " + e.getMessage(), RED);
+        }
     }
 
     private void setStatus(String text, int color) {

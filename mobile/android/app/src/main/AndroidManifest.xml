@@ -21,7 +21,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- sw://pair?host=…&code=…&exp=…&fp=… one-time pairing links. -->
+            <!-- sw://pair?daemon=… single-use pairing links (ssh host sw admin seat pair). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
