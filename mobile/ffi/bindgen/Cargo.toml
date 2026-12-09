@@ -1,0 +1,17 @@
+# Host-only `uniffi-bindgen`, pinned to somewhere-app-ffi's UniFFI version. Generates Swift and
+# Kotlin in library mode from a built libsomewhere_app_ffi (`.a` or `.so`) without compiling the
+# mobile graph for the host.
+[package]
+name = "somewhere-app-ffi-bindgen"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/main.rs"
+
+[dependencies]
+uniffi = { version = "=0.32.2", default-features = false, features = ["cli"] }

@@ -1,0 +1,4 @@
+# Outputs of scripts/build-mobile-deps.sh (the root .gitignore covers ios/vendor and build dirs).
+/android/app/vendor/
+/android/app/src/main/jniLibs/
+/ffi/target/

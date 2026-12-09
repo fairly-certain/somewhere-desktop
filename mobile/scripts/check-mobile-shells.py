@@ -9,6 +9,9 @@ Checks, with no Xcode, Gradle or network:
   build number, JNI libraries stay uncompressed (16 KB page alignment), SW_BUILD_SHA is exported,
   and the manifest handles sw://pair deep links.
 - No Rust crate under mobile/ joins the desktop root workspace.
+- mobile/ffi (somewhere-app-ffi): version matches, one staticlib + cdylib, every git dependency
+  pinned to a 40-hex `rev`, a committed Cargo.lock, and the Android build keeps 16 KB pages and
+  the `libplugged_in_ffi.so` SONAME that PluggedInNativeBridge loads.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ IPAD_ORIENTATIONS = {
 }
 IOS_SOURCES = [
     "SomewhereMobileApp.swift",
+    "SomewhereRemote.swift",
     "SecureEnclaveP256Signer.swift",
     "PairUriScannerView.swift",
     "WorkspaceAndSeatPickerView.swift",
@@ -37,6 +41,8 @@ IOS_SOURCES = [
 ]
 ANDROID_SOURCES = [
     "AndroidKeystoreP256Signer.java",
+    "SomewhereRemote.java",
+    "SeatsModel.java",
     "MainActivity.java",
     "ScreenViewerActivity.java",
 ]
@@ -77,6 +83,8 @@ def check_ios(version: str) -> list[str]:
     m = re.search(r'MARKETING_VERSION:\s*"?([^"\s]+)"?', spec)
     if not m or m.group(1) != version:
         errors.append(f"mobile/ios/project.yml: MARKETING_VERSION must be {version!r}")
+    if "product: SomewhereAppFFI" not in spec:
+        errors.append("mobile/ios/project.yml: the app must link the SomewhereAppFFI product")
     if re.search(r"^\s+info:\s*$", spec, re.MULTILINE):
         errors.append("mobile/ios/project.yml: `info:` would make XcodeGen overwrite Info.plist")
     for name in IOS_SOURCES:
@@ -97,6 +105,8 @@ def check_android(version: str) -> list[str]:
         ('"rev-list", "--count", "HEAD"', "build number must default to git rev-list --count HEAD"),
         ("useLegacyPackaging = false", "jniLibs.useLegacyPackaging must be false (16 KB alignment)"),
         ('"SW_BUILD_SHA"', "BuildConfig must export SW_BUILD_SHA"),
+        ('kotlin.srcDir("vendor/uniffi")', "the UniFFI Kotlin bindings must be a Kotlin source dir"),
+        ("net.java.dev.jna:jna:", "UniFFI Kotlin needs JNA"),
     ]:
         if needle not in gradle:
             errors.append(f"mobile/android/app/build.gradle.kts: {why}")
@@ -123,17 +133,54 @@ def check_workspace() -> list[str]:
     return errors
 
 
+def check_ffi(version: str) -> list[str]:
+    errors: list[str] = []
+    ffi = MOBILE / "ffi"
+    rel = "mobile/ffi/Cargo.toml"
+    with (ffi / "Cargo.toml").open("rb") as f:
+        manifest = tomllib.load(f)
+    pkg = manifest.get("package", {})
+    if pkg.get("name") != "somewhere-app-ffi":
+        errors.append(f"{rel}: package must be somewhere-app-ffi")
+    if pkg.get("version") != version:
+        errors.append(f"{rel}: version must be {version!r}")
+    if "workspace" not in manifest:
+        errors.append(f"{rel}: needs its own [workspace] so it never joins the desktop graph")
+    crate_types = set(manifest.get("lib", {}).get("crate-type", []))
+    if not {"staticlib", "cdylib"} <= crate_types:
+        errors.append(f"{rel}: [lib] crate-type must include staticlib (iOS) and cdylib (Android)")
+    deps = manifest.get("dependencies", {})
+    for name in ("sw-client-core", "sw-client-remote", "plugged-in-ffi"):
+        if name not in deps:
+            errors.append(f"{rel}: missing dependency {name}")
+    for name, dep in deps.items():
+        if isinstance(dep, dict) and "git" in dep:
+            if not re.fullmatch(r"[0-9a-f]{40}", str(dep.get("rev", ""))) or {"branch", "tag"} & dep.keys():
+                errors.append(f"{rel}: {name} must pin a 40-hex git rev")
+    if not (ffi / "Cargo.lock").is_file():
+        errors.append("mobile/ffi/Cargo.lock: missing (the FFI graph must be locked)")
+    script = (MOBILE / "scripts/build-mobile-deps.sh").read_text(encoding="utf-8")
+    for needle, why in [
+        ("max-page-size=16384", "Android link must use 16 KB max-page-size"),
+        ("-soname,libplugged_in_ffi.so", "Android .so must keep the libplugged_in_ffi.so SONAME"),
+        ("2**14", "Android build must verify 16 KB LOAD alignment"),
+    ]:
+        if needle not in script:
+            errors.append(f"mobile/scripts/build-mobile-deps.sh: {why}")
+    return errors
+
+
 def main() -> int:
     version = cargo_version()
     if not SEMVER.match(version):
         print(f"check-mobile-shells: Cargo.toml version {version!r} is not MAJOR.MINOR.PATCH", file=sys.stderr)
         return 1
-    errors = check_ios(version) + check_android(version) + check_workspace()
+    errors = check_ios(version) + check_android(version) + check_workspace() + check_ffi(version)
     if errors:
         for err in errors:
             print(f"check-mobile-shells: {err}", file=sys.stderr)
         return 1
-    print(f"check-mobile-shells: ok (iOS + Android {version})")
+    print(f"check-mobile-shells: ok (iOS + Android + somewhere-app-ffi {version})")
     return 0
 
 

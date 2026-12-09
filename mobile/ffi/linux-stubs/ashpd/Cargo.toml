@@ -1,0 +1,19 @@
+# Stand-in for `ashpd` 0.14 (XDG desktop portals). plugged-in-platform pulls it only under
+# cfg(target_os = "linux"), which this iOS / Android library never builds. The real crate needs
+# tokio >= 1.54.1, while sw-client-remote pins tokio = 1.53.3 (LTS); Cargo resolves every
+# target's dependencies, so the stub keeps one tokio in the graph.
+[package]
+name = "ashpd"
+version = "0.14.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+tokio = []
+input_capture = []
+remote_desktop = []
+screencast = []

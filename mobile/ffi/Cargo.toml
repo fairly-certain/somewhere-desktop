@@ -1,0 +1,42 @@
+# somewhere-app-ffi: the one native library the Somewhere iPadOS / iOS and Android apps link.
+#
+# It folds three crates into a single artifact per platform so they share one Tokio runtime,
+# one iroh stack and one aws-lc-rs crypto provider (no duplicate std / crypto symbols):
+#   - sw-client-core   (UniFFI: Forge client core)
+#   - sw-client-remote (UniFFI: RemoteSomewhereController, HardwareP256SignerFfi, ...)
+#   - plugged-in-ffi   (C ABI `plugged_in_ios_*` for PluggedInAppleSurface, JNI for
+#                       dev.pluggedin.surface.PluggedInNativeBridge)
+#
+# Not part of the desktop workspace: the root Cargo.toml lists `mobile/ffi` in [workspace]
+# exclude, and this directory has its own Cargo.lock. Build with mobile/scripts/build-mobile-deps.sh.
+[package]
+name = "somewhere-app-ffi"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+description = "Unified Somewhere mobile FFI: sw-client-core + sw-client-remote UniFFI and plugged-in-ffi C/JNI in one library."
+
+[workspace]
+# `bindgen` is the host-only uniffi-bindgen CLI; it shares this lockfile and never links the library.
+members = ["bindgen"]
+
+[lib]
+name = "somewhere_app_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690" }
+sw-client-remote = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690" }
+plugged-in-ffi = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644" }
+# Same exact version as the somewhere workspace, so the scaffolding and bindgen agree.
+uniffi = { version = "=0.32.2", default-features = false }
+
+[profile.release]
+# Keep the UniFFI / C / JNI exports; drop only debug info.
+strip = "debuginfo"
+codegen-units = 16
+
+[patch.crates-io]
+ashpd = { path = "linux-stubs/ashpd" }
