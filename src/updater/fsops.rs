@@ -35,6 +35,51 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
+/// Opens (creating if needed, never truncating) an owner-only lock file. A symlink at `path`
+/// is refused, and on Unix the opened file must be the one `path` names.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "debt(files): the self-updater's per-install lock file is opened, never written"
+)]
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io::Error::other(format!("{} is a symlink", path.display())));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    if !same_file(&file, path)? {
+        return Err(io::Error::other(format!(
+            "{} changed while it was opened",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Whether the open `file` is the regular file `path` names, without following a symlink.
+pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+    let link = std::fs::symlink_metadata(path)?;
+    let opened = file.metadata()?;
+    if !link.file_type().is_file() || !opened.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(link.dev() == opened.dev() && link.ino() == opened.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(true)
+    }
+}
+
 /// Atomically renames `from` over `to` (same file system).
 #[expect(
     clippy::disallowed_methods,

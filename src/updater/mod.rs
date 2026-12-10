@@ -23,6 +23,7 @@ pub(crate) mod fsops;
 pub(crate) mod install;
 pub(crate) mod linux;
 pub(crate) mod macos;
+pub(crate) mod managed;
 pub(crate) mod stage;
 pub(crate) mod verify;
 pub(crate) mod windows;
