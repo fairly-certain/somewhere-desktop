@@ -3,7 +3,7 @@
 //! Uses an explicit `.shrink()` column + `.wrap_anywhere().max_lines(4)` so arbitrarily long
 //! daemon refusal strings, hex IDs, or UUIDs never overflow past the card or viewport bounds.
 
-use rune::{El, LiveRegion, col, el, row, text};
+use rune::{El, LiveRegion, Spring, SpringPair, Transition, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::state::AppState;
@@ -12,6 +12,7 @@ use crate::ui::icons;
 use crate::ui::shared::copy_button;
 
 const MAX_SPLIT_TITLE_CHARS: usize = 48;
+const NOTICE_SPRING: Spring = Spring::snappy(0.28, 0.0);
 
 /// Splits `"Action title: detailed body"` when the prefix before `": "` is concise (`<= 48` chars).
 #[must_use]
@@ -131,7 +132,14 @@ pub(crate) fn notice_banner(state: &AppState, message: &str, is_error: bool, p: 
         .gap(METRICS.gap_sm)
         .radius(p.k.radius.md)
         .fill(p.bg_elevated())
-        .border(1.0, colors.border);
+        .border(1.0, colors.border)
+        // Drops in from just above on a short spring when a click raises it. Rune lands it at
+        // once under Reduce Motion and for commits no input caused (polls, headless snaps).
+        .transition(
+            Transition::offset(0.0, -8.0)
+                .combined(Transition::opacity())
+                .springs(SpringPair::new(NOTICE_SPRING, NOTICE_SPRING)),
+        );
 
     card = if is_error {
         card.w_full().max_w(METRICS.notice_error_w)

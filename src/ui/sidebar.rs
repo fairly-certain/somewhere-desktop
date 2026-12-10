@@ -1,6 +1,6 @@
 //! Left navigation rail with vector icons, non-color-only status pills, and compact footer.
 
-use rune::{El, Icon, col, el, icon, row, text};
+use rune::{El, Icon, Spring, SystemMaterial, col, el, icon, row, text};
 
 use crate::model::DaemonStatus;
 use crate::platform::HostOs;
@@ -212,6 +212,8 @@ fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint
         .fill(fill)
         .hover_fill(p.bg_panel())
         .border(1.0, border)
+        // Selection fill, border and ink ease on a short spring (instant under Reduce Motion).
+        .motion(NAV_SPRING)
         .on_press(move |s: &mut AppState| {
             s.section = section;
             if section == Section::Devices
@@ -317,6 +319,7 @@ fn header(state: &AppState, p: Paint) -> El {
 }
 
 pub(crate) const SIDEBAR_HEADER_REGION: &str = "sidebar-header";
+const NAV_SPRING: Spring = Spring::smooth(0.18, 0.0);
 pub(crate) const SIDEBAR_NAV_REGION: &str = "sidebar-nav";
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
@@ -414,6 +417,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .key("sidebar")
         .w(METRICS.sidebar_w)
         .h_full()
+        // Opt-in native sidebar backdrop. The opaque theme fill is the fallback everywhere the
+        // OS draws no material (opaque windows, X11, headless snaps), keeping contrast exact.
+        .fill(p.bg_shell())
+        .system_material(SystemMaterial::Sidebar)
         .py(METRICS.gap_xs)
         .gap(METRICS.gap_sm)
         .child(header)

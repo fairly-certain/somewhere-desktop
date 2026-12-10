@@ -413,4 +413,33 @@ mod kit_components {
         assert!(help_of(&rt, "log-follow-switch").is_some());
         assert!(help_of(&rt, "log-copy-btn").is_some());
     }
+
+    #[test]
+    fn sidebar_requests_the_sidebar_material_and_falls_back_to_its_theme_fill() {
+        for dark in [true, false] {
+            let mut rt = Runtime::new(
+                AppState::scene_overview(),
+                view,
+                (METRICS.window_w, METRICS.window_h),
+                Env::new(dark, 2.0),
+            );
+            rt.frame(0.0);
+            assert!(
+                rt.system_materials()
+                    .iter()
+                    .any(|m| m.material == rune::SystemMaterial::Sidebar),
+                "the sidebar asks for the native sidebar material (dark={dark})"
+            );
+            // A snapshot frame (what `--snap` renders) always draws the fallback fill.
+            let _frame = rt.frame_snapshot(0.0);
+            let sidebar = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("sidebar"));
+            assert!(
+                sidebar.is_some_and(|e| e.material_fallback),
+                "headless renders draw the opaque theme fill (dark={dark})"
+            );
+        }
+    }
 }
