@@ -39,6 +39,7 @@ mod state_activity;
 mod state_logs;
 mod theme;
 mod ui;
+mod updates;
 mod vpn_discover;
 mod vpn_gateway;
 mod vpn_gateway_setup;
@@ -115,6 +116,10 @@ fn main() {
             *s = AppState::scene_windows_settings()
         }),
         ("offline", |s| *s = AppState::scene_offline()),
+        ("settings-updates", |s| {
+            *s = AppState::scene_linux_settings();
+            s.updates = crate::updates::UpdatesState::fixture();
+        }),
     ];
 
     if is_headless_cli() {

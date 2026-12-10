@@ -5903,6 +5903,7 @@ name = "somewhere-desktop"
 version = "0.2.0"
 dependencies = [
  "arc-swap",
+ "getrandom 0.3.4",
  "plugged-in-core",
  "plugged-in-desktop-surface",
  "plugged-in-media",

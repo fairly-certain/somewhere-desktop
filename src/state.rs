@@ -122,6 +122,8 @@ pub(crate) struct AppState {
     pub(crate) log_filter_input: TextEdit,
     pub(crate) confirm_action: Option<ConfirmAction>,
     pub(crate) devices: DevicesState,
+    /// Release, presence and reload state folded from the `updates` View.
+    pub(crate) updates: crate::updates::UpdatesState,
 
     pub(crate) backend: Option<BackendHandle>,
 }
@@ -208,6 +210,7 @@ impl Default for AppState {
             log_filter_input: TextEdit::default(),
             confirm_action: None,
             devices: DevicesState::default(),
+            updates: crate::updates::UpdatesState::default(),
             backend: None,
         }
     }

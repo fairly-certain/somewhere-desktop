@@ -9,6 +9,7 @@ pub(crate) mod decode_ingress;
 mod devices;
 mod listeners;
 pub(crate) mod repair;
+pub(crate) mod updates;
 pub(crate) mod views;
 mod worker;
 mod worker_submit;
@@ -128,6 +129,10 @@ pub(crate) enum BackendCommand {
     },
     /// Zero-trust seat custody and live stress commands (ADR-006, Wave 6).
     DeviceSeat(SeatCommand),
+    /// Ask `swd` to check its release channel (`updates.check.v1`), then re-read `updates`.
+    CheckUpdates,
+    /// Register this desktop's presence (`updates.client.register.v1`) on connect/reconnect.
+    RegisterUpdateClient,
     Shutdown,
 }
 
@@ -306,24 +311,13 @@ pub(crate) fn apply_view_page_scoped(
                 s.deliver_pending_oauth_secret();
                 s.apply_desktop_auto_approve();
             }
-            "issues" => {
-                s.issues = decode::decode_issues(&page);
-            }
-            "providers" => {
-                s.providers = decode::decode_providers(&page);
-            }
-            "endpoints" => {
-                s.ingress_endpoints = decode_ingress::decode_endpoints(&page);
-            }
-            "shares" => {
-                s.ingress_shares = decode_ingress::decode_shares(&page);
-            }
-            "grants" => {
-                s.ingress_grants = decode_ingress::decode_grants(&page);
-            }
-            "personas" => {
-                s.ingress_personas = decode_ingress::decode_personas(&page);
-            }
+            "issues" => s.issues = decode::decode_issues(&page),
+            "providers" => s.providers = decode::decode_providers(&page),
+            "endpoints" => s.ingress_endpoints = decode_ingress::decode_endpoints(&page),
+            "shares" => s.ingress_shares = decode_ingress::decode_shares(&page),
+            "grants" => s.ingress_grants = decode_ingress::decode_grants(&page),
+            "personas" => s.ingress_personas = decode_ingress::decode_personas(&page),
+            "updates" => updates::apply_page(s, &page),
             "peers" => {
                 s.peer_labels = decode_ingress::decode_peer_labels(&page);
                 let peers = decode_ingress::decode_peers(&page);

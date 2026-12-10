@@ -14,7 +14,10 @@ use sw_client_core::{Core, CoreError, ViewPage};
 pub(crate) const MAX_VIEW_PAGES: usize = 32;
 
 /// Live Views the desktop subscribes to and refreshes on every probe.
-pub(crate) const LIVE_VIEW_NAMES: [&str; 14] = [
+///
+/// An older `swd` that refuses a View (such as `updates`) is tolerated: probe reads skip a View
+/// that errors, and its subscription never touches daemon status (only `machines` does).
+pub(crate) const LIVE_VIEW_NAMES: [&str; 15] = [
     "daemon",
     "contexts",
     "peers",
@@ -29,6 +32,7 @@ pub(crate) const LIVE_VIEW_NAMES: [&str; 14] = [
     "personas",
     "secrets_providers",
     "secrets_bindings",
+    "updates",
 ];
 
 /// Maximum restart attempts when a live View's cursor moves mid-pagination.

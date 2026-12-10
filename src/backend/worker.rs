@@ -592,6 +592,10 @@ pub(crate) fn run_worker(
                 let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
                 custody::handle(cmd, &device_worker, core, &app, &config.store_path);
             }
+            cmd @ (BackendCommand::CheckUpdates | BackendCommand::RegisterUpdateClient) => {
+                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                super::updates::handle(&cmd, core, &app, &config.store_path);
+            }
             BackendCommand::Shutdown => break,
         }
     }

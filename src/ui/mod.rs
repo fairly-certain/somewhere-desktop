@@ -25,6 +25,7 @@ mod settings;
 mod settings_config;
 mod settings_secrets;
 mod settings_secrets_forms;
+mod settings_updates;
 mod shared;
 mod sharing;
 mod sidebar;

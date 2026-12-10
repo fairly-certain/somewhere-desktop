@@ -64,6 +64,7 @@ plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git",
 plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", optional = true }
 plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "683695a94589906761e17205ae0a5d170bca8e0f" }
 arc-swap = "1"
+getrandom = "0.3"
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8", default-features = false }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
