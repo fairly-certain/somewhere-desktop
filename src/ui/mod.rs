@@ -2192,7 +2192,10 @@ mod tests {
                 .expect("screen canvas");
             let (pane, _) = rt.presented("content-scroll-area").expect("Devices pane");
             assert!(canvas[0] >= pane[0] && canvas[0] + canvas[2] <= pane[0] + pane[2] + 0.5);
-            assert!(canvas[1] >= pane[1] && canvas[1] + canvas[3] <= pane[1] + pane[3] + 0.5);
+            assert!(
+                canvas[1] >= pane[1] && canvas[1] + canvas[3] <= pane[1] + pane[3] + 0.5,
+                "window {size:?} placed canvas {canvas:?} outside pane {pane:?}"
+            );
             canvas_sizes.push([canvas[2], canvas[3]]);
 
             // The test stream is 16:9. Point three quarters down the fitted picture.
@@ -2201,13 +2204,14 @@ mod tests {
             let y = canvas[1] + canvas[3] * 0.5 + picture_height * 0.25;
             rt.state.devices.screen_viewer.input_sink.clear_recorded();
             rt.pointer_move(x, y);
+            rt.frame(0.0);
             let event = rt
                 .state
                 .devices
                 .screen_viewer
                 .input_sink
                 .last_event()
-                .expect("remote pointer event");
+                .unwrap_or_else(|| panic!("window {size:?} did not forward pointer at ({x}, {y})"));
             assert_eq!(event.kind, InputKind::MouseAbs);
             assert!(event.val_a.abs_diff(32768) <= 64);
             assert!(event.val_b.abs_diff(49151) <= 128);

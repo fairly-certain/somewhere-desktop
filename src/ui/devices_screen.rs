@@ -4,7 +4,7 @@
 //! - 1-click **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
 
 use plugged_in_protocol::{CursorShape, cursor_overlay_top_left_px};
-use rune::{El, LiveRegion, SurfaceFit, col, el, row, text};
+use rune::{Cx, El, LiveRegion, SurfaceFit, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
@@ -26,6 +26,7 @@ use crate::ui::panes::CONTENT_SCROLL_KEY;
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
 const MIN_VIEWER_CANVAS_H: f32 = 192.0;
+const VIEWER_CHROME_KEY: &str = "devices-screen-chrome";
 
 /// Prominent warning/active banner shown at the top of the Devices pane whenever this
 /// machine is actively hosting a screen-sharing stream to another peer.
@@ -211,7 +212,7 @@ fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
 
 /// Embedded live zero-copy GPU screen viewer card rendered whenever a viewing session is active.
 #[must_use]
-pub(crate) fn screen_viewer_card(state: &AppState, p: Paint, viewport_height: f32) -> Option<El> {
+pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) -> Option<El> {
     let sv = &state.devices.screen_viewer;
     if !sv.active && !sv.connecting {
         return None;
@@ -335,8 +336,8 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint, viewport_height: f3
         .role("img")
         .label(format!("Remote screen from {}", sv.peer_label))
         .w_full()
-        .grow(1.0)
-        .min_h(MIN_VIEWER_CANVAS_H)
+        .h_full()
+        .absolute(0.0, 0.0)
         .fill(p.bg_shell())
         .radius(p.k.radius.sm)
         .on_layout(|s: &mut AppState, rect: [f32; 4]| {
@@ -387,11 +388,32 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint, viewport_height: f3
         canvas = canvas.child(cursor);
     }
 
-    if (sv.active || sv.connecting) && sv.frames_rendered == 0 {
+    let aspect_ratio = if sv.width == 0 || sv.height == 0 {
+        16.0 / 9.0
+    } else {
+        sv.width as f32 / sv.height as f32
+    };
+    let viewport_height = cx
+        .layout_with(CONTENT_SCROLL_KEY, |rect| rect[3])
+        .unwrap_or_default();
+    let chrome_height = cx
+        .layout_with(VIEWER_CHROME_KEY, |rect| rect[3])
+        .unwrap_or_default();
+    // Include the card insets and gap, then leave room at the scroll edge for the next card.
+    let reserved_height = 2.0 * (METRICS.pad_card + 1.0 + METRICS.gap_md) + METRICS.gap_sm;
+    let available_height =
+        (viewport_height - chrome_height - reserved_height).max(MIN_VIEWER_CANVAS_H);
+    let mut stage = el()
+        .w_full()
+        .aspect_ratio(aspect_ratio)
+        .min_h(MIN_VIEWER_CANVAS_H)
+        .max_h(available_height)
+        .child(canvas);
+    if sv.frames_rendered == 0 {
         let hint = sv.waiting_hint.clone().unwrap_or_else(|| {
             format!("If prompted on {peer_title}, approve the one-time ScreenCast dialog.")
         });
-        canvas = canvas.child(
+        stage = stage.child(
             col()
                 .key("devices-screen-waiting-overlay")
                 .absolute(0.0, 0.0)
@@ -414,18 +436,19 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint, viewport_height: f3
         );
     }
 
-    let mut viewer_card = card(p)
-        .key("devices-screen-viewer-card")
-        // Leave the next card visible at the scroll edge and let tall controls expand the card.
-        .min_h((viewport_height - METRICS.gap_md * 2.0).max(0.0))
+    let mut chrome = col()
+        .key(VIEWER_CHROME_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(METRICS.gap_sm)
         .child(header)
         .child(telemetry_strip);
     if let Some(hud) = waterfall_panel(sv, p) {
-        viewer_card = viewer_card.child(hud);
+        chrome = chrome.child(hud);
     }
 
     if let Some(ref err) = sv.error {
-        viewer_card = viewer_card.child(
+        chrome = chrome.child(
             text(err)
                 .font(p.k.ty.small)
                 .color(p.danger_colors().fg)
@@ -434,7 +457,12 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint, viewport_height: f3
         );
     }
 
-    Some(viewer_card.child(canvas))
+    Some(
+        card(p)
+            .key("devices-screen-viewer-card")
+            .child(chrome)
+            .child(stage),
+    )
 }
 
 /// 1-click **View Screen** / **Sidecar Display** (or **Stop Viewing**) buttons for one peer row.

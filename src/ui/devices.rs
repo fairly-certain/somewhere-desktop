@@ -216,7 +216,7 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
     )
 }
 
-pub(crate) fn view(state: &AppState, p: Paint, viewport_height: f32) -> El {
+pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
     let snap = &state.devices.snapshot;
     let connected = state.devices.is_connected();
     let remote_focus = state.devices.is_remote_focus();
@@ -508,7 +508,7 @@ pub(crate) fn view(state: &AppState, p: Paint, viewport_height: f32) -> El {
     if let Some(banner) = host_screen_banner(state, p) {
         root = root.child(banner);
     }
-    if let Some(viewer) = screen_viewer_card(state, p, viewport_height) {
+    if let Some(viewer) = screen_viewer_card(state, cx, p) {
         root = root.child(viewer);
     }
     root = root.child(status_card);

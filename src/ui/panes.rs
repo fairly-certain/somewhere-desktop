@@ -80,12 +80,7 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
             Section::Routing => routing::view(state, p),
             Section::Operations => operations::view(state, p),
             Section::Secrets => settings_secrets::view(state, p),
-            Section::Devices => {
-                let viewport_height = cx
-                    .layout_with(CONTENT_SCROLL_KEY, |rect| rect[3])
-                    .unwrap_or_default();
-                devices::view(state, p, viewport_height)
-            }
+            Section::Devices => devices::view(state, cx, p),
             Section::Settings => settings::view(state, p),
             Section::Machines => unreachable!(),
         };
