@@ -7,13 +7,13 @@
 use std::borrow::Cow;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::model::{LogLine, MachineInfo};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
-use crate::ui::shared::{card, field_group, warning_banner};
+use crate::ui::shared::{card, field_group, labelled_switch, warning_banner};
 
 /// Estimated height of one unwrapped mono log row (line height plus row gap).
 const LOG_ROW_ESTIMATE: f32 = 22.0;
@@ -153,14 +153,16 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             .grow(1.0),
         )
         .child(
-            Switch::new(state.log_follow_input)
-                .label("Follow")
-                .disabled(!can_stream || streaming)
-                .on_toggle(|s: &mut AppState| s.log_follow_input = !s.log_follow_input)
-                .build(p.k)
-                .key("log-follow-switch")
-                .self_center()
-                .help("Off fetches the current backlog once; on keeps following live output"),
+            labelled_switch(
+                "log-follow-switch",
+                "Follow",
+                state.log_follow_input,
+                !can_stream || streaming,
+                |s: &mut AppState| s.log_follow_input = !s.log_follow_input,
+                p,
+            )
+            .self_center()
+            .help("Off fetches the current backlog once; on keeps following live output"),
         )
         .child(if streaming {
             Button::new("Stop")

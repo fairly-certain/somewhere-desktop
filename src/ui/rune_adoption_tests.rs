@@ -410,7 +410,7 @@ mod kit_components {
         let mut s = AppState::scene_machines();
         s.machine_tab = MachineDetailTab::Logs;
         let rt = runtime(s);
-        assert!(help_of(&rt, "log-follow-switch").is_some());
+        assert!(help_of(&rt, "log-follow-switch-row").is_some());
         assert!(help_of(&rt, "log-copy-btn").is_some());
     }
 

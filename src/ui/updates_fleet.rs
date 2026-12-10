@@ -4,13 +4,15 @@
 //! `host.upgrade.v1` / `fleet.converge.v1` Operations.
 
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Field, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, Field, SegmentedControl, TextInput};
 
 use crate::fleet::{CHANNELS, CanaryPick, Drift, drift};
 use crate::model::{DecisionItem, OperationItem};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::shared::{card, field_group, kv_row, neutral_badge, status_pill, warning_banner};
+use crate::ui::shared::{
+    card, field_group, kv_row, labelled_switch, neutral_badge, status_pill, warning_banner,
+};
 
 /// The canary picker's last option: an explicit, acknowledged Wave 1 skip.
 const SKIP_CANARY: &str = "No canary (skip Wave 1)";
@@ -306,11 +308,14 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
             c = c.child(warning_banner(key, err, p));
         }
     }
-    let defer = Switch::new(form.defer_offline)
-        .label("Defer offline hosts until they reconnect")
-        .on_toggle(|s: &mut AppState| s.fleet.form.defer_offline = !s.fleet.form.defer_offline)
-        .build(p.k)
-        .key("fleet-defer-offline");
+    let defer = labelled_switch(
+        "fleet-defer-offline",
+        "Defer offline hosts until they reconnect",
+        form.defer_offline,
+        false,
+        |s: &mut AppState| s.fleet.form.defer_offline = !s.fleet.form.defer_offline,
+        p,
+    );
     let target_set = !state
         .fleet
         .target(state.updates.host_update_available())
@@ -353,13 +358,14 @@ fn batch_size_field(state: &AppState, p: Paint) -> El {
         .on_edit(|s: &mut AppState| &mut s.fleet.form.batch_size)
         .build(p.k)
         .key("fleet-batch-size");
-    Field::new()
-        .label("Batch size")
+    // Labelled like its sibling fields; Field adds the inline error and its live region.
+    let field = Field::new()
         .control(input)
         .error_opt(error)
         .build(p.k)
         .w(180.0)
-        .key("fleet-batch-size-field")
+        .key("fleet-batch-size-field");
+    field_group("Batch size", field, p)
 }
 
 fn pending_convergence_decisions(state: &AppState) -> Vec<&DecisionItem> {

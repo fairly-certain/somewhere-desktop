@@ -3,6 +3,7 @@
 use rune::{El, LiveRegion, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Divider, Loader, StateColors,
+    Switch,
 };
 
 use crate::format::format_age_ms;
@@ -97,6 +98,40 @@ pub(crate) fn copy_button(state: &AppState, key: &str, text_to_copy: String, p: 
         .build(p.k)
         .key(key_owned)
         .help("Copy to clipboard")
+}
+
+/// A `rune_kit::Switch` with its visible label in body ink: the kit draws switch labels in
+/// `text_faint`, under 4.5:1 on card surfaces. The switch keeps the label as its accessible
+/// name, and pressing the visible label toggles it too.
+#[must_use]
+pub(crate) fn labelled_switch(
+    key: &str,
+    label: &str,
+    on: bool,
+    disabled: bool,
+    toggle: fn(&mut AppState),
+    p: Paint,
+) -> El {
+    let control = Switch::new(on)
+        .label(label)
+        .hide_label()
+        .disabled(disabled)
+        .on_toggle(toggle)
+        .build(p.k)
+        .key(key.to_owned());
+    let mut caption = text(label)
+        .font(p.k.ty.ui)
+        .color(if disabled { p.muted() } else { p.text() })
+        .a11y_hidden();
+    if !disabled {
+        caption = caption.on_press(toggle);
+    }
+    row()
+        .key(format!("{key}-row"))
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(caption)
+        .child(control)
 }
 
 /// Live activity status strip with animated loader (pauses under Reduced Motion) and optional Cancel.

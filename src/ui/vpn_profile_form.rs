@@ -2,16 +2,15 @@
 //! plain-English routing isolation modes, and collapsible advanced transport/CIDR fields.
 
 use rune::{El, FileDialogOptions, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Divider, Field, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl, TextInput};
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
-use crate::ui::shared::{field_group, warning_banner};
+use crate::ui::shared::{field_group, labelled_switch, warning_banner};
 use crate::vpn_profiles::{VPN_DRIVERS, VPN_MFA_MODES, VPN_ROUTING_MODES};
 
-/// Routing mode picker as a labelled `Field`: the hint is its help text, except full tunnel,
-/// whose consequence shows as a warning callout instead.
+/// Routing mode picker with its hint; full tunnel's consequence shows as a warning callout.
 fn routing_mode_field(selected: usize, slug: &str, hint: &str, p: Paint) -> El {
     let routing_labels: Vec<&str> = VPN_ROUTING_MODES.iter().map(|(_, label)| *label).collect();
     let picker = SegmentedControl::new(&routing_labels, Some(selected))
@@ -22,17 +21,22 @@ fn routing_mode_field(selected: usize, slug: &str, hint: &str, p: Paint) -> El {
         })
         .build(p.k)
         .key("vpn-form-routing-mode");
-    let field = Field::new().label("Routing mode").control(picker);
-    if slug == "full_tunnel" {
-        col()
-            .w_full()
-            .min_w(0.0)
-            .gap(METRICS.gap_sm)
-            .child(field.build(p.k))
-            .child(warning_banner("vpn-form-full-tunnel-warning", hint, p))
+    let field = field_group("Routing mode", picker, p).w_full();
+    let note = if slug == "full_tunnel" {
+        warning_banner("vpn-form-full-tunnel-warning", hint, p)
     } else {
-        field.suffix(hint).build(p.k).min_w(0.0)
-    }
+        text(hint)
+            .font(p.k.ty.small)
+            .color(p.muted())
+            .wrap()
+            .w_full()
+    };
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(METRICS.gap_sm)
+        .child(field)
+        .child(note)
 }
 
 /// Renders the collapsible import/edit form inside the VPN connections card.
@@ -88,14 +92,17 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                         .min_w(0.0),
                 )
                 .child(
-                    Switch::new(form.make_default)
-                        .label("Make default")
-                        .on_toggle(|s: &mut AppState| {
+                    labelled_switch(
+                        "vpn-form-default-toggle",
+                        "Make default",
+                        form.make_default,
+                        false,
+                        |s: &mut AppState| {
                             s.vpn_profile_form.make_default = !s.vpn_profile_form.make_default;
-                        })
-                        .build(p.k)
-                        .key("vpn-form-default-toggle")
-                        .help("Connect this profile when no profile is named"),
+                        },
+                        p,
+                    )
+                    .help("Connect this profile when no profile is named"),
                 ),
         )
         .child(Divider::horizontal().build(p.k))
