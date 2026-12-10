@@ -1,6 +1,7 @@
 //! The coupled "Update Host & Desktop" flow on the self-update thread.
 //!
-//! `host.upgrade.v1` → wait for its Operation (surfacing `pending_privileged` from its output)
+//! `host.upgrade.v1` (under a per-request Intent key; a lost answer is reconciled by that key
+//! and the live host, never aborted outright) → wait for its Operation (surfacing `pending_privileged` from its output)
 //! → require live evidence that `swd` now runs the target → stage the desktop release that
 //! confirmed host row offers this client.
 //!
@@ -19,7 +20,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use rune::AppHandle;
-use sw_client_core::{Core, HostUpgradeRequest, Outcome, ViewPage};
+use sw_client_core::{Core, HostUpgradeRequest, IntentRecord, IntentState, Outcome, ViewPage};
 
 use super::views;
 use super::worker::now_monotonic;
@@ -96,6 +97,79 @@ fn live_host_release(
     confirm_host_release(&page, expect, client_id, api)
 }
 
+/// The Intent key for coupled request `request_id` to `target`: the same for every retry of
+/// this request, so a lost answer is looked up by key instead of upgrading twice. A per-launch
+/// token keeps a later launch's request (whose IDs restart at 1) from reusing an old Intent.
+pub(super) fn coupled_key(target: &str, request_id: u64) -> String {
+    static LAUNCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let launch = LAUNCH.get_or_init(crate::updater::fsops::random_suffix);
+    let target: String = target
+        .trim()
+        .bytes()
+        .take(64)
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+                char::from(b)
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("desktop-coupled-{target}-{launch}-{request_id}")
+}
+
+/// Where a `host.upgrade.v1` submit whose answer was lost stands after reconciling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Reconciled {
+    /// The authority accepted the Intent: follow this Operation.
+    Operation(String),
+    /// The live host already runs the target release (with the desktop update it offers).
+    HostConfirmed(Option<DesktopUpdate>),
+    /// The authority refused it: nothing ran.
+    Refused(String),
+    /// Nothing settled before the deadline, or the worker is stopping.
+    TimedOut,
+}
+
+/// Reconciles an `UnknownAcceptance` submit until the deadline: looks the Intent up by key at
+/// its authority, and checks the live host for the target release (a restart mid-upgrade can
+/// leave the key unanswerable). `wait` sleeps one poll and says whether to give up.
+pub(super) fn reconcile_acceptance(
+    mut lookup: impl FnMut() -> Option<IntentRecord>,
+    mut live: impl FnMut() -> Option<Option<DesktopUpdate>>,
+    expired: impl Fn() -> bool,
+    mut wait: impl FnMut() -> bool,
+) -> Reconciled {
+    loop {
+        if expired() {
+            return Reconciled::TimedOut;
+        }
+        if let Some(intent) = lookup() {
+            match (intent.state, intent.operation) {
+                (IntentState::Accepted | IntentState::Settled, Some(op)) if !op.is_empty() => {
+                    return Reconciled::Operation(op);
+                }
+                (IntentState::Refused, _) => {
+                    let why = intent.detail.unwrap_or_else(|| "nothing ran".into());
+                    return Reconciled::Refused(why);
+                }
+                _ => {}
+            }
+        }
+        if let Some(found) = live() {
+            // A confirmation that arrives after the deadline is not accepted.
+            return if expired() {
+                Reconciled::TimedOut
+            } else {
+                Reconciled::HostConfirmed(found)
+            };
+        }
+        if wait() {
+            return Reconciled::TimedOut;
+        }
+    }
+}
+
 /// Waits `POLL`; `true` when the worker is shutting down.
 fn stopped(stop: &mpsc::Receiver<()>) -> bool {
     !matches!(
@@ -124,24 +198,6 @@ pub(super) fn run(
     let remaining = || BUDGET.saturating_sub(now_monotonic().saturating_duration_since(started));
     let expired = || remaining().is_zero();
     let expect = HostExpectation::of(&job.request);
-    let op_id = match core.submit_host_upgrade(&job.request, None) {
-        Ok(sub) if sub.outcome == Outcome::Accepted => {
-            sub.operation.map(|op| op.id).unwrap_or_default()
-        }
-        Ok(sub) => {
-            let msg = sub
-                .refusal
-                .map_or_else(|| format!("ended with {:?}", sub.outcome), |r| r.message);
-            return advance(CoupledEvent::Abort(format!(
-                "The host refused the upgrade: {msg}"
-            )));
-        }
-        Err(err) => return advance(CoupledEvent::Abort(format!("Host upgrade failed: {err}"))),
-    };
-    advance(CoupledEvent::HostSubmitted {
-        target_version: expect.target.clone(),
-        op_id: op_id.clone(),
-    });
     let client_id =
         crate::updates::load_or_create_client_id(&client_id_path(store)).unwrap_or_default();
     let timed_out = || {
@@ -151,10 +207,46 @@ pub(super) fn run(
             BUDGET.as_secs() / 60
         ))
     };
+    let refused = |msg: &str| CoupledEvent::Abort(format!("The host refused the upgrade: {msg}"));
+    let key = coupled_key(&expect.target, id);
+    // When the host reconciles straight to the target release, it is already confirmed.
+    let mut confirmed = None;
+    let op_id = match core.submit_host_upgrade(&job.request, Some(key.clone())) {
+        Ok(sub) if sub.outcome == Outcome::Accepted => {
+            sub.operation.map(|op| op.id).unwrap_or_default()
+        }
+        Ok(sub) if sub.outcome == Outcome::UnknownAcceptance => {
+            // The request may have arrived: never abort on a lost answer, reconcile it.
+            match reconcile_acceptance(
+                || core.lookup(key.clone()).ok().flatten(),
+                || live_host_release(core, &expect, &client_id),
+                expired,
+                || stopped(stop),
+            ) {
+                Reconciled::Operation(op) => op,
+                Reconciled::HostConfirmed(found) => {
+                    confirmed = Some(found);
+                    String::new()
+                }
+                Reconciled::Refused(msg) => return advance(refused(&msg)),
+                Reconciled::TimedOut => return advance(timed_out()),
+            }
+        }
+        Ok(sub) => {
+            let msg = sub
+                .refusal
+                .map_or_else(|| format!("ended with {:?}", sub.outcome), |r| r.message);
+            return advance(refused(&msg));
+        }
+        Err(err) => return advance(CoupledEvent::Abort(format!("Host upgrade failed: {err}"))),
+    };
+    advance(CoupledEvent::HostSubmitted {
+        target_version: expect.target.clone(),
+        op_id: op_id.clone(),
+    });
 
     // Wait for the Operation. When it can't be read (swd restarting mid-upgrade), reconcile
     // from the live daemon's own report of its release.
-    let mut confirmed = None;
     if op_id.is_empty() {
         advance(CoupledEvent::HostSettled {
             succeeded: true,
@@ -339,5 +431,107 @@ mod tests {
             confirm_host_release(&page(on_target, false, false), &beta, ME, Some(9)),
             None
         );
+    }
+
+    fn intent(state: IntentState, operation: Option<&str>) -> IntentRecord {
+        IntentRecord {
+            key: coupled_key("0.45.0", 1),
+            parent: None,
+            capability: sw_names::HOST_UPGRADE_V1.into(),
+            authority: "dmn_test".into(),
+            epoch: Some(1),
+            payload_digest: String::new(),
+            schema: String::new(),
+            arguments: "{}".into(),
+            state,
+            operation: operation.map(str::to_owned),
+            created_ms: 0,
+            sent_ms: Some(0),
+            expires_ms: None,
+            detail: Some("no such release".into()),
+        }
+    }
+
+    /// Runs [`reconcile_acceptance`] over scripted lookups and live reads, one per poll.
+    fn reconcile(
+        lookups: Vec<Option<IntentRecord>>,
+        lives: Vec<Option<Option<DesktopUpdate>>>,
+        polls: usize,
+    ) -> (Reconciled, usize) {
+        let (mut lookups, mut lives) = (lookups.into_iter(), lives.into_iter());
+        let waited = std::cell::Cell::new(0);
+        let out = reconcile_acceptance(
+            || lookups.next().flatten(),
+            || lives.next().flatten(),
+            || false,
+            || {
+                waited.set(waited.get() + 1);
+                waited.get() >= polls
+            },
+        );
+        (out, waited.get())
+    }
+
+    #[test]
+    fn a_lost_answer_is_reconciled_by_key_or_live_evidence_not_aborted() {
+        // The key still reads `Sent` (daemon restarting), then the authority names the
+        // Operation: the flow follows it.
+        let (out, waited) = reconcile(
+            vec![
+                Some(intent(IntentState::Sent, None)),
+                None,
+                Some(intent(IntentState::Accepted, Some("op_up"))),
+            ],
+            vec![None, None, None],
+            10,
+        );
+        assert_eq!(out, Reconciled::Operation("op_up".into()));
+        assert_eq!(waited, 2);
+
+        // The epoch changed so the key can't be settled, but the live host reports the target.
+        let (out, _) = reconcile(
+            vec![Some(intent(IntentState::Unknown, None)); 2],
+            vec![None, Some(None)],
+            10,
+        );
+        assert_eq!(out, Reconciled::HostConfirmed(None));
+
+        // The authority holds no such key: nothing ran.
+        let (out, _) = reconcile(vec![Some(intent(IntentState::Refused, None))], vec![], 10);
+        assert_eq!(out, Reconciled::Refused("no such release".into()));
+
+        // Nothing settles: give up only when the wait says so.
+        let (out, waited) = reconcile(vec![], vec![], 3);
+        assert_eq!((out, waited), (Reconciled::TimedOut, 3));
+
+        // Past the deadline, a late confirmation is not accepted.
+        let calls = std::cell::Cell::new(0);
+        let out = reconcile_acceptance(
+            || None,
+            || Some(None),
+            || {
+                calls.set(calls.get() + 1);
+                calls.get() > 1
+            },
+            || false,
+        );
+        assert_eq!(out, Reconciled::TimedOut);
+    }
+
+    #[test]
+    fn coupled_keys_are_valid_stable_per_request_and_distinct_across_requests() {
+        let key = coupled_key("v0.45.0+build.7", 3);
+        assert_eq!(
+            key,
+            coupled_key("v0.45.0+build.7", 3),
+            "retries reuse the key"
+        );
+        assert_ne!(key, coupled_key("v0.45.0+build.7", 4));
+        assert!(key.starts_with("desktop-coupled-v0.45.0_build.7-"));
+        assert!(sw_client_core::core::valid_key(&key), "{key}");
+        assert!(sw_client_core::core::valid_key(&coupled_key(
+            &"9".repeat(500),
+            u64::MAX
+        )));
     }
 }
