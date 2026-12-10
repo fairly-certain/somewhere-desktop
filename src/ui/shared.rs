@@ -1,7 +1,9 @@
 //! Shared Swiss-grid UI primitives, semantic controls, scrollbars, and modal confirmation.
 
 use rune::{El, LiveRegion, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Dialog, Divider, Loader, StateColors};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Divider, Loader, StateColors,
+};
 
 use crate::format::format_age_ms;
 use crate::model::ReadinessStep;
@@ -183,35 +185,21 @@ pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
     if active { bar.fill(p.accent()) } else { bar }
 }
 
-/// Static warning banner for inline card state (e.g. unreachable host inside machine details).
+/// In-flow warning callout (`rune_kit::Callout`) announced as a polite status. The message
+/// wraps inside narrow cards and reads in body text on the warning surface.
 #[must_use]
 pub(crate) fn warning_banner(key: impl Into<String>, message: &str, p: Paint) -> El {
-    let colors = p.warning_colors();
-    row()
-        .key(key.into())
+    Callout::warning()
+        .description(message)
         .role("status")
-        .w_full()
+        .build(p.k)
+        .key(key.into())
         .min_w(0.0)
-        .padding(METRICS.gap_sm)
-        .gap(METRICS.gap_sm)
-        .items_center()
-        .radius(p.k.radius.md)
-        .fill(colors.bg)
-        .border(1.0, colors.border)
-        .child(
-            text(message)
-                .font(p.k.ty.ui)
-                .color(colors.fg)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        )
 }
 
 /// In-flow warning strip for offline / stale coverage (never obscures page content).
 #[must_use]
 pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
-    let colors = p.warning_colors();
     let msg = if age_ms > 0 {
         format!(
             "Daemon unreachable — showing cached data ({}). Actions are paused until reconnected.",
@@ -220,28 +208,10 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
     } else {
         "Daemon unreachable — showing cached data. Actions are paused until reconnected.".into()
     };
-    row()
-        .key("offline-banner")
+    Callout::warning()
+        .description(msg)
         .role("status")
-        .live_region(LiveRegion::Polite)
-        .w_full()
-        .min_w(0.0)
-        .padding(METRICS.gap_sm)
-        .gap(METRICS.gap_sm)
-        .items_center()
-        .flex_wrap()
-        .radius(p.k.radius.md)
-        .fill(colors.bg)
-        .border(1.0, colors.border)
-        .child(
-            text(msg)
-                .font(p.k.ty.small_medium)
-                .color(colors.fg)
-                .wrap()
-                .grow(1.0)
-                .min_w(180.0),
-        )
-        .child(
+        .action(
             Button::new("Start / Repair")
                 .variant(ButtonVariant::Contrast)
                 .icon(&icons::PLAY)
@@ -249,7 +219,7 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
                 .build(p.k)
                 .key("offline-repair-daemon"),
         )
-        .child(
+        .action(
             Button::new("Retry now")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::REFRESH)
@@ -257,6 +227,10 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
                 .build(p.k)
                 .key("offline-retry"),
         )
+        .build(p.k)
+        .key("offline-banner")
+        .live_region(LiveRegion::Polite)
+        .min_w(0.0)
 }
 
 /// Centered modal confirmation dialog (with focus trap, scrim, and Escape dismissal) for destructive Intents.

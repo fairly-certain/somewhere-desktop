@@ -2,7 +2,7 @@
 //! and Context-scoped BP2 VPN pack overview card.
 
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl, TextInput};
+use rune_kit::{Button, ButtonVariant, Callout, Divider, SegmentedControl, TextInput};
 
 use crate::platform::HostOs;
 use crate::state::AppState;
@@ -284,28 +284,12 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
 
     if let Some(ref auth_url) = gw.bridge_auth_url {
         let url_open = auth_url.clone();
-        let colors = p.info_colors();
         box_el = box_el.child(
-            row()
-                .key("vpn-gateway-bridge-auth")
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .flex_wrap()
-                .padding(METRICS.pad_card)
-                .gap(METRICS.gap_sm)
-                .radius(p.k.radius.md)
-                .fill(colors.bg)
-                .border(1.0, colors.border)
-                .child(
-                    text("First-time setup: sign the split-tunnel gateway node into Tailscale, then click Reconcile Split DNS.")
-                        .font(p.k.ty.small)
-                        .color(colors.fg)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
+            Callout::info()
+                .description(
+                    "First-time setup: sign the split-tunnel gateway node into Tailscale, then click Reconcile Split DNS.",
                 )
-                .child(
+                .action(
                     Button::new("Sign in gateway to Tailscale ↗")
                         .variant(ButtonVariant::Contrast)
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
@@ -313,29 +297,18 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                         })
                         .build(p.k)
                         .key("vpn-gateway-bridge-auth-open"),
-                ),
+                )
+                .build(p.k)
+                .key("vpn-gateway-bridge-auth")
+                .min_w(0.0),
         );
     } else if let Some(ref bridge_err) = gw.bridge_error {
-        let colors = p.warning_colors();
         box_el = box_el.child(
-            row()
+            Callout::warning()
+                .description(format!("Local gateway bridge: {bridge_err}"))
+                .build(p.k)
                 .key("vpn-gateway-bridge-error")
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .padding(METRICS.pad_card)
-                .gap(METRICS.gap_sm)
-                .radius(p.k.radius.md)
-                .fill(colors.bg)
-                .border(1.0, colors.border)
-                .child(
-                    text(format!("Local gateway bridge: {bridge_err}"))
-                        .font(p.k.ty.small)
-                        .color(colors.fg)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
+                .min_w(0.0),
         );
     }
 
