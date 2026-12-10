@@ -9,7 +9,9 @@
 //! `current_version` equal to the target, and the pinned `manifest_digest` and channel when
 //! the request named them. A reload request left on the old host's row is never evidence.
 //! When the Operation can't be read because `swd` restarted mid-upgrade, the flow reconciles
-//! from that same evidence. The whole flow, host wait and desktop download together, runs
+//! from that same evidence. While it waits, it asks `swd` to re-check its release channel
+//! when the daemon restarts (and, throttled, while a settled upgrade's row still lags), so the
+//! row refreshes even with periodic update checks off. The whole flow, host wait and desktop download together, runs
 //! against one monotonic deadline: a late confirmation is refused, and the download gets
 //! only what is left of it.
 //!
@@ -31,6 +33,8 @@ use crate::updates::{DesktopUpdate, Presence, UPDATES_VIEW, UpdatesState, client
 /// The whole coupled flow, from submit to a confirmed host release, must finish within this.
 const BUDGET: Duration = Duration::from_secs(10 * 60);
 const POLL: Duration = Duration::from_secs(1);
+/// How often a settled upgrade whose host row still lags asks `swd` to re-check.
+const CHECK_EVERY: Duration = Duration::from_secs(15);
 
 /// One reserved coupled request.
 pub(super) struct Coupled {
@@ -86,15 +90,64 @@ pub(super) fn confirm_host_release(
     (on_target && digest_ok && channel_ok).then(|| state.available_desktop_download(daemon_api))
 }
 
-/// Reads the live daemon's `updates` View and confirms the expected host release.
+/// A daemon's identity: its installation epoch and build. A restart into a new release
+/// changes at least one of them.
+type Identity = (Option<i64>, Option<String>);
+
+/// When to ask `swd` to re-check its release channel (`updates.check.v1`) during the coupled
+/// wait, so the `updates` View's host row refreshes even with periodic checks turned off:
+/// once whenever the daemon's identity differs from the last one seen, and, once the upgrade
+/// has settled but the row still lags, at most every [`CHECK_EVERY`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CheckNudge {
+    identity: Option<Identity>,
+    last: Option<Duration>,
+}
+
+impl CheckNudge {
+    /// Starts from the daemon's identity before the upgrade (`None` when unknown: the first
+    /// identity seen becomes the baseline).
+    pub(super) fn new(initial: Option<Identity>) -> Self {
+        Self {
+            identity: initial,
+            last: None,
+        }
+    }
+
+    /// Whether to submit a check now, `elapsed` into the flow, having seen `seen`.
+    pub(super) fn due(&mut self, seen: Identity, elapsed: Duration, settled: bool) -> bool {
+        let restarted = self.identity.as_ref().is_some_and(|known| *known != seen);
+        self.identity = Some(seen);
+        let lagging = settled
+            && self
+                .last
+                .is_none_or(|at| elapsed.saturating_sub(at) >= CHECK_EVERY);
+        let due = restarted || lagging;
+        if due {
+            self.last = Some(elapsed);
+        }
+        due
+    }
+}
+
+/// Reads the live daemon's `updates` View and confirms the expected host release. When it
+/// does not confirm, nudges `updates.check.v1` as [`CheckNudge`] decides.
 fn live_host_release(
     core: &Core,
     expect: &HostExpectation,
     client_id: &str,
+    nudge: &mut CheckNudge,
+    (elapsed, settled): (Duration, bool),
 ) -> Option<Option<DesktopUpdate>> {
-    let api = core.probe().ok()?.api_max;
-    let page = views::read_full_view(core, UPDATES_VIEW, None).ok()?;
-    confirm_host_release(&page, expect, client_id, api)
+    let info = core.probe().ok()?;
+    let found = views::read_full_view(core, UPDATES_VIEW, None)
+        .ok()
+        .and_then(|page| confirm_host_release(&page, expect, client_id, info.api_max));
+    if found.is_none() && nudge.due((info.epoch, info.build), elapsed, settled) {
+        // Best effort: an older swd without the capability still converges on its own.
+        drop(super::updates::check(core));
+    }
+    found
 }
 
 /// The Intent key for coupled request `request_id` to `target`: the same for every retry of
@@ -195,7 +248,8 @@ pub(super) fn run(
         });
     };
     // What is left of the deadline; the host wait and the desktop download share it.
-    let remaining = || BUDGET.saturating_sub(now_monotonic().saturating_duration_since(started));
+    let elapsed = || now_monotonic().saturating_duration_since(started);
+    let remaining = || BUDGET.saturating_sub(elapsed());
     let expired = || remaining().is_zero();
     let expect = HostExpectation::of(&job.request);
     let client_id =
@@ -209,6 +263,8 @@ pub(super) fn run(
     };
     let refused = |msg: &str| CoupledEvent::Abort(format!("The host refused the upgrade: {msg}"));
     let key = coupled_key(&expect.target, id);
+    // The daemon before the upgrade: a different epoch or build later means it restarted.
+    let mut nudge = CheckNudge::new(core.probe().ok().map(|d| (d.epoch, d.build)));
     // When the host reconciles straight to the target release, it is already confirmed.
     let mut confirmed = None;
     let op_id = match core.submit_host_upgrade(&job.request, Some(key.clone())) {
@@ -219,7 +275,7 @@ pub(super) fn run(
             // The request may have arrived: never abort on a lost answer, reconcile it.
             match reconcile_acceptance(
                 || core.lookup(key.clone()).ok().flatten(),
-                || live_host_release(core, &expect, &client_id),
+                || live_host_release(core, &expect, &client_id, &mut nudge, (elapsed(), false)),
                 expired,
                 || stopped(stop),
             ) {
@@ -273,7 +329,9 @@ pub(super) fn run(
             }
             Ok(_) => {}
             Err(_) => {
-                if let Some(found) = live_host_release(core, &expect, &client_id) {
+                let look = (elapsed(), false);
+                if let Some(found) = live_host_release(core, &expect, &client_id, &mut nudge, look)
+                {
                     // A result that arrives after the deadline is not accepted.
                     if expired() {
                         return advance(timed_out());
@@ -296,7 +354,7 @@ pub(super) fn run(
     let desktop = loop {
         if let Some(found) = confirmed
             .take()
-            .or_else(|| live_host_release(core, &expect, &client_id))
+            .or_else(|| live_host_release(core, &expect, &client_id, &mut nudge, (elapsed(), true)))
         {
             if expired() {
                 return advance(timed_out());
@@ -533,5 +591,31 @@ mod tests {
             &"9".repeat(500),
             u64::MAX
         )));
+    }
+
+    #[test]
+    fn the_wait_nudges_an_update_check_on_restart_and_throttled_once_settled() {
+        let secs = Duration::from_secs;
+        let old = (Some(1), Some("0.44.0".to_owned()));
+        let new = (Some(2), Some("0.45.0".to_owned()));
+        let mut nudge = CheckNudge::new(Some(old.clone()));
+        // The same daemon while the upgrade runs: nothing to refresh.
+        assert!(!nudge.due(old.clone(), secs(1), false));
+        assert!(!nudge.due(old, secs(2), false));
+        // swd restarted into the new build: check once, not on every poll.
+        assert!(nudge.due(new.clone(), secs(3), false));
+        assert!(!nudge.due(new.clone(), secs(4), false));
+        // Settled, but the row still lags: at most once per CHECK_EVERY.
+        assert!(!nudge.due(new.clone(), secs(10), true));
+        assert!(nudge.due(new.clone(), secs(18), true));
+        assert!(!nudge.due(new.clone(), secs(30), true));
+        assert!(nudge.due(new.clone(), secs(33), true));
+        // A build change alone (same epoch) is a restart too.
+        let rebuilt = (Some(2), Some("0.45.1".to_owned()));
+        assert!(nudge.due(rebuilt, secs(34), false));
+        // Without a known baseline, the first identity seen becomes it.
+        let mut fresh = CheckNudge::new(None);
+        assert!(!fresh.due(new.clone(), secs(1), false));
+        assert!(fresh.due((Some(3), None), secs(2), false));
     }
 }
