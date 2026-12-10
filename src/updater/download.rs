@@ -321,6 +321,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// The catalogue `scripts/release-catalog.py` emits decodes as an
+    /// `UpdateClientCatalogEntry` whose every target passes the updater's own checks.
+    #[test]
+    fn release_workflow_catalogue_decodes_and_validates() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/release-catalog.json"
+        ))
+        .unwrap();
+        let entry: sw_client_core::UpdateClientCatalogEntry = serde_json::from_str(&text).unwrap();
+        assert_eq!(entry.version, "0.3.0");
+        assert_eq!(entry.min_daemon_api, Some(9));
+        for target in ["linux-x64", "macos-arm64", "windows-x64"] {
+            let d = entry.download(target).unwrap_or_else(|| panic!("{target}"));
+            assert_eq!(validate_download(&d), Ok(()), "{target}");
+        }
+        let linux = entry.download("linux-x64").unwrap();
+        assert!(
+            linux
+                .signature_url
+                .as_deref()
+                .is_some_and(|u| u.ends_with(".sig"))
+        );
+        assert!(entry.download("linux-arm64").is_none());
+    }
+
     #[test]
     fn https_validation_refuses_unsafe_urls() {
         for ok in [

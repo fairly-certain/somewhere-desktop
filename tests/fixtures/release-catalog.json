@@ -1,0 +1,27 @@
+{
+  "archive": "somewhere-desktop-0.3.0-linux-x64",
+  "archive_sha256": "23330b4b9f54481a6b4e8d30a04c50d8b043e51db864d75ea11c45117f3bd2d0",
+  "min_daemon_api": 9,
+  "notes_url": "https://github.com/fairly-certain/somewhere-desktop/releases/tag/v0.3.0",
+  "rollout_percent": 100,
+  "targets": {
+    "linux-x64": {
+      "sha256": "23330b4b9f54481a6b4e8d30a04c50d8b043e51db864d75ea11c45117f3bd2d0",
+      "sig_sha256": "8a5f762a5c4a72ad7675e383cb4c5ea9d7dde3891c147c9d6a7c3c61cedbacb9",
+      "sig_url": "https://github.com/fairly-certain/somewhere-desktop/releases/download/v0.3.0/somewhere-desktop-0.3.0-linux-x64.sig",
+      "size": 7,
+      "url": "https://github.com/fairly-certain/somewhere-desktop/releases/download/v0.3.0/somewhere-desktop-0.3.0-linux-x64"
+    },
+    "macos-arm64": {
+      "sha256": "4a70fe9aa6436e02c2dea340fbd1e352e4ef2d8ce6ca52ad25d4b95471fc8bf2",
+      "size": 3,
+      "url": "https://github.com/fairly-certain/somewhere-desktop/releases/download/v0.3.0/somewhere-desktop-0.3.0-macos-arm64.zip"
+    },
+    "windows-x64": {
+      "sha256": "9b8db510ef42b8ed54a3712636fda55a4f8cfcd5493e20b74ab00cd4f3979f2d",
+      "size": 2,
+      "url": "https://github.com/fairly-certain/somewhere-desktop/releases/download/v0.3.0/somewhere-desktop-0.3.0-windows-x64.exe"
+    }
+  },
+  "version": "0.3.0"
+}

@@ -369,6 +369,19 @@ mod tests {
         assert!(verify_linux_signature(&keys(), &sha, Some(&bare)).is_err());
     }
 
+    /// A signature made by `scripts/sign-linux-artifact.sh` (OpenSSL `pkeyutl -rawin`) over
+    /// `abc`'s digest verifies here. The private key was discarded after signing.
+    #[test]
+    fn openssl_signature_from_the_release_script_verifies() {
+        let keys = ReleaseKeys::from_hex(
+            ["f4a2266e863e98c146e09826b376d52d0c5e99a325bdad828b7f0c0ef6b73d10"].into_iter(),
+        );
+        let sig = hex_decode("15afd9d002f66223c0ac905dc187518ac3c97bbeefea1369c6f4045d0d6fecbf3b10c6411e43e805324bff8c1cd2da8af004e6c42235c5dbed4934baae039d04").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(verify_linux_signature(&keys, abc, Some(&sig)), Ok(()));
+        assert!(verify_linux_signature(&keys, &"0".repeat(64), Some(&sig)).is_err());
+    }
+
     #[test]
     fn release_keys_parse_hex() {
         let hex = hex_lower(&signing().verifying_key().to_bytes());
