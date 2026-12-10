@@ -22,30 +22,10 @@ use crate::ui::devices_screen_input::{
     attach_canvas_input_handlers, control_status_badge, dispatch_screen_start,
     screen_control_header_button, should_request_interactive,
 };
+use crate::ui::panes::CONTENT_SCROLL_KEY;
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
-const VIEWER_CANVAS_H: f32 = 460.0;
-
-/// Computes the fitted letterbox rectangle `(ox, oy, draw_w, draw_h)` inside `(viewport_w, viewport_h)`.
-fn fitted_canvas_rect(
-    viewport_w: f32,
-    viewport_h: f32,
-    stream_w: u32,
-    stream_h: u32,
-) -> (f32, f32, f32, f32) {
-    let vw = if viewport_w > 1.0 { viewport_w } else { 820.0 };
-    let vh = if viewport_h > 1.0 {
-        viewport_h
-    } else {
-        VIEWER_CANVAS_H
-    };
-    let r = fit_rect(vw, vh, stream_w, stream_h);
-    if r.w <= 0.0 || r.h <= 0.0 {
-        (0.0, 0.0, vw, vh)
-    } else {
-        (r.x, r.y, r.w, r.h)
-    }
-}
+const MIN_VIEWER_CANVAS_H: f32 = 192.0;
 
 /// Prominent warning/active banner shown at the top of the Devices pane whenever this
 /// machine is actively hosting a screen-sharing stream to another peer.
@@ -181,12 +161,15 @@ fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
     {
         return None;
     }
-    let (ox, oy, draw_w, draw_h) = fitted_canvas_rect(
+    let fitted = fit_rect(
         sv.viewport_size[0],
         sv.viewport_size[1],
         sv.width,
         sv.height,
     );
+    if fitted.w <= 0.0 || fitted.h <= 0.0 {
+        return None;
+    }
     let (w, h, radius, accent, fallback_hx, fallback_hy) = match sv.cursor_shape {
         CursorShape::IBeam => (4.0, 16.0, 2.0, p.info_colors().fg, 2.0, 8.0),
         CursorShape::ResizeLeftRight => (16.0, 6.0, 3.0, p.info_colors().fg, 8.0, 3.0),
@@ -212,13 +195,13 @@ fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
         sv.cursor_scale,
         sv.width as f32,
         sv.height as f32,
-        draw_w,
-        draw_h,
+        fitted.w,
+        fitted.h,
     );
     Some(
         el().key("devices-screen-cursor")
             .inert()
-            .absolute((ox + rel_x).max(0.0), (oy + rel_y).max(0.0))
+            .absolute((fitted.x + rel_x).max(0.0), (fitted.y + rel_y).max(0.0))
             .size(w, h)
             .radius(radius)
             .fill(accent)
@@ -228,7 +211,7 @@ fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
 
 /// Embedded live zero-copy GPU screen viewer card rendered whenever a viewing session is active.
 #[must_use]
-pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
+pub(crate) fn screen_viewer_card(state: &AppState, p: Paint, viewport_height: f32) -> Option<El> {
     let sv = &state.devices.screen_viewer;
     if !sv.active && !sv.connecting {
         return None;
@@ -352,7 +335,8 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         .role("img")
         .label(format!("Remote screen from {}", sv.peer_label))
         .w_full()
-        .h(VIEWER_CANVAS_H)
+        .grow(1.0)
+        .min_h(MIN_VIEWER_CANVAS_H)
         .fill(p.bg_shell())
         .radius(p.k.radius.sm)
         .on_layout(|s: &mut AppState, rect: [f32; 4]| {
@@ -368,6 +352,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
     if let Some(ref surface) = sv.surface {
         canvas = canvas.child(
             el().key("devices-screen-native-surface")
+                .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
                 .native_surface(surface, SurfaceFit::Fit),
@@ -376,6 +361,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         canvas = canvas.child(
             col()
                 .key("devices-screen-preview-surface")
+                .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
                 .items_center()
@@ -401,12 +387,11 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         canvas = canvas.child(cursor);
     }
 
-    let mut canvas_stage = el().w_full().h(VIEWER_CANVAS_H).child(canvas);
     if (sv.active || sv.connecting) && sv.frames_rendered == 0 {
         let hint = sv.waiting_hint.clone().unwrap_or_else(|| {
             format!("If prompted on {peer_title}, approve the one-time ScreenCast dialog.")
         });
-        canvas_stage = canvas_stage.child(
+        canvas = canvas.child(
             col()
                 .key("devices-screen-waiting-overlay")
                 .absolute(0.0, 0.0)
@@ -431,6 +416,8 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
 
     let mut viewer_card = card(p)
         .key("devices-screen-viewer-card")
+        // Leave the next card visible at the scroll edge and let tall controls expand the card.
+        .min_h((viewport_height - METRICS.gap_md * 2.0).max(0.0))
         .child(header)
         .child(telemetry_strip);
     if let Some(hud) = waterfall_panel(sv, p) {
@@ -447,7 +434,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, p: Paint) -> Option<El> {
         );
     }
 
-    Some(viewer_card.child(canvas_stage))
+    Some(viewer_card.child(canvas))
 }
 
 /// 1-click **View Screen** / **Sidecar Display** (or **Stop Viewing**) buttons for one peer row.
@@ -491,9 +478,10 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
     let view_btn = Button::new("View Screen")
         .variant(ButtonVariant::Neutral)
         .disabled(!can_view || view_source.is_none())
-        .on_press(move |s: &mut AppState| {
+        .on_press_tx(move |s: &mut AppState, tx| {
             if let Some(source) = view_source {
                 dispatch_screen_start(s, &p_view, &n_view, source, request_interactive);
+                tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
             }
         })
         .build(p.k)
@@ -505,8 +493,9 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
     let sidecar_btn = Button::new("Sidecar Display")
         .variant(ButtonVariant::Neutral)
         .disabled(!can_view || view_source.is_none())
-        .on_press(move |s: &mut AppState| {
+        .on_press_tx(move |s: &mut AppState, tx| {
             dispatch_screen_start(s, &p_sidecar, &n_sidecar, "virtual", request_interactive);
+            tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
         })
         .build(p.k)
         .key(format!("devices-peer-sidecar-{}", peer.daemon))

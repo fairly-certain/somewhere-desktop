@@ -162,7 +162,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .hover_motion_within(hover_anim, hover_anim)
         .on_key_preview(handle_global_shortcut)
         .child(sidebar::view(state, p))
-        .child(panes::view(state, p, &mut layer));
+        .child(panes::view(state, cx, p, &mut layer));
 
     rune_kit::root(shell, layer)
 }
@@ -2171,6 +2171,50 @@ mod tests {
         assert!(rt.state.devices.screen_viewer.allow_input);
         assert!(rt.state.devices.screen_viewer.can_send_input());
         assert!(rt.a11y_json().contains("Control: On"));
+    }
+
+    #[test]
+    fn screen_viewer_resizes_with_devices_pane_and_maps_pointer_to_remote_screen() {
+        use plugged_in_protocol::InputKind;
+
+        let mut state = AppState::scene_devices_screen();
+        state.devices.active_screen_session = None;
+        let mut rt = Runtime::new(state, view, (860.0, 560.0), Env::new(true, 2.0));
+        let mut canvas_sizes = Vec::new();
+
+        for size in [(860.0, 560.0), (1440.0, 960.0), (1440.0, 560.0)] {
+            rt.set_viewport(size, 2.0);
+            for _ in 0..3 {
+                rt.frame(0.0);
+            }
+            let (canvas, _) = rt
+                .presented("devices-screen-canvas")
+                .expect("screen canvas");
+            let (pane, _) = rt.presented("content-scroll-area").expect("Devices pane");
+            assert!(canvas[0] >= pane[0] && canvas[0] + canvas[2] <= pane[0] + pane[2] + 0.5);
+            assert!(canvas[1] >= pane[1] && canvas[1] + canvas[3] <= pane[1] + pane[3] + 0.5);
+            canvas_sizes.push([canvas[2], canvas[3]]);
+
+            // The test stream is 16:9. Point three quarters down the fitted picture.
+            let picture_height = canvas[3].min(canvas[2] * 9.0 / 16.0);
+            let x = canvas[0] + canvas[2] * 0.5;
+            let y = canvas[1] + canvas[3] * 0.5 + picture_height * 0.25;
+            rt.state.devices.screen_viewer.input_sink.clear_recorded();
+            rt.pointer_move(x, y);
+            let event = rt
+                .state
+                .devices
+                .screen_viewer
+                .input_sink
+                .last_event()
+                .expect("remote pointer event");
+            assert_eq!(event.kind, InputKind::MouseAbs);
+            assert!(event.val_a.abs_diff(32768) <= 64);
+            assert!(event.val_b.abs_diff(49151) <= 128);
+        }
+
+        assert!(canvas_sizes[1][0] > canvas_sizes[0][0]);
+        assert!(canvas_sizes[1][1] > canvas_sizes[2][1] + 200.0);
     }
 
     #[test]

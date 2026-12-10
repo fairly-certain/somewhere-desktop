@@ -1,7 +1,7 @@
 //! Content panel chrome, page header, global inline approvals tray, centered modal dialogs,
 //! and top-right floating notification overlay.
 
-use rune::{El, col, row, text};
+use rune::{Cx, El, col, row, text};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
@@ -12,7 +12,9 @@ use crate::ui::{
     settings, settings_secrets, sharing, vpn, vpn_discover, workspace_scope,
 };
 
-pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
+pub(super) const CONTENT_SCROLL_KEY: &str = "content-scroll";
+
+pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Vec<El>) -> El {
     let title_block = col()
         .grow(1.0)
         .min_w(0.0)
@@ -78,11 +80,16 @@ pub(crate) fn view(state: &AppState, p: Paint, layer: &mut Vec<El>) -> El {
             Section::Routing => routing::view(state, p),
             Section::Operations => operations::view(state, p),
             Section::Secrets => settings_secrets::view(state, p),
-            Section::Devices => devices::view(state, p),
+            Section::Devices => {
+                let viewport_height = cx
+                    .layout_with(CONTENT_SCROLL_KEY, |rect| rect[3])
+                    .unwrap_or_default();
+                devices::view(state, p, viewport_height)
+            }
             Section::Settings => settings::view(state, p),
             Section::Machines => unreachable!(),
         };
-        scroll_pane("content-scroll-area", "content-scroll", pane, p)
+        scroll_pane("content-scroll-area", CONTENT_SCROLL_KEY, pane, p)
     };
 
     let mut panel = col()
