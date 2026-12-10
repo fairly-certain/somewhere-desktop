@@ -11,6 +11,7 @@ pub(crate) enum Section {
     Operations,
     Secrets,
     Devices,
+    Updates,
     Settings,
 }
 
@@ -25,6 +26,7 @@ impl Section {
         Self::Operations,
         Self::Secrets,
         Self::Devices,
+        Self::Updates,
         Self::Settings,
     ];
 
@@ -39,6 +41,7 @@ impl Section {
             Self::Operations => "nav-operations",
             Self::Secrets => "nav-secrets",
             Self::Devices => "nav-devices",
+            Self::Updates => "nav-updates",
             Self::Settings => "nav-settings",
         }
     }
@@ -54,6 +57,7 @@ impl Section {
             Self::Operations => "Activity",
             Self::Secrets => "Secrets",
             Self::Devices => "Devices",
+            Self::Updates => "Updates",
             Self::Settings => "Settings",
         }
     }
@@ -79,6 +83,9 @@ impl Section {
             Self::Devices => {
                 "Embedded Plugged-In KVM peer link, focus routing, and sub-millisecond input telemetry"
             }
+            Self::Updates => {
+                "Desktop and host releases, and rolling one release out across your fleet"
+            }
             Self::Settings => {
                 "Appearance, approval rules, host configuration, compute providers, and diagnostics"
             }
@@ -96,6 +103,7 @@ impl Section {
             Self::Operations => '6',
             Self::Secrets => '7',
             Self::Devices => '8',
+            Self::Updates => '9',
             Self::Settings => ',',
         }
     }
@@ -182,4 +190,11 @@ pub(crate) enum ConfirmAction {
     DeleteSecretProvider(String),
     UnbindSecret(String),
     EnableAllAutoApprove,
+    /// `host.upgrade.v1` to `target`; `coupled` also stages and restarts the desktop.
+    UpgradeHost {
+        target: String,
+        coupled: bool,
+    },
+    /// `fleet.converge.v1` with the Fleet panel's rollout.
+    ConvergeFleet,
 }

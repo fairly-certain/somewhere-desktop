@@ -45,7 +45,7 @@ snap:
 
 snap-all:
 	@mkdir -p /tmp/somewhere-desktop-snaps
-	@for scene in overview machines machines-controls federated-mesh vpn vpn-form vpn-discover vpn-code-entry operations devices devices-remote devices-screen devices-relayed linux-settings windows-settings settings-updates offline; do \
+	@for scene in overview machines machines-controls federated-mesh vpn vpn-form vpn-discover vpn-code-entry operations devices devices-remote devices-screen devices-relayed linux-settings windows-settings settings-updates updates fleet-convergence offline; do \
 		for theme in dark light; do \
 			$(CARGO) run -- --snap "/tmp/somewhere-desktop-snaps/$$scene-$$theme.png" --scene "$$scene" --theme "$$theme"; \
 		done; \

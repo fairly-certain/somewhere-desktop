@@ -11,28 +11,52 @@ use std::sync::Arc;
 use rune::AppHandle;
 use sw_client_core::{Core, CoreError, Outcome, ViewPage};
 
-use crate::backend::{BackendCommand, apply_view_page, push_notice, views};
+use super::updates_actions::{SubmitCx, UpdateCommand, submit};
+use super::updates_worker::UpdateWorker;
+use crate::backend::{apply_view_page, push_notice, views};
 use crate::state::AppState;
 use crate::updates::{
     Presence, UPDATES_VIEW, client_id_path, load_or_create_client_id, presence_input,
 };
 
-/// Runs `CheckUpdates` or `RegisterUpdateClient` on the worker thread.
-pub(super) fn handle(
-    cmd: &BackendCommand,
-    core: Option<Arc<Core>>,
-    app: &AppHandle<AppState>,
-    store_path: &str,
-) {
+/// What [`handle`] needs from the main worker.
+pub(super) struct HandleCx<'a> {
+    pub(super) core: Option<Arc<Core>>,
+    pub(super) app: &'a AppHandle<AppState>,
+    pub(super) worker_tx: &'a std::sync::mpsc::Sender<crate::backend::BackendCommand>,
+    pub(super) op_subs: &'a mut Vec<Arc<sw_client_core::Subscription>>,
+    pub(super) store_path: &'a str,
+    pub(super) updater: &'a UpdateWorker,
+}
+
+/// Runs one [`UpdateCommand`] on the worker thread (staging and the coupled flow are handed
+/// to the owned [`UpdateWorker`]).
+pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
+    let HandleCx {
+        core,
+        app,
+        worker_tx,
+        op_subs,
+        store_path,
+        updater,
+    } = cx;
+    match cmd {
+        UpdateCommand::StageDesktopUpdate(update) => return updater.stage(update),
+        UpdateCommand::RestartToApplyDesktopUpdate(staged) => return updater.apply(staged),
+        _ => {}
+    }
     let Some(core) = core else {
-        app.update(|s, _tx| s.updates.checking = false);
+        app.update(|s, _tx| {
+            s.updates.checking = false;
+            s.fleet.form.dry_run_pending = false;
+        });
         return;
     };
     match cmd {
-        BackendCommand::RegisterUpdateClient => {
-            register_and_refresh(&core, app, Path::new(store_path))
+        UpdateCommand::RegisterUpdateClient => {
+            register_and_refresh(&core, app, Path::new(store_path));
         }
-        BackendCommand::CheckUpdates => {
+        UpdateCommand::CheckUpdates => {
             let result = check(&core);
             app.update(|s, _tx| s.updates.checking = false);
             match result {
@@ -41,7 +65,29 @@ pub(super) fn handle(
             }
             refresh(&core, app);
         }
-        _ => {}
+        UpdateCommand::StartCoupledHostAndDesktopUpdate {
+            target_version,
+            channel,
+            manifest_digest,
+        } => {
+            let request = sw_client_core::HostUpgradeRequest {
+                channel,
+                manifest_digest,
+                ..sw_client_core::HostUpgradeRequest::new(target_version)
+            };
+            updater.coupled(Arc::clone(&core), request);
+        }
+        other => {
+            let mut sub_cx = SubmitCx {
+                core: &core,
+                app,
+                worker_tx,
+                op_subs,
+            };
+            if submit(&other, &mut sub_cx) {
+                refresh(&core, app);
+            }
+        }
     }
 }
 
@@ -203,7 +249,7 @@ fn is_older_daemon(err: &CoreError) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use serde_json::{Value, json};
@@ -367,15 +413,15 @@ mod tests {
         }
     }
 
-    struct Harness {
-        core: Arc<Core>,
+    pub(crate) struct Harness {
+        pub(crate) core: Arc<Core>,
         _proxy: SchemaProxy,
-        fake: Arc<FakeDaemon>,
-        store: PathBuf,
+        pub(crate) fake: Arc<FakeDaemon>,
+        pub(crate) store: PathBuf,
         _dir: tempfile::TempDir,
     }
 
-    fn start(prefix: &str, capabilities: &[(&str, Value)]) -> Harness {
+    pub(crate) fn start(prefix: &str, capabilities: &[(&str, Value)]) -> Harness {
         let dir = tempfile::Builder::new()
             .prefix(prefix)
             .tempdir_in("/tmp")

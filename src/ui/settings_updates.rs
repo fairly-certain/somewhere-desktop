@@ -1,11 +1,11 @@
 //! Settings → General "Software updates" card: this desktop's version, the host's release,
 //! and any reload or privileged step `swd` asks for. Shown once the `updates` View loads, so
-//! older daemons without it see no change. The full Updates & Fleet surface is Phase 3.
+//! older daemons without it see no change. The full Updates & Fleet surface is `Section::Updates`; this card links to it.
 
 use rune::{El, row, text};
 use rune_kit::{Button, ButtonVariant};
 
-use crate::backend::BackendCommand;
+use crate::backend::{BackendCommand, UpdateCommand};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, copy_button, kv_row, neutral_badge, status_pill, warning_banner};
@@ -42,11 +42,16 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
     .on_press(|s: &mut AppState| {
         if let Some(backend) = &s.backend {
             s.updates.checking = true;
-            backend.send(BackendCommand::CheckUpdates);
+            backend.send(BackendCommand::Update(UpdateCommand::CheckUpdates));
         }
     })
     .build(p.k)
     .key("settings-updates-check");
+    let open = Button::new("Open Updates")
+        .variant(ButtonVariant::Outline)
+        .on_press(|s: &mut AppState| s.section = crate::state::Section::Updates)
+        .build(p.k)
+        .key("settings-updates-open");
 
     let platform = host_target_key().unwrap_or("unknown platform");
     let host = match (u.host_version(), u.host_update_available()) {
@@ -69,7 +74,8 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
                         .grow(1.0),
                 )
                 .child(badge)
-                .child(check),
+                .child(check)
+                .child(open),
         )
         .child(kv_row(
             "This desktop",

@@ -6,7 +6,7 @@
 //! [`UpdatesConvergenceSnapshot`], picks this desktop's own presence row, and answers the
 //! questions the UI asks: is a desktop or host update available, is this build compatible with
 //! the daemon, did `swd` ask this desktop to reload (`client.reload_requested`), and is a
-//! privileged host step pending. The self-updater that acts on these answers is Phase 3.
+//! privileged host step pending. The self-updater that acts on these answers lives in [`crate::updater`].
 
 use std::path::{Path, PathBuf};
 
@@ -73,6 +73,8 @@ pub(crate) struct UpdatesState {
     op_pending_privileged: Option<String>,
     /// An `updates.check.v1` request is in flight.
     pub(crate) checking: bool,
+    /// The self-updater: install method, download/stage phase and the coupled host flow.
+    pub(crate) self_update: crate::updater::SelfUpdater,
 }
 
 impl UpdatesState {

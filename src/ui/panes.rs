@@ -9,7 +9,7 @@ use crate::ui::notice::{notice_banner, overlay_toast_region};
 use crate::ui::shared::{mount_confirm_dialog, offline_banner, scroll_pane};
 use crate::ui::{
     decisions, devices, devices_custody, machines, operations, overview, routing, secrets_modals,
-    settings, settings_secrets, sharing, vpn, vpn_discover, workspace_scope,
+    settings, settings_secrets, sharing, updates, vpn, vpn_discover, workspace_scope,
 };
 
 pub(super) const CONTENT_SCROLL_KEY: &str = "content-scroll";
@@ -81,6 +81,7 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
             Section::Operations => operations::view(state, p),
             Section::Secrets => settings_secrets::view(state, p),
             Section::Devices => devices::view(state, cx, p),
+            Section::Updates => updates::view(state, p),
             Section::Settings => settings::view(state, p),
             Section::Machines => unreachable!(),
         };

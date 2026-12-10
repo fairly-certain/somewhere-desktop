@@ -29,6 +29,9 @@ mod settings_updates;
 mod shared;
 mod sharing;
 mod sidebar;
+mod sidebar_update;
+mod updates;
+mod updates_fleet;
 mod vpn;
 mod vpn_discover;
 mod vpn_gateway;
@@ -87,6 +90,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         if let Some(worker) = &state.backend {
             worker.send(crate::backend::BackendCommand::RefreshDeviceSeats);
         }
+        return true;
+    }
+    if ev.is_command('9') {
+        state.section = Section::Updates;
         return true;
     }
     if ev.is_command(',') {
@@ -1520,7 +1527,7 @@ mod tests {
         };
 
         type SceneFactory = (&'static str, fn() -> AppState);
-        let scenes: [SceneFactory; 17] = [
+        let scenes: [SceneFactory; 19] = [
             ("overview", AppState::scene_overview),
             ("machines", AppState::scene_machines),
             ("machines-controls", AppState::scene_machines_controls),
@@ -1538,6 +1545,8 @@ mod tests {
             ("linux-settings", AppState::scene_linux_settings),
             ("windows-settings", AppState::scene_windows_settings),
             ("offline", AppState::scene_offline),
+            ("updates", AppState::scene_updates),
+            ("fleet-convergence", AppState::scene_fleet_convergence),
         ];
         for (scene_name, make_scene) in scenes {
             for dark in [true, false] {

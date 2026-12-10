@@ -14,6 +14,8 @@ mod errors;
 mod fixtures;
 mod fixtures_devices;
 mod fixtures_mesh;
+mod fixtures_updates;
+mod fleet;
 mod format;
 mod host_approvals;
 mod host_config;
@@ -37,6 +39,7 @@ mod secrets_actions;
 mod state;
 mod state_activity;
 mod state_logs;
+mod state_updates;
 mod theme;
 mod ui;
 mod updater;
@@ -117,6 +120,10 @@ fn main() {
             *s = AppState::scene_windows_settings()
         }),
         ("offline", |s| *s = AppState::scene_offline()),
+        ("updates", |s| *s = AppState::scene_updates()),
+        ("fleet-convergence", |s| {
+            *s = AppState::scene_fleet_convergence()
+        }),
         ("settings-updates", |s| {
             *s = AppState::scene_linux_settings();
             s.updates = crate::updates::UpdatesState::fixture();

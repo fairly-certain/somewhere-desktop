@@ -136,13 +136,6 @@ pub(crate) fn format_count(count: u64, singular: &str, plural: &str) -> String {
 
 /// Formats a byte count with binary units (`"512 B"`, `"1.5 MiB"`).
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the self-updater UI in the next Phase 3 commit"
-    )
-)]
 pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {

@@ -124,6 +124,8 @@ pub(crate) struct AppState {
     pub(crate) devices: DevicesState,
     /// Release, presence and reload state folded from the `updates` View.
     pub(crate) updates: crate::updates::UpdatesState,
+    /// Peer releases and the rollout form for Fleet Convergence.
+    pub(crate) fleet: crate::fleet::FleetState,
 
     pub(crate) backend: Option<BackendHandle>,
 }
@@ -211,6 +213,7 @@ impl Default for AppState {
             confirm_action: None,
             devices: DevicesState::default(),
             updates: crate::updates::UpdatesState::default(),
+            fleet: crate::fleet::FleetState::default(),
             backend: None,
         }
     }

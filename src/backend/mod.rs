@@ -10,6 +10,8 @@ mod devices;
 mod listeners;
 pub(crate) mod repair;
 pub(crate) mod updates;
+mod updates_actions;
+mod updates_worker;
 pub(crate) mod views;
 mod worker;
 mod worker_submit;
@@ -22,6 +24,7 @@ use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, OperationRecord, ViewPage, default_config};
 
 pub(crate) use custody::SeatCommand;
+pub(crate) use updates_actions::UpdateCommand;
 
 use crate::model::{DaemonStatus, ProxyStatusView, ResolvedPreview};
 use crate::prefs::DesktopPrefs;
@@ -129,10 +132,8 @@ pub(crate) enum BackendCommand {
     },
     /// Zero-trust seat custody and live stress commands (ADR-006, Wave 6).
     DeviceSeat(SeatCommand),
-    /// Ask `swd` to check its release channel (`updates.check.v1`), then re-read `updates`.
-    CheckUpdates,
-    /// Register this desktop's presence (`updates.client.register.v1`) on connect/reconnect.
-    RegisterUpdateClient,
+    /// Desktop self-update, host upgrade and fleet-convergence commands.
+    Update(UpdateCommand),
     Shutdown,
 }
 
@@ -323,6 +324,7 @@ pub(crate) fn apply_view_page_scoped(
                 let peers = decode_ingress::decode_peers(&page);
                 s.peer_names = decode_ingress::peer_names_map(&peers);
                 s.peer_reachable = decode_ingress::peer_reachable_map(&peers);
+                s.fleet.peers = crate::fleet::decode_peer_releases(&page);
             }
             "contexts" => {
                 if let Some(active) = decode::decode_active_context(&page) {

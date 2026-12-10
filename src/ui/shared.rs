@@ -338,6 +338,9 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                 Some(&icons::TRASH),
                 false,
             ),
+            ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet => {
+                crate::ui::updates::confirm_copy(state, action)
+            }
             ConfirmAction::EnableAllAutoApprove => (
                 "Enable All non-MFA auto-approval?".to_owned(),
                 "Future daemon approval prompts—including machine deletions, reverts, and VPN profile deletions—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
@@ -394,6 +397,9 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                 }
                 ConfirmAction::UnbindSecret(name) => {
                     s.submit_secret_unbind(name);
+                }
+                ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet => {
+                    s.run_update_confirm(&action_clone);
                 }
                 ConfirmAction::EnableAllAutoApprove => {
                     s.set_auto_approve(crate::prefs::AutoApproveMode::All);

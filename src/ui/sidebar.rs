@@ -7,8 +7,8 @@ use crate::platform::HostOs;
 use crate::prefs::AutoApproveMode;
 use crate::state::{AppState, Section, SettingsPane};
 use crate::theme::{METRICS, Paint};
-use crate::ui::icons;
 use crate::ui::shared::selection_bar;
+use crate::ui::{icons, sidebar_update};
 
 fn status_dot(color: rune::Color) -> El {
     el().size(METRICS.dot_size, METRICS.dot_size)
@@ -35,6 +35,7 @@ fn section_icon(section: Section) -> &'static Icon {
         Section::Operations => &icons::OPERATIONS,
         Section::Secrets => &icons::SECRETS,
         Section::Devices => &icons::DEVICES,
+        Section::Updates => &icons::UPDATES,
         Section::Settings => &icons::SETTINGS,
     }
 }
@@ -191,6 +192,21 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
                 )
             }
         }
+        Section::Updates => match sidebar_update::nav_badge(state) {
+            Some((label, urgent)) => (
+                Some(nav_pill(
+                    label.into(),
+                    Some(if urgent {
+                        p.warning_colors()
+                    } else {
+                        p.info_colors()
+                    }),
+                    p,
+                )),
+                Some(label),
+            ),
+            None => (None, None),
+        },
         _ => (None, None),
     };
 
@@ -328,6 +344,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             Section::Devices,
             state.section == Section::Devices,
             p,
+        ))
+        .child(section_group_label("FLEET", p))
+        .child(nav_item(
+            state,
+            Section::Updates,
+            state.section == Section::Updates,
+            p,
         ));
 
     let mut footer = col()
@@ -400,16 +423,16 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     };
     footer = footer.child(text(mode_caption).font(p.k.ty.small).color(p.muted()));
 
-    let footer_stack = col()
-        .w_full()
-        .gap(METRICS.gap_xs)
-        .child(footer)
-        .child(nav_item(
-            state,
-            Section::Settings,
-            state.section == Section::Settings,
-            p,
-        ));
+    let mut footer_stack = col().w_full().gap(METRICS.gap_xs);
+    if let Some(update) = sidebar_update::control(state, p) {
+        footer_stack = footer_stack.child(update);
+    }
+    let footer_stack = footer_stack.child(footer).child(nav_item(
+        state,
+        Section::Settings,
+        state.section == Section::Settings,
+        p,
+    ));
 
     col()
         .key("sidebar")

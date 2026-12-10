@@ -88,6 +88,10 @@ pub(crate) fn run_worker(
         app.clone(),
         screen_surface,
     ));
+    let update_worker = super::updates_worker::UpdateWorker::start(
+        app.clone(),
+        std::path::PathBuf::from(&config.store_path),
+    );
     let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
     let mut presleep_woke = false;
 
@@ -551,9 +555,17 @@ pub(crate) fn run_worker(
                 let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
                 custody::handle(cmd, &device_worker, core, &app, &config.store_path);
             }
-            cmd @ (BackendCommand::CheckUpdates | BackendCommand::RegisterUpdateClient) => {
+            BackendCommand::Update(cmd) => {
                 let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
-                super::updates::handle(&cmd, core, &app, &config.store_path);
+                let cx = super::updates::HandleCx {
+                    core,
+                    app: &app,
+                    worker_tx: &worker_tx,
+                    op_subs: &mut op_subs,
+                    store_path: &config.store_path,
+                    updater: &update_worker,
+                };
+                super::updates::handle(cmd, cx);
             }
             BackendCommand::Shutdown => break,
         }
