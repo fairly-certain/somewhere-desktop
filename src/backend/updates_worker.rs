@@ -106,7 +106,7 @@ fn run(
     while let Ok(task) = rx.recv() {
         match task {
             Task::Stage(update) => {
-                drop(stage_desktop(app, &install, &update));
+                drop(stage_desktop(app, &install, &update, None));
             }
             Task::Apply(staged) => apply(app, &staged),
             Task::Coupled {
@@ -133,13 +133,19 @@ fn set_phase(app: &AppHandle<AppState>, phase: SelfUpdatePhase) {
     app.update(move |s, _tx| s.updates.self_update.phase = phase);
 }
 
-/// Downloads, verifies and stages `update`, reporting each phase to the UI.
+/// Downloads, verifies and stages `update`, reporting each phase to the UI. With `budget`,
+/// the download must finish within it (the coupled flow passes what is left of its
+/// deadline); a zero budget fails at once.
 pub(super) fn stage_desktop(
     app: &AppHandle<AppState>,
     install: &InstallMethod,
     update: &DesktopUpdate,
+    budget: Option<std::time::Duration>,
 ) -> Result<(), String> {
     let version = update.version.clone();
+    if budget.is_some_and(|b| b.is_zero()) {
+        return Err("No time is left to download the desktop update.".into());
+    }
     let result = (|| {
         let platform = Platform::current().ok_or("This platform can't update itself.")?;
         // Held until the release is staged: another launch's cleanup skips this install.
@@ -168,7 +174,7 @@ pub(super) fn stage_desktop(
             }
         };
         let staged = fetch_release(
-            &HttpsFetcher::new(),
+            &budget.map_or_else(HttpsFetcher::new, HttpsFetcher::with_global_timeout),
             &update.download,
             &scratch,
             &mut progress,

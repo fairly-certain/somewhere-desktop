@@ -123,6 +123,9 @@ pub(crate) trait Fetch {
     fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>), String>;
 }
 
+/// How long one download may take when the caller has no deadline of its own.
+const DEFAULT_GLOBAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 /// The real fetcher: ureq over rustls (ring) with the WebPKI roots, HTTPS-only on every hop.
 #[derive(Debug)]
 pub(crate) struct HttpsFetcher {
@@ -131,11 +134,19 @@ pub(crate) struct HttpsFetcher {
 
 impl HttpsFetcher {
     #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::with_global_timeout(DEFAULT_GLOBAL_TIMEOUT)
+    }
+
+    /// A fetcher whose every call (connect, response and the whole body) must finish within
+    /// `timeout`, so a caller with its own deadline passes what is left of it. The connect and
+    /// response timeouts never exceed it either.
+    #[must_use]
     #[expect(
         deprecated,
         reason = "ring keeps aws-lc-rs/cmake out of the build; release trust rests on the pinned signature and SHA-256, not on post-quantum TLS"
     )]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_global_timeout(timeout: Duration) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
             .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .build();
@@ -146,9 +157,9 @@ impl HttpsFetcher {
                 "somewhere-desktop/{}",
                 crate::updates::current_desktop_version()
             ))
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .timeout_global(Some(Duration::from_secs(30 * 60)))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(20))))
+            .timeout_recv_response(Some(timeout.min(Duration::from_secs(60))))
+            .timeout_global(Some(timeout))
             .tls_config(tls)
             .build();
         Self {
@@ -449,6 +460,14 @@ pub(crate) mod tests {
                 .open("http://dl.example.com/artifact")
                 .is_err()
         );
+        // A caller's remaining budget bounds the whole call, connect and response included.
+        let short = HttpsFetcher::with_global_timeout(Duration::from_secs(5));
+        let t = short.agent.config().timeouts();
+        assert_eq!(t.global, Some(Duration::from_secs(5)));
+        assert_eq!(t.connect, Some(Duration::from_secs(5)));
+        assert_eq!(t.recv_response, Some(Duration::from_secs(5)));
+        let t = HttpsFetcher::new().agent.config().timeouts();
+        assert_eq!(t.global, Some(DEFAULT_GLOBAL_TIMEOUT));
         let sig_bad = download(
             url,
             &[2u8; 4096],

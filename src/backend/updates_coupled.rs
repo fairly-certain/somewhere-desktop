@@ -8,7 +8,9 @@
 //! `current_version` equal to the target, and the pinned `manifest_digest` and channel when
 //! the request named them. A reload request left on the old host's row is never evidence.
 //! When the Operation can't be read because `swd` restarted mid-upgrade, the flow reconciles
-//! from that same evidence. The whole flow runs against one monotonic deadline.
+//! from that same evidence. The whole flow, host wait and desktop download together, runs
+//! against one monotonic deadline: a late confirmation is refused, and the download gets
+//! only what is left of it.
 //!
 //! Every event is tagged with the `request_id` the UI reserved, so a superseded request's late
 //! events are dropped ([`crate::updater::SelfUpdater::coupled_event`]).
@@ -118,7 +120,9 @@ pub(super) fn run(
             s.updates.self_update.coupled_event(id, event);
         });
     };
-    let expired = || now_monotonic().saturating_duration_since(started) > BUDGET;
+    // What is left of the deadline; the host wait and the desktop download share it.
+    let remaining = || BUDGET.saturating_sub(now_monotonic().saturating_duration_since(started));
+    let expired = || remaining().is_zero();
     let expect = HostExpectation::of(&job.request);
     let op_id = match core.submit_host_upgrade(&job.request, None) {
         Ok(sub) if sub.outcome == Outcome::Accepted => {
@@ -178,6 +182,10 @@ pub(super) fn run(
             Ok(_) => {}
             Err(_) => {
                 if let Some(found) = live_host_release(core, &expect, &client_id) {
+                    // A result that arrives after the deadline is not accepted.
+                    if expired() {
+                        return advance(timed_out());
+                    }
                     advance(CoupledEvent::HostSettled {
                         succeeded: true,
                         error: None,
@@ -198,6 +206,9 @@ pub(super) fn run(
             .take()
             .or_else(|| live_host_release(core, &expect, &client_id))
         {
+            if expired() {
+                return advance(timed_out());
+            }
             break found;
         }
         if expired() || stopped(stop) {
@@ -209,7 +220,9 @@ pub(super) fn run(
         desktop_version: desktop.as_ref().map(|d| d.version.clone()),
     });
     if let Some(update) = desktop {
-        match super::updates_worker::stage_desktop(app, install, &update) {
+        // The download gets only what is left of the same deadline.
+        let budget = Some(remaining());
+        match super::updates_worker::stage_desktop(app, install, &update, budget) {
             Ok(()) => advance(CoupledEvent::DesktopStaged),
             Err(e) => advance(CoupledEvent::DesktopFailed(e)),
         }
