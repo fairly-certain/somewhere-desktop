@@ -11,6 +11,7 @@ mod listeners;
 pub(crate) mod repair;
 pub(crate) mod updates;
 mod updates_actions;
+mod updates_coupled;
 mod updates_worker;
 pub(crate) mod views;
 mod worker;
@@ -169,8 +170,9 @@ impl fmt::Debug for BackendHandle {
 }
 
 impl BackendHandle {
-    pub(crate) fn send(&self, cmd: BackendCommand) {
-        drop(self.tx.send(cmd));
+    /// Sends `cmd` to the worker; `false` when the worker has stopped.
+    pub(crate) fn send(&self, cmd: BackendCommand) -> bool {
+        self.tx.send(cmd).is_ok()
     }
 
     /// Signals shutdown and waits up to 800 ms for the worker & active screen viewer to flush

@@ -12,6 +12,11 @@
 //! desktop's own download → verify → stage → apply flow, and [`CoupledUpdatePhase`] for
 //! "Update Host & Desktop" (`host.upgrade.v1`, wait for `swd` to come back on the new
 //! release, then stage the matching desktop and offer a restart).
+//!
+//! The UI reserves the coupled flow ([`SelfUpdater::begin_coupled`] → `Starting`) before it
+//! sends anything, so a second submit and a standalone desktop stage are refused while it
+//! runs ([`SelfUpdater::is_update_busy`]). Every worker event carries the `request_id` it
+//! was started with; [`SelfUpdater::coupled_event`] drops events from a superseded request.
 
 #![expect(
     dead_code,
@@ -110,6 +115,11 @@ impl SelfUpdatePhase {
 pub(crate) enum CoupledUpdatePhase {
     #[default]
     Idle,
+    /// Reserved by the UI; the worker has not yet admitted `host.upgrade.v1`.
+    Starting {
+        request_id: u64,
+        target_version: String,
+    },
     UpgradingHost {
         target_version: String,
         op_id: String,
@@ -141,8 +151,8 @@ pub(crate) enum CoupledEvent {
         succeeded: bool,
         error: Option<String>,
     },
-    /// `swd` answered on the new release; `desktop_version` is the matching desktop release
-    /// the catalogue offers this client, if any.
+    /// The live `updates` View reports the target host release (and pinned digest);
+    /// `desktop_version` is the desktop release that confirmed row offers this client, if any.
     HostReloaded {
         desktop_version: Option<String>,
     },
@@ -159,7 +169,8 @@ impl CoupledUpdatePhase {
     pub(crate) const fn is_active(&self) -> bool {
         matches!(
             self,
-            Self::UpgradingHost { .. }
+            Self::Starting { .. }
+                | Self::UpgradingHost { .. }
                 | Self::WaitingForHostReload { .. }
                 | Self::StagingDesktop { .. }
         )
@@ -172,7 +183,7 @@ impl CoupledUpdatePhase {
         match (self, event) {
             (_, E::Reset) => Self::Idle,
             (
-                Self::Idle | Self::Failed { .. } | Self::ReadyToRestart { .. },
+                Self::Starting { .. },
                 E::HostSubmitted {
                     target_version,
                     op_id,
@@ -225,6 +236,9 @@ impl CoupledUpdatePhase {
     pub(crate) fn status_line(&self) -> Option<String> {
         Some(match self {
             Self::Idle => return None,
+            Self::Starting { target_version, .. } => {
+                format!("Asking the host to update to {target_version}…")
+            }
             Self::UpgradingHost { target_version, .. } => {
                 format!("Updating the host to {target_version}…")
             }
@@ -252,9 +266,41 @@ pub(crate) struct SelfUpdater {
     pub(crate) coupled: CoupledUpdatePhase,
     /// The verified release `RestartToApplyDesktopUpdate` swaps in.
     pub(crate) staged: Option<StagedRelease>,
+    /// The `request_id` of the newest coupled flow; events from older ones are dropped.
+    pub(crate) coupled_request: u64,
 }
 
 impl SelfUpdater {
+    /// True while a desktop download/verify/apply or a coupled host flow runs: one update at
+    /// a time.
+    #[must_use]
+    pub(crate) const fn is_update_busy(&self) -> bool {
+        self.phase.is_busy() || self.coupled.is_active()
+    }
+
+    /// Reserves the coupled flow for `target_version` before anything is sent. Returns the
+    /// new `request_id`, or why another update blocks it.
+    pub(crate) fn begin_coupled(&mut self, target_version: &str) -> Result<u64, String> {
+        if self.is_update_busy() {
+            return Err("Another update is already running. Wait for it to finish.".into());
+        }
+        self.coupled_request += 1;
+        self.coupled = CoupledUpdatePhase::Starting {
+            request_id: self.coupled_request,
+            target_version: target_version.to_owned(),
+        };
+        Ok(self.coupled_request)
+    }
+
+    /// Applies a worker event for `request_id`; `false` (and no change) for a stale request.
+    pub(crate) fn coupled_event(&mut self, request_id: u64, event: CoupledEvent) -> bool {
+        if request_id != self.coupled_request {
+            return false;
+        }
+        self.coupled = self.coupled.advance(event);
+        true
+    }
+
     /// True when a staged release is ready for a restart.
     #[must_use]
     pub(crate) fn restart_ready(&self) -> bool {
@@ -273,9 +319,21 @@ mod tests {
         }
     }
 
+    fn starting() -> CoupledUpdatePhase {
+        CoupledUpdatePhase::Starting {
+            request_id: 1,
+            target_version: "0.45.0".into(),
+        }
+    }
+
     #[test]
     fn coupled_happy_path_reaches_ready_to_restart() {
-        let p = CoupledUpdatePhase::Idle.advance(submitted());
+        assert!(starting().is_active());
+        assert_eq!(
+            CoupledUpdatePhase::Idle.advance(submitted()),
+            CoupledUpdatePhase::Idle
+        );
+        let p = starting().advance(submitted());
         assert_eq!(
             p,
             CoupledUpdatePhase::UpgradingHost {
@@ -316,7 +374,7 @@ mod tests {
 
     #[test]
     fn coupled_failures_aborts_and_ignored_events() {
-        let up = CoupledUpdatePhase::Idle.advance(submitted());
+        let up = starting().advance(submitted());
         assert_eq!(
             up.advance(CoupledEvent::HostSettled {
                 succeeded: false,
@@ -342,10 +400,17 @@ mod tests {
             CoupledUpdatePhase::Idle.advance(CoupledEvent::Abort("x".into())),
             CoupledUpdatePhase::Idle
         );
-        // A second submit while running is ignored; after a failure it retries.
+        // A second submit while running is ignored, and only a reserved flow admits one.
         assert_eq!(up.advance(submitted()), up);
         let failed = CoupledUpdatePhase::Failed { error: "x".into() };
-        assert!(failed.advance(submitted()).is_active());
+        assert_eq!(failed.advance(submitted()), failed);
+        // A refused or failed submission fails the reserved flow directly.
+        assert_eq!(
+            starting().advance(CoupledEvent::Abort("refused".into())),
+            CoupledUpdatePhase::Failed {
+                error: "refused".into()
+            }
+        );
         // A host update with no matching desktop release finishes quietly.
         let waiting = CoupledUpdatePhase::WaitingForHostReload {
             host_version: "0.45.0".into(),
@@ -369,6 +434,47 @@ mod tests {
             staging.advance(CoupledEvent::Reset),
             CoupledUpdatePhase::Idle
         );
+    }
+
+    #[test]
+    fn begin_coupled_reserves_one_update_and_drops_stale_events() {
+        let mut u = SelfUpdater::default();
+        let first = u.begin_coupled("0.45.0").unwrap();
+        assert!(u.is_update_busy());
+        assert!(
+            matches!(u.coupled, CoupledUpdatePhase::Starting { request_id, .. } if request_id == first)
+        );
+        // A duplicate coupled submit is refused while the first is reserved or running.
+        assert!(u.begin_coupled("0.45.0").is_err());
+        assert!(u.coupled_event(first, submitted()));
+        assert!(u.begin_coupled("0.46.0").is_err());
+
+        // The first request fails; a retry supersedes it.
+        assert!(u.coupled_event(first, CoupledEvent::Abort("timed out".into())));
+        assert!(!u.is_update_busy());
+        let second = u.begin_coupled("0.45.0").unwrap();
+        assert!(second > first);
+        // A late event from the superseded request changes nothing.
+        let before = u.coupled.clone();
+        assert!(!u.coupled_event(
+            first,
+            CoupledEvent::HostSettled {
+                succeeded: true,
+                error: None
+            }
+        ));
+        assert!(!u.coupled_event(first, CoupledEvent::Abort("stale".into())));
+        assert_eq!(u.coupled, before);
+        assert!(u.coupled_event(second, submitted()));
+
+        // A desktop download in flight blocks a coupled start too.
+        let mut busy = SelfUpdater {
+            phase: SelfUpdatePhase::Verifying {
+                version: "0.3.0".into(),
+            },
+            ..SelfUpdater::default()
+        };
+        assert!(busy.is_update_busy() && busy.begin_coupled("0.45.0").is_err());
     }
 
     #[test]

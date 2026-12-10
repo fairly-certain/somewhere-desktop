@@ -24,31 +24,39 @@ impl UpdateCommand {
 }
 
 impl AppState {
-    /// Sends `cmd` to the worker. Offline is refused; a preview records a fixture Operation.
-    pub(crate) fn send_update(&mut self, cmd: UpdateCommand, summary: &str) {
+    /// Sends `cmd` to the worker; `false` when it was not sent. Offline is refused; a preview
+    /// records a fixture Operation.
+    pub(crate) fn send_update(&mut self, cmd: UpdateCommand, summary: &str) -> bool {
         if !self.is_live() {
             self.set_error("Daemon is offline; cached views are read-only.");
-            return;
+            return false;
         }
         if let Some(backend) = &self.backend {
-            backend.send(BackendCommand::Update(cmd));
+            if !backend.send(BackendCommand::Update(cmd)) {
+                self.set_error(format!("Couldn't send {summary}: the worker has stopped."));
+                return false;
+            }
             self.set_toast(format!("Sending {summary}…"));
-            return;
+            return true;
         }
         let Some(capability) = cmd.capability() else {
             self.set_toast(format!("Preview: {summary} needs a live daemon."));
-            return;
+            return true;
         };
         let id = format!("op_fixture_{}", self.operations.len() + 1);
-        if let UpdateCommand::StartCoupledHostAndDesktopUpdate { target_version, .. } = &cmd {
-            self.updates.self_update.coupled =
-                self.updates
-                    .self_update
-                    .coupled
-                    .advance(CoupledEvent::HostSubmitted {
-                        target_version: target_version.clone(),
-                        op_id: id.clone(),
-                    });
+        if let UpdateCommand::StartCoupledHostAndDesktopUpdate {
+            target_version,
+            request_id,
+            ..
+        } = &cmd
+        {
+            self.updates.self_update.coupled_event(
+                *request_id,
+                CoupledEvent::HostSubmitted {
+                    target_version: target_version.clone(),
+                    op_id: id.clone(),
+                },
+            );
         }
         self.triggered_operations.insert(id.clone());
         self.operations.insert(
@@ -72,6 +80,7 @@ impl AppState {
         );
         self.operations.truncate(MAX_OPERATIONS);
         self.set_toast(format!("Submitted {summary}"));
+        true
     }
 
     /// Downloads, verifies and stages the catalogue's desktop release.
@@ -81,7 +90,8 @@ impl AppState {
             self.set_error("No desktop update is available for this platform.");
             return;
         };
-        if self.updates.self_update.phase.is_busy() {
+        if self.updates.self_update.is_update_busy() {
+            self.set_error("Another update is already running. Wait for it to finish.");
             return;
         }
         if self.backend.is_some() {
@@ -92,7 +102,9 @@ impl AppState {
             };
         }
         let summary = format!("Download Somewhere Desktop {}", update.version);
-        self.send_update(UpdateCommand::StageDesktopUpdate(update), &summary);
+        if !self.send_update(UpdateCommand::StageDesktopUpdate(update), &summary) {
+            self.updates.self_update.phase = SelfUpdatePhase::Idle;
+        }
     }
 
     /// Swaps in the staged release and restarts.
@@ -101,6 +113,10 @@ impl AppState {
             self.set_error("No desktop update is staged yet.");
             return;
         };
+        if self.updates.self_update.is_update_busy() {
+            self.set_error("Another update is still running. Wait for it to finish.");
+            return;
+        }
         let summary = format!("Restart into Somewhere Desktop {}", staged.version);
         self.send_update(UpdateCommand::RestartToApplyDesktopUpdate(staged), &summary);
     }
@@ -116,27 +132,44 @@ impl AppState {
             ConfirmAction::UpgradeHost {
                 target,
                 coupled: true,
-            } => self.send_update(
-                UpdateCommand::StartCoupledHostAndDesktopUpdate {
-                    target_version: target.clone(),
-                    channel,
-                    manifest_digest: digest,
-                },
-                &format!("Update Host & Desktop to {target}"),
-            ),
+            } => {
+                // Reserve the flow before sending, so a duplicate submit or a standalone desktop
+                // stage is refused while this one is in flight.
+                let request_id = match self.updates.self_update.begin_coupled(target) {
+                    Ok(id) => id,
+                    Err(err) => return self.set_error(err),
+                };
+                let sent = self.send_update(
+                    UpdateCommand::StartCoupledHostAndDesktopUpdate {
+                        request_id,
+                        target_version: target.clone(),
+                        channel,
+                        manifest_digest: digest,
+                    },
+                    &format!("Update Host & Desktop to {target}"),
+                );
+                if !sent {
+                    self.updates.self_update.coupled_event(
+                        request_id,
+                        CoupledEvent::Abort("The update request couldn't be sent.".into()),
+                    );
+                }
+            }
             ConfirmAction::UpgradeHost {
                 target,
                 coupled: false,
-            } => self.send_update(
-                UpdateCommand::SubmitHostUpgrade {
-                    target_version: target.clone(),
-                    host: None,
-                    channel,
-                    manifest_digest: digest,
-                    dry_run: false,
-                },
-                &format!("Host upgrade to {target}"),
-            ),
+            } => {
+                self.send_update(
+                    UpdateCommand::SubmitHostUpgrade {
+                        target_version: target.clone(),
+                        host: None,
+                        channel,
+                        manifest_digest: digest,
+                        dry_run: false,
+                    },
+                    &format!("Host upgrade to {target}"),
+                );
+            }
             ConfirmAction::ConvergeFleet(plan) => {
                 let request = plan.to_request();
                 let summary = format!("Fleet convergence to {}", request.target_version);

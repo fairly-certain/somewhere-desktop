@@ -40,7 +40,10 @@ pub(crate) enum UpdateCommand {
         dry_run: bool,
     },
     /// `host.upgrade.v1`, wait for `swd` on the new release, then stage the matching desktop.
+    /// `request_id` tags every event the worker sends back (see
+    /// [`crate::updater::SelfUpdater::coupled_event`]).
     StartCoupledHostAndDesktopUpdate {
+        request_id: u64,
         target_version: String,
         channel: Option<String>,
         manifest_digest: Option<String>,

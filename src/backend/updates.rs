@@ -46,9 +46,19 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
         _ => {}
     }
     let Some(core) = core else {
-        app.update(|s, _tx| {
+        let coupled = match &cmd {
+            UpdateCommand::StartCoupledHostAndDesktopUpdate { request_id, .. } => Some(*request_id),
+            _ => None,
+        };
+        app.update(move |s, _tx| {
             s.updates.checking = false;
             s.fleet.form.dry_run_pending = false;
+            if let Some(id) = coupled {
+                s.updates.self_update.coupled_event(
+                    id,
+                    crate::updater::CoupledEvent::Abort("The daemon is not connected.".into()),
+                );
+            }
         });
         return;
     };
@@ -66,6 +76,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
             refresh(&core, app);
         }
         UpdateCommand::StartCoupledHostAndDesktopUpdate {
+            request_id,
             target_version,
             channel,
             manifest_digest,
@@ -75,7 +86,16 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                 manifest_digest,
                 ..sw_client_core::HostUpgradeRequest::new(target_version)
             };
-            updater.coupled(Arc::clone(&core), request);
+            if !updater.coupled(Arc::clone(&core), request, request_id) {
+                app.update(move |s, _tx| {
+                    s.updates.self_update.coupled_event(
+                        request_id,
+                        crate::updater::CoupledEvent::Abort(
+                            "The updater thread has stopped. Restart Somewhere Desktop.".into(),
+                        ),
+                    );
+                });
+            }
         }
         other => {
             let mut sub_cx = SubmitCx {

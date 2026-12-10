@@ -5,23 +5,17 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use rune::AppHandle;
-use sw_client_core::{Core, HostUpgradeRequest, Outcome};
+use sw_client_core::{Core, HostUpgradeRequest};
 
-use super::views;
 use crate::state::AppState;
 use crate::updater::download::{HttpsFetcher, fetch_release};
 use crate::updater::stage::{self, Platform};
 use crate::updater::verify::{TrustAnchors, run_tool};
-use crate::updater::{CoupledEvent, InstallMethod, SelfUpdatePhase, StagedRelease, fsops};
-use crate::updates::{DesktopUpdate, Presence, UPDATES_VIEW, UpdatesState, client_id_path};
+use crate::updater::{InstallMethod, SelfUpdatePhase, StagedRelease, fsops};
+use crate::updates::DesktopUpdate;
 
-/// How long the coupled flow waits for the host upgrade Operation, then for `swd` to return.
-const HOST_OP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const HOST_RELOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const POLL: Duration = Duration::from_secs(1);
 /// Progress is pushed to the UI at most once per this many bytes.
 const PROGRESS_STEP: u64 = 512 * 1024;
 
@@ -31,6 +25,7 @@ enum Task {
     Coupled {
         core: Arc<Core>,
         request: HostUpgradeRequest,
+        request_id: u64,
     },
     Shutdown,
 }
@@ -69,8 +64,20 @@ impl UpdateWorker {
         drop(self.tx.send(Task::Apply(staged)));
     }
 
-    pub(super) fn coupled(&self, core: Arc<Core>, request: HostUpgradeRequest) {
-        drop(self.tx.send(Task::Coupled { core, request }));
+    /// Hands the coupled flow to the thread; `false` when the thread has stopped.
+    pub(super) fn coupled(
+        &self,
+        core: Arc<Core>,
+        request: HostUpgradeRequest,
+        request_id: u64,
+    ) -> bool {
+        self.tx
+            .send(Task::Coupled {
+                core,
+                request,
+                request_id,
+            })
+            .is_ok()
     }
 }
 
@@ -102,7 +109,21 @@ fn run(
                 drop(stage_desktop(app, &install, &update));
             }
             Task::Apply(staged) => apply(app, &staged),
-            Task::Coupled { core, request } => coupled(app, &install, &core, request, stop, store),
+            Task::Coupled {
+                core,
+                request,
+                request_id,
+            } => super::updates_coupled::run(
+                app,
+                &install,
+                &core,
+                &super::updates_coupled::Coupled {
+                    request,
+                    request_id,
+                },
+                stop,
+                store,
+            ),
             Task::Shutdown => break,
         }
     }
@@ -113,7 +134,7 @@ fn set_phase(app: &AppHandle<AppState>, phase: SelfUpdatePhase) {
 }
 
 /// Downloads, verifies and stages `update`, reporting each phase to the UI.
-fn stage_desktop(
+pub(super) fn stage_desktop(
     app: &AppHandle<AppState>,
     install: &InstallMethod,
     update: &DesktopUpdate,
@@ -222,137 +243,4 @@ fn apply(app: &AppHandle<AppState>, staged: &StagedRelease) {
             });
         }
     }
-}
-
-fn advance(app: &AppHandle<AppState>, event: CoupledEvent) {
-    app.update(move |s, _tx| {
-        s.updates.self_update.coupled = s.updates.self_update.coupled.advance(event);
-    });
-}
-
-/// Waits `POLL`; `true` when the worker is shutting down.
-fn stopped(stop: &mpsc::Receiver<()>) -> bool {
-    !matches!(
-        stop.recv_timeout(POLL),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    )
-}
-
-/// `host.upgrade.v1` → wait for the Operation → wait for `swd` on the new release → stage the
-/// desktop release the catalogue now offers this client.
-fn coupled(
-    app: &AppHandle<AppState>,
-    install: &InstallMethod,
-    core: &Core,
-    request: HostUpgradeRequest,
-    stop: &mpsc::Receiver<()>,
-    store: &std::path::Path,
-) {
-    let target = request.target_version.trim().to_owned();
-    let op_id = match core.submit_host_upgrade(&request, None) {
-        Ok(sub) if sub.outcome == Outcome::Accepted => {
-            sub.operation.map(|op| op.id).unwrap_or_default()
-        }
-        Ok(sub) => {
-            let msg = sub
-                .refusal
-                .map_or_else(|| format!("ended with {:?}", sub.outcome), |r| r.message);
-            return advance(
-                app,
-                CoupledEvent::Abort(format!("The host refused the upgrade: {msg}")),
-            );
-        }
-        Err(err) => {
-            return advance(
-                app,
-                CoupledEvent::Abort(format!("Host upgrade failed: {err}")),
-            );
-        }
-    };
-    advance(
-        app,
-        CoupledEvent::HostSubmitted {
-            target_version: target.clone(),
-            op_id: op_id.clone(),
-        },
-    );
-    // The Operation may not survive `swd`'s restart; an unreadable op is a restart in progress.
-    let mut waited = Duration::ZERO;
-    while !op_id.is_empty() {
-        if let Ok(op) = core.operation(op_id.clone())
-            && op.terminal
-        {
-            let ok = op.state.eq_ignore_ascii_case("succeeded");
-            let (error, _, _) = super::decode::decode_operation_details(&op);
-            advance(
-                app,
-                CoupledEvent::HostSettled {
-                    succeeded: ok,
-                    error: error.map(|(m, _)| m),
-                },
-            );
-            if !ok {
-                return;
-            }
-            break;
-        }
-        waited += POLL;
-        if waited > HOST_OP_TIMEOUT || stopped(stop) {
-            return advance(
-                app,
-                CoupledEvent::Abort("Timed out waiting for the host upgrade.".into()),
-            );
-        }
-    }
-    if op_id.is_empty() {
-        advance(
-            app,
-            CoupledEvent::HostSettled {
-                succeeded: true,
-                error: None,
-            },
-        );
-    }
-    let client_id =
-        crate::updates::load_or_create_client_id(&client_id_path(store)).unwrap_or_default();
-    let mut waited = Duration::ZERO;
-    let desktop = loop {
-        if let Some(found) = host_reloaded(core, &target, &client_id) {
-            break found;
-        }
-        waited += POLL;
-        if waited > HOST_RELOAD_TIMEOUT || stopped(stop) {
-            return advance(
-                app,
-                CoupledEvent::Abort("swd did not come back on the new release.".into()),
-            );
-        }
-    };
-    super::updates::refresh(core, app);
-    advance(
-        app,
-        CoupledEvent::HostReloaded {
-            desktop_version: desktop.as_ref().map(|d| d.version.clone()),
-        },
-    );
-    if let Some(update) = desktop {
-        match stage_desktop(app, install, &update) {
-            Ok(()) => advance(app, CoupledEvent::DesktopStaged),
-            Err(e) => advance(app, CoupledEvent::DesktopFailed(e)),
-        }
-    }
-}
-
-/// `Some(desktop update)` once `swd` reports `target` (or asks this desktop to reload).
-fn host_reloaded(core: &Core, target: &str, client_id: &str) -> Option<Option<DesktopUpdate>> {
-    let api = core.probe().ok()?.api_max;
-    let page = views::read_full_view(core, UPDATES_VIEW, None).ok()?;
-    let mut state = UpdatesState::default();
-    state.my_client_id = client_id.to_owned();
-    state.presence = Presence::Registered;
-    state.apply_page(&page).ok()?;
-    let on_target = state
-        .host_version()
-        .is_some_and(|v| v.trim_start_matches('v') == target.trim_start_matches('v'));
-    (on_target || state.reload.is_some()).then(|| state.available_desktop_download(api))
 }
