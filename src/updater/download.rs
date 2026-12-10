@@ -11,7 +11,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sw_client_core::ClientDownload;
 
@@ -126,27 +126,59 @@ pub(crate) trait Fetch {
 /// How long one download may take when the caller has no deadline of its own.
 const DEFAULT_GLOBAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "monotonic deadline tracking for updater HTTPS downloads"
+)]
+fn now_monotonic() -> Instant {
+    Instant::now()
+}
+
 /// The real fetcher: ureq over rustls (ring) with the WebPKI roots, HTTPS-only on every hop.
+/// When constructed with [`HttpsFetcher::with_deadline`], every request (signature and artifact)
+/// recalculates its timeout from that single absolute deadline before opening a connection, so
+/// one slow call never grants the next call a fresh budget.
 #[derive(Debug)]
 pub(crate) struct HttpsFetcher {
-    agent: ureq::Agent,
+    deadline: Option<Instant>,
+    timeout: Duration,
 }
 
 impl HttpsFetcher {
     #[must_use]
     pub(crate) fn new() -> Self {
-        Self::with_global_timeout(DEFAULT_GLOBAL_TIMEOUT)
+        Self {
+            deadline: None,
+            timeout: DEFAULT_GLOBAL_TIMEOUT,
+        }
     }
 
-    /// A fetcher whose every call (connect, response and the whole body) must finish within
-    /// `timeout`, so a caller with its own deadline passes what is left of it. The connect and
-    /// response timeouts never exceed it either.
+    /// A fetcher whose calls all share one absolute monotonic `deadline`.
     #[must_use]
+    pub(crate) fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            timeout: DEFAULT_GLOBAL_TIMEOUT,
+        }
+    }
+
+    /// Time left for the next HTTPS call at `now`, or an error once the deadline has passed.
+    pub(crate) fn remaining_timeout(&self, now: Instant) -> Result<Duration, String> {
+        let Some(deadline) = self.deadline else {
+            return Ok(self.timeout);
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err("No time is left to download the desktop update.".into());
+        }
+        Ok(remaining)
+    }
+
     #[expect(
         deprecated,
         reason = "ring keeps aws-lc-rs/cmake out of the build; release trust rests on the pinned signature and SHA-256, not on post-quantum TLS"
     )]
-    pub(crate) fn with_global_timeout(timeout: Duration) -> Self {
+    fn build_agent(timeout: Duration) -> ureq::Agent {
         let tls = ureq::tls::TlsConfig::builder()
             .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .build();
@@ -162,9 +194,7 @@ impl HttpsFetcher {
             .timeout_global(Some(timeout))
             .tls_config(tls)
             .build();
-        Self {
-            agent: ureq::Agent::new_with_config(config),
-        }
+        ureq::Agent::new_with_config(config)
     }
 }
 
@@ -173,8 +203,9 @@ impl Fetch for HttpsFetcher {
         if !is_https_url(url) {
             return Err(format!("Refusing a non-HTTPS download: {url}"));
         }
-        let resp = self
-            .agent
+        let timeout = self.remaining_timeout(now_monotonic())?;
+        let agent = Self::build_agent(timeout);
+        let resp = agent
             .get(url)
             .call()
             .map_err(|e| format!("Download failed: {e}"))?;
@@ -460,13 +491,28 @@ pub(crate) mod tests {
                 .open("http://dl.example.com/artifact")
                 .is_err()
         );
-        // A caller's remaining budget bounds the whole call, connect and response included.
-        let short = HttpsFetcher::with_global_timeout(Duration::from_secs(5));
-        let t = short.agent.config().timeouts();
-        assert_eq!(t.global, Some(Duration::from_secs(5)));
-        assert_eq!(t.connect, Some(Duration::from_secs(5)));
-        assert_eq!(t.recv_response, Some(Duration::from_secs(5)));
-        let t = HttpsFetcher::new().agent.config().timeouts();
+        // A caller's absolute deadline shrinks across consecutive calls and fails once expired.
+        let base = now_monotonic();
+        let fetcher = HttpsFetcher::with_deadline(base + Duration::from_secs(10));
+        let first = fetcher.remaining_timeout(base).unwrap();
+        assert_eq!(first, Duration::from_secs(10));
+        let second = fetcher
+            .remaining_timeout(base + Duration::from_secs(7))
+            .unwrap();
+        assert_eq!(second, Duration::from_secs(3));
+        assert!(
+            fetcher
+                .remaining_timeout(base + Duration::from_secs(10))
+                .is_err()
+        );
+        let agent = HttpsFetcher::build_agent(second);
+        let t = agent.config().timeouts();
+        assert_eq!(t.global, Some(Duration::from_secs(3)));
+        assert_eq!(t.connect, Some(Duration::from_secs(3)));
+        assert_eq!(t.recv_response, Some(Duration::from_secs(3)));
+        let t = HttpsFetcher::build_agent(DEFAULT_GLOBAL_TIMEOUT)
+            .config()
+            .timeouts();
         assert_eq!(t.global, Some(DEFAULT_GLOBAL_TIMEOUT));
         let sig_bad = download(
             url,

@@ -48,16 +48,26 @@ pub(super) struct HostExpectation {
     pub(super) target: String,
     pub(super) manifest_digest: Option<String>,
     pub(super) channel: Option<String>,
+    /// The daemon ID the upgrade Intent was submitted to. Live evidence from a different
+    /// daemon (or when no authority is known) is never accepted.
+    pub(super) authority: Option<String>,
 }
 
 impl HostExpectation {
-    fn of(request: &HostUpgradeRequest) -> Self {
+    fn of(request: &HostUpgradeRequest, authority: Option<String>) -> Self {
         Self {
             target: request.target_version.trim().to_owned(),
             manifest_digest: request.manifest_digest.clone(),
             channel: request.channel.clone(),
+            authority: authority.filter(|a| !a.trim().is_empty()),
         }
     }
+}
+
+/// Whether `actual` (from `core.probe().id`) matches the upgrade Intent's `expected` authority.
+/// Fails closed when no authority was recorded or when a replacement daemon answers the socket.
+pub(super) fn authority_matches(expected: Option<&str>, actual: &str) -> bool {
+    expected.is_some_and(|exp| !exp.is_empty() && exp == actual)
 }
 
 /// `Some(desktop update the row offers)` when the fresh `page`'s host row is the expected
@@ -96,11 +106,14 @@ type Identity = (Option<i64>, Option<String>);
 
 /// When to ask `swd` to re-check its release channel (`updates.check.v1`) during the coupled
 /// wait, so the `updates` View's host row refreshes even with periodic checks turned off:
-/// once whenever the daemon's identity differs from the last one seen, and, once the upgrade
-/// has settled but the row still lags, at most every [`CHECK_EVERY`].
+/// once whenever the daemon's identity differs from the last one seen, and, throttled at most
+/// every [`CHECK_EVERY`], once settled, after a restart (so a transient nudge failure while
+/// acceptance or the operation is unreadable still recovers), or once [`CHECK_EVERY`] has
+/// passed while reconciling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CheckNudge {
     identity: Option<Identity>,
+    restarted: bool,
     last: Option<Duration>,
 }
 
@@ -110,6 +123,7 @@ impl CheckNudge {
     pub(super) fn new(initial: Option<Identity>) -> Self {
         Self {
             identity: initial,
+            restarted: false,
             last: None,
         }
     }
@@ -117,11 +131,16 @@ impl CheckNudge {
     /// Whether to submit a check now, `elapsed` into the flow, having seen `seen`.
     pub(super) fn due(&mut self, seen: Identity, elapsed: Duration, settled: bool) -> bool {
         let restarted = self.identity.as_ref().is_some_and(|known| *known != seen);
+        if restarted {
+            self.restarted = true;
+        }
         self.identity = Some(seen);
-        let lagging = settled
-            && self
-                .last
-                .is_none_or(|at| elapsed.saturating_sub(at) >= CHECK_EVERY);
+        let throttled = self
+            .last
+            .is_none_or(|at| elapsed.saturating_sub(at) >= CHECK_EVERY);
+        let lagging = ((settled || self.restarted) && throttled)
+            || (!settled && !self.restarted && self.last.is_none() && elapsed >= CHECK_EVERY)
+            || (!settled && !self.restarted && self.last.is_some() && throttled);
         let due = restarted || lagging;
         if due {
             self.last = Some(elapsed);
@@ -130,8 +149,9 @@ impl CheckNudge {
     }
 }
 
-/// Reads the live daemon's `updates` View and confirms the expected host release. When it
-/// does not confirm, nudges `updates.check.v1` as [`CheckNudge`] decides.
+/// Reads the live daemon's `updates` View and confirms the expected host release, only after
+/// verifying the probed daemon matches the upgrade Intent's authority. When it does not
+/// confirm, nudges `updates.check.v1` on the requested channel as [`CheckNudge`] decides.
 fn live_host_release(
     core: &Core,
     expect: &HostExpectation,
@@ -140,12 +160,15 @@ fn live_host_release(
     (elapsed, settled): (Duration, bool),
 ) -> Option<Option<DesktopUpdate>> {
     let info = core.probe().ok()?;
+    if !authority_matches(expect.authority.as_deref(), &info.id) {
+        return None;
+    }
     let found = views::read_full_view(core, UPDATES_VIEW, None)
         .ok()
         .and_then(|page| confirm_host_release(&page, expect, client_id, info.api_max));
     if found.is_none() && nudge.due((info.epoch, info.build), elapsed, settled) {
         // Best effort: an older swd without the capability still converges on its own.
-        drop(super::updates::check(core));
+        drop(super::updates::check_channel(core, expect.channel.as_deref()));
     }
     found
 }
@@ -241,6 +264,7 @@ pub(super) fn run(
     store: &std::path::Path,
 ) {
     let started = now_monotonic();
+    let deadline = started + BUDGET;
     let id = job.request_id;
     let advance = |event: CoupledEvent| {
         app.update(move |s, _tx| {
@@ -249,9 +273,14 @@ pub(super) fn run(
     };
     // What is left of the deadline; the host wait and the desktop download share it.
     let elapsed = || now_monotonic().saturating_duration_since(started);
-    let remaining = || BUDGET.saturating_sub(elapsed());
+    let remaining = || deadline.saturating_duration_since(now_monotonic());
     let expired = || remaining().is_zero();
-    let expect = HostExpectation::of(&job.request);
+    let initial_probe = core.probe().ok();
+    let initial_authority = initial_probe
+        .as_ref()
+        .map(|d| d.id.clone())
+        .filter(|a| !a.trim().is_empty());
+    let mut expect = HostExpectation::of(&job.request, initial_authority);
     let client_id =
         crate::updates::load_or_create_client_id(&client_id_path(store)).unwrap_or_default();
     let timed_out = || {
@@ -264,14 +293,20 @@ pub(super) fn run(
     let refused = |msg: &str| CoupledEvent::Abort(format!("The host refused the upgrade: {msg}"));
     let key = coupled_key(&expect.target, id);
     // The daemon before the upgrade: a different epoch or build later means it restarted.
-    let mut nudge = CheckNudge::new(core.probe().ok().map(|d| (d.epoch, d.build)));
+    let mut nudge = CheckNudge::new(initial_probe.map(|d| (d.epoch, d.build)));
     // When the host reconciles straight to the target release, it is already confirmed.
     let mut confirmed = None;
     let op_id = match core.submit_host_upgrade(&job.request, Some(key.clone())) {
         Ok(sub) if sub.outcome == Outcome::Accepted => {
+            if !sub.intent.authority.trim().is_empty() {
+                expect.authority = Some(sub.intent.authority.clone());
+            }
             sub.operation.map(|op| op.id).unwrap_or_default()
         }
         Ok(sub) if sub.outcome == Outcome::UnknownAcceptance => {
+            if !sub.intent.authority.trim().is_empty() {
+                expect.authority = Some(sub.intent.authority.clone());
+            }
             // The request may have arrived: never abort on a lost answer, reconcile it.
             match reconcile_acceptance(
                 || core.lookup(key.clone()).ok().flatten(),
@@ -370,9 +405,8 @@ pub(super) fn run(
         desktop_version: desktop.as_ref().map(|d| d.version.clone()),
     });
     if let Some(update) = desktop {
-        // The download gets only what is left of the same deadline.
-        let budget = Some(remaining());
-        match super::updates_worker::stage_desktop(app, install, &update, budget) {
+        // Every download step (signature + artifact) shares the same absolute deadline.
+        match super::updates_worker::stage_desktop(app, install, &update, Some(deadline)) {
             Ok(()) => advance(CoupledEvent::DesktopStaged),
             Err(e) => advance(CoupledEvent::DesktopFailed(e)),
         }
@@ -437,6 +471,7 @@ mod tests {
             target: "0.45.0".into(),
             manifest_digest: digest.map(str::to_owned),
             channel: Some("stable".into()),
+            authority: Some("dmn_test".into()),
         }
     }
 
@@ -617,5 +652,35 @@ mod tests {
         let mut fresh = CheckNudge::new(None);
         assert!(!fresh.due(new.clone(), secs(1), false));
         assert!(fresh.due((Some(3), None), secs(2), false));
+
+        // Even while unsettled (e.g. acceptance or operation unreadable after restart), a
+        // transient first nudge failure still retries every CHECK_EVERY instead of timing out.
+        let mut retry = CheckNudge::new(Some((Some(1), Some("0.44.0".into()))));
+        assert!(retry.due(new.clone(), secs(3), false));
+        assert!(!retry.due(new.clone(), secs(10), false));
+        assert!(retry.due(new.clone(), secs(18), false));
+        assert!(!retry.due(new.clone(), secs(25), false));
+        assert!(retry.due(new.clone(), secs(33), false));
+        // Even if no identity change was seen while reconciling, periodic checks kick in after CHECK_EVERY.
+        let mut blind = CheckNudge::new(None);
+        assert!(!blind.due(new.clone(), secs(1), false));
+        assert!(!blind.due(new.clone(), secs(14), false));
+        assert!(blind.due(new.clone(), secs(15), false));
+        assert!(!blind.due(new.clone(), secs(29), false));
+        assert!(blind.due(new, secs(30), false));
+    }
+
+    #[test]
+    fn live_reconciliation_requires_the_submitted_intents_authority_and_requested_channel() {
+        assert!(authority_matches(Some("dmn_orig"), "dmn_orig"));
+        assert!(!authority_matches(Some("dmn_orig"), "dmn_replacement"));
+        assert!(!authority_matches(None, "dmn_orig"));
+        assert!(!authority_matches(Some(""), "dmn_orig"));
+        assert_eq!(super::super::updates::check_arguments(None), "{}");
+        assert_eq!(super::super::updates::check_arguments(Some("  ")), "{}");
+        assert_eq!(
+            super::super::updates::check_arguments(Some("beta")),
+            r#"{"channel":"beta"}"#
+        );
     }
 }

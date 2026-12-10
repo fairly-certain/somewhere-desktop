@@ -237,9 +237,24 @@ fn settled_presence(state: &str) -> Presence {
     }
 }
 
-/// Asks `swd` to check its release channel now.
+/// Encodes the arguments for `updates.check.v1` (`{}` for the daemon's default channel, or
+/// `{"channel": "<c>"}` when a specific channel is requested).
+pub(super) fn check_arguments(channel: Option<&str>) -> String {
+    match channel.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(ch) => serde_json::json!({ "channel": ch }).to_string(),
+        None => "{}".into(),
+    }
+}
+
+/// Asks `swd` to check its default release channel now.
 pub(super) fn check(core: &Core) -> Result<(), String> {
-    match core.submit(sw_names::UPDATES_CHECK_V1.into(), "{}".into(), None) {
+    check_channel(core, None)
+}
+
+/// Asks `swd` to check `channel` (or its default channel when `None`) now.
+pub(super) fn check_channel(core: &Core, channel: Option<&str>) -> Result<(), String> {
+    let args = check_arguments(channel);
+    match core.submit(sw_names::UPDATES_CHECK_V1.into(), args, None) {
         Ok(sub) if sub.outcome == Outcome::Accepted => Ok(()),
         Ok(sub) => Err(sub.refusal.map_or_else(
             || format!("Update check ended with {:?}", sub.outcome),

@@ -172,8 +172,12 @@ impl AppState {
             }
             ConfirmAction::ConvergeFleet(plan) => {
                 let request = plan.to_request();
+                let context = Some(plan.context().to_owned());
                 let summary = format!("Fleet convergence to {}", request.target_version);
-                self.send_update(UpdateCommand::SubmitFleetConverge { request }, &summary);
+                self.send_update(
+                    UpdateCommand::SubmitFleetConverge { request, context },
+                    &summary,
+                );
             }
             _ => {}
         }
@@ -194,6 +198,7 @@ impl AppState {
             .collect();
         self.fleet.plan(
             self.updates.host_update_available(),
+            active,
             sandboxes,
             self.updates.snapshot.clients.len(),
         )

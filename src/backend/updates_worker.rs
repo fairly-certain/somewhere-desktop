@@ -133,18 +133,19 @@ fn set_phase(app: &AppHandle<AppState>, phase: SelfUpdatePhase) {
     app.update(move |s, _tx| s.updates.self_update.phase = phase);
 }
 
-/// Downloads, verifies and stages `update`, reporting each phase to the UI. With `budget`,
-/// the download must finish within it (the coupled flow passes what is left of its
-/// deadline); a zero budget fails at once.
+/// Downloads, verifies and stages `update`, reporting each phase to the UI. With `deadline`,
+/// every HTTPS call (signature and artifact) shares that single absolute monotonic deadline,
+/// recalculating its remaining timeout before each request.
 pub(super) fn stage_desktop(
     app: &AppHandle<AppState>,
     install: &InstallMethod,
     update: &DesktopUpdate,
-    budget: Option<std::time::Duration>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
     let version = update.version.clone();
-    if budget.is_some_and(|b| b.is_zero()) {
-        return Err("No time is left to download the desktop update.".into());
+    let fetcher = deadline.map_or_else(HttpsFetcher::new, HttpsFetcher::with_deadline);
+    if let Err(err) = fetcher.remaining_timeout(super::worker::now_monotonic()) {
+        return Err(err);
     }
     let result = (|| {
         let platform = Platform::current().ok_or("This platform can't update itself.")?;
@@ -173,13 +174,8 @@ pub(super) fn stage_desktop(
                 );
             }
         };
-        let staged = fetch_release(
-            &budget.map_or_else(HttpsFetcher::new, HttpsFetcher::with_global_timeout),
-            &update.download,
-            &scratch,
-            &mut progress,
-        )
-        .and_then(|fetched| {
+        let staged = fetch_release(&fetcher, &update.download, &scratch, &mut progress).and_then(
+            |fetched| {
             set_phase(
                 app,
                 SelfUpdatePhase::Verifying {

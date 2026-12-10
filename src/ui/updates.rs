@@ -478,11 +478,14 @@ mod tests {
         }
         let sandboxes = |s: &AppState| s.fleet_plan().unwrap().to_request().sandboxes;
         assert_eq!(state.context_name, "vsware");
+        assert_eq!(state.fleet_plan().unwrap().context(), "vsware");
         assert_eq!(sandboxes(&state), ["apple/int-9313"]);
         state.context_name = "personal".into();
+        assert_eq!(state.fleet_plan().unwrap().context(), "personal");
         assert_eq!(sandboxes(&state), ["apple/personal-1"]);
         // Untagged machines belong to `default`.
         state.context_name = "default".into();
+        assert_eq!(state.fleet_plan().unwrap().context(), "default");
         assert_eq!(sandboxes(&state), ["apple/untagged-1", "apple/blank-1"]);
     }
 

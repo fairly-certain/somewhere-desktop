@@ -50,6 +50,9 @@ pub(crate) enum UpdateCommand {
     },
     SubmitFleetConverge {
         request: FleetConvergeRequest,
+        /// The workspace context the plan's Wave 4 sandbox names came from; passed on the
+        /// wire via `submit_in_context` so submission always matches the confirmed preview.
+        context: Option<String>,
     },
     QuarantineRelease {
         version: String,
@@ -80,7 +83,7 @@ pub(super) struct SubmitCx<'a> {
 
 /// Runs one of the typed submits; returns `false` for commands this module does not own.
 pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
-    let (capability, summary, result) = match cmd {
+    let (capability, summary, op_context, result) = match cmd {
         UpdateCommand::SubmitHostUpgrade {
             target_version,
             host,
@@ -103,14 +106,30 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
             (
                 HostUpgradeRequest::CAPABILITY,
                 format!("{what} to {target_version}"),
+                None,
                 cx.core.submit_host_upgrade(&req, None),
             )
         }
-        UpdateCommand::SubmitFleetConverge { request } => (
-            FleetConvergeRequest::CAPABILITY,
-            format!("Fleet convergence to {}", request.target_version),
-            cx.core.submit_fleet_converge(request, None),
-        ),
+        UpdateCommand::SubmitFleetConverge { request, context } => {
+            let res = if request.target_version.trim().is_empty() {
+                Err(sw_client_core::CoreError::Invalid {
+                    detail: "target_version is required".into(),
+                })
+            } else {
+                cx.core.submit_in_context(
+                    FleetConvergeRequest::CAPABILITY.into(),
+                    request.arguments().to_string(),
+                    None,
+                    context.clone(),
+                )
+            };
+            (
+                FleetConvergeRequest::CAPABILITY,
+                format!("Fleet convergence to {}", request.target_version),
+                context.clone(),
+                res,
+            )
+        }
         UpdateCommand::QuarantineRelease {
             version,
             reason,
@@ -130,6 +149,7 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
             (
                 ReleaseQuarantineRequest::CAPABILITY,
                 format!("{what} {version}"),
+                None,
                 cx.core.quarantine_release(&req, None),
             )
         }
@@ -146,6 +166,7 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
             (
                 SnoozeDecisionRequest::CAPABILITY,
                 format!("Snooze {operation}"),
+                None,
                 cx.core.snooze_decision(&req, None),
             )
         }
@@ -158,7 +179,7 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
     match result {
         Ok(sub) if sub.outcome == Outcome::Accepted => {
             if let Some(op) = sub.operation {
-                track(cx, capability, summary, op);
+                track(cx, capability, summary, op_context, op);
             } else {
                 push_notice(cx.app, format!("Submitted {summary}"), false);
             }
@@ -184,6 +205,7 @@ fn track(
     cx: &mut SubmitCx<'_>,
     capability: &str,
     summary: String,
+    context: Option<String>,
     op: sw_client_core::OperationRecord,
 ) {
     let item = OperationItem {
@@ -196,7 +218,7 @@ fn track(
         stages: vec![op.state.clone()],
         error: None,
         machine: None,
-        context: None,
+        context,
         owner_label: None,
         forward_port: None,
         forward_listen: None,
