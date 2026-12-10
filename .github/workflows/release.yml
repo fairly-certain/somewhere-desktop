@@ -10,7 +10,14 @@ name: Release desktop
 #   is pinned into every build as the verifying key.
 # - macOS: secrets APPLE_DEVELOPER_ID_CERT (base64 .p12), APPLE_DEVELOPER_ID_CERT_PASSWORD,
 #   APPLE_DEVELOPER_ID_IDENTITY, and for notarization APPLE_ID, APPLE_TEAM_ID,
-#   APPLE_APP_PASSWORD. Without them the bundle is ad-hoc signed.
+#   APPLE_APP_PASSWORD. Without them the bundle is ad-hoc signed. Repository variable
+#   APPLE_TEAM_ID (10 alphanumerics) is pinned into every build as SOMEWHERE_APPLE_TEAM_ID:
+#   macOS self-update requires `certificate leaf[subject.OU]` to match it, and fails closed
+#   when it is unset.
+# - Windows: repository variable WINDOWS_CERT_THUMBPRINT (40-hex SHA-1 or 64-hex SHA-256 of
+#   the Authenticode signing certificate) is pinned into every build as
+#   SOMEWHERE_WINDOWS_CERT_THUMBPRINT. Windows self-update requires a Valid signature from
+#   that exact certificate, and fails closed when it is unset.
 on:
   push:
     tags: ['v*']
@@ -159,10 +166,20 @@ jobs:
 
       - name: Build
         env:
-          # Pins the Linux release verifying key into src/updater/verify.rs at compile time.
+          # Compile-time pins read by src/updater/verify.rs (`option_env!`): the Linux release
+          # verifying key, the macOS Developer ID Team ID and the Windows signing certificate
+          # thumbprint. An unset pin makes self-update on that platform fail closed.
           SOMEWHERE_RELEASE_ED25519_PUBLIC_KEY: ${{ vars.RELEASE_ED25519_PUBLIC_KEY }}
+          SOMEWHERE_APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          SOMEWHERE_WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
         run: |
           set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" && ! "${SOMEWHERE_APPLE_TEAM_ID:-}" =~ ^[0-9A-Za-z]{10}$ ]]; then
+            echo "::warning::APPLE_TEAM_ID is unset or malformed: macOS self-update in this build fails closed."
+          fi
+          if [[ "$RUNNER_OS" == "Windows" && ! "${SOMEWHERE_WINDOWS_CERT_THUMBPRINT:-}" =~ ^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$ ]]; then
+            echo "::warning::WINDOWS_CERT_THUMBPRINT is unset or malformed: Windows self-update in this build fails closed."
+          fi
           features=()
           if [[ -n "${{ matrix.features }}" ]]; then features=(--features "${{ matrix.features }}"); fi
           cargo build --locked --offline --release --target "${{ matrix.rust }}" "${features[@]}"
