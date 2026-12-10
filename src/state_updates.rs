@@ -180,12 +180,16 @@ impl AppState {
     }
 
     /// The rollout the Fleet form describes, built once for both the preview and the submit:
-    /// sandboxes are the running machines this host owns, clients the registered presences.
+    /// sandboxes are the running machines this host owns in the active workspace context
+    /// (untagged machines belong to `default`), clients the registered presences.
     pub(crate) fn fleet_plan(&self) -> Result<crate::fleet::FleetPlan, String> {
+        let active = Some(self.context_name.trim())
+            .filter(|c| !c.is_empty())
+            .unwrap_or("default");
         let sandboxes = self
             .machines
             .iter()
-            .filter(|m| m.source == "local" && m.is_running())
+            .filter(|m| m.source == "local" && m.is_running() && m.context_label() == active)
             .map(|m| m.machine.clone())
             .collect();
         self.fleet.plan(

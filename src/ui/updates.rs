@@ -456,6 +456,37 @@ mod tests {
     }
 
     #[test]
+    fn fleet_plan_sandboxes_come_only_from_the_active_context() {
+        let mut state = AppState::scene_fleet_convergence();
+        let base = state
+            .machines
+            .iter()
+            .find(|m| m.source == "local")
+            .cloned()
+            .unwrap();
+        for (machine, context) in [
+            ("apple/personal-1", Some("personal")),
+            ("apple/untagged-1", None),
+            ("apple/blank-1", Some(" ")),
+        ] {
+            state.machines.push(crate::model::MachineInfo {
+                key: machine.into(),
+                machine: machine.into(),
+                context: context.map(str::to_owned),
+                ..base.clone()
+            });
+        }
+        let sandboxes = |s: &AppState| s.fleet_plan().unwrap().to_request().sandboxes;
+        assert_eq!(state.context_name, "vsware");
+        assert_eq!(sandboxes(&state), ["apple/int-9313"]);
+        state.context_name = "personal".into();
+        assert_eq!(sandboxes(&state), ["apple/personal-1"]);
+        // Untagged machines belong to `default`.
+        state.context_name = "default".into();
+        assert_eq!(sandboxes(&state), ["apple/untagged-1", "apple/blank-1"]);
+    }
+
+    #[test]
     fn local_dry_run_submits_directly_but_live_convergence_needs_confirmation() {
         let mut rt = rt(AppState::scene_fleet_convergence());
         let before = rt.state.operations.len();

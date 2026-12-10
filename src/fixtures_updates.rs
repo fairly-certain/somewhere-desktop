@@ -77,6 +77,8 @@ impl AppState {
     pub(crate) fn scene_fleet_convergence() -> Self {
         let mut s = Self::scene_updates();
         s.fleet.show_fleet = true;
+        // The local sandbox in the sample belongs to the `vsware` context.
+        s.context_name = "vsware".into();
         let snap = &mut s.updates.snapshot;
         snap.clients.push(ClientPresence {
             key: "client:web_1".into(),
