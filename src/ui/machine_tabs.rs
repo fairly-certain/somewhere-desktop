@@ -262,7 +262,7 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .key(format!("machine-url-open-{idx}"))
             } else {
                 base_btn
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         open_validated_url(s, tx, &open_u);
                     })
                     .build(p.k)
@@ -429,7 +429,7 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     Button::new("Open")
                         .variant(ButtonVariant::Neutral)
                         .icon(&icons::EXTERNAL)
-                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             open_validated_url(s, tx, &open_listen);
                         })
                         .build(p.k)

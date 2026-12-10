@@ -308,7 +308,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Sign in gateway to Tailscale ↗")
                         .variant(ButtonVariant::Contrast)
-                        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             open_console_url(s, tx, &url_open);
                         })
                         .build(p.k)
@@ -538,7 +538,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
     actions = actions.child(
         Button::new("Tailscale DNS console ↗")
             .variant(ButtonVariant::Outline)
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
                 open_console_url(s, tx, TAILSCALE_DNS_CONSOLE_URL);
             })
             .build(p.k)

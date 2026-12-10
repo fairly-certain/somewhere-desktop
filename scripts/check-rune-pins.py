@@ -14,9 +14,6 @@ REQUIRED_PATCHES = (
     "winit",
     "sctk-adwaita",
     "parley_engine",
-    "accesskit_windows",
-    "accesskit_atspi_common",
-    "accesskit_macos",
 )
 
 LINE_RE = re.compile(

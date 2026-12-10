@@ -167,7 +167,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                     Button::new("Browse…")
                         .variant(ButtonVariant::Outline)
                         .disabled(!live)
-                        .on_press_tx(|_s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|_s: &mut AppState, tx: &mut Tx| {
                             let opts = FileDialogOptions {
                                 title: "Choose VPN config file".into(),
                                 ..FileDialogOptions::default()

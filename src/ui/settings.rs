@@ -283,7 +283,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     } else {
                         &icons::COPY
                     })
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         tx.copy(diag_text.clone());
                         s.mark_copied("settings-copy-diagnostics");
                     })

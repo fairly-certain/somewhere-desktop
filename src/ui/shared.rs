@@ -88,7 +88,7 @@ pub(crate) fn copy_button(state: &AppState, key: &str, text_to_copy: String, p: 
     Button::new(if copied { "Copied" } else { "Copy" })
         .variant(ButtonVariant::Neutral)
         .icon(if copied { &icons::CHECK } else { &icons::COPY })
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             tx.copy(text_to_copy.clone());
             s.mark_copied(key_for_cb.clone());
         })
@@ -528,7 +528,7 @@ pub(crate) fn readiness_card(
                     Button::new("Tailscale Admin")
                         .variant(ButtonVariant::Outline)
                         .icon(&icons::EXTERNAL)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             crate::ingress::open_validated_url(s, tx, TAILSCALE_ADMIN_MACHINES_URL);
                         })
                         .build(p.k)
@@ -544,7 +544,7 @@ pub(crate) fn readiness_card(
                 Button::new(label)
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::COPY)
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         if !cmd_text.is_empty() {
                             tx.copy(cmd_text.clone());
                             s.set_toast(format!("Copied: {cmd_text}"));

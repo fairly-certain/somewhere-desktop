@@ -78,7 +78,7 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::EXTERNAL)
                     .disabled(!live || !reachable)
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         open_validated_url(s, tx, &ep_url);
                     })
                     .build(p.k)

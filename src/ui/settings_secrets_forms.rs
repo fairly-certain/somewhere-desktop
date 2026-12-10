@@ -421,7 +421,7 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
                     .child(
                         Button::new("Tailscale OAuth console ↗")
                             .variant(ButtonVariant::Outline)
-                            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
                                 crate::ingress::open_validated_url(
                                     s,
                                     tx,

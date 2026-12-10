@@ -4,7 +4,7 @@
 //! - 1-click **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
 
 use plugged_in_protocol::{CursorShape, cursor_overlay_top_left_px};
-use rune::{Cx, El, LiveRegion, SurfaceFit, col, el, row, text};
+use rune::{Cx, El, LiveRegion, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
@@ -506,7 +506,7 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
     let view_btn = Button::new("View Screen")
         .variant(ButtonVariant::Neutral)
         .disabled(!can_view || view_source.is_none())
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             if let Some(source) = view_source {
                 dispatch_screen_start(s, &p_view, &n_view, source, request_interactive);
                 tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
@@ -521,7 +521,7 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
     let sidecar_btn = Button::new("Sidecar Display")
         .variant(ButtonVariant::Neutral)
         .disabled(!can_view || view_source.is_none())
-        .on_press_tx(move |s: &mut AppState, tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             dispatch_screen_start(s, &p_sidecar, &n_sidecar, "virtual", request_interactive);
             tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
         })

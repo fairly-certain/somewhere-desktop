@@ -95,7 +95,7 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
             Button::new("Tailscale Admin")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::EXTERNAL)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     crate::ingress::open_validated_url(s, tx, TAILSCALE_ADMIN_MACHINES_URL);
                 })
                 .build(p.k)

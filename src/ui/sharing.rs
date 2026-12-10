@@ -125,7 +125,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                         Button::new("Open")
                             .variant(ButtonVariant::Outline)
                             .icon(&icons::EXTERNAL)
-                            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 crate::ingress::open_validated_url(s, tx, &open_url);
                             })
                             .build(p.k)
