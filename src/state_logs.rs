@@ -60,7 +60,7 @@ impl AppState {
     }
 
     pub(crate) fn clear_logs(&mut self) {
-        self.logs.lines.clear();
+        self.logs.clear_lines();
     }
 
     pub(crate) fn refresh_all(&mut self) {

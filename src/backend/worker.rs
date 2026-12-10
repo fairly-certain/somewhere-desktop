@@ -407,7 +407,7 @@ pub(crate) fn run_worker(
                     s.logs.machine = Some(mk);
                     s.logs.active = true;
                     s.logs.follow = follow;
-                    s.logs.lines.clear();
+                    s.logs.clear_lines();
                     s.logs.status_note = "Streaming live output…".into();
                 });
                 let query = OutputQuery {

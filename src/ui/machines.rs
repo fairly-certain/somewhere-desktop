@@ -13,7 +13,7 @@ use crate::ui::shared::{
     card, field_group, neutral_badge, readiness_card, scroll_pane, selection_bar, status_pill,
     warning_banner,
 };
-use crate::ui::{decisions, icons, machine_controls, machine_tabs, onboarding};
+use crate::ui::{decisions, icons, machine_controls, machine_logs, machine_tabs, onboarding};
 
 fn machine_list_row(
     state: &AppState,
@@ -377,7 +377,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 machine_controls::controls_tab(state, m, activity.as_ref(), &machine_decisions, p)
             }
             MachineDetailTab::Access => machine_tabs::access_tab(state, m, p),
-            MachineDetailTab::Logs => machine_tabs::logs_tab(state, m, p),
+            MachineDetailTab::Logs => machine_logs::logs_tab(state, m, p),
             MachineDetailTab::Readiness => {
                 let is_local = m.is_local_owner(state.self_daemon_id());
                 let instance = m.provider_instance.clone();

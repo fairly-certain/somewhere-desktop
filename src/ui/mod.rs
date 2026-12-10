@@ -11,6 +11,7 @@ mod devices_screen_input;
 mod icons;
 mod machine_controls;
 mod machine_ingress;
+mod machine_logs;
 mod machine_tabs;
 mod machines;
 mod notice;
@@ -2560,3 +2561,6 @@ mod tests {
         assert!(rt.state.devices.screen_viewer.can_send_input());
     }
 }
+
+#[cfg(test)]
+mod rune_adoption_tests;
