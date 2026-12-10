@@ -49,8 +49,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: macos-arm64, os: macos-14, rust: aarch64-apple-darwin, features: plugged-in-live }
-          - { target: macos-x64, os: macos-14, rust: x86_64-apple-darwin, features: plugged-in-live }
+          - { target: macos-arm64, os: macos-15, rust: aarch64-apple-darwin, features: plugged-in-live }
+          - { target: macos-x64, os: macos-15, rust: x86_64-apple-darwin, features: plugged-in-live }
           - { target: linux-x64, os: ubuntu-24.04, rust: x86_64-unknown-linux-gnu, features: plugged-in-live }
           - { target: linux-arm64, os: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu, features: plugged-in-live }
           - { target: windows-x64, os: windows-2022, rust: x86_64-pc-windows-msvc, features: '' }
