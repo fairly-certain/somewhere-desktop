@@ -338,6 +338,7 @@ jobs:
                 --rollout-percent "$ROLLOUT" --out dist/clients-somewhere-desktop.json)
           if [[ -n "$MIN_API" ]]; then args+=(--min-daemon-api "$MIN_API"); fi
           if [[ "$REQUIRED" == "true" ]]; then args+=(--required); fi
+          python3 -I scripts/test_release_catalog.py
           python3 -I scripts/release-catalog.py "${args[@]}"
           cat dist/clients-somewhere-desktop.json
 

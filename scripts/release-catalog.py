@@ -25,6 +25,8 @@ import sys
 TARGETS = ("macos-arm64", "macos-x64", "linux-x64", "linux-arm64", "windows-x64")
 PRIMARY = "linux-x64"
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+# `min_daemon_api` is a u64 in `UpdateClientCatalogEntry`.
+U64_MAX = (1 << 64) - 1
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -53,7 +55,16 @@ def main() -> int:
         print(f"release-catalog: {args.version!r} is not a release version", file=sys.stderr)
         return 1
     if not 0 <= args.rollout_percent <= 100:
-        print("release-catalog: --rollout-percent must be 0-100", file=sys.stderr)
+        print(
+            f"release-catalog: --rollout-percent must be 0-100, got {args.rollout_percent}",
+            file=sys.stderr,
+        )
+        return 1
+    if args.min_daemon_api is not None and not 0 <= args.min_daemon_api <= U64_MAX:
+        print(
+            f"release-catalog: --min-daemon-api must be 0-{U64_MAX}, got {args.min_daemon_api}",
+            file=sys.stderr,
+        )
         return 1
     if args.notes_url and not args.notes_url.startswith("https://"):
         print("release-catalog: --notes-url must be https://", file=sys.stderr)
