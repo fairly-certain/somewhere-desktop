@@ -305,6 +305,7 @@ pub(crate) mod tests {
 
     #[test]
     fn receipt_must_be_a_private_regular_file_naming_this_root() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         assert_eq!(validate_layout(&root), Ok(()));
@@ -361,6 +362,7 @@ pub(crate) mod tests {
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let held = UpdaterLock::acquire(tmp.path()).unwrap();
         assert!(
@@ -381,6 +383,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prune_removes_only_recorded_versions_and_temp_entries() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         let lock = UpdaterLock::acquire(&root).unwrap();
@@ -408,6 +411,7 @@ pub(crate) mod tests {
 
     #[test]
     fn staging_marker_round_trips_and_refuses_unsafe_names() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let lock = UpdaterLock::acquire(tmp.path()).unwrap();
         assert_eq!(staging(tmp.path()), None);

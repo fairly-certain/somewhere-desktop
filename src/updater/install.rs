@@ -502,6 +502,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn install_linux_script_layout_is_detected_as_direct() {
+        let _gate = crate::updater::fsops::spawn_gate::spawning();
         let home = tempfile::tempdir().unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-linux.sh");
         let install = |bytes: &[u8], version: &str| {

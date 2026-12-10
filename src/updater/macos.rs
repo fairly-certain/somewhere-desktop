@@ -208,6 +208,7 @@ mod tests {
 
     #[test]
     fn stages_verified_bundle_beside_the_app() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();
@@ -225,6 +226,7 @@ mod tests {
 
     #[test]
     fn refuses_unsigned_or_foreign_bundles() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         let src = tempfile::tempdir().unwrap();
@@ -252,6 +254,7 @@ mod tests {
 
     #[test]
     fn refuses_hostile_archives_before_ditto_runs() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         let src = tempfile::tempdir().unwrap();
@@ -281,6 +284,7 @@ mod tests {
 
     #[test]
     fn swap_script_backs_up_swaps_rolls_back_and_quotes_paths() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let bundle = Path::new("/Users/o'neil/Applications/Somewhere.app");
         let staged = staged_path(bundle).unwrap();
         let script = swap_script(bundle, &staged, 4242);
@@ -301,6 +305,7 @@ mod tests {
 
     #[test]
     fn writes_private_script_and_cleans_previous_on_startup() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();

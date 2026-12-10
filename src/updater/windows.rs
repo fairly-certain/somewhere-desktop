@@ -203,6 +203,7 @@ mod tests {
 
     #[test]
     fn stages_signed_exe_updates_receipt_and_cleans_up() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let (tmp, root) = setup();
         let exe = tmp.path().join("somewhere-desktop-0.3.0-windows-x64.exe");
         let bytes = b"MZ...";
@@ -231,6 +232,7 @@ mod tests {
 
     #[test]
     fn relaunch_passes_pid_and_path_only_through_the_environment() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let exe = Path::new("C:\\it\u{2019}s; $(evil)\\somewhere-desktop.exe");
         let args = relaunch_args();
         assert_eq!(args.last().map(String::as_str), Some(RELAUNCH_SCRIPT));
@@ -251,6 +253,7 @@ mod tests {
 
     #[test]
     fn refuses_archives_non_pe_files_bad_authenticode_and_unpinned_builds() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let (tmp, root) = setup();
         let lock = UpdaterLock::acquire(&root).unwrap();
         let never = |_: &str, _: &[String], _: ToolEnv<'_>| -> Result<ToolOutput, String> {

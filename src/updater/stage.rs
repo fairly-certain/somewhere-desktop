@@ -248,6 +248,7 @@ mod tests {
 
     #[test]
     fn version_names_are_plain() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let sha = "abcdef0123456789".repeat(4);
         assert_eq!(
             version_dir_name("v0.3.0", &sha).unwrap(),
@@ -264,6 +265,7 @@ mod tests {
 
     #[test]
     fn linux_end_to_end_stage_apply_and_cleanup_fail_closed_without_signature() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         let install = InstallMethod::Direct { root: root.clone() };
@@ -352,6 +354,7 @@ mod tests {
 
     #[test]
     fn non_direct_installs_refuse_to_stage() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let fetched = Fetched {
             artifact: Downloaded {
                 path: PathBuf::from("/x"),

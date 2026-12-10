@@ -215,3 +215,23 @@ mod tests {
         remove_any(&exe).unwrap();
     }
 }
+
+/// Keeps tests that spawn a real child process apart from tests that take and retake an
+/// updater lock. A spawned child briefly holds a copy of every open descriptor until it
+/// `exec`s, so a lock a parallel test just dropped can still look held for a moment.
+#[cfg(test)]
+pub(crate) mod spawn_gate {
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static GATE: RwLock<()> = RwLock::new(());
+
+    /// Taken once per lock-using test: no real child process spawns while it is held.
+    pub(crate) fn no_spawns() -> RwLockReadGuard<'static, ()> {
+        GATE.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Taken by a test that spawns a real child process.
+    pub(crate) fn spawning() -> RwLockWriteGuard<'static, ()> {
+        GATE.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}

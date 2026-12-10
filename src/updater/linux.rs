@@ -213,6 +213,7 @@ mod tests {
 
     #[test]
     fn stages_flips_current_keeps_previous_and_cleans_up() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -261,6 +262,7 @@ mod tests {
 
     #[test]
     fn concurrent_launch_cleanup_keeps_the_staged_release_and_never_runs_under_a_held_lock() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -288,6 +290,7 @@ mod tests {
 
     #[test]
     fn activation_refuses_a_missing_or_changed_target_and_a_held_lock() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -311,6 +314,7 @@ mod tests {
 
     #[test]
     fn cleanup_never_deletes_unrecognised_version_entries() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -324,6 +328,7 @@ mod tests {
 
     #[test]
     fn refuses_non_elf_bad_digest_and_foreign_dirs() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let (tmp, root, _dl) = setup();
         let lock = UpdaterLock::acquire(&root).unwrap();
         let a = artifact(tmp.path(), "a", b"#!/bin/sh\n");
@@ -348,6 +353,7 @@ mod tests {
 
     #[test]
     fn relaunch_waits_for_the_old_pid() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let args = relaunch_args(42, Path::new("/r/current/somewhere-desktop"));
         assert_eq!(args[0], "-c");
         assert!(args[1].contains("kill -0") && args[1].contains("exec \"$2\""));
