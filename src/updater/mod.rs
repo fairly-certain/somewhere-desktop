@@ -26,6 +26,7 @@ pub(crate) mod macos;
 pub(crate) mod stage;
 pub(crate) mod verify;
 pub(crate) mod windows;
+pub(crate) mod zipcheck;
 
 pub(crate) use install::InstallMethod;
 pub(crate) use stage::StagedRelease;
