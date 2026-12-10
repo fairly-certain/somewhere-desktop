@@ -80,6 +80,21 @@ pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Creates a new owner-only (`0700`) directory. The mode is set explicitly after creation as
+/// well, so no umask can leave it group- or world-writable.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
 /// Atomically renames `from` over `to` (same file system).
 #[expect(
     clippy::disallowed_methods,

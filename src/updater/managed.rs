@@ -126,6 +126,55 @@ fn check_not_shared(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), Strin
     Ok(())
 }
 
+/// Refuses (on Unix) a file any other user can read or write (`mode & 0o077`).
+#[cfg(unix)]
+fn check_owner_only(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} is readable or writable by other users (it must be 0600).",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_owner_only(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), String> {
+    Ok(())
+}
+
+/// Refuses (on Unix) `meta` when another user owns it than owns the install root.
+#[cfg(unix)]
+fn check_same_owner(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    root_meta: &std::fs::Metadata,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    if meta.uid() != root_meta.uid() {
+        return Err(format!("{} has a different owner.", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_same_owner(
+    _path: &Path,
+    _meta: &std::fs::Metadata,
+    _root_meta: &std::fs::Metadata,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Checks `version_dir` (under `root`) is a real directory owned by the install's owner that
+/// no other user can write: the precondition for pointing `current` at it.
+pub(crate) fn check_version_dir(root: &Path, version_dir: &Path) -> Result<(), String> {
+    let root_meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let meta = check_dir(version_dir)?;
+    check_same_owner(version_dir, &meta, &root_meta)
+}
+
 /// Reads a small JSON file without following a symlink.
 fn read_json_nofollow<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -149,22 +198,15 @@ fn read_json_nofollow<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, 
 /// `versions/` directories, and a valid receipt naming `root`.
 pub(crate) fn validate_layout(root: &Path) -> Result<(), String> {
     let root_meta = check_dir(root)?;
-    check_dir(&root.join(VERSIONS))?;
+    let versions_meta = check_dir(&root.join(VERSIONS))?;
     let path = root.join(RECEIPT_FILE);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file.", path.display()));
     }
-    check_not_shared(&path, &meta)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != root_meta.uid() {
-            return Err(format!("{} has a different owner.", path.display()));
-        }
-    }
-    #[cfg(not(unix))]
-    drop(root_meta);
+    check_owner_only(&path, &meta)?;
+    check_same_owner(&root.join(VERSIONS), &versions_meta, &root_meta)?;
+    check_same_owner(&path, &meta, &root_meta)?;
     let receipt: Receipt = read_json_nofollow(&path)?;
     let canonical = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     if receipt.schema_version != SCHEMA_VERSION
@@ -340,6 +382,12 @@ pub(crate) mod tests {
 
         // A world-writable receipt, root or versions directory is refused.
         fsops::write_atomic(&receipt, receipt_json(&canonical).as_bytes()).unwrap();
+        assert_eq!(validate_layout(&root), Ok(()));
+
+        // A group- or world-readable receipt (0644) is refused: it must be owner-only.
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_layout(&root).is_err_and(|e| e.contains("0600")));
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(validate_layout(&root), Ok(()));
         for (path, mode) in [
             (&receipt, 0o666),

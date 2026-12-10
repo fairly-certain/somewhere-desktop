@@ -1,5 +1,6 @@
 //! Linux (and the shared managed layout): stage a verified executable into
-//! `<root>/versions/<version>-<sha12>/somewhere-desktop` (`0755`), then flip `<root>/current`
+//! `<root>/versions/<version>-<sha12>/somewhere-desktop` (`0755`, in a `0700` directory
+//! owned by the install's owner), then flip `<root>/current`
 //! to it with a temp symlink renamed over the old one, keeping `<root>/previous` for rollback.
 //!
 //! Every step that changes `versions/` holds the per-install lock ([`UpdaterLock`]). Staging
@@ -47,6 +48,7 @@ pub(crate) fn stage(
     std::fs::create_dir_all(&versions).map_err(|e| format!("{}: {e}", versions.display()))?;
     let dest = versions.join(dir_name);
     if dest.join(EXE_NAME).is_file()
+        && managed::check_version_dir(root, &dest).is_ok()
         && super::verify::verify_file_sha256(&dest.join(EXE_NAME), sha256).is_ok()
     {
         managed::record_version(root, dir_name, lock)?;
@@ -59,7 +61,7 @@ pub(crate) fn stage(
     managed::record_version(root, dir_name, lock)?;
     let tmp = versions.join(format!(".{dir_name}.tmp-{}", fsops::random_suffix()));
     let result = (|| {
-        std::fs::create_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        fsops::create_private_dir(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         fsops::copy_executable(artifact, &tmp.join(EXE_NAME)).map_err(|e| e.to_string())?;
         super::verify::verify_file_sha256(&tmp.join(EXE_NAME), sha256)?;
         fsops::remove_any(&dest).map_err(|e| e.to_string())?;
@@ -110,6 +112,8 @@ pub(crate) fn activate(root: &Path, version_dir: &Path, sha256: &str) -> Result<
     if !std::fs::symlink_metadata(&exe).is_ok_and(|m| m.is_file()) {
         return Err("The staged update is gone; download it again.".into());
     }
+    managed::check_version_dir(root, version_dir)
+        .map_err(|e| format!("The staged update isn't private to this user: {e}"))?;
     super::verify::verify_file_sha256(&exe, sha256)
         .map_err(|e| format!("The staged update changed since it was verified: {e}"))?;
     let relative = Path::new(VERSIONS).join(name);
@@ -349,6 +353,27 @@ mod tests {
         drop(lock);
         assert!(cleanup(&root, None).is_empty());
         assert!(d.exists());
+    }
+
+    #[test]
+    fn version_dirs_are_created_0700_under_any_umask_and_shared_ones_never_activate() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, root, dl) = setup();
+        let v1 = elf(b"one");
+        let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
+        let mode = std::fs::metadata(&d1).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // A group-writable version directory (say, from a 0002 umask) never becomes current.
+        std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(activate(&root, &d1, &sha(&v1)).is_err_and(|e| e.contains("private")));
+        assert_eq!(current_target(&root), None);
+        // Restaging the same bytes replaces the shared directory with a private one.
+        let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
+        let mode = std::fs::metadata(&d1).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        activate(&root, &d1, &sha(&v1)).unwrap();
+        assert_eq!(current_target(&root), Some(d1));
     }
 
     #[test]
