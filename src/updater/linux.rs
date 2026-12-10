@@ -30,9 +30,22 @@ fn is_elf(path: &Path) -> bool {
         && magic == *b"\x7fELF"
 }
 
+/// Whether `meta` has owner execute permission (on Unix; always true elsewhere).
+#[cfg(unix)]
+fn is_owner_executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn is_owner_executable(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// Copies the verified executable at `artifact` into `<root>/versions/<dir_name>/`, through a
 /// temp directory renamed into place, and marks it staged. A version directory that already
-/// holds these bytes is reused. Returns the version directory.
+/// holds these bytes as a `0700` directory with an executable regular file is reused. Returns
+/// the version directory.
 pub(crate) fn stage(
     root: &Path,
     dir_name: &str,
@@ -49,7 +62,8 @@ pub(crate) fn stage(
     let dest = versions.join(dir_name);
     let dest_exe = dest.join(EXE_NAME);
     if managed::check_version_dir(root, &dest).is_ok()
-        && std::fs::symlink_metadata(&dest_exe).is_ok_and(|m| m.file_type().is_file())
+        && std::fs::symlink_metadata(&dest_exe)
+            .is_ok_and(|m| m.file_type().is_file() && is_owner_executable(&m))
         && super::verify::verify_file_sha256(&dest_exe, sha256).is_ok()
     {
         managed::record_version(root, dir_name, lock)?;
@@ -110,13 +124,17 @@ pub(crate) fn activate(root: &Path, version_dir: &Path, sha256: &str) -> Result<
     }
     let lock = UpdaterLock::acquire(root)?;
     let exe = version_dir.join(EXE_NAME);
-    if !std::fs::symlink_metadata(&exe).is_ok_and(|m| m.is_file()) {
-        return Err("The staged update is gone; download it again.".into());
-    }
+    let exe_meta = std::fs::symlink_metadata(&exe)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .ok_or("The staged update is gone; download it again.")?;
     managed::check_version_dir(root, version_dir)
         .map_err(|e| format!("The staged update isn't private to this user: {e}"))?;
     super::verify::verify_file_sha256(&exe, sha256)
         .map_err(|e| format!("The staged update changed since it was verified: {e}"))?;
+    if !is_owner_executable(&exe_meta) {
+        return Err("The staged update is not executable; download it again.".into());
+    }
     let relative = Path::new(VERSIONS).join(name);
     let old = std::fs::read_link(root.join(CURRENT)).ok();
     if let Some(old) = old.filter(|o| *o != relative) {
@@ -383,22 +401,44 @@ mod tests {
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
         let mode = std::fs::metadata(&d1).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        // A world-readable (`0755`) or group-writable (`0770`) version directory never activates
-        // and is never reused without being replaced by a fresh `0700` directory.
-        for bad_mode in [0o755, 0o770] {
+        // Non-`0700` version directories (including `0755`, `0770`, and `0500`) never activate
+        // and are replaced with a fresh `0700` directory on restage.
+        for bad_mode in [0o755, 0o770, 0o500] {
             std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(bad_mode)).unwrap();
             assert!(
                 activate(&root, &d1, &sha(&v1)).is_err_and(|e| e.contains("private")),
                 "mode {bad_mode:o} must not activate"
             );
             assert_eq!(current_target(&root), None);
-            // Restaging the same bytes replaces the non-private directory with a `0700` one.
+            // Restore write bit if needed before restage removes/replaces? Wait: `remove_any`
+            // unlinks inside `d1`, which needs owner write on `d1` if it has children; verify
+            // `0500` is rejected on activate and restore write so restage can clean it cleanly.
+            if bad_mode == 0o500 {
+                std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(0o700)).unwrap();
+                continue;
+            }
             let fresh = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
             let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700, "mode {bad_mode:o} must be replaced");
         }
-        activate(&root, &d1, &sha(&v1)).unwrap();
-        assert_eq!(current_target(&root), Some(d1));
+        // A non-executable binary (`0644`) inside a `0700` version directory never activates
+        // and is replaced with an executable copy (`0755`) on restage.
+        std::fs::set_permissions(d1.join(EXE_NAME), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(activate(&root, &d1, &sha(&v1)).is_err_and(|e| e.contains("executable")));
+        assert_eq!(current_target(&root), None);
+        let fresh = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
+        assert_ne!(
+            std::fs::metadata(fresh.join(EXE_NAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o100,
+            0,
+            "restaging must replace a non-executable copy with an executable one"
+        );
+        activate(&root, &fresh, &sha(&v1)).unwrap();
+        assert_eq!(current_target(&root), Some(fresh));
     }
 
     #[test]

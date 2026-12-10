@@ -207,13 +207,9 @@ pub(crate) fn apply(staged: &StagedRelease, pid: u32, spawn: Spawner<'_>) -> Res
         }
         Platform::MacOs => {
             let team_id = super::verify::TrustAnchors::pinned().apple_team_id;
-            let script = macos::write_swap_script(
-                &staged.root,
-                &staged.staged_path,
-                pid,
-                team_id.as_deref(),
-            )?;
-            spawn("/bin/sh", &[script.display().to_string()], &[])
+            let args =
+                macos::swap_args(&staged.root, &staged.staged_path, pid, team_id.as_deref())?;
+            spawn("/bin/sh", &args, &[])
         }
         Platform::Windows => {
             windows::activate(&staged.root, &staged.staged_path, &staged.sha256)?;

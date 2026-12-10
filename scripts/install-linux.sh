@@ -94,23 +94,32 @@ fi
 # Refuse to mutate the layout unless flock(1) is available to serialise against a running desktop.
 command -v flock >/dev/null 2>&1 || die "flock is required to install safely into $ROOT"
 
-# The managed root and versions/ must be real directories this user owns, never symlinks and
-# never group- or world-writable (the self-updater refuses a Direct install otherwise).
-for dir in "$ROOT" "$ROOT/versions"; do
-  [[ -L "$dir" ]] && die "$dir is a symlink; refusing to install through it"
-  install -d -m 0755 "$dir"
-  chmod 0755 "$dir"
-done
-canonical_root="$(cd "$ROOT" && pwd -P)"
+# Minimum bootstrap needed to acquire the lock without widening an existing private `$ROOT` or
+# touching `versions/` before the lock is held.
+[[ -L "$ROOT" ]] && die "$ROOT is a symlink; refusing to install through it"
+if [[ ! -d "$ROOT" ]]; then
+  install -d -m 0755 "$ROOT"
+fi
 
 # Hold the per-install updater lock (the same flock the desktop takes) for the whole install,
 # so a running desktop neither stages nor cleans up while the layout changes.
 lock_file="$ROOT/.updater.lock"
 [[ -L "$lock_file" ]] && die "$lock_file is a symlink; refusing to lock through it"
 (umask 077 && : >>"$lock_file")
-chmod 0600 "$lock_file"
 exec 9>>"$lock_file"
-flock -w 30 9 || die "another Somewhere Desktop is updating $ROOT; try again when it finishes"
+lock_wait="${SW_INSTALL_LOCK_WAIT:-30}"
+flock -w "$lock_wait" 9 || die "another Somewhere Desktop is updating $ROOT; try again when it finishes"
+chmod 0600 "$lock_file"
+
+# Now that the lock is held, ensure `$ROOT` and `versions/` are real, non-group/world-writable
+# directories owned by this user (without widening a stricter mode such as `0700` on `$ROOT`).
+chmod go-w "$ROOT"
+[[ -L "$ROOT/versions" ]] && die "$ROOT/versions is a symlink; refusing to install through it"
+if [[ ! -d "$ROOT/versions" ]]; then
+  install -d -m 0755 "$ROOT/versions"
+fi
+chmod go-w "$ROOT/versions"
+canonical_root="$(cd "$ROOT" && pwd -P)"
 if [[ "$canonical_root" == *[[:cntrl:]\"\\]* ]]; then
   die "$canonical_root contains characters the install receipt can't hold"
 fi
@@ -156,6 +165,7 @@ if [[ -d "$dest" && "$(stat -c '%u' "$dest")" != "$(id -u)" ]]; then
   die "$dest is not owned by the current user"
 fi
 if [[ -d "$dest" && ! -L "$dest" && -f "$dest/$EXE_NAME" && ! -L "$dest/$EXE_NAME" \
+  && -x "$dest/$EXE_NAME" \
   && "$(stat -c '%a' "$dest")" == "700" \
   && "$(sha256sum "$dest/$EXE_NAME" | cut -c1-64)" == "$sha" ]]; then
   echo "Version $name is already staged."

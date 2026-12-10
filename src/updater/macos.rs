@@ -119,14 +119,12 @@ pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The swap script: waits for `pid`, takes the per-bundle updater lock (`flock`) across the
-/// whole critical section (verification, backup, swap and rollback), re-verifies `staged`
-/// against the code requirement for `team_id`, backs up `bundle`, moves `staged` in, rolls
-/// back on failure, releases the lock, and opens whichever bundle ends up in place.
-///
-/// The critical section runs inline under `/usr/bin/perl`'s `flock` rather than re-reading
-/// `$0`, so even if another launch's cleanup unlinks the script while it waits for `pid`, the
-/// locked swap still completes safely.
+/// The swap script body (passed directly to `/bin/sh -c` so no temp script file on disk can
+/// be unlinked by another launch's cleanup before the shell opens it): waits for `pid`, takes
+/// the per-bundle updater lock (`flock`) across the whole critical section (verification,
+/// backup, swap and rollback), re-verifies `staged` against the code requirement for
+/// `team_id`, backs up `bundle`, moves `staged` in, rolls back on failure, releases the lock,
+/// and opens whichever bundle ends up in place.
 #[must_use]
 pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str) -> String {
     let app = sh_quote(&bundle.display().to_string());
@@ -139,9 +137,7 @@ pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str)
         .unwrap_or_default();
     let req = sh_quote(&format!("-R{}", macos_requirement(team_id)));
     format!(
-        "#!/bin/sh\n\
-         # Somewhere Desktop update swap (generated; deletes itself).\n\
-         pid={pid}\napp={app}\nstaged={staged}\nprevious={previous}\nlock={lock}\nreq={req}\n\
+        "pid={pid}\napp={app}\nstaged={staged}\nprevious={previous}\nlock={lock}\nreq={req}\n\
          i=0\n\
          while kill -0 \"$pid\" 2>/dev/null; do\n  i=$((i+1)); [ \"$i\" -gt 600 ] && exit 1\n  sleep 0.1\ndone\n\
          /usr/bin/perl -e '\n\
@@ -166,22 +162,22 @@ pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str)
          close($fh);\n\
          exit($rc == 0 ? 0 : 1);\n\
          ' -- \"$lock\" \"$app\" \"$staged\" \"$previous\" \"$req\"\n\
-         rm -f \"$0\"\n\
          exec open -n \"$app\"\n"
     )
 }
 
-/// Writes the swap script beside `bundle` (`0700`) and returns its path. Refuses a staged
-/// path that is not one of this bundle's per-release siblings, and fails closed without a
-/// pinned Team ID.
-pub(crate) fn write_swap_script(
+/// Validates `staged` and `team_id`, then returns the `/bin/sh` arguments (`["-c", script]`)
+/// that perform the locked swap without writing a raceable script file to disk. Refuses a
+/// staged path that is not one of this bundle's per-release siblings, and fails closed without
+/// a pinned Team ID.
+pub(crate) fn swap_args(
     bundle: &Path,
     staged: &Path,
     pid: u32,
     team_id: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<String>, String> {
     let team_id = apple_team_id(team_id)?;
-    let parent = bundle
+    let _parent = bundle
         .parent()
         .ok_or("The app bundle has no parent directory.")?;
     let release = staged
@@ -195,16 +191,7 @@ pub(crate) fn write_swap_script(
     if staged_path(bundle, &release).as_deref() != Some(staged) {
         return Err("The staged update is not beside this app bundle.".into());
     }
-    let path = parent.join(format!("{SCRIPT_PREFIX}{}.sh", fsops::random_suffix()));
-    fsops::write_atomic(&path, swap_script(bundle, staged, pid, team_id).as_bytes())
-        .map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(path)
+    Ok(vec!["-c".into(), swap_script(bundle, staged, pid, team_id)])
 }
 
 /// Under the updater lock: removes `Somewhere.app.previous` from a finished swap, unpack
@@ -444,8 +431,7 @@ mod tests {
         let bundle = Path::new("/Users/o'neil/Applications/Somewhere.app");
         let staged = staged_path(bundle, RELEASE).unwrap();
         let script = swap_script(bundle, &staged, 4242, TEAM);
-        assert!(script.starts_with("#!/bin/sh\n"));
-        assert!(script.contains("pid=4242"));
+        assert!(script.starts_with("pid=4242\n"));
         assert!(script.contains("app='/Users/o'\\''neil/Applications/Somewhere.app'"));
         assert!(script.contains(
             "staged='/Users/o'\\''neil/Applications/.Somewhere.app.staged-0.3.0-abcdef012345'"
@@ -453,9 +439,9 @@ mod tests {
         assert!(
             script.contains("previous='/Users/o'\\''neil/Applications/Somewhere.app.previous'")
         );
-        assert!(script.contains(
-            "lock='/Users/o'\\''neil/Applications/.Somewhere.app.updater.lock'"
-        ));
+        assert!(
+            script.contains("lock='/Users/o'\\''neil/Applications/.Somewhere.app.updater.lock'")
+        );
         assert!(script.contains(&format!("req='-R{}'", macos_requirement(TEAM))));
         let wait = script.find("kill -0 \"$pid\"").unwrap();
         let take_lock = script.find("flock($fh, LOCK_EX | LOCK_NB)").unwrap();
@@ -514,42 +500,39 @@ mod tests {
     }
 
     #[test]
-    fn swap_script_needs_a_pinned_team_and_a_per_release_sibling() {
+    fn swap_args_need_a_pinned_team_and_a_per_release_sibling_and_leave_no_temp_script() {
         let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         let staged = staged_path(&bundle, RELEASE).unwrap();
-        assert!(write_swap_script(&bundle, &staged, 1, None).is_err_and(|e| e.contains("Team")));
+        assert!(swap_args(&bundle, &staged, 1, None).is_err_and(|e| e.contains("Team")));
         for bad in [
             tmp.path().join(".Somewhere.app.staged"),
             tmp.path()
                 .join("elsewhere/.Somewhere.app.staged-0.3.0-abcdef012345"),
             tmp.path().join(".Somewhere.app.staged-../x"),
         ] {
-            assert!(
-                write_swap_script(&bundle, &bad, 1, Some(TEAM)).is_err(),
-                "{bad:?}"
-            );
+            assert!(swap_args(&bundle, &bad, 1, Some(TEAM)).is_err(), "{bad:?}");
         }
-        assert!(leftovers(tmp.path()).is_empty());
+        let args = swap_args(&bundle, &staged, 1, Some(TEAM)).unwrap();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].contains("flock($fh, LOCK_EX | LOCK_NB)"));
+        assert!(
+            leftovers(tmp.path()).is_empty(),
+            "no temp script file created"
+        );
     }
 
     #[test]
-    fn writes_private_script_and_cleans_unreferenced_staging_on_startup() {
+    fn cleans_legacy_scripts_and_unreferenced_staging_on_startup() {
         let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();
         let staged = staged_path(&bundle, RELEASE).unwrap();
-        let script = write_swap_script(&bundle, &staged, 1, Some(TEAM)).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-        }
+        // Legacy `.somewhere-swap-*.sh` files from older builds are still removed on cleanup.
+        let legacy_script = tmp.path().join(format!("{SCRIPT_PREFIX}legacy.sh"));
+        fsops::write_atomic(&legacy_script, b"#!/bin/sh\n").unwrap();
         let stale = staged_path(&bundle, "0.2.0-0123456789ab").unwrap();
         let legacy = tmp.path().join(".Somewhere.app.staged");
         for dir in [
@@ -579,7 +562,7 @@ mod tests {
             "unreferenced staged bundles go"
         );
         assert!(bundle.exists(), "the live bundle is never touched");
-        assert!(!script.exists());
+        assert!(!legacy_script.exists());
 
         // Once the swap moved the staged bundle into place, the stale marker goes too.
         fsops::remove_any(&staged).unwrap();

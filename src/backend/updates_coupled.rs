@@ -70,8 +70,9 @@ pub(super) fn authority_matches(expected: Option<&str>, actual: &str) -> bool {
     expected.is_some_and(|exp| !exp.is_empty() && exp == actual)
 }
 
-/// `Some(desktop update the row offers)` when the fresh `page`'s host row is the expected
-/// release; `None` otherwise (including a cached page and any reload request on an old host).
+/// `Some(desktop update the row offers)` when the fresh `page`'s cursor authority matches
+/// `expect.authority` and its host row is the expected release; `None` otherwise (including a
+/// cached page, a page from another daemon authority, and any reload request on an old host).
 pub(super) fn confirm_host_release(
     page: &ViewPage,
     expect: &HostExpectation,
@@ -79,6 +80,14 @@ pub(super) fn confirm_host_release(
     daemon_api: Option<u32>,
 ) -> Option<Option<DesktopUpdate>> {
     if page.cached {
+        return None;
+    }
+    let page_authority = page
+        .cursor
+        .as_deref()
+        .and_then(|c| c.split(':').next())
+        .unwrap_or_default();
+    if !authority_matches(expect.authority.as_deref(), page_authority) {
         return None;
     }
     let mut state = UpdatesState::default();
@@ -168,7 +177,10 @@ fn live_host_release(
         .and_then(|page| confirm_host_release(&page, expect, client_id, info.api_max));
     if found.is_none() && nudge.due((info.epoch, info.build), elapsed, settled) {
         // Best effort: an older swd without the capability still converges on its own.
-        drop(super::updates::check_channel(core, expect.channel.as_deref()));
+        drop(super::updates::check_channel(
+            core,
+            expect.channel.as_deref(),
+        ));
     }
     found
 }
@@ -521,7 +533,21 @@ mod tests {
         let mut beta = expect(None);
         beta.channel = Some("beta".into());
         assert_eq!(
-            confirm_host_release(&page(on_target, false, false), &beta, ME, Some(9)),
+            confirm_host_release(&page(on_target.clone(), false, false), &beta, ME, Some(9)),
+            None
+        );
+        // A page whose cursor authority names a replacement daemon (or lacks a cursor) is
+        // refused even when version, digest and channel all match.
+        let mut foreign = page(on_target.clone(), false, false);
+        foreign.cursor = Some("dmn_replacement:2:9".into());
+        assert_eq!(
+            confirm_host_release(&foreign, &expect(Some(&digest)), ME, Some(9)),
+            None
+        );
+        let mut unattributed = page(on_target, false, false);
+        unattributed.cursor = None;
+        assert_eq!(
+            confirm_host_release(&unattributed, &expect(Some(&digest)), ME, Some(9)),
             None
         );
     }

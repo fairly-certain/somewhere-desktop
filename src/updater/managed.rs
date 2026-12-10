@@ -140,7 +140,11 @@ fn check_owner_only(path: &Path, meta: &std::fs::Metadata, expected: &str) -> Re
 }
 
 #[cfg(not(unix))]
-fn check_owner_only(_path: &Path, _meta: &std::fs::Metadata, _expected: &str) -> Result<(), String> {
+fn check_owner_only(
+    _path: &Path,
+    _meta: &std::fs::Metadata,
+    _expected: &str,
+) -> Result<(), String> {
     Ok(())
 }
 
@@ -167,12 +171,30 @@ fn check_same_owner(
     Ok(())
 }
 
-/// Checks `version_dir` (under `root`) is a real, owner-only (`0700` on Unix) directory owned
+/// Refuses (on Unix) a directory whose mode is not exact `0700` (owner rwx only).
+#[cfg(unix)]
+fn check_dir_mode_0700(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(format!(
+            "{} must have mode 0700 (owner read/write/execute only).",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_dir_mode_0700(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), String> {
+    Ok(())
+}
+
+/// Checks `version_dir` (under `root`) is a real, exact `0700` (on Unix) directory owned
 /// by the install's owner: the precondition for reusing or pointing `current` at it.
 pub(crate) fn check_version_dir(root: &Path, version_dir: &Path) -> Result<(), String> {
     let root_meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let meta = check_dir(version_dir)?;
-    check_owner_only(version_dir, &meta, "0700")?;
+    check_dir_mode_0700(version_dir, &meta)?;
     check_same_owner(version_dir, &meta, &root_meta)
 }
 

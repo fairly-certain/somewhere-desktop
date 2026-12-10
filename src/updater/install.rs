@@ -631,6 +631,29 @@ mod tests {
             ext_mode, 0o755,
             "external symlink target's permissions must not be changed"
         );
+
+        // 3. A failed flock timeout must not create `versions/` or widen a private `0700` root.
+        let home2 = tempfile::tempdir().unwrap();
+        let root2 = home2.path().join(".local/share/somewhere-desktop");
+        std::fs::create_dir_all(&root2).unwrap();
+        std::fs::set_permissions(&root2, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let held = super::super::managed::UpdaterLock::acquire(&root2).unwrap();
+        let env_locked = [
+            ("HOME", home2.path().display().to_string()),
+            ("SW_INSTALL_LOCK_WAIT", "0".into()),
+        ];
+        let out = crate::updater::verify::run_tool("bash", &args, &env_locked).unwrap();
+        assert!(!out.success, "held lock must refuse the install");
+        assert!(
+            !root2.join("versions").exists(),
+            "failed lock must not create versions/"
+        );
+        assert_eq!(
+            std::fs::metadata(&root2).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "failed lock must not widen a private root directory"
+        );
+        drop(held);
     }
 
     #[test]
