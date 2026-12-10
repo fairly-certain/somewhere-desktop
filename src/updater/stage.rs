@@ -142,7 +142,15 @@ pub(crate) fn stage_release(
             verify_linux_signature(&trust.linux, &artifact.sha256, fetched.signature.as_deref())?;
             linux::stage(root, &name, &artifact.path, &artifact.sha256, true, lock)?
         }
-        Platform::MacOs => macos::stage(root, &artifact.path, trust.apple_team_id.as_deref(), run)?,
+        Platform::MacOs => macos::stage(
+            root,
+            &name,
+            &artifact.path,
+            &artifact.sha256,
+            trust.apple_team_id.as_deref(),
+            run,
+            lock,
+        )?,
         Platform::Windows => windows::stage(
             root,
             &name,
@@ -198,7 +206,13 @@ pub(crate) fn apply(staged: &StagedRelease, pid: u32, spawn: Spawner<'_>) -> Res
             spawn("/bin/sh", &linux::relaunch_args(pid, &exe), &[])
         }
         Platform::MacOs => {
-            let script = macos::write_swap_script(&staged.root, &staged.staged_path, pid)?;
+            let team_id = super::verify::TrustAnchors::pinned().apple_team_id;
+            let script = macos::write_swap_script(
+                &staged.root,
+                &staged.staged_path,
+                pid,
+                team_id.as_deref(),
+            )?;
             spawn("/bin/sh", &[script.display().to_string()], &[])
         }
         Platform::Windows => {

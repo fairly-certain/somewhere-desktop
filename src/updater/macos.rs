@@ -1,60 +1,84 @@
 //! macOS: unpack a verified `.zip` beside `Somewhere.app` (same volume, so the final moves are
 //! renames) after a bounded inspection of the archive ([`super::zipcheck`]), check its
-//! Developer ID signature, pinned Team ID and bundle ID, and hand the swap to a detached
-//! `/bin/sh` script that waits for this process to exit, moves `Somewhere.app` to
+//! Developer ID signature, pinned Team ID and bundle ID, and move it to a per-release sibling
+//! (`.Somewhere.app.staged-<version>-<sha12>`) named by a staging marker
+//! (`.Somewhere.app.staging.json`). All of that runs under the updater lock beside the bundle.
+//!
+//! A detached `/bin/sh` script waits for this process to exit, re-checks the staged bundle's
+//! signature against the same code requirement, moves `Somewhere.app` to
 //! `Somewhere.app.previous`, moves the staged bundle into place (rolling back if that fails)
-//! and opens it. The next launch removes `Somewhere.app.previous` and stale staging, unless
-//! another process holds the updater lock beside the bundle; a staged bundle waiting for a
-//! restart is kept.
+//! and opens it. The next launch removes `Somewhere.app.previous`, stale staging and staged
+//! bundles the marker does not name, unless another process holds the updater lock.
 
 use std::path::{Path, PathBuf};
 
 use super::fsops;
-use super::managed::UpdaterLock;
-use super::verify::{ToolRunner, verify_macos_bundle};
+use super::managed::{self, UpdaterLock};
+use super::verify::{ToolRunner, apple_team_id, macos_requirement, verify_macos_bundle};
 use super::zipcheck::{self, ZipLimits};
 
-const STAGED_SUFFIX: &str = ".staged";
+const STAGED_INFIX: &str = ".staged";
+const MARKER_SUFFIX: &str = ".staging.json";
 const PREVIOUS_SUFFIX: &str = ".previous";
 const STAGING_PREFIX: &str = ".Somewhere.app.staging-";
 const SCRIPT_PREFIX: &str = ".somewhere-swap-";
 const LOCK_SUFFIX: &str = ".updater.lock";
 
+fn bundle_name(bundle: &Path) -> Option<String> {
+    Some(bundle.file_name()?.to_string_lossy().into_owned())
+}
+
 /// The updater lock beside the bundle (`<parent>/.Somewhere.app.updater.lock`): never inside
 /// the bundle, where a stray file would break its code signature.
 pub(crate) fn lock_path(bundle: &Path) -> Option<PathBuf> {
-    let name = bundle.file_name()?.to_string_lossy().into_owned();
+    let name = bundle_name(bundle)?;
     Some(bundle.with_file_name(format!(".{name}{LOCK_SUFFIX}")))
 }
 
+/// The staging marker beside the bundle (`<parent>/.Somewhere.app.staging.json`).
+pub(crate) fn marker_path(bundle: &Path) -> Option<PathBuf> {
+    let name = bundle_name(bundle)?;
+    Some(bundle.with_file_name(format!(".{name}{MARKER_SUFFIX}")))
+}
+
 fn sibling(bundle: &Path, suffix: &str) -> Option<PathBuf> {
-    let name = bundle.file_name()?.to_string_lossy().into_owned();
+    let name = bundle_name(bundle)?;
     Some(bundle.with_file_name(format!("{name}{suffix}")))
 }
 
-/// Where a staged bundle waits for the swap: `<parent>/.Somewhere.app.staged`.
-pub(crate) fn staged_path(bundle: &Path) -> Option<PathBuf> {
-    let name = bundle.file_name()?.to_string_lossy().into_owned();
-    Some(bundle.with_file_name(format!(".{name}{STAGED_SUFFIX}")))
+/// Where release `release` (`<version>-<sha12>`) waits for the swap:
+/// `<parent>/.Somewhere.app.staged-<release>`. Each release has its own path, so staging one
+/// never overwrites a bundle another release's swap script names.
+pub(crate) fn staged_path(bundle: &Path, release: &str) -> Option<PathBuf> {
+    if !managed::plain_name(release) {
+        return None;
+    }
+    let name = bundle_name(bundle)?;
+    Some(bundle.with_file_name(format!(".{name}{STAGED_INFIX}-{release}")))
 }
 
 /// Inspects `zip` against [`ZipLimits::UPDATE`], unpacks it with `ditto` into a private
-/// staging directory beside `bundle`, verifies the `.app` inside against `team_id`, and moves
-/// it to [`staged_path`]. Returns the staged bundle.
+/// staging directory beside `bundle`, verifies the `.app` inside against `team_id`, moves it
+/// to [`staged_path`] for `release` and names it in the staging marker. The caller holds the
+/// updater lock beside the bundle. Returns the staged bundle.
 pub(crate) fn stage(
     bundle: &Path,
+    release: &str,
     zip: &Path,
+    sha256: &str,
     team_id: Option<&str>,
     run: ToolRunner<'_>,
+    lock: &UpdaterLock,
 ) -> Result<PathBuf, String> {
     zipcheck::inspect(zip, ZipLimits::UPDATE)?;
     let parent = bundle
         .parent()
         .ok_or("The app bundle has no parent directory.")?;
-    let staged = staged_path(bundle).ok_or("The app bundle has no name.")?;
+    let staged = staged_path(bundle, release).ok_or("The release has no usable name.")?;
+    let marker = marker_path(bundle).ok_or("The app bundle has no name.")?;
     let staging = parent.join(format!("{STAGING_PREFIX}{}", fsops::random_suffix()));
     let result = (|| {
-        std::fs::create_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+        fsops::create_private_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
         let args = vec![
             "-x".into(),
             "-k".into(),
@@ -69,7 +93,8 @@ pub(crate) fn stage(
         let app = find_app(&staging)?;
         verify_macos_bundle(&app, team_id, run)?;
         fsops::remove_any(&staged).map_err(|e| e.to_string())?;
-        fsops::rename(&app, &staged).map_err(|e| e.to_string())
+        fsops::rename(&app, &staged).map_err(|e| e.to_string())?;
+        managed::write_staging_file(&marker, release, sha256, lock)
     })();
     drop(fsops::remove_any(&staging));
     result.map(|()| staged)
@@ -94,21 +119,24 @@ pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The swap script: waits for `pid`, backs up `bundle`, moves `staged` in, rolls back on
-/// failure, and opens whichever bundle ends up in place.
+/// The swap script: waits for `pid`, re-verifies `staged` against the code requirement for
+/// `team_id` (opening the old bundle unchanged when that fails), backs up `bundle`, moves
+/// `staged` in, rolls back on failure, and opens whichever bundle ends up in place.
 #[must_use]
-pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32) -> String {
+pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str) -> String {
     let app = sh_quote(&bundle.display().to_string());
     let staged = sh_quote(&staged.display().to_string());
     let previous = sibling(bundle, PREVIOUS_SUFFIX)
         .map(|p| sh_quote(&p.display().to_string()))
         .unwrap_or_default();
+    let req = sh_quote(&format!("-R{}", macos_requirement(team_id)));
     format!(
         "#!/bin/sh\n\
          # Somewhere Desktop update swap (generated; deletes itself).\n\
-         pid={pid}\napp={app}\nstaged={staged}\nprevious={previous}\n\
+         pid={pid}\napp={app}\nstaged={staged}\nprevious={previous}\nreq={req}\n\
          i=0\n\
          while kill -0 \"$pid\" 2>/dev/null; do\n  i=$((i+1)); [ \"$i\" -gt 600 ] && exit 1\n  sleep 0.1\ndone\n\
+         if ! /usr/bin/codesign --verify --deep --strict \"$req\" \"$staged\"; then\n  rm -f \"$0\"\n  exec open -n \"$app\"\nfi\n\
          rm -rf \"$previous\"\n\
          if mv \"$app\" \"$previous\"; then\n  if mv \"$staged\" \"$app\"; then\n    rm -f \"$0\"\n    exec open -n \"$app\"\n  fi\n  mv \"$previous\" \"$app\"\nfi\n\
          rm -f \"$0\"\n\
@@ -116,13 +144,32 @@ pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32) -> String {
     )
 }
 
-/// Writes the swap script beside `bundle` (`0700`) and returns its path.
-pub(crate) fn write_swap_script(bundle: &Path, staged: &Path, pid: u32) -> Result<PathBuf, String> {
+/// Writes the swap script beside `bundle` (`0700`) and returns its path. Refuses a staged
+/// path that is not one of this bundle's per-release siblings, and fails closed without a
+/// pinned Team ID.
+pub(crate) fn write_swap_script(
+    bundle: &Path,
+    staged: &Path,
+    pid: u32,
+    team_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let team_id = apple_team_id(team_id)?;
     let parent = bundle
         .parent()
         .ok_or("The app bundle has no parent directory.")?;
+    let release = staged
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .and_then(|n| {
+            let prefix = format!(".{}{STAGED_INFIX}-", bundle_name(bundle)?);
+            n.strip_prefix(&prefix).map(str::to_owned)
+        })
+        .ok_or("The staged update is not beside this app bundle.")?;
+    if staged_path(bundle, &release).as_deref() != Some(staged) {
+        return Err("The staged update is not beside this app bundle.".into());
+    }
     let path = parent.join(format!("{SCRIPT_PREFIX}{}.sh", fsops::random_suffix()));
-    fsops::write_atomic(&path, swap_script(bundle, staged, pid).as_bytes())
+    fsops::write_atomic(&path, swap_script(bundle, staged, pid, team_id).as_bytes())
         .map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -133,25 +180,41 @@ pub(crate) fn write_swap_script(bundle: &Path, staged: &Path, pid: u32) -> Resul
     Ok(path)
 }
 
-/// Removes `Somewhere.app.previous` from a finished swap, unpack staging and stale swap
-/// scripts beside `bundle`. Skips everything while another process holds the updater lock;
-/// the staged bundle waiting for a restart is kept (the next stage replaces it).
+/// Under the updater lock: removes `Somewhere.app.previous` from a finished swap, unpack
+/// staging, stale swap scripts, and staged bundles the staging marker does not name (a marker
+/// naming a bundle that is gone goes too). Skips everything while another process holds the
+/// lock; the staged bundle waiting for a restart is kept.
 pub(crate) fn cleanup(bundle: &Path) -> Vec<PathBuf> {
-    let Some(parent) = bundle.parent() else {
+    let (Some(parent), Some(name), Some(marker)) =
+        (bundle.parent(), bundle_name(bundle), marker_path(bundle))
+    else {
         return Vec::new();
     };
     let Some(Ok(Some(_lock))) = lock_path(bundle).map(|p| UpdaterLock::try_acquire(&p)) else {
         return Vec::new();
     };
+    let keep = managed::staging_file(&marker)
+        .and_then(|s| staged_path(bundle, &s.version_dir))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
     let mut targets: Vec<PathBuf> = [sibling(bundle, PREVIOUS_SUFFIX)]
         .into_iter()
         .flatten()
         .filter(|p| std::fs::symlink_metadata(p).is_ok())
         .collect();
+    if keep.is_none() && std::fs::symlink_metadata(&marker).is_ok() {
+        targets.push(marker);
+    }
+    let staged_prefix = format!(".{name}{STAGED_INFIX}");
     targets.extend(fsops::entries(parent).into_iter().filter(|p| {
+        if keep.as_deref() == Some(p.as_path()) {
+            return false;
+        }
         p.file_name().is_some_and(|n| {
             let n = n.to_string_lossy();
-            n.starts_with(STAGING_PREFIX) || n.starts_with(SCRIPT_PREFIX)
+            n.starts_with(STAGING_PREFIX)
+                || n.starts_with(SCRIPT_PREFIX)
+                || n == staged_prefix
+                || n.starts_with(&format!("{staged_prefix}-"))
         })
     }));
     targets
@@ -176,6 +239,22 @@ mod tests {
         ];
         fsops::write_atomic(&zip, &synthetic_zip(&entries)).unwrap();
         zip
+    }
+
+    const RELEASE: &str = "0.3.0-abcdef012345";
+
+    fn lock(bundle: &Path) -> UpdaterLock {
+        UpdaterLock::try_acquire(&lock_path(bundle).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The entries beside the bundle other than the updater lock file.
+    fn leftovers(dir: &Path) -> Vec<PathBuf> {
+        fsops::entries(dir)
+            .into_iter()
+            .filter(|p| !p.to_string_lossy().ends_with(LOCK_SUFFIX))
+            .collect()
     }
 
     fn make_app(dir: &Path, id: &str) {
@@ -207,21 +286,55 @@ mod tests {
     }
 
     #[test]
-    fn stages_verified_bundle_beside_the_app() {
+    fn stages_each_release_at_its_own_path_and_names_it_in_the_marker() {
         let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();
         let zip = good_zip(tmp.path());
-        let staged = stage(&bundle, &zip, Some(TEAM), &runner(BUNDLE_ID, true)).unwrap();
-        assert_eq!(staged, tmp.path().join(".Somewhere.app.staged"));
-        assert!(staged.join("Contents/Info.plist").is_file());
+        let held = lock(&bundle);
+        let run = runner(BUNDLE_ID, true);
+        let a = stage(
+            &bundle,
+            RELEASE,
+            &zip,
+            &"a".repeat(64),
+            Some(TEAM),
+            &run,
+            &held,
+        )
+        .unwrap();
+        assert_eq!(
+            a,
+            tmp.path().join(".Somewhere.app.staged-0.3.0-abcdef012345")
+        );
+        assert!(a.join("Contents/Info.plist").is_file());
+        let other = "0.4.0-0123456789ab";
+        let b = stage(
+            &bundle,
+            other,
+            &zip,
+            &"b".repeat(64),
+            Some(TEAM),
+            &run,
+            &held,
+        )
+        .unwrap();
+        assert_ne!(
+            a, b,
+            "a second release never overwrites the first one's path"
+        );
+        assert!(a.is_dir() && b.is_dir());
+        let marker = managed::staging_file(&marker_path(&bundle).unwrap()).unwrap();
+        assert_eq!(marker.version_dir, other);
+        assert_eq!(marker.sha256, "b".repeat(64));
         assert!(
             !fsops::entries(tmp.path())
                 .iter()
                 .any(|p| p.to_string_lossy().contains("staging-")),
             "unpack staging is removed"
         );
+        assert_eq!(staged_path(&bundle, "../x"), None);
     }
 
     #[test]
@@ -231,25 +344,31 @@ mod tests {
         let bundle = tmp.path().join("Somewhere.app");
         let src = tempfile::tempdir().unwrap();
         let zip = good_zip(src.path());
-        assert!(
-            stage(&bundle, &zip, Some(TEAM), &runner(BUNDLE_ID, false))
-                .is_err_and(|e| e.contains("codesign"))
-        );
-        assert!(
+        let held = lock(&bundle);
+        let sha = "a".repeat(64);
+        let try_stage = |id: &'static str, signed: bool, team: Option<&str>| {
             stage(
                 &bundle,
+                RELEASE,
                 &zip,
-                Some(TEAM),
-                &runner("com.example.other", true)
+                &sha,
+                team,
+                &runner(id, signed),
+                &held,
             )
-            .is_err_and(|e| e.contains("identifier"))
-        );
+        };
+        assert!(try_stage(BUNDLE_ID, false, Some(TEAM)).is_err_and(|e| e.contains("codesign")));
         assert!(
-            stage(&bundle, &zip, None, &runner(BUNDLE_ID, true))
-                .is_err_and(|e| e.contains("Team ID"))
+            try_stage("com.example.other", true, Some(TEAM))
+                .is_err_and(|e| e.contains("identifier"))
         );
-        assert!(staged_path(&bundle).is_some_and(|p| !p.exists()));
-        assert!(fsops::entries(tmp.path()).is_empty());
+        assert!(try_stage(BUNDLE_ID, true, None).is_err_and(|e| e.contains("Team ID")));
+        assert!(staged_path(&bundle, RELEASE).is_some_and(|p| !p.exists()));
+        assert!(
+            leftovers(tmp.path()).is_empty(),
+            "{:?}",
+            leftovers(tmp.path())
+        );
     }
 
     #[test]
@@ -261,6 +380,7 @@ mod tests {
         let never = |_: &str, _: &[String], _: ToolEnv<'_>| -> Result<ToolOutput, String> {
             panic!("ditto must not run on a refused archive")
         };
+        let held = lock(&bundle);
         let names: Vec<String> = (0..4097).map(|i| format!("Somewhere.app/f{i}")).collect();
         let many: Vec<(&str, u32, u32)> =
             names.iter().map(|n| (n.as_str(), 1, 0o100_644)).collect();
@@ -277,40 +397,77 @@ mod tests {
         ] {
             let zip = src.path().join(format!("{label}.zip"));
             fsops::write_atomic(&zip, &synthetic_zip(&entries)).unwrap();
-            assert!(stage(&bundle, &zip, Some(TEAM), &never).is_err(), "{label}");
+            let sha = "a".repeat(64);
+            let staged = stage(&bundle, RELEASE, &zip, &sha, Some(TEAM), &never, &held);
+            assert!(staged.is_err(), "{label}");
         }
-        assert!(fsops::entries(tmp.path()).is_empty(), "nothing extracted");
+        assert!(leftovers(tmp.path()).is_empty(), "nothing extracted");
     }
 
     #[test]
-    fn swap_script_backs_up_swaps_rolls_back_and_quotes_paths() {
+    fn swap_script_rechecks_the_signature_then_backs_up_swaps_rolls_back_and_quotes_paths() {
         let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let bundle = Path::new("/Users/o'neil/Applications/Somewhere.app");
-        let staged = staged_path(bundle).unwrap();
-        let script = swap_script(bundle, &staged, 4242);
+        let staged = staged_path(bundle, RELEASE).unwrap();
+        let script = swap_script(bundle, &staged, 4242, TEAM);
         assert!(script.starts_with("#!/bin/sh\n"));
         assert!(script.contains("pid=4242"));
         assert!(script.contains("app='/Users/o'\\''neil/Applications/Somewhere.app'"));
+        assert!(script.contains(
+            "staged='/Users/o'\\''neil/Applications/.Somewhere.app.staged-0.3.0-abcdef012345'"
+        ));
         assert!(
             script.contains("previous='/Users/o'\\''neil/Applications/Somewhere.app.previous'")
         );
-        assert!(script.contains("kill -0 \"$pid\""));
+        assert!(script.contains(&format!("req='-R{}'", macos_requirement(TEAM))));
+        let wait = script.find("kill -0 \"$pid\"").unwrap();
+        let recheck = script
+            .find("if ! /usr/bin/codesign --verify --deep --strict \"$req\" \"$staged\"; then")
+            .unwrap();
         let backup = script.find("mv \"$app\" \"$previous\"").unwrap();
         let swap = script.find("mv \"$staged\" \"$app\"").unwrap();
         let rollback = script.find("mv \"$previous\" \"$app\"").unwrap();
+        assert!(
+            wait < recheck && recheck < backup,
+            "re-verify after the wait, before any move"
+        );
         assert!(backup < swap && swap < rollback);
+        // A failed re-check opens the old bundle without moving anything.
+        let refused = &script[recheck..backup];
+        assert!(refused.contains("exec open -n \"$app\"") && !refused.contains("mv "));
         assert!(script.contains("open -n \"$app\""));
         assert_eq!(sh_quote("a b"), "'a b'");
     }
 
     #[test]
-    fn writes_private_script_and_cleans_previous_on_startup() {
+    fn swap_script_needs_a_pinned_team_and_a_per_release_sibling() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("Somewhere.app");
+        let staged = staged_path(&bundle, RELEASE).unwrap();
+        assert!(write_swap_script(&bundle, &staged, 1, None).is_err_and(|e| e.contains("Team")));
+        for bad in [
+            tmp.path().join(".Somewhere.app.staged"),
+            tmp.path()
+                .join("elsewhere/.Somewhere.app.staged-0.3.0-abcdef012345"),
+            tmp.path().join(".Somewhere.app.staged-../x"),
+        ] {
+            assert!(
+                write_swap_script(&bundle, &bad, 1, Some(TEAM)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(leftovers(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn writes_private_script_and_cleans_unreferenced_staging_on_startup() {
         let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();
-        let staged = staged_path(&bundle).unwrap();
-        let script = write_swap_script(&bundle, &staged, 1).unwrap();
+        let staged = staged_path(&bundle, RELEASE).unwrap();
+        let script = write_swap_script(&bundle, &staged, 1, Some(TEAM)).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -319,22 +476,40 @@ mod tests {
                 0o700
             );
         }
-        std::fs::create_dir_all(tmp.path().join("Somewhere.app.previous/Contents")).unwrap();
-        std::fs::create_dir_all(tmp.path().join(".Somewhere.app.staging-abc")).unwrap();
-        std::fs::create_dir_all(&staged).unwrap();
+        let stale = staged_path(&bundle, "0.2.0-0123456789ab").unwrap();
+        let legacy = tmp.path().join(".Somewhere.app.staged");
+        for dir in [
+            tmp.path().join("Somewhere.app.previous/Contents"),
+            tmp.path().join(".Somewhere.app.staging-abc"),
+            staged.clone(),
+            stale.clone(),
+            legacy.clone(),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let marker = marker_path(&bundle).unwrap();
+        managed::write_staging_file(&marker, RELEASE, &"a".repeat(64), &lock(&bundle)).unwrap();
         // Another process staging an update holds the lock: nothing is touched.
-        let held = UpdaterLock::try_acquire(&lock_path(&bundle).unwrap())
-            .unwrap()
-            .unwrap();
+        let held = lock(&bundle);
         assert!(cleanup(&bundle).is_empty());
         drop(held);
         let removed = cleanup(&bundle);
-        assert_eq!(removed.len(), 3, "{removed:?}");
+        assert_eq!(removed.len(), 5, "{removed:?}");
         assert!(
             staged.exists(),
-            "a staged bundle waiting for a restart is kept"
+            "the staged bundle the marker names is kept"
+        );
+        assert!(marker.exists());
+        assert!(
+            !stale.exists() && !legacy.exists(),
+            "unreferenced staged bundles go"
         );
         assert!(bundle.exists(), "the live bundle is never touched");
         assert!(!script.exists());
+
+        // Once the swap moved the staged bundle into place, the stale marker goes too.
+        fsops::remove_any(&staged).unwrap();
+        assert_eq!(cleanup(&bundle), vec![marker.clone()]);
+        assert!(!marker.exists());
     }
 }

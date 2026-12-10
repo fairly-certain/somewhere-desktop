@@ -266,6 +266,16 @@ pub(crate) fn write_staging(
     root: &Path,
     version_dir: &str,
     sha256: &str,
+    lock: &UpdaterLock,
+) -> Result<(), String> {
+    write_staging_file(&root.join(STAGING_FILE), version_dir, sha256, lock)
+}
+
+/// Writes a staging marker at `path` (macOS keeps its marker beside the bundle).
+pub(crate) fn write_staging_file(
+    path: &Path,
+    version_dir: &str,
+    sha256: &str,
     _lock: &UpdaterLock,
 ) -> Result<(), String> {
     let body = serde_json::to_vec(&Staging {
@@ -274,13 +284,19 @@ pub(crate) fn write_staging(
         sha256: sha256.to_owned(),
     })
     .map_err(|e| e.to_string())?;
-    fsops::write_atomic(&root.join(STAGING_FILE), &body).map_err(|e| e.to_string())
+    fsops::write_atomic(path, &body).map_err(|e| e.to_string())
 }
 
 /// The staged release, when the marker is valid.
 #[must_use]
 pub(crate) fn staging(root: &Path) -> Option<Staging> {
-    read_json_nofollow::<Staging>(&root.join(STAGING_FILE))
+    staging_file(&root.join(STAGING_FILE))
+}
+
+/// The staging marker at `path`, when it is valid.
+#[must_use]
+pub(crate) fn staging_file(path: &Path) -> Option<Staging> {
+    read_json_nofollow::<Staging>(path)
         .ok()
         .filter(|s| s.schema_version == SCHEMA_VERSION && plain_name(&s.version_dir))
 }
