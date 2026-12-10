@@ -373,20 +373,30 @@ pub(crate) fn confirm_copy(
             Some(&icons::UPDATES),
             false,
         ),
-        _ => {
-            let target = state.fleet.target(state.updates.host_update_available());
-            let peers = state.fleet.peers.len();
+        ConfirmAction::ConvergeFleet(plan) => {
+            let target = plan.target();
+            let request = plan.to_request();
+            let w = plan.wave_counts();
+            let canary = request.canary_host.as_deref().map_or_else(
+                || "no canary (Wave 1 skipped)".to_owned(),
+                |c| {
+                    let name = state.fleet.peers.iter().find(|p| p.daemon == c);
+                    format!("canary {}", name.map_or(c, |p| p.name.as_str()))
+                },
+            );
             (
                 format!("Converge the fleet to {target}?"),
                 format!(
-                    "Rolls {target} out to {peers} enrolled host(s) in five waves: canary, gateways, hosts and bundles, sandboxes, then clients. A failed health gate halts the rollout and quarantines the release."
+                    "Rolls {target} out in five waves: {canary}; {} gateway(s); {} host(s) and bundle(s); {} sandbox(es); then {} connected client(s) reload. A failed health gate halts the rollout and quarantines the release.",
+                    w.gateways, w.hosts, w.sandboxes, w.clients
                 ),
                 "Converge fleet",
                 ButtonVariant::Danger,
                 None,
-                state.fleet.request(state.updates.host_update_available()).is_err(),
+                false,
             )
         }
+        _ => (String::new(), String::new(), "Confirm", ButtonVariant::Neutral, None, true),
     }
 }
 
@@ -446,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_submits_directly_but_live_convergence_needs_confirmation() {
+    fn local_dry_run_submits_directly_but_live_convergence_needs_confirmation() {
         let mut rt = rt(AppState::scene_fleet_convergence());
         let before = rt.state.operations.len();
         click(&mut rt, "fleet-dry-run");
@@ -459,11 +469,24 @@ mod tests {
         assert!(
             rt.state.operations[0]
                 .summary
-                .starts_with("Fleet dry run to 0.45.0")
+                .starts_with("Local host dry run to 0.45.0")
         );
 
         click(&mut rt, "fleet-converge");
-        assert_eq!(rt.state.confirm_action, Some(ConfirmAction::ConvergeFleet));
+        let plan = rt.state.fleet_plan().unwrap();
+        assert_eq!(
+            rt.state.confirm_action,
+            Some(ConfirmAction::ConvergeFleet(Box::new(plan.clone())))
+        );
+        // The dialog previews exactly the plan it will submit.
+        let (_, body, ..) = confirm_copy(&rt.state, rt.state.confirm_action.as_ref().unwrap());
+        let w = plan.wave_counts();
+        assert!(body.contains("canary edge-gw"), "{body}");
+        assert!(body.contains(&format!("{} host(s)", w.hosts)), "{body}");
+        assert!(
+            body.contains(&format!("{} sandbox(es)", w.sandboxes)),
+            "{body}"
+        );
         assert_eq!(
             rt.state.operations.len(),
             before + 1,
@@ -480,12 +503,35 @@ mod tests {
     }
 
     #[test]
-    fn local_canary_warns_and_invalid_batch_blocks_converge() {
+    fn local_canary_and_unacknowledged_skip_block_converge() {
+        use crate::fleet::CanaryPick;
         let mut rt = rt(AppState::scene_fleet_convergence());
         assert!(rt.find("fleet-canary-local").is_none());
-        rt.update(|s, _| s.fleet.form.canary = Some("dmn_01studio".into()));
+        rt.update(|s, _| s.fleet.form.canary = CanaryPick::Host("dmn_01studio".into()));
         rt.frame(0.0);
         assert!(rt.find("fleet-canary-local").is_some());
+        click(&mut rt, "fleet-converge");
+        assert_eq!(
+            rt.state.confirm_action, None,
+            "a local canary with later waves is blocked"
+        );
+
+        // The default picks the first remote peer, never a silent Wave 1 skip.
+        rt.update(|s, _| s.fleet.form.canary = CanaryPick::Default);
+        rt.frame(0.0);
+        assert_eq!(rt.state.fleet.canary(), Some("dmn_01edge"));
+        // Skipping Wave 1 needs the acknowledgement checkbox.
+        rt.update(|s, _| s.fleet.form.canary = CanaryPick::Skip);
+        rt.frame(0.0);
+        click(&mut rt, "fleet-converge");
+        assert_eq!(rt.state.confirm_action, None);
+        click(&mut rt, "fleet-skip-canary-ack");
+        click(&mut rt, "fleet-converge");
+        assert!(
+            matches!(&rt.state.confirm_action, Some(ConfirmAction::ConvergeFleet(plan)) if plan.to_request().canary_host.is_none())
+        );
+        rt.update(|s, _| s.confirm_action = None);
+
         rt.update(|s, _| s.fleet.form.batch_size.text = "0".into());
         rt.frame(0.0);
         click(&mut rt, "fleet-converge");

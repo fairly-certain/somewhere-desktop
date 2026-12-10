@@ -3,7 +3,9 @@
 //! rollout, quarantine and snooze form buffers the Updates & Fleet panel edits.
 //!
 //! The daemon owns convergence policy (`fleet.converge.v1`); this module only shapes the
-//! request a person builds and counts what each wave would touch.
+//! request a person builds. [`FleetState::plan`] is the single place that request is built:
+//! the confirmation preview's wave counts and the submitted arrays both come from the same
+//! [`FleetPlan`], so what a person confirms is exactly what is sent.
 
 use rune::TextEdit;
 use serde_json::Value;
@@ -149,19 +151,77 @@ impl WaveCounts {
 /// The channels `fleet.converge.v1` accepts, in picker order.
 pub(crate) const CHANNELS: [&str; 4] = ["stable", "beta", "canary", "local"];
 
+/// Which host runs Wave 1.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum CanaryPick {
+    /// The first eligible remote peer (none when there is no remote peer).
+    #[default]
+    Default,
+    /// This daemon ID.
+    Host(String),
+    /// Skip Wave 1 (needs [`FleetForm::skip_canary_ack`]).
+    Skip,
+}
+
 /// The rollout, quarantine and snooze form the Fleet panel edits.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FleetForm {
     pub(crate) target_version: TextEdit,
     pub(crate) channel_idx: usize,
-    /// The canary host's daemon ID (`None` lets the daemon pick).
-    pub(crate) canary: Option<String>,
+    pub(crate) canary: CanaryPick,
+    /// The person confirmed rolling out with no canary (Wave 1 skipped).
+    pub(crate) skip_canary_ack: bool,
     pub(crate) defer_offline: bool,
     pub(crate) batch_size: TextEdit,
     pub(crate) quarantine_version: TextEdit,
     pub(crate) quarantine_reason: TextEdit,
-    /// A `fleet.converge.v1` dry run is in flight.
+    /// A local `host.upgrade.v1` dry run is in flight.
     pub(crate) dry_run_pending: bool,
+}
+
+/// A rollout ready to confirm: the exact request submitted, plus the Wave 5 client count
+/// (the daemon reloads every registered client, so the request names none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FleetPlan {
+    request: FleetConvergeRequest,
+    clients: usize,
+}
+
+impl FleetPlan {
+    /// The `fleet.converge.v1` request this plan submits.
+    #[must_use]
+    pub(crate) fn to_request(&self) -> FleetConvergeRequest {
+        self.request.clone()
+    }
+
+    #[must_use]
+    pub(crate) fn target(&self) -> &str {
+        &self.request.target_version
+    }
+
+    /// What each wave touches, counted from the request's own arrays.
+    #[must_use]
+    pub(crate) fn wave_counts(&self) -> WaveCounts {
+        let r = &self.request;
+        WaveCounts {
+            canary: usize::from(r.canary_host.is_some()),
+            gateways: r.gateways.len(),
+            hosts: r.hosts.len() + r.bundles.len(),
+            sandboxes: r.sandboxes.len(),
+            clients: self.clients,
+        }
+    }
+
+    /// Whether any wave after the canary acts (the daemon's own rule).
+    #[must_use]
+    pub(crate) fn has_later_waves(&self) -> bool {
+        let r = &self.request;
+        !r.gateways.is_empty()
+            || !r.hosts.is_empty()
+            || !r.bundles.is_empty()
+            || !r.sandboxes.is_empty()
+            || self.clients > 0
+    }
 }
 
 /// The Fleet panel's state.
@@ -194,43 +254,38 @@ impl FleetState {
             .count()
     }
 
-    /// Whether the chosen canary is this host while later waves would follow it: a failed
-    /// canary would then take down the machine running the rollout.
-    #[must_use]
-    pub(crate) fn local_canary_warning(&self) -> bool {
-        let Some(canary) = &self.form.canary else {
-            return false;
-        };
-        self.peers.iter().any(|p| &p.daemon == canary && p.is_self) && self.peers.len() > 1
+    /// Remote peers, in picker order: the hosts that may run Wave 1.
+    pub(crate) fn remote_peers(&self) -> impl Iterator<Item = &FleetPeer> {
+        self.peers.iter().filter(|p| !p.is_self)
     }
 
-    /// What each wave would touch, given `sandboxes` known machines and `clients` presences.
+    /// The canary daemon the form resolves to (`None` skips Wave 1).
     #[must_use]
-    pub(crate) fn wave_counts(&self, sandboxes: usize, clients: usize) -> WaveCounts {
-        let canary = self.form.canary.as_ref();
-        let in_canary = |p: &FleetPeer| canary.is_some_and(|c| *c == p.daemon);
-        WaveCounts {
-            canary: usize::from(canary.is_some()),
-            gateways: self
-                .peers
-                .iter()
-                .filter(|p| p.gateway && !in_canary(p))
-                .count(),
-            hosts: self
-                .peers
-                .iter()
-                .filter(|p| !p.gateway && !in_canary(p))
-                .count(),
-            sandboxes,
-            clients,
+    pub(crate) fn canary(&self) -> Option<&str> {
+        match &self.form.canary {
+            CanaryPick::Default => self.remote_peers().next().map(|p| p.daemon.as_str()),
+            CanaryPick::Host(daemon) => Some(daemon),
+            CanaryPick::Skip => None,
         }
     }
 
-    /// Builds the `fleet.converge.v1` request from the form.
-    pub(crate) fn request(
+    /// Whether the resolved canary is this host.
+    #[must_use]
+    pub(crate) fn canary_is_local(&self) -> bool {
+        self.canary()
+            .is_some_and(|c| self.peers.iter().any(|p| p.daemon == c && p.is_self))
+    }
+
+    /// Builds the rollout from the form: `sandboxes` are the running machine names this host
+    /// owns, `clients` the registered client count. Refuses an invalid batch size, an unknown
+    /// canary, a rollout with no canary the person has not acknowledged, and this host as
+    /// canary while any later wave (including Wave 5 clients) would follow it.
+    pub(crate) fn plan(
         &self,
         host_available: Option<&str>,
-    ) -> Result<FleetConvergeRequest, String> {
+        sandboxes: Vec<String>,
+        clients: usize,
+    ) -> Result<FleetPlan, String> {
         let target = self.target(host_available);
         if target.is_empty() {
             return Err("Enter a target version first.".into());
@@ -247,7 +302,17 @@ impl FleetState {
                     .ok_or("Batch size must be a whole number from 1 to 100.")?,
             )
         };
-        let canary = self.form.canary.clone();
+        let canary = self.canary().map(str::to_owned);
+        if let Some(c) = &canary
+            && !self.peers.iter().any(|p| &p.daemon == c)
+        {
+            return Err("The chosen canary host is no longer enrolled. Pick another.".into());
+        }
+        if canary.is_none() && !self.form.skip_canary_ack {
+            return Err(
+                "Pick a canary host, or choose \"No canary (skip Wave 1)\" and confirm it.".into(),
+            );
+        }
         let others = |gateway: bool| -> Vec<String> {
             self.peers
                 .iter()
@@ -255,15 +320,24 @@ impl FleetState {
                 .map(|p| p.daemon.clone())
                 .collect()
         };
-        Ok(FleetConvergeRequest {
-            channel: CHANNELS.get(self.form.channel_idx).map(|c| (*c).to_owned()),
-            canary_host: canary.clone(),
-            gateways: others(true),
-            hosts: others(false),
-            batch_size,
-            defer_offline: Some(self.form.defer_offline),
-            ..FleetConvergeRequest::new(target)
-        })
+        let (gateways, hosts) = (others(true), others(false));
+        let plan = FleetPlan {
+            request: FleetConvergeRequest {
+                channel: CHANNELS.get(self.form.channel_idx).map(|c| (*c).to_owned()),
+                canary_host: canary,
+                gateways,
+                hosts,
+                sandboxes,
+                batch_size,
+                defer_offline: Some(self.form.defer_offline),
+                ..FleetConvergeRequest::new(target)
+            },
+            clients,
+        };
+        if self.canary_is_local() && plan.has_later_waves() {
+            return Err("This host can't be the canary while later waves follow it (including Wave 5 clients such as this desktop): it only activates the release after the rollout returns. Pick a remote peer as canary.".into());
+        }
+        Ok(plan)
     }
 }
 
@@ -341,48 +415,127 @@ mod tests {
         assert_eq!(fleet.drifting("0.45.0"), 2);
     }
 
+    fn sandboxes() -> Vec<String> {
+        vec!["local/sbx-a".into(), "local/sbx-b".into()]
+    }
+
     #[test]
-    fn builds_waves_and_request_with_canary_and_validation() {
+    fn plan_preview_counts_match_the_submitted_request_exactly() {
         let mut fleet = FleetState {
             peers: peers(),
             ..FleetState::default()
         };
-        assert!(fleet.request(None).is_err_and(|e| e.contains("target")));
+        assert!(
+            fleet
+                .plan(None, vec![], 0)
+                .is_err_and(|e| e.contains("target"))
+        );
         assert_eq!(fleet.target(Some("0.45.0")), "0.45.0");
 
-        fleet.form.canary = Some("dmn_old".into());
+        fleet.form.canary = CanaryPick::Host("dmn_old".into());
         fleet.form.defer_offline = true;
         fleet.form.channel_idx = 1;
         fleet.form.batch_size.text = "10".into();
-        let counts = fleet.wave_counts(4, 2);
-        assert_eq!(
-            counts,
-            WaveCounts {
-                canary: 1,
-                gateways: 1,
-                hosts: 1,
-                sandboxes: 4,
-                clients: 2
-            }
-        );
-        assert_eq!(counts.waves()[4], ("Wave 5 Clients", 2));
-        let req = fleet.request(Some("0.45.0")).unwrap();
+        let plan = fleet.plan(Some("0.45.0"), sandboxes(), 2).unwrap();
+        let req = plan.to_request();
         assert_eq!(req.target_version, "0.45.0");
         assert_eq!(req.canary_host.as_deref(), Some("dmn_old"));
         assert_eq!(req.gateways, ["dmn_gw"]);
         assert_eq!(req.hosts, ["dmn_self"]);
+        assert_eq!(req.sandboxes, sandboxes());
         assert_eq!(req.channel.as_deref(), Some("beta"));
         assert_eq!(req.batch_size, Some(10));
         assert_eq!(req.defer_offline, Some(true));
-        assert!(!fleet.local_canary_warning());
+        let counts = plan.wave_counts();
+        assert_eq!(
+            counts,
+            WaveCounts {
+                canary: 1,
+                gateways: req.gateways.len(),
+                hosts: req.hosts.len() + req.bundles.len(),
+                sandboxes: req.sandboxes.len(),
+                clients: 2
+            }
+        );
+        assert_eq!(counts.waves()[3], ("Wave 4 Sandboxes", 2));
 
-        fleet.form.canary = Some("dmn_self".into());
-        assert!(fleet.local_canary_warning());
         fleet.form.batch_size.text = "500".into();
         assert!(
             fleet
-                .request(Some("0.45.0"))
+                .plan(Some("0.45.0"), vec![], 0)
                 .is_err_and(|e| e.contains("Batch"))
         );
+    }
+
+    #[test]
+    fn default_canary_is_the_first_remote_peer_never_a_silent_skip() {
+        let mut fleet = FleetState {
+            peers: peers(),
+            ..FleetState::default()
+        };
+        // Default: the first remote peer, so Wave 1 runs.
+        let req = fleet.plan(Some("0.45.0"), vec![], 1).unwrap().to_request();
+        assert_eq!(req.canary_host.as_deref(), Some("dmn_gw"));
+        assert_eq!(req.gateways, Vec::<String>::new());
+        // Skipping Wave 1 needs an explicit acknowledgement.
+        fleet.form.canary = CanaryPick::Skip;
+        assert!(
+            fleet
+                .plan(Some("0.45.0"), vec![], 1)
+                .is_err_and(|e| e.contains("No canary"))
+        );
+        fleet.form.skip_canary_ack = true;
+        let plan = fleet.plan(Some("0.45.0"), vec![], 1).unwrap();
+        assert_eq!(plan.to_request().canary_host, None);
+        assert_eq!(plan.wave_counts().canary, 0);
+        // With no remote peer, the default resolves to no canary and needs the same ack.
+        let alone = FleetState {
+            peers: vec![peers().remove(0)],
+            ..FleetState::default()
+        };
+        assert_eq!(alone.canary(), None);
+        assert!(
+            alone
+                .plan(Some("0.45.0"), vec![], 0)
+                .is_err_and(|e| e.contains("No canary"))
+        );
+        // A canary that left the fleet is refused.
+        fleet.form.canary = CanaryPick::Host("dmn_gone".into());
+        assert!(
+            fleet
+                .plan(Some("0.45.0"), vec![], 0)
+                .is_err_and(|e| e.contains("enrolled"))
+        );
+    }
+
+    #[test]
+    fn local_canary_is_blocked_whenever_any_later_wave_exists() {
+        let mut fleet = FleetState {
+            peers: peers(),
+            ..FleetState::default()
+        };
+        fleet.form.canary = CanaryPick::Host("dmn_self".into());
+        assert!(fleet.canary_is_local());
+        // Other hosts follow it.
+        assert!(
+            fleet
+                .plan(Some("0.45.0"), vec![], 0)
+                .is_err_and(|e| e.contains("canary"))
+        );
+        // Only this host, but Wave 5 clients (this desktop) follow it.
+        let mut alone = FleetState {
+            peers: vec![peers().remove(0)],
+            ..FleetState::default()
+        };
+        alone.form.canary = CanaryPick::Host("dmn_self".into());
+        assert!(
+            alone
+                .plan(Some("0.45.0"), vec![], 1)
+                .is_err_and(|e| e.contains("Wave 5"))
+        );
+        // ...or sandboxes do.
+        assert!(alone.plan(Some("0.45.0"), sandboxes(), 0).is_err());
+        // Nothing follows: this host alone may be its own canary.
+        assert!(alone.plan(Some("0.45.0"), vec![], 0).is_ok());
     }
 }

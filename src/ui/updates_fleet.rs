@@ -1,16 +1,19 @@
 //! Fleet Convergence: drift across enrolled hosts (each peer's `PeerClaimV2.release`) and
-//! connected thin clients, the five-wave rollout builder with a dry run and a two-step
-//! confirmed live run, quarantine and snooze controls, and the running or recent
+//! connected thin clients, the five-wave rollout builder with a local host dry run and a
+//! two-step confirmed live run (preview and submit share one [`crate::fleet::FleetPlan`]), quarantine and snooze controls, and the running or recent
 //! `host.upgrade.v1` / `fleet.converge.v1` Operations.
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, SegmentedControl, TextInput};
 
-use crate::fleet::{CHANNELS, Drift, drift};
+use crate::fleet::{CHANNELS, CanaryPick, Drift, drift};
 use crate::model::{DecisionItem, OperationItem};
-use crate::state::{AppState, ConfirmAction};
+use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, field_group, kv_row, neutral_badge, status_pill, warning_banner};
+
+/// The canary picker's last option: an explicit, acknowledged Wave 1 skip.
+const SKIP_CANARY: &str = "No canary (skip Wave 1)";
 
 const FLEET_CAPS: [&str; 3] = [
     sw_names::HOST_UPGRADE_V1,
@@ -195,28 +198,35 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
         .host_update_available()
         .unwrap_or("e.g. 0.45.0")
         .to_owned();
-    let mut canary_labels = vec!["Daemon picks".to_owned()];
-    canary_labels.extend(state.fleet.peers.iter().take(4).map(|p| p.name.clone()));
-    let canary_idx = form
-        .canary
-        .as_ref()
+    let shown = state.fleet.peers.len().min(4);
+    let mut canary_labels: Vec<String> = state
+        .fleet
+        .peers
+        .iter()
+        .take(shown)
+        .map(|p| {
+            if p.is_self {
+                format!("{} (this host)", p.name)
+            } else {
+                p.name.clone()
+            }
+        })
+        .collect();
+    canary_labels.push(SKIP_CANARY.to_owned());
+    let canary_idx = state
+        .fleet
+        .canary()
         .and_then(|c| {
             state
                 .fleet
                 .peers
                 .iter()
-                .take(4)
-                .position(|p| &p.daemon == c)
+                .take(shown)
+                .position(|p| p.daemon == c)
         })
-        .map_or(0, |i| i + 1);
+        .unwrap_or(shown);
     let canary_refs: Vec<&str> = canary_labels.iter().map(String::as_str).collect();
-    let counts = state
-        .fleet
-        .wave_counts(state.machines.len(), state.updates.snapshot.clients.len());
-    let request_ok = state
-        .fleet
-        .request(state.updates.host_update_available())
-        .is_ok();
+    let plan = state.fleet_plan();
 
     let mut c = card(p)
         .key("fleet-rollout")
@@ -268,48 +278,68 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
                 .label("Canary host")
                 .width(None)
                 .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                    s.fleet.form.canary = idx.checked_sub(1).and_then(|i| s.fleet.peers.get(i)).map(|p| p.daemon.clone());
+                    s.fleet.form.canary = s.fleet.peers.iter().take(4).nth(idx)
+                        .map_or(CanaryPick::Skip, |p| CanaryPick::Host(p.daemon.clone()));
                 })
                 .build(p.k)
                 .key("fleet-canary"),
             p,
         ));
-    if state.fleet.local_canary_warning() {
-        c = c.child(warning_banner(
-            "fleet-canary-local",
-            "This host is the canary, and later waves follow it. If the canary fails, the machine running this rollout is the one that broke. Pick another host as canary when you can.",
-            p,
-        ));
+    if state.fleet.canary().is_none() {
+        c = c.child(
+            Checkbox::new(form.skip_canary_ack)
+                .label("Roll out with no canary: Wave 1 is skipped and no host proves the release first")
+                .on_toggle(|s: &mut AppState| s.fleet.form.skip_canary_ack = !s.fleet.form.skip_canary_ack)
+                .build(p.k)
+                .key("fleet-skip-canary-ack"),
+        );
     }
-    let mut waves = row().w_full().min_w(0.0).gap(METRICS.gap_sm).flex_wrap();
-    for (i, (label, n)) in counts.waves().into_iter().enumerate() {
-        let chip = if n == 0 {
-            neutral_badge(&format!("{label}: 0"), p)
-        } else {
-            status_pill(&format!("{label}: {n}"), p.info_colors(), p)
-        };
-        waves = waves.child(chip.key(format!("fleet-wave-{}", i + 1)));
+    match &plan {
+        Ok(plan) => {
+            let mut waves = row().w_full().min_w(0.0).gap(METRICS.gap_sm).flex_wrap();
+            for (i, (label, n)) in plan.wave_counts().waves().into_iter().enumerate() {
+                let chip = if n == 0 {
+                    neutral_badge(&format!("{label}: 0"), p)
+                } else {
+                    status_pill(&format!("{label}: {n}"), p.info_colors(), p)
+                };
+                waves = waves.child(chip.key(format!("fleet-wave-{}", i + 1)));
+            }
+            c = c.child(waves);
+        }
+        Err(err) => {
+            let key = if state.fleet.canary_is_local() {
+                "fleet-canary-local"
+            } else {
+                "fleet-plan-error"
+            };
+            c = c.child(warning_banner(key, err, p));
+        }
     }
-    c = c.child(waves);
     let defer = Checkbox::new(form.defer_offline)
         .label("Defer offline hosts until they reconnect")
         .on_toggle(|s: &mut AppState| s.fleet.form.defer_offline = !s.fleet.form.defer_offline)
         .build(p.k)
         .key("fleet-defer-offline");
+    let target_set = !state
+        .fleet
+        .target(state.updates.host_update_available())
+        .is_empty();
+    // `fleet.converge.v1` has no dry run: this checks the release on this host alone.
     let dry = Button::new(if form.dry_run_pending {
         "Checking…"
     } else {
-        "Dry run"
+        "Check local host (dry run)"
     })
     .variant(ButtonVariant::Outline)
-    .disabled(!live || !request_ok || form.dry_run_pending)
-    .on_press(|s: &mut AppState| s.submit_fleet_converge(true))
+    .disabled(!live || !target_set || form.dry_run_pending)
+    .on_press(|s: &mut AppState| s.check_local_host_dry_run())
     .build(p.k)
     .key("fleet-dry-run");
     let converge = Button::new("Converge Fleet")
         .variant(ButtonVariant::Danger)
-        .disabled(!live || !request_ok)
-        .on_press(|s: &mut AppState| s.confirm_action = Some(ConfirmAction::ConvergeFleet))
+        .disabled(!live || plan.is_err())
+        .on_press(|s: &mut AppState| s.confirm_fleet_converge())
         .build(p.k)
         .key("fleet-converge");
     c.child(defer).child(

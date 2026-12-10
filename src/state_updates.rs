@@ -15,7 +15,6 @@ impl UpdateCommand {
             Self::SubmitHostUpgrade { .. } | Self::StartCoupledHostAndDesktopUpdate { .. } => {
                 sw_names::HOST_UPGRADE_V1
             }
-            Self::SubmitFleetConverge { dry_run: true, .. } => sw_names::HOST_UPGRADE_V1,
             Self::SubmitFleetConverge { .. } => sw_names::FLEET_CONVERGE_V1,
             Self::QuarantineRelease { .. } => sw_names::RELEASE_QUARANTINE_V1,
             Self::SnoozeDecision { .. } => sw_names::UPDATES_DECISION_SNOOZE_V1,
@@ -138,29 +137,61 @@ impl AppState {
                 },
                 &format!("Host upgrade to {target}"),
             ),
-            ConfirmAction::ConvergeFleet => self.submit_fleet_converge(false),
+            ConfirmAction::ConvergeFleet(plan) => {
+                let request = plan.to_request();
+                let summary = format!("Fleet convergence to {}", request.target_version);
+                self.send_update(UpdateCommand::SubmitFleetConverge { request }, &summary);
+            }
             _ => {}
         }
     }
 
-    /// Builds the rollout from the form and sends it (`dry_run` validates without moving).
-    pub(crate) fn submit_fleet_converge(&mut self, dry_run: bool) {
-        match self.fleet.request(self.updates.host_update_available()) {
-            Ok(request) => {
-                let what = if dry_run {
-                    "Fleet dry run"
-                } else {
-                    "Fleet convergence"
-                };
-                let summary = format!("{what} to {}", request.target_version);
-                self.fleet.form.dry_run_pending = dry_run && self.backend.is_some();
-                self.send_update(
-                    UpdateCommand::SubmitFleetConverge { request, dry_run },
-                    &summary,
-                );
-            }
+    /// The rollout the Fleet form describes, built once for both the preview and the submit:
+    /// sandboxes are the running machines this host owns, clients the registered presences.
+    pub(crate) fn fleet_plan(&self) -> Result<crate::fleet::FleetPlan, String> {
+        let sandboxes = self
+            .machines
+            .iter()
+            .filter(|m| m.source == "local" && m.is_running())
+            .map(|m| m.machine.clone())
+            .collect();
+        self.fleet.plan(
+            self.updates.host_update_available(),
+            sandboxes,
+            self.updates.snapshot.clients.len(),
+        )
+    }
+
+    /// Opens the confirmation for the Fleet form's plan, or shows why it can't run.
+    pub(crate) fn confirm_fleet_converge(&mut self) {
+        match self.fleet_plan() {
+            Ok(plan) => self.confirm_action = Some(ConfirmAction::ConvergeFleet(Box::new(plan))),
             Err(err) => self.set_error(err),
         }
+    }
+
+    /// Checks the target release on this host only: `host.upgrade.v1` with `dry_run`, which
+    /// validates the release and manifest without moving anything.
+    pub(crate) fn check_local_host_dry_run(&mut self) {
+        let target = self.fleet.target(self.updates.host_update_available());
+        if target.is_empty() {
+            self.set_error("Enter a target version first.");
+            return;
+        }
+        let channel = crate::fleet::CHANNELS
+            .get(self.fleet.form.channel_idx)
+            .map(|c| (*c).to_owned());
+        self.fleet.form.dry_run_pending = self.backend.is_some();
+        self.send_update(
+            UpdateCommand::SubmitHostUpgrade {
+                target_version: target.clone(),
+                host: None,
+                channel,
+                manifest_digest: None,
+                dry_run: true,
+            },
+            &format!("Local host dry run to {target}"),
+        );
     }
 
     /// Quarantines (or with `clear`, releases) `version` from convergence.

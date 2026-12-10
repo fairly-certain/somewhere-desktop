@@ -338,7 +338,7 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                 Some(&icons::TRASH),
                 false,
             ),
-            ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet => {
+            ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet(_) => {
                 crate::ui::updates::confirm_copy(state, action)
             }
             ConfirmAction::EnableAllAutoApprove => (
@@ -398,7 +398,7 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                 ConfirmAction::UnbindSecret(name) => {
                     s.submit_secret_unbind(name);
                 }
-                ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet => {
+                ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet(_) => {
                     s.run_update_confirm(&action_clone);
                 }
                 ConfirmAction::EnableAllAutoApprove => {

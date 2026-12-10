@@ -47,7 +47,6 @@ pub(crate) enum UpdateCommand {
     },
     SubmitFleetConverge {
         request: FleetConvergeRequest,
-        dry_run: bool,
     },
     QuarantineRelease {
         version: String,
@@ -104,29 +103,11 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
                 cx.core.submit_host_upgrade(&req, None),
             )
         }
-        UpdateCommand::SubmitFleetConverge { request, dry_run } => {
-            // `fleet.converge.v1` has no dry-run member: a dry run is a host upgrade dry run of
-            // the same target, which validates the release and manifest without moving anything.
-            if *dry_run {
-                let req = HostUpgradeRequest {
-                    channel: request.channel.clone(),
-                    manifest_digest: request.manifest_digest.clone(),
-                    dry_run: true,
-                    ..HostUpgradeRequest::new(request.target_version.clone())
-                };
-                (
-                    HostUpgradeRequest::CAPABILITY,
-                    format!("Fleet dry run for {}", request.target_version),
-                    cx.core.submit_host_upgrade(&req, None),
-                )
-            } else {
-                (
-                    FleetConvergeRequest::CAPABILITY,
-                    format!("Fleet convergence to {}", request.target_version),
-                    cx.core.submit_fleet_converge(request, None),
-                )
-            }
-        }
+        UpdateCommand::SubmitFleetConverge { request } => (
+            FleetConvergeRequest::CAPABILITY,
+            format!("Fleet convergence to {}", request.target_version),
+            cx.core.submit_fleet_converge(request, None),
+        ),
         UpdateCommand::QuarantineRelease {
             version,
             reason,
@@ -167,10 +148,7 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
         }
         _ => return false,
     };
-    let dry_run_done = matches!(
-        cmd,
-        UpdateCommand::SubmitFleetConverge { dry_run: true, .. }
-    );
+    let dry_run_done = matches!(cmd, UpdateCommand::SubmitHostUpgrade { dry_run: true, .. });
     if dry_run_done {
         cx.app.update(|s, _tx| s.fleet.form.dry_run_pending = false);
     }

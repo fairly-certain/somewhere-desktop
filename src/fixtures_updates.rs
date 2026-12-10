@@ -150,7 +150,7 @@ fn fleet_fixture() -> FleetState {
         ..FleetState::default()
     };
     fleet.peers[2].last_error = Some("rolled back from 0.44.1".into());
-    fleet.form.canary = Some("dmn_01edge".into());
+    fleet.form.canary = crate::fleet::CanaryPick::Host("dmn_01edge".into());
     fleet.form.defer_offline = true;
     fleet
 }

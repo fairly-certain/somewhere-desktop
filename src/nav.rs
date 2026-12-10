@@ -195,6 +195,7 @@ pub(crate) enum ConfirmAction {
         target: String,
         coupled: bool,
     },
-    /// `fleet.converge.v1` with the Fleet panel's rollout.
-    ConvergeFleet,
+    /// `fleet.converge.v1` with exactly this plan: the dialog previews it and confirming
+    /// submits it unchanged.
+    ConvergeFleet(Box<crate::fleet::FleetPlan>),
 }
