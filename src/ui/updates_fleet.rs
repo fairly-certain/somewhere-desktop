@@ -4,7 +4,7 @@
 //! `host.upgrade.v1` / `fleet.converge.v1` Operations.
 
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, SegmentedControl, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, Field, SegmentedControl, Switch, TextInput};
 
 use crate::fleet::{CHANNELS, CanaryPick, Drift, drift};
 use crate::model::{DecisionItem, OperationItem};
@@ -260,17 +260,7 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
                         .key("fleet-channel"),
                     p,
                 ))
-                .child(field_group(
-                    "Batch size",
-                    TextInput::new(&form.batch_size)
-                        .label("Sandbox batch size")
-                        .placeholder("auto")
-                        .width(Some(90.0))
-                        .on_edit(|s: &mut AppState| &mut s.fleet.form.batch_size)
-                        .build(p.k)
-                        .key("fleet-batch-size"),
-                    p,
-                )),
+                .child(batch_size_field(state, p)),
         )
         .child(field_group(
             "Canary host",
@@ -316,7 +306,7 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
             c = c.child(warning_banner(key, err, p));
         }
     }
-    let defer = Checkbox::new(form.defer_offline)
+    let defer = Switch::new(form.defer_offline)
         .label("Defer offline hosts until they reconnect")
         .on_toggle(|s: &mut AppState| s.fleet.form.defer_offline = !s.fleet.form.defer_offline)
         .build(p.k)
@@ -350,6 +340,26 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
             .child(dry)
             .child(converge),
     )
+}
+
+/// Batch size as a `Field`: an invalid entry marks the input and shows the reason under it.
+fn batch_size_field(state: &AppState, p: Paint) -> El {
+    let error = state.fleet.batch_size().err();
+    let input = TextInput::new(&state.fleet.form.batch_size)
+        .label("Sandbox batch size")
+        .placeholder("auto")
+        .width(Some(90.0))
+        .invalid(error.is_some())
+        .on_edit(|s: &mut AppState| &mut s.fleet.form.batch_size)
+        .build(p.k)
+        .key("fleet-batch-size");
+    Field::new()
+        .label("Batch size")
+        .control(input)
+        .error_opt(error)
+        .build(p.k)
+        .w(180.0)
+        .key("fleet-batch-size-field")
 }
 
 fn pending_convergence_decisions(state: &AppState) -> Vec<&DecisionItem> {

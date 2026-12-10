@@ -287,3 +287,103 @@ mod regions {
         assert_eq!(rune::memo::region_warnings(), Vec::<String>::new());
     }
 }
+
+#[cfg(test)]
+mod kit_components {
+    use rune::accesskit::{Role, Toggled};
+    use rune::{Env, Runtime};
+
+    use crate::state::{AppState, MachineDetailTab};
+    use crate::theme::METRICS;
+    use crate::ui::view;
+
+    fn runtime(state: AppState) -> Runtime<AppState> {
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    /// The toggled state of the accessible switch named `label`.
+    fn switch_state(rt: &Runtime<AppState>, label: &str) -> Option<Toggled> {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Switch && n.label() == Some(label))
+            .and_then(|(_, n)| n.toggled())
+    }
+
+    #[test]
+    fn vpn_default_and_fleet_defer_toggles_are_accessible_switches() {
+        let mut s = AppState::scene_vpn();
+        s.open_new_vpn_profile_form();
+        let mut rt = runtime(s);
+        let before = rt.state.vpn_profile_form.make_default;
+        assert_eq!(
+            switch_state(&rt, "Make default"),
+            Some(if before {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        );
+        rt.click("vpn-form-default-toggle");
+        assert_eq!(rt.state.vpn_profile_form.make_default, !before);
+
+        let mut rt = runtime(AppState::scene_fleet_convergence());
+        let label = "Defer offline hosts until they reconnect";
+        let before = rt.state.fleet.form.defer_offline;
+        assert!(switch_state(&rt, label).is_some(), "defer is a switch");
+        rt.click("fleet-defer-offline");
+        assert_eq!(rt.state.fleet.form.defer_offline, !before);
+    }
+
+    #[test]
+    fn log_follow_switch_sets_the_next_stream_mode() {
+        let mut s = AppState::scene_machines();
+        s.machine_tab = MachineDetailTab::Logs;
+        s.logs = Default::default();
+        let mut rt = runtime(s);
+        assert_eq!(switch_state(&rt, "Follow"), Some(Toggled::True));
+        rt.click("log-follow-switch");
+        assert!(!rt.state.log_follow_input);
+        rt.click("log-start-btn");
+        assert!(rt.state.logs.active);
+        assert!(!rt.state.logs.follow, "the stream starts without follow");
+    }
+
+    #[test]
+    fn fleet_batch_size_field_shows_and_clears_its_validation_error() {
+        let mut rt = runtime(AppState::scene_fleet_convergence());
+        assert!(rt.find("fleet-batch-size-field/error").is_none());
+        rt.update(|s, _tx| s.fleet.form.batch_size.text = "0".into());
+        rt.frame(0.0);
+        assert!(rt.find("fleet-batch-size-field/error").is_some());
+        let tree = rt.accessibility_tree();
+        let described = tree.nodes.iter().any(|(_, n)| {
+            n.label() == Some("Sandbox batch size")
+                && n.description().is_some_and(|d| d.contains("1 to 100"))
+        });
+        assert!(described, "the error describes the batch size input");
+        rt.update(|s, _tx| s.fleet.form.batch_size.text = "10".into());
+        rt.frame(0.0);
+        assert!(rt.find("fleet-batch-size-field/error").is_none());
+    }
+
+    #[test]
+    fn offline_callout_keeps_its_status_role_live_region_and_actions() {
+        let mut rt = runtime(AppState::scene_offline());
+        assert!(rt.find("offline-banner").is_some());
+        let tree = rt.accessibility_tree();
+        let status = tree.nodes.iter().any(|(_, n)| {
+            n.role() == Role::Status && n.live().is_some_and(|l| l != rune::accesskit::Live::Off)
+        });
+        assert!(status, "the offline callout is a polite live status");
+        rt.click("offline-retry");
+        assert!(rt.state.toast.is_some());
+    }
+}

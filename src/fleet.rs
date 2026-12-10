@@ -234,6 +234,20 @@ pub(crate) struct FleetState {
 }
 
 impl FleetState {
+    /// The typed sandbox batch size: `None` when blank (auto), or why it is invalid.
+    pub(crate) fn batch_size(&self) -> Result<Option<u32>, &'static str> {
+        let batch = self.form.batch_size.text.trim();
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        batch
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .map(Some)
+            .ok_or("Batch size must be a whole number from 1 to 100.")
+    }
+
     /// The version the rollout targets: the form's, else the host's available release.
     #[must_use]
     pub(crate) fn target(&self, host_available: Option<&str>) -> String {
@@ -290,18 +304,7 @@ impl FleetState {
         if target.is_empty() {
             return Err("Enter a target version first.".into());
         }
-        let batch = self.form.batch_size.text.trim();
-        let batch_size = if batch.is_empty() {
-            None
-        } else {
-            Some(
-                batch
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|n| (1..=100).contains(n))
-                    .ok_or("Batch size must be a whole number from 1 to 100.")?,
-            )
-        };
+        let batch_size = self.batch_size()?;
         let canary = self.canary().map(str::to_owned);
         if let Some(c) = &canary
             && !self.peers.iter().any(|p| &p.daemon == c)

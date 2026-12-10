@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, TextInput};
+use rune_kit::{Button, ButtonVariant, Switch, TextInput};
 
 use crate::model::{LogLine, MachineInfo};
 use crate::state::AppState;
@@ -125,7 +125,8 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 .disabled(!can_stream)
                 .on_edit(|s: &mut AppState| &mut s.log_components_input)
                 .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                    s.start_logs(key_for_comp.clone(), machine_for_comp.clone(), true);
+                    let follow = s.log_follow_input;
+                    s.start_logs(key_for_comp.clone(), machine_for_comp.clone(), follow);
                 })
                 .build(p.k)
                 .key("log-components-input"),
@@ -141,7 +142,8 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .disabled(!can_stream)
                     .on_edit(|s: &mut AppState| &mut s.log_filter_input)
                     .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                        s.start_logs(key_for_filter.clone(), machine_for_filter.clone(), true);
+                        let follow = s.log_follow_input;
+                        s.start_logs(key_for_filter.clone(), machine_for_filter.clone(), follow);
                     })
                     .build(p.k)
                     .key("log-filter-input")
@@ -149,6 +151,16 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 p,
             )
             .grow(1.0),
+        )
+        .child(
+            Switch::new(state.log_follow_input)
+                .label("Follow")
+                .disabled(!can_stream || streaming)
+                .on_toggle(|s: &mut AppState| s.log_follow_input = !s.log_follow_input)
+                .build(p.k)
+                .key("log-follow-switch")
+                .self_center()
+                .help("Off fetches the current backlog once; on keeps following live output"),
         )
         .child(if streaming {
             Button::new("Stop")
@@ -163,7 +175,8 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 .icon(&icons::TERMINAL)
                 .disabled(!can_stream)
                 .on_press(move |s: &mut AppState| {
-                    s.start_logs(key_for_btn.clone(), machine_name.clone(), true);
+                    let follow = s.log_follow_input;
+                    s.start_logs(key_for_btn.clone(), machine_name.clone(), follow);
                 })
                 .build(p.k)
                 .key("log-start-btn")
