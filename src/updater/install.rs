@@ -529,17 +529,38 @@ mod tests {
         let root = std::fs::canonicalize(home.path())
             .unwrap()
             .join(".local/share/somewhere-desktop");
+        use super::super::managed;
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         install(b"\x7fELFone", "0.3.0");
         assert_eq!(detect_link(), InstallMethod::Direct { root: root.clone() });
+        // A release another process staged for its restart keeps its marker across a reinstall.
+        let lock = managed::UpdaterLock::acquire(&root).unwrap();
+        managed::write_staging(&root, "9.9.9-other", &"f".repeat(64), &lock).unwrap();
+        drop(lock);
         install(b"\x7fELFtwo", "0.4.0");
         assert_eq!(detect_link(), InstallMethod::Direct { root: root.clone() });
-        let names = super::super::managed::managed_versions(&root);
-        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(
+            managed::staging(&root).map(|s| s.version_dir).as_deref(),
+            Some("9.9.9-other")
+        );
+        managed::clear_staging(&root, &managed::UpdaterLock::acquire(&root).unwrap());
+        install(b"\x7fELFthree", "0.5.0");
+        assert_eq!(
+            managed::staging(&root),
+            None,
+            "the installer's own marker is dropped"
+        );
+        // Owner-only receipt, version list and version directories; the layout validates.
+        assert_eq!(managed::validate_layout(&root), Ok(()));
+        for file in ["install.json", "managed-versions.json", ".updater.lock"] {
+            assert_eq!(mode(&root.join(file)), 0o600, "{file}");
+        }
+        let names = managed::managed_versions(&root);
+        assert_eq!(names.len(), 3, "{names:?}");
         assert!(names.iter().all(|n| {
-            root.join("versions")
-                .join(n)
-                .join("somewhere-desktop")
-                .is_file()
+            let dir = root.join("versions").join(n);
+            mode(&dir) == 0o700 && dir.join("somewhere-desktop").is_file()
         }));
         // A tampered receipt drops the install back to Unknown.
         crate::updater::fsops::write_atomic(&root.join("install.json"), b"{}").unwrap();

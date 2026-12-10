@@ -6,13 +6,18 @@
 #     install.json             receipt: {"schema_version": 1, "app": "somewhere-desktop",
 #                                         "managed_root": "<canonical root>"}
 #     managed-versions.json    {"schema_version": 1, "versions": ["<version>-<sha12>", ...]}
-#     versions/<version>-<sha12>/somewhere-desktop
+#     staging.json             names the version being installed until `current` points at it
+#     .updater.lock            held (flock) for the whole install when flock(1) is available
+#     versions/<version>-<sha12>/somewhere-desktop     (directory 0700; receipt and lists 0600)
 #     current  -> versions/<version>-<sha12>    (relative symlink, flipped atomically)
 #     previous -> versions/<older>              (kept for rollback)
 #   ~/.local/bin/somewhere-desktop -> ~/.local/share/somewhere-desktop/current/somewhere-desktop
 #
 # The desktop detects this layout as a `Direct` install (src/updater/install.rs) and updates
-# itself in place; startup cleanup only prunes directories listed in managed-versions.json.
+# itself in place; startup cleanup only prunes directories listed in managed-versions.json,
+# skips everything while another process holds .updater.lock, and keeps the version that
+# staging.json names. This script holds the lock while it changes the layout, and names the
+# new version in staging.json before recording it, so a running desktop never prunes it.
 #
 # Usage: install-linux.sh [--binary PATH] [--version VERSION] [--no-desktop-integration]
 #   --binary PATH   install this executable instead of building one with cargo
@@ -58,7 +63,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h | --help)
-      sed -n '2,22p' "${BASH_SOURCE[0]}"
+      sed -n '2,25p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *) die "unknown argument: $1" ;;
@@ -94,6 +99,19 @@ for dir in "$ROOT" "$ROOT/versions"; do
   chmod 0755 "$dir"
 done
 canonical_root="$(cd "$ROOT" && pwd -P)"
+
+# Hold the per-install updater lock (the same flock the desktop takes) for the whole install,
+# so a running desktop neither stages nor cleans up while the layout changes.
+lock_file="$ROOT/.updater.lock"
+[[ -L "$lock_file" ]] && die "$lock_file is a symlink; refusing to lock through it"
+(umask 077 && : >>"$lock_file")
+chmod 0600 "$lock_file"
+exec 9>>"$lock_file"
+if command -v flock >/dev/null 2>&1; then
+  flock -w 30 9 || die "another Somewhere Desktop is updating $ROOT; try again when it finishes"
+else
+  echo "install-linux: flock not found; relying on staging.json to protect the new version" >&2
+fi
 if [[ "$canonical_root" == *[[:cntrl:]\"\\]* ]]; then
   die "$canonical_root contains characters the install receipt can't hold"
 fi
@@ -136,13 +154,27 @@ if [[ -f "$dest/$EXE_NAME" && "$(sha256sum "$dest/$EXE_NAME" | cut -c1-64)" == "
 else
   [[ "$current_link" == "versions/$name" ]] && die "refusing to restage the running version $name"
   tmp="$ROOT/versions/.${name}.tmp-$$"
-  mkdir -m 0755 -- "$tmp"
+  mkdir -m 0700 -- "$tmp"
+  chmod 0700 "$tmp"
   install -m 0755 "$binary" "$tmp/$EXE_NAME"
   [[ "$(sha256sum "$tmp/$EXE_NAME" | cut -c1-64)" == "$sha" ]] || die "the staged copy of $binary changed while copying"
   rm -rf -- "$dest"
   mv -T -- "$tmp" "$dest"
   tmp=""
 fi
+# Owner-only whatever the umask (an older install may have left it 0755).
+chmod 0700 "$dest"
+
+# Name the new version in staging.json before recording it in managed-versions.json: startup
+# cleanup keeps the version staging.json names, so it never prunes this one before `current`
+# points at it. A marker another process left for its own staged release is put back after.
+staging_file="$ROOT/staging.json"
+prior_staging=""
+if [[ -f "$staging_file" && ! -L "$staging_file" ]]; then
+  prior_staging="$(cat -- "$staging_file")"
+fi
+staging_json="$(printf '{"schema_version": 1, "version_dir": "%s", "sha256": "%s"}' "$name" "$sha")"
+printf '%s\n' "$staging_json" | write_private "$staging_file"
 
 printf '{"schema_version": 1, "app": "somewhere-desktop", "managed_root": "%s"}\n' "$canonical_root" |
   write_private "$ROOT/install.json"
@@ -181,6 +213,14 @@ if [[ -n "$current_link" && "$current_link" != "versions/$name" ]]; then
   link_atomic "$current_link" "$ROOT/previous"
 fi
 link_atomic "versions/$name" "$ROOT/current"
+
+# `current` names the new version now: drop the marker, or restore another release's.
+prior_compact="${prior_staging//[[:space:]]/}"
+if [[ -n "$prior_staging" && "$prior_compact" != *"\"version_dir\":\"$name\""* ]]; then
+  printf '%s\n' "$prior_staging" | write_private "$staging_file"
+else
+  rm -f -- "$staging_file"
+fi
 
 install -d -m 0755 "$BIN_DIR"
 link_atomic "$ROOT/current/$EXE_NAME" "$BIN_DIR/$EXE_NAME"
