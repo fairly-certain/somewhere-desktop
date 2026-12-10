@@ -49,7 +49,40 @@ fn section_group_label(label: &str, p: Paint) -> El {
         .child(text(label).font(p.k.ty.small_medium).color(p.muted()))
 }
 
-fn nav_pill(label: String, colors: Option<rune_kit::StateColors>, p: Paint) -> El {
+/// Semantic tone of a nav badge; resolved to colours only when drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Tone {
+    Neutral,
+    Warning,
+    Success,
+    Info,
+}
+
+/// A nav row's trailing badge as plain data, so the memoised nav region fingerprints exactly
+/// what it draws.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NavBadge {
+    label: String,
+    tone: Tone,
+    /// Appended to the row's accessible description as `Status: …`.
+    status: Option<&'static str>,
+}
+
+fn badge(label: impl Into<String>, tone: Tone, status: Option<&'static str>) -> Option<NavBadge> {
+    Some(NavBadge {
+        label: label.into(),
+        tone,
+        status,
+    })
+}
+
+fn nav_pill(b: &NavBadge, p: Paint) -> El {
+    let colors = match b.tone {
+        Tone::Neutral => None,
+        Tone::Warning => Some(p.warning_colors()),
+        Tone::Success => Some(p.success_colors()),
+        Tone::Info => Some(p.info_colors()),
+    };
     let (bg, fg, border) = match colors {
         Some(c) => (c.bg, c.fg, c.border),
         None => (p.bg_elevated(), p.muted(), p.border()),
@@ -62,10 +95,10 @@ fn nav_pill(label: String, colors: Option<rune_kit::StateColors>, p: Paint) -> E
         .radius(p.k.radius.sm)
         .fill(bg)
         .border(1.0, border)
-        .child(text(label).font(p.k.ty.small_medium).color(fg))
+        .child(text(&b.label).font(p.k.ty.small_medium).color(fg))
 }
 
-fn vpn_status_badge(state: &AppState, p: Paint) -> Option<(El, &'static str)> {
+fn vpn_status_badge(state: &AppState) -> Option<NavBadge> {
     let any_profile_connected = state.vpn_profiles.iter().any(|pr| pr.is_connected());
     let any_profile_needs_code = state.vpn_profiles.iter().any(|pr| pr.needs_code());
     let any_profile_problem = state.vpn_profiles.iter().any(|pr| pr.problem.is_some());
@@ -73,30 +106,79 @@ fn vpn_status_badge(state: &AppState, p: Paint) -> Option<(El, &'static str)> {
         return None;
     }
     if !state.is_live() {
-        return Some((nav_pill("Cached".into(), None, p), "cached"));
+        return badge("Cached", Tone::Neutral, Some("cached"));
     }
     if state.pending_code_decision().is_some() || any_profile_needs_code {
-        return Some((
-            nav_pill("Code".into(), Some(p.warning_colors()), p),
-            "needs verification code",
-        ));
+        return badge("Code", Tone::Warning, Some("needs verification code"));
     }
     if any_profile_connected {
-        return Some((
-            nav_pill("On".into(), Some(p.success_colors()), p),
-            "connected",
-        ));
+        return badge("On", Tone::Success, Some("connected"));
     }
     if any_profile_problem {
-        return Some((
-            nav_pill("Issue".into(), Some(p.warning_colors()), p),
-            "needs attention",
-        ));
+        return badge("Issue", Tone::Warning, Some("needs attention"));
     }
-    Some((nav_pill("Off".into(), None, p), "off"))
+    badge("Off", Tone::Neutral, Some("off"))
 }
 
-fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El {
+/// The badge a section's nav row shows, from everything in state it depends on.
+fn nav_badge(state: &AppState, section: Section) -> Option<NavBadge> {
+    match section {
+        Section::Machines if !state.machines.is_empty() => {
+            let count = format!("{}/{}", state.running_machine_count(), state.machines.len());
+            badge(count, Tone::Neutral, None)
+        }
+        Section::Sharing => {
+            let total = state.ingress_shares.len() + state.ingress_grants.len();
+            let any_stale = state.ingress_shares.iter().any(|s| s.stale)
+                || state.ingress_grants.iter().any(|g| g.stale);
+            let tone = if any_stale {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            };
+            (total > 0)
+                .then(|| badge(total.to_string(), tone, Some("active shares")))
+                .flatten()
+        }
+        Section::Vpn => vpn_status_badge(state),
+        Section::Routing if !state.vpn_gateway.findings.is_empty() => {
+            if state.is_live() {
+                badge("Drift", Tone::Warning, Some("split DNS drift"))
+            } else {
+                badge("Cached", Tone::Neutral, Some("cached routing state"))
+            }
+        }
+        Section::Operations if !state.decisions.is_empty() => badge(
+            state.decisions.len().to_string(),
+            Tone::Warning,
+            Some("pending approvals"),
+        ),
+        Section::Secrets => {
+            let s = &state.secrets;
+            if s.providers.iter().any(|pr| !pr.is_ready()) {
+                badge("Setup", Tone::Warning, Some("vault needs attention"))
+            } else if !s.bindings.is_empty() {
+                badge(s.bindings.len().to_string(), Tone::Neutral, None)
+            } else {
+                None
+            }
+        }
+        Section::Devices if state.devices.is_connected() => {
+            if state.devices.is_remote_focus() {
+                badge("Remote", Tone::Info, Some("remote focus active"))
+            } else {
+                badge("Link", Tone::Success, Some("peer linked"))
+            }
+        }
+        Section::Updates => sidebar_update::nav_badge(state).and_then(|(label, urgent)| {
+            let tone = if urgent { Tone::Warning } else { Tone::Info };
+            badge(label, tone, Some(label))
+        }),
+        _ => None,
+    }
+}
+
+fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint) -> El {
     let fill = if selected { p.bg_panel() } else { p.bg_shell() };
     let border = if selected { p.border() } else { p.bg_shell() };
     let label_color = if selected { p.text() } else { p.muted() };
@@ -104,110 +186,6 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
         p.k.ty.ui_medium
     } else {
         p.k.ty.ui
-    };
-
-    let (trailing, a11y_suffix) = match section {
-        Section::Machines if !state.machines.is_empty() => {
-            let count = format!("{}/{}", state.running_machine_count(), state.machines.len());
-            let badge = nav_pill(count, None, p);
-            (Some(badge), None)
-        }
-        Section::Sharing => {
-            let total = state.ingress_shares.len() + state.ingress_grants.len();
-            if total > 0 {
-                let any_stale = state.ingress_shares.iter().any(|s| s.stale)
-                    || state.ingress_grants.iter().any(|g| g.stale);
-                (
-                    Some(nav_pill(
-                        total.to_string(),
-                        if any_stale {
-                            Some(p.warning_colors())
-                        } else {
-                            None
-                        },
-                        p,
-                    )),
-                    Some("active shares"),
-                )
-            } else {
-                (None, None)
-            }
-        }
-        Section::Vpn => match vpn_status_badge(state, p) {
-            Some((el, desc)) => (Some(el), Some(desc)),
-            None => (None, None),
-        },
-        Section::Routing if !state.vpn_gateway.findings.is_empty() => {
-            if state.is_live() {
-                (
-                    Some(nav_pill("Drift".into(), Some(p.warning_colors()), p)),
-                    Some("split DNS drift"),
-                )
-            } else {
-                (
-                    Some(nav_pill("Cached".into(), None, p)),
-                    Some("cached routing state"),
-                )
-            }
-        }
-        Section::Operations if !state.decisions.is_empty() => (
-            Some(nav_pill(
-                state.decisions.len().to_string(),
-                Some(p.warning_colors()),
-                p,
-            )),
-            Some("pending approvals"),
-        ),
-        Section::Secrets => {
-            let unhealthy = state
-                .secrets
-                .providers
-                .iter()
-                .filter(|pr| !pr.is_ready())
-                .count();
-            if unhealthy > 0 {
-                (
-                    Some(nav_pill("Setup".into(), Some(p.warning_colors()), p)),
-                    Some("vault needs attention"),
-                )
-            } else if !state.secrets.bindings.is_empty() {
-                (
-                    Some(nav_pill(state.secrets.bindings.len().to_string(), None, p)),
-                    None,
-                )
-            } else {
-                (None, None)
-            }
-        }
-        Section::Devices if state.devices.is_connected() => {
-            if state.devices.is_remote_focus() {
-                (
-                    Some(nav_pill("Remote".into(), Some(p.info_colors()), p)),
-                    Some("remote focus active"),
-                )
-            } else {
-                (
-                    Some(nav_pill("Link".into(), Some(p.success_colors()), p)),
-                    Some("peer linked"),
-                )
-            }
-        }
-        Section::Updates => match sidebar_update::nav_badge(state) {
-            Some((label, urgent)) => (
-                Some(nav_pill(
-                    label.into(),
-                    Some(if urgent {
-                        p.warning_colors()
-                    } else {
-                        p.info_colors()
-                    }),
-                    p,
-                )),
-                Some(label),
-            ),
-            None => (None, None),
-        },
-        _ => (None, None),
     };
 
     let shortcut = if cfg!(target_os = "macos") {
@@ -250,23 +228,69 @@ fn nav_item(state: &AppState, section: Section, selected: bool, p: Paint) -> El 
                 .grow(1.0),
         );
 
-    if let Some(desc) = a11y_suffix {
-        item = item.description(format!("Status: {desc}"));
-    }
-    if let Some(badge) = trailing {
-        item = item.child(badge);
+    if let Some(b) = badge {
+        if let Some(desc) = b.status {
+            item = item.description(format!("Status: {desc}"));
+        }
+        item = item.child(nav_pill(b, p));
     }
 
     item
 }
 
-pub(crate) fn view(state: &AppState, p: Paint) -> El {
+/// Primary nav rows in order; `Some(label)` starts a labelled group before the row.
+const NAV: [(Option<&str>, Section); 9] = [
+    (None, Section::Overview),
+    (None, Section::Machines),
+    (None, Section::Sharing),
+    (Some("NETWORK"), Section::Vpn),
+    (None, Section::Routing),
+    (Some("TRUST"), Section::Operations),
+    (None, Section::Secrets),
+    (None, Section::Devices),
+    (Some("FLEET"), Section::Updates),
+];
+
+/// Everything the primary nav draws: its region rebuilds only when this changes.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct NavModel {
+    dark: bool,
+    section: Section,
+    badges: Vec<Option<NavBadge>>,
+}
+
+fn nav_model(state: &AppState, p: Paint) -> NavModel {
+    NavModel {
+        dark: p.dark,
+        section: state.section,
+        badges: NAV.iter().map(|&(_, s)| nav_badge(state, s)).collect(),
+    }
+}
+
+fn primary_nav(model: &NavModel, p: Paint) -> El {
+    let mut nav = col()
+        .role("navigation")
+        .label("Primary navigation")
+        .w_full()
+        .gap(METRICS.gap_xs)
+        .grow(1.0)
+        .min_h(0.0);
+    for (&(group, section), b) in NAV.iter().zip(&model.badges) {
+        if let Some(group) = group {
+            nav = nav.child(section_group_label(group, p));
+        }
+        nav = nav.child(nav_item(section, model.section == section, b.as_ref(), p));
+    }
+    nav
+}
+
+fn header(state: &AppState, p: Paint) -> El {
     let top_inset = if state.capabilities.os == HostOs::MacOs {
         METRICS.sidebar_top_mac
     } else {
         METRICS.gap_sm
     };
-    let header = col()
+    col()
         .w_full()
         .px(METRICS.gap_sm)
         .pt(top_inset)
@@ -288,70 +312,19 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .label("Active context")
             .font(p.k.ty.small)
             .color(p.muted()),
-        );
+        )
+}
 
-    let nav = col()
-        .role("navigation")
-        .label("Primary navigation")
-        .w_full()
-        .gap(METRICS.gap_xs)
-        .child(nav_item(
-            state,
-            Section::Overview,
-            state.section == Section::Overview,
-            p,
-        ))
-        .child(nav_item(
-            state,
-            Section::Machines,
-            state.section == Section::Machines,
-            p,
-        ))
-        .child(nav_item(
-            state,
-            Section::Sharing,
-            state.section == Section::Sharing,
-            p,
-        ))
-        .child(section_group_label("NETWORK", p))
-        .child(nav_item(
-            state,
-            Section::Vpn,
-            state.section == Section::Vpn,
-            p,
-        ))
-        .child(nav_item(
-            state,
-            Section::Routing,
-            state.section == Section::Routing,
-            p,
-        ))
-        .child(section_group_label("TRUST", p))
-        .child(nav_item(
-            state,
-            Section::Operations,
-            state.section == Section::Operations,
-            p,
-        ))
-        .child(nav_item(
-            state,
-            Section::Secrets,
-            state.section == Section::Secrets,
-            p,
-        ))
-        .child(nav_item(
-            state,
-            Section::Devices,
-            state.section == Section::Devices,
-            p,
-        ))
-        .child(section_group_label("FLEET", p))
-        .child(nav_item(
-            state,
-            Section::Updates,
-            state.section == Section::Updates,
-            p,
-        ));
+pub(crate) const SIDEBAR_HEADER_REGION: &str = "sidebar-header";
+pub(crate) const SIDEBAR_NAV_REGION: &str = "sidebar-nav";
+
+pub(crate) fn view(state: &AppState, p: Paint) -> El {
+    // Memoised: the brand header and primary nav rebuild only when their fingerprinted inputs
+    // change (theme, OS, context, section, badges), not on log, toast or detail-tab updates.
+    let header_inputs = (p.dark, state.capabilities.os, state.context_name.as_str());
+    let header = rune::region_with(SIDEBAR_HEADER_REGION, header_inputs, || header(state, p));
+    let model = nav_model(state, p);
+    let nav = rune::region_with(SIDEBAR_NAV_REGION, &model, || primary_nav(&model, p));
 
     let mut footer = col()
         .w_full()
@@ -428,9 +401,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         footer_stack = footer_stack.child(update);
     }
     let footer_stack = footer_stack.child(footer).child(nav_item(
-        state,
         Section::Settings,
         state.section == Section::Settings,
+        None,
         p,
     ));
 
@@ -441,6 +414,6 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .py(METRICS.gap_xs)
         .gap(METRICS.gap_sm)
         .child(header)
-        .child(nav.grow(1.0).min_h(0.0))
+        .child(nav)
         .child(footer_stack)
 }

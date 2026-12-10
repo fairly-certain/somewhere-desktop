@@ -1,7 +1,7 @@
 //! Top-level navigation sections, Settings sub-panes, Machine detail tabs, and confirmation actions.
 
 /// Top-level navigation sections in the desktop shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
     Overview,
     Machines,

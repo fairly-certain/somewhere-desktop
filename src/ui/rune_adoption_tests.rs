@@ -174,3 +174,116 @@ mod virtual_lists {
         );
     }
 }
+
+#[cfg(test)]
+mod regions {
+    use rune::{ColorScheme, Env, Runtime};
+
+    use crate::model::LogLine;
+    use crate::state::{AppState, MachineDetailTab, Section};
+    use crate::theme::METRICS;
+    use crate::ui::sidebar::{SIDEBAR_HEADER_REGION, SIDEBAR_NAV_REGION};
+    use crate::ui::view;
+
+    const SECTIONS: [Section; 10] = [
+        Section::Overview,
+        Section::Machines,
+        Section::Sharing,
+        Section::Vpn,
+        Section::Routing,
+        Section::Operations,
+        Section::Secrets,
+        Section::Devices,
+        Section::Updates,
+        Section::Settings,
+    ];
+
+    fn runtime(state: AppState) -> Runtime<AppState> {
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Whether the last commit flattened any element inside the region keyed `region`.
+    fn rebuilt(rt: &Runtime<AppState>, region: &str) -> bool {
+        let needle = format!("/{region}");
+        rt.frame_damage()
+            .rebuilt
+            .iter()
+            .any(|path| path.contains(&needle))
+    }
+
+    #[test]
+    fn sidebar_regions_never_go_stale_across_sections_and_themes() {
+        let mut rt = runtime(AppState::scene_overview());
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            rt.update(move |s, _tx| s.appearance = scheme);
+            rt.frame(0.0);
+            for section in SECTIONS {
+                rt.update(move |s, _tx| s.section = section);
+                rt.frame(0.0);
+                // An unrelated update reuses both regions; debug builds rebuild and compare them.
+                rt.update(|s, _tx| s.set_toast("Views refreshed"));
+                rt.frame(0.0);
+            }
+        }
+        assert_eq!(rune::memo::region_warnings(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sidebar_regions_skip_unrelated_updates_and_rebuild_on_fingerprint_changes() {
+        let mut s = AppState::scene_machines();
+        s.machine_tab = MachineDetailTab::Logs;
+        s.logs.machine = s.selected_machine.clone();
+        s.logs.active = true;
+        let mut rt = runtime(s);
+
+        // A streamed log line, a toast and a detail-tab switch leave the sidebar cached.
+        rt.update(|s, _tx| {
+            s.logs.push_line(LogLine {
+                component: "web".into(),
+                timestamp: String::new(),
+                text: "ready".into(),
+            });
+        });
+        rt.frame(0.0);
+        assert!(
+            !rt.frame_damage().rebuilt.is_empty(),
+            "the log line commits"
+        );
+        assert!(!rebuilt(&rt, SIDEBAR_NAV_REGION));
+        assert!(!rebuilt(&rt, SIDEBAR_HEADER_REGION));
+        rt.update(|s, _tx| s.set_toast("Copied"));
+        rt.frame(0.0);
+        assert!(!rebuilt(&rt, SIDEBAR_NAV_REGION));
+        rt.update(|s, _tx| s.machine_tab = MachineDetailTab::Access);
+        rt.frame(0.0);
+        assert!(!rebuilt(&rt, SIDEBAR_NAV_REGION));
+
+        // A badge count change rebuilds the nav only.
+        rt.update(|s, _tx| {
+            let decision = AppState::scene_operations().decisions.pop();
+            s.decisions.extend(decision);
+        });
+        rt.frame(0.0);
+        assert!(rebuilt(&rt, SIDEBAR_NAV_REGION));
+        assert!(!rebuilt(&rt, SIDEBAR_HEADER_REGION));
+
+        // Switching section rebuilds the nav; switching theme rebuilds both.
+        rt.click("nav-overview");
+        assert!(rebuilt(&rt, SIDEBAR_NAV_REGION));
+        rt.update(|s, _tx| s.appearance = ColorScheme::Light);
+        rt.frame(0.0);
+        assert!(rebuilt(&rt, SIDEBAR_NAV_REGION));
+        assert!(rebuilt(&rt, SIDEBAR_HEADER_REGION));
+        rt.update(|s, _tx| s.context_name = "vsware".into());
+        rt.frame(0.0);
+        assert!(rebuilt(&rt, SIDEBAR_HEADER_REGION));
+        assert_eq!(rune::memo::region_warnings(), Vec::<String>::new());
+    }
+}
