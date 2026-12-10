@@ -140,6 +140,13 @@ pub(crate) fn inspect(path: &Path, limits: ZipLimits) -> Result<(usize, u64), St
         }
         at += CDH_LEN + name_len + extra_len + comment_len;
     }
+    // Every byte of the central directory belongs to a counted entry: trailing or overlapping
+    // bytes could hide entries another unzipper (ditto) would still extract.
+    if at != cd.len() {
+        return Err(bad(
+            "its central directory has trailing or inconsistent bytes",
+        ));
+    }
     Ok((usize::from(entries), total))
 }
 
@@ -172,6 +179,15 @@ pub(crate) mod tests {
     /// A synthetic archive: one stored central-directory entry per `(name, size, unix_mode)`,
     /// with no file data (the inspector reads only the central directory).
     pub(crate) fn synthetic_zip(entries: &[(&str, u32, u32)]) -> Vec<u8> {
+        synthetic_zip_with_cd_trailer(entries, &[])
+    }
+
+    /// [`synthetic_zip`] with `trailer` appended inside the central directory (counted in its
+    /// size, but in no entry).
+    pub(crate) fn synthetic_zip_with_cd_trailer(
+        entries: &[(&str, u32, u32)],
+        trailer: &[u8],
+    ) -> Vec<u8> {
         let mut cd = Vec::new();
         for (name, size, mode) in entries {
             cd.extend_from_slice(&CDH_SIG.to_le_bytes());
@@ -186,6 +202,7 @@ pub(crate) mod tests {
             cd.extend_from_slice(&0u32.to_le_bytes());
             cd.extend_from_slice(name.as_bytes());
         }
+        cd.extend_from_slice(trailer);
         let n = u16::try_from(entries.len()).unwrap();
         let mut zip = cd.clone();
         zip.extend_from_slice(&EOCD_SIG.to_le_bytes());
@@ -271,6 +288,25 @@ pub(crate) mod tests {
         crate::updater::fsops::remove_any(&path).unwrap();
         crate::updater::fsops::write_atomic(&path, &zip).unwrap();
         assert!(inspect(&path, ZipLimits::UPDATE).is_err());
+    }
+
+    #[test]
+    fn refuses_a_central_directory_with_bytes_no_entry_accounts_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.zip");
+        let entries = [("Somewhere.app/", 0, DIR)];
+        // A whole hidden entry past the counted ones, or a few stray bytes.
+        let hidden = synthetic_zip(&[("Somewhere.app/../../evil", 1, FILE)]);
+        let hidden_cd = &hidden[..hidden.len() - 22];
+        for trailer in [hidden_cd, b"junk".as_slice()] {
+            let zip = synthetic_zip_with_cd_trailer(&entries, trailer);
+            crate::updater::fsops::remove_any(&path).unwrap();
+            crate::updater::fsops::write_atomic(&path, &zip).unwrap();
+            assert!(
+                inspect(&path, ZipLimits::UPDATE).is_err_and(|e| e.contains("trailing")),
+                "{trailer:?}"
+            );
+        }
     }
 
     #[test]

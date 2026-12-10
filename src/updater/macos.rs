@@ -228,7 +228,7 @@ mod tests {
     use super::*;
     use crate::updater::verify::tests::TEAM;
     use crate::updater::verify::{BUNDLE_ID, ToolEnv, ToolOutput};
-    use crate::updater::zipcheck::tests::synthetic_zip;
+    use crate::updater::zipcheck::tests::{synthetic_zip, synthetic_zip_with_cd_trailer};
 
     /// A well-formed update archive for the inspector (`ditto` is faked).
     fn good_zip(dir: &Path) -> PathBuf {
@@ -401,6 +401,13 @@ mod tests {
             let staged = stage(&bundle, RELEASE, &zip, &sha, Some(TEAM), &never, &held);
             assert!(staged.is_err(), "{label}");
         }
+        // A central directory with bytes past its counted entries is refused before ditto.
+        let zip = src.path().join("trailer.zip");
+        let trailer = synthetic_zip_with_cd_trailer(&[("Somewhere.app/", 0, 0o040_755)], b"junk");
+        fsops::write_atomic(&zip, &trailer).unwrap();
+        let sha = "a".repeat(64);
+        let staged = stage(&bundle, RELEASE, &zip, &sha, Some(TEAM), &never, &held);
+        assert!(staged.is_err_and(|e| e.contains("trailing")));
         assert!(leftovers(tmp.path()).is_empty(), "nothing extracted");
     }
 
