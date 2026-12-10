@@ -122,7 +122,7 @@ pub(crate) fn activate(root: &Path, version_dir: &Path, sha256: &str) -> Result<
         fsops::symlink_atomic(&old, &root.join(PREVIOUS)).map_err(|e| e.to_string())?;
     }
     fsops::symlink_atomic(&relative, &root.join(CURRENT)).map_err(|e| e.to_string())?;
-    managed::clear_staging(root, &lock);
+    managed::clear_staging_if_matches(root, &name.to_string_lossy(), sha256, &lock);
     Ok(())
 }
 
@@ -290,6 +290,24 @@ mod tests {
         // ...so A's restart still finds and flips to it.
         activate(&root, &d2, &sha(&v2)).unwrap();
         assert_eq!(current_target(&root), Some(d2));
+    }
+
+    #[test]
+    fn activating_an_older_release_keeps_a_newer_staging_marker() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let (_tmp, root, dl) = setup();
+        let (v1, v2) = (elf(b"one"), elf(b"two"));
+        // Process A staged release 1; process B then staged release 2.
+        let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
+        let d2 = stage_one(&root, &dl, "0.3.0-bbbbbbbbbbbb", &v2);
+        // A activates release 1: B's marker for release 2 survives.
+        activate(&root, &d1, &sha(&v1)).unwrap();
+        let marker = managed::staging(&root).unwrap();
+        assert_eq!(marker.version_dir, "0.3.0-bbbbbbbbbbbb");
+        assert_eq!(marker.sha256, sha(&v2));
+        assert!(cleanup(&root, None).is_empty(), "release 2 is still kept");
+        activate(&root, &d2, &sha(&v2)).unwrap();
+        assert_eq!(managed::staging(&root), None);
     }
 
     #[test]

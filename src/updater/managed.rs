@@ -301,9 +301,23 @@ pub(crate) fn staging_file(path: &Path) -> Option<Staging> {
         .filter(|s| s.schema_version == SCHEMA_VERSION && plain_name(&s.version_dir))
 }
 
-/// Removes the staging marker after a flip.
+/// Removes the staging marker unconditionally (tests and tooling).
+#[cfg(test)]
 pub(crate) fn clear_staging(root: &Path, _lock: &UpdaterLock) {
     drop(fsops::remove_any(&root.join(STAGING_FILE)));
+}
+
+/// After a flip, under the held lock: removes the staging marker only while it still names
+/// `version_dir` with `sha256`. A process activating an older release never clears the
+/// marker another process wrote for a newer one. Returns whether it was removed.
+pub(crate) fn clear_staging_if_matches(
+    root: &Path,
+    version_dir: &str,
+    sha256: &str,
+    _lock: &UpdaterLock,
+) -> bool {
+    let matches = staging(root).is_some_and(|s| s.version_dir == version_dir && s.sha256 == sha256);
+    matches && fsops::remove_any(&root.join(STAGING_FILE)).is_ok()
 }
 
 /// Under the lock: removes this updater's temp entries in `root` and `versions/`, and every
@@ -485,6 +499,24 @@ pub(crate) mod tests {
         assert_eq!(staging(tmp.path()), None);
         clear_staging(tmp.path(), &lock);
         assert!(!tmp.path().join(STAGING_FILE).exists());
+        // Only the marker naming the activated release is cleared.
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        write_staging(tmp.path(), "0.4.0-bbb", &b, &lock).unwrap();
+        assert!(!clear_staging_if_matches(
+            tmp.path(),
+            "0.3.0-aaa",
+            &a,
+            &lock
+        ));
+        assert!(!clear_staging_if_matches(
+            tmp.path(),
+            "0.4.0-bbb",
+            &a,
+            &lock
+        ));
+        assert_eq!(staging(tmp.path()).unwrap().version_dir, "0.4.0-bbb");
+        assert!(clear_staging_if_matches(tmp.path(), "0.4.0-bbb", &b, &lock));
+        assert_eq!(staging(tmp.path()), None);
         assert!(is_temp_name(".current.tmp-0123456789abcdef"));
         assert!(!is_temp_name("current.tmp-0123456789abcdef"));
         assert!(!is_temp_name(".tmp-0123456789abcdef"));

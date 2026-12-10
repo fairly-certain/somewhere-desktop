@@ -117,7 +117,7 @@ pub(crate) fn activate(root: &Path, version_dir: &Path, sha256: &str) -> Result<
             .map_err(|e| e.to_string())?;
     }
     fsops::write_atomic(&root.join(CURRENT_RECEIPT), name.as_bytes()).map_err(|e| e.to_string())?;
-    managed::clear_staging(root, &lock);
+    managed::clear_staging_if_matches(root, &name, sha256, &lock);
     Ok(())
 }
 
@@ -228,6 +228,28 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         assert_eq!(cleanup(&root), vec![d0]);
         assert!(d1.exists() && d2.exists() && foreign.exists());
+    }
+
+    #[test]
+    fn activating_an_older_release_keeps_a_newer_staging_marker() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let (tmp, root) = setup();
+        let (one, two) = (b"MZ one".as_slice(), b"MZ two".as_slice());
+        let exe1 = tmp.path().join("one.exe");
+        let exe2 = tmp.path().join("two.exe");
+        fsops::write_atomic(&exe1, one).unwrap();
+        fsops::write_atomic(&exe2, two).unwrap();
+        // Process A staged release 1; process B then staged release 2.
+        let d1 = stage_one(&root, "0.2.0-aaaaaaaaaaaa", &exe1, one).unwrap();
+        let d2 = stage_one(&root, "0.3.0-bbbbbbbbbbbb", &exe2, two).unwrap();
+        // A activates release 1: B's marker for release 2 survives, and so does release 2.
+        activate(&root, &d1, &sha(one)).unwrap();
+        let marker = managed::staging(&root).unwrap();
+        assert_eq!(marker.version_dir, "0.3.0-bbbbbbbbbbbb");
+        assert_eq!(marker.sha256, sha(two));
+        assert!(cleanup(&root).is_empty());
+        activate(&root, &d2, &sha(two)).unwrap();
+        assert_eq!(managed::staging(&root), None);
     }
 
     #[test]
