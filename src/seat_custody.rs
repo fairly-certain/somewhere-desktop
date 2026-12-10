@@ -142,11 +142,8 @@ impl SourceReadiness {
         mode: SourceMode,
         custody: &SeatCustodyState,
     ) -> Self {
-        if custody.lockdown.locked
-            || custody
-                .grant_for(&peer.daemon)
-                .is_some_and(|g| g.status == GrantStatus::Revoked)
-        {
+        // The peer host authorises requests to view its screen.
+        if custody.lockdown.locked {
             return Self::Locked;
         }
         if !peer.sources.is_empty() {
@@ -458,11 +455,17 @@ impl SeatCustodyState {
     pub(crate) fn apply_seat_list_json(&mut self, raw: &str) -> Result<(), String> {
         let v: Value =
             serde_json::from_str(raw).map_err(|e| format!("unreadable seat list: {e}"))?;
-        self.grants = v
-            .get("grants")
-            .and_then(Value::as_array)
-            .map(|rows| rows.iter().filter_map(DeviceGrant::from_list_row).collect())
-            .unwrap_or_default();
+        self.grants.clear();
+        if let Some(rows) = v.get("grants").and_then(Value::as_array) {
+            // swd lists newest first. Show an active grant ahead of revoked history.
+            for (principal, grant) in rows.iter().filter_map(DeviceGrant::from_list_row) {
+                if self.grants.get(&principal).is_none_or(|current| {
+                    current.status == GrantStatus::Revoked && grant.status != GrantStatus::Revoked
+                }) {
+                    let _previous = self.grants.insert(principal, grant);
+                }
+            }
+        }
         if !self.lockdown.busy
             && let Some(locked) = v
                 .get("locked")
@@ -639,20 +642,22 @@ mod tests {
     }
 
     #[test]
-    fn lockdown_and_revoked_grants_lock_the_source() {
+    fn revoked_grant_on_this_host_leaves_peer_source_available_until_lockdown() {
         let mut custody = SeatCustodyState::default();
-        let _prev = custody.grants.insert(
-            "01HOST".into(),
-            DeviceGrant {
-                grant_id: Some("sgr_1".into()),
-                controller_id: "01HOST".into(),
-                label: String::new(),
-                status: GrantStatus::Revoked,
-                lease_expires_at_unix_s: None,
-            },
+        custody
+            .apply_seat_list_json(
+                r#"{"locked": false, "grants": [{"principal_id": "01HOST", "active": false}]}"#,
+            )
+            .expect("decodes");
+        let host = peer("ready", false, true);
+        assert_eq!(
+            SourceReadiness::for_peer(&host, SourceMode::Auto, &custody)
+                .wire_source(SourceMode::Auto),
+            Some("auto")
         );
-        let locked =
-            SourceReadiness::for_peer(&peer("ready", false, true), SourceMode::Auto, &custody);
+
+        custody.finish_lockdown(String::new());
+        let locked = SourceReadiness::for_peer(&host, SourceMode::Auto, &custody);
         assert_eq!(locked, SourceReadiness::Locked);
         assert_eq!(locked.wire_source(SourceMode::Auto), None);
     }
@@ -687,6 +692,8 @@ mod tests {
                   "capabilities": { "view": true, "input": true }, "active": true },
                 { "grant_id": "sgr_d", "principal_id": "p256:dd", "active": false,
                   "revoked_at_unix_s": 5 },
+                { "grant_id": "sgr_old_b", "principal_id": "dmn_peer", "active": false,
+                  "revoked_at_unix_s": 5 },
                 { "grant_id": "no-principal" }
             ]
         })
@@ -702,6 +709,7 @@ mod tests {
         assert_eq!(g("p256:aa").lease_expires_at_unix_s, Some(2_000));
         assert_eq!(g("p256:aa").grant_id.as_deref(), Some("sgr_a"));
         assert_eq!(g("dmn_peer").status, GrantStatus::ViewOnly);
+        assert_eq!(g("dmn_peer").grant_id.as_deref(), Some("sgr_b"));
         assert_eq!(g("dmn_peer").lease_expires_at_unix_s, Some(900));
         assert_eq!(g("p256:cc").status, GrantStatus::Interactive);
         assert_eq!(g("p256:dd").status, GrantStatus::Revoked);
