@@ -91,6 +91,9 @@ if [[ -z "$binary" ]]; then
 fi
 [[ -f "$binary" ]] || die "$binary is not a file"
 
+# Refuse to mutate the layout unless flock(1) is available to serialise against a running desktop.
+command -v flock >/dev/null 2>&1 || die "flock is required to install safely into $ROOT"
+
 # The managed root and versions/ must be real directories this user owns, never symlinks and
 # never group- or world-writable (the self-updater refuses a Direct install otherwise).
 for dir in "$ROOT" "$ROOT/versions"; do
@@ -107,11 +110,7 @@ lock_file="$ROOT/.updater.lock"
 (umask 077 && : >>"$lock_file")
 chmod 0600 "$lock_file"
 exec 9>>"$lock_file"
-if command -v flock >/dev/null 2>&1; then
-  flock -w 30 9 || die "another Somewhere Desktop is updating $ROOT; try again when it finishes"
-else
-  echo "install-linux: flock not found; relying on staging.json to protect the new version" >&2
-fi
+flock -w 30 9 || die "another Somewhere Desktop is updating $ROOT; try again when it finishes"
 if [[ "$canonical_root" == *[[:cntrl:]\"\\]* ]]; then
   die "$canonical_root contains characters the install receipt can't hold"
 fi
@@ -149,7 +148,16 @@ link_atomic() {
   mv -Tf -- "$part" "$link"
 }
 
-if [[ -f "$dest/$EXE_NAME" && "$(sha256sum "$dest/$EXE_NAME" | cut -c1-64)" == "$sha" ]]; then
+[[ -L "$dest" ]] && die "$dest is a symlink; refusing to install through it"
+if [[ -e "$dest" && ! -d "$dest" ]]; then
+  die "$dest is not a directory; refusing to overwrite it"
+fi
+if [[ -d "$dest" && "$(stat -c '%u' "$dest")" != "$(id -u)" ]]; then
+  die "$dest is not owned by the current user"
+fi
+if [[ -d "$dest" && ! -L "$dest" && -f "$dest/$EXE_NAME" && ! -L "$dest/$EXE_NAME" \
+  && "$(stat -c '%a' "$dest")" == "700" \
+  && "$(sha256sum "$dest/$EXE_NAME" | cut -c1-64)" == "$sha" ]]; then
   echo "Version $name is already staged."
 else
   [[ "$current_link" == "versions/$name" ]] && die "refusing to restage the running version $name"
@@ -162,8 +170,6 @@ else
   mv -T -- "$tmp" "$dest"
   tmp=""
 fi
-# Owner-only whatever the umask (an older install may have left it 0755).
-chmod 0700 "$dest"
 
 # Name the new version in staging.json before recording it in managed-versions.json: startup
 # cleanup keeps the version staging.json names, so it never prunes this one before `current`

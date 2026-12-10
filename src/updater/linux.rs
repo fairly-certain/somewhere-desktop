@@ -47,9 +47,10 @@ pub(crate) fn stage(
     let versions = root.join(VERSIONS);
     std::fs::create_dir_all(&versions).map_err(|e| format!("{}: {e}", versions.display()))?;
     let dest = versions.join(dir_name);
-    if dest.join(EXE_NAME).is_file()
-        && managed::check_version_dir(root, &dest).is_ok()
-        && super::verify::verify_file_sha256(&dest.join(EXE_NAME), sha256).is_ok()
+    let dest_exe = dest.join(EXE_NAME);
+    if managed::check_version_dir(root, &dest).is_ok()
+        && std::fs::symlink_metadata(&dest_exe).is_ok_and(|m| m.file_type().is_file())
+        && super::verify::verify_file_sha256(&dest_exe, sha256).is_ok()
     {
         managed::record_version(root, dir_name, lock)?;
         managed::write_staging(root, dir_name, sha256, lock)?;
@@ -382,14 +383,20 @@ mod tests {
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
         let mode = std::fs::metadata(&d1).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        // A group-writable version directory (say, from a 0002 umask) never becomes current.
-        std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(activate(&root, &d1, &sha(&v1)).is_err_and(|e| e.contains("private")));
-        assert_eq!(current_target(&root), None);
-        // Restaging the same bytes replaces the shared directory with a private one.
-        let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
-        let mode = std::fs::metadata(&d1).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
+        // A world-readable (`0755`) or group-writable (`0770`) version directory never activates
+        // and is never reused without being replaced by a fresh `0700` directory.
+        for bad_mode in [0o755, 0o770] {
+            std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                activate(&root, &d1, &sha(&v1)).is_err_and(|e| e.contains("private")),
+                "mode {bad_mode:o} must not activate"
+            );
+            assert_eq!(current_target(&root), None);
+            // Restaging the same bytes replaces the non-private directory with a `0700` one.
+            let fresh = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "mode {bad_mode:o} must be replaced");
+        }
         activate(&root, &d1, &sha(&v1)).unwrap();
         assert_eq!(current_target(&root), Some(d1));
     }

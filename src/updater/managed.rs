@@ -126,13 +126,13 @@ fn check_not_shared(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), Strin
     Ok(())
 }
 
-/// Refuses (on Unix) a file any other user can read or write (`mode & 0o077`).
+/// Refuses (on Unix) a file or directory any other user can read, list or write (`mode & 0o077`).
 #[cfg(unix)]
-fn check_owner_only(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+fn check_owner_only(path: &Path, meta: &std::fs::Metadata, expected: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt as _;
     if meta.permissions().mode() & 0o077 != 0 {
         return Err(format!(
-            "{} is readable or writable by other users (it must be 0600).",
+            "{} is readable or writable by other users (it must be {expected}).",
             path.display()
         ));
     }
@@ -140,7 +140,7 @@ fn check_owner_only(path: &Path, meta: &std::fs::Metadata) -> Result<(), String>
 }
 
 #[cfg(not(unix))]
-fn check_owner_only(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), String> {
+fn check_owner_only(_path: &Path, _meta: &std::fs::Metadata, _expected: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -167,11 +167,12 @@ fn check_same_owner(
     Ok(())
 }
 
-/// Checks `version_dir` (under `root`) is a real directory owned by the install's owner that
-/// no other user can write: the precondition for pointing `current` at it.
+/// Checks `version_dir` (under `root`) is a real, owner-only (`0700` on Unix) directory owned
+/// by the install's owner: the precondition for reusing or pointing `current` at it.
 pub(crate) fn check_version_dir(root: &Path, version_dir: &Path) -> Result<(), String> {
     let root_meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let meta = check_dir(version_dir)?;
+    check_owner_only(version_dir, &meta, "0700")?;
     check_same_owner(version_dir, &meta, &root_meta)
 }
 
@@ -204,7 +205,7 @@ pub(crate) fn validate_layout(root: &Path) -> Result<(), String> {
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file.", path.display()));
     }
-    check_owner_only(&path, &meta)?;
+    check_owner_only(&path, &meta, "0600")?;
     check_same_owner(&root.join(VERSIONS), &versions_meta, &root_meta)?;
     check_same_owner(&path, &meta, &root_meta)?;
     let receipt: Receipt = read_json_nofollow(&path)?;

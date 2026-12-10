@@ -568,6 +568,72 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn install_linux_script_requires_flock_and_refuses_symlinked_version_dirs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let home = tempfile::tempdir().unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-linux.sh");
+        let bin = home.path().join("built");
+        let bytes = b"\x7fELFguard";
+        crate::updater::fsops::write_atomic(&bin, bytes).unwrap();
+        let sha = crate::updater::download::tests::sha(bytes);
+        let root = home.path().join(".local/share/somewhere-desktop");
+
+        // 1. Without `flock` on PATH, installation refuses before creating the layout.
+        let no_flock_bin = home.path().join("no-flock-bin");
+        std::fs::create_dir(&no_flock_bin).unwrap();
+        for tool in ["dirname", "basename", "sed", "tr"] {
+            for dir in ["/usr/bin", "/bin"] {
+                let src = Path::new(dir).join(tool);
+                if src.is_file() {
+                    std::os::unix::fs::symlink(&src, no_flock_bin.join(tool)).unwrap();
+                    break;
+                }
+            }
+        }
+        let args = [
+            script.display().to_string(),
+            "--binary".into(),
+            bin.display().to_string(),
+            "--version".into(),
+            "0.9.0".into(),
+            "--no-desktop-integration".into(),
+        ];
+        let env_no_flock = [
+            ("HOME", home.path().display().to_string()),
+            ("PATH", no_flock_bin.display().to_string()),
+        ];
+        let out = crate::updater::verify::run_tool("/bin/bash", &args, &env_no_flock).unwrap();
+        assert!(!out.success, "missing flock must refuse the install");
+        assert!(out.stderr.contains("flock"), "{}", out.stderr);
+        assert!(
+            !root.exists(),
+            "layout must not be created when flock is missing"
+        );
+
+        // 2. A symlinked version directory is refused without changing its external target's mode.
+        let external = home.path().join("external-target");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::updater::fsops::write_atomic(&external.join("somewhere-desktop"), bytes).unwrap();
+        let versions = root.join("versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        let name = format!("0.9.0-{}", &sha[..12]);
+        std::os::unix::fs::symlink(&external, versions.join(&name)).unwrap();
+
+        let env = [("HOME", home.path().display().to_string())];
+        let out = crate::updater::verify::run_tool("bash", &args, &env).unwrap();
+        assert!(!out.success, "symlinked version dir must be refused");
+        assert!(out.stderr.contains("symlink"), "{}", out.stderr);
+        let ext_mode = std::fs::metadata(&external).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            ext_mode, 0o755,
+            "external symlink target's permissions must not be changed"
+        );
+    }
+
+    #[test]
     fn unknown_without_an_executable_or_a_recognised_layout() {
         assert_eq!(detect(&InstallProbe::default()), InstallMethod::Unknown);
         assert_eq!(

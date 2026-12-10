@@ -119,9 +119,14 @@ pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The swap script: waits for `pid`, re-verifies `staged` against the code requirement for
-/// `team_id` (opening the old bundle unchanged when that fails), backs up `bundle`, moves
-/// `staged` in, rolls back on failure, and opens whichever bundle ends up in place.
+/// The swap script: waits for `pid`, takes the per-bundle updater lock (`flock`) across the
+/// whole critical section (verification, backup, swap and rollback), re-verifies `staged`
+/// against the code requirement for `team_id`, backs up `bundle`, moves `staged` in, rolls
+/// back on failure, releases the lock, and opens whichever bundle ends up in place.
+///
+/// The critical section runs inline under `/usr/bin/perl`'s `flock` rather than re-reading
+/// `$0`, so even if another launch's cleanup unlinks the script while it waits for `pid`, the
+/// locked swap still completes safely.
 #[must_use]
 pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str) -> String {
     let app = sh_quote(&bundle.display().to_string());
@@ -129,16 +134,38 @@ pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str)
     let previous = sibling(bundle, PREVIOUS_SUFFIX)
         .map(|p| sh_quote(&p.display().to_string()))
         .unwrap_or_default();
+    let lock = lock_path(bundle)
+        .map(|p| sh_quote(&p.display().to_string()))
+        .unwrap_or_default();
     let req = sh_quote(&format!("-R{}", macos_requirement(team_id)));
     format!(
         "#!/bin/sh\n\
          # Somewhere Desktop update swap (generated; deletes itself).\n\
-         pid={pid}\napp={app}\nstaged={staged}\nprevious={previous}\nreq={req}\n\
+         pid={pid}\napp={app}\nstaged={staged}\nprevious={previous}\nlock={lock}\nreq={req}\n\
          i=0\n\
          while kill -0 \"$pid\" 2>/dev/null; do\n  i=$((i+1)); [ \"$i\" -gt 600 ] && exit 1\n  sleep 0.1\ndone\n\
-         if ! /usr/bin/codesign --verify --deep --strict \"$req\" \"$staged\"; then\n  rm -f \"$0\"\n  exec open -n \"$app\"\nfi\n\
-         rm -rf \"$previous\"\n\
-         if mv \"$app\" \"$previous\"; then\n  if mv \"$staged\" \"$app\"; then\n    rm -f \"$0\"\n    exec open -n \"$app\"\n  fi\n  mv \"$previous\" \"$app\"\nfi\n\
+         /usr/bin/perl -e '\n\
+         use Fcntl qw(:DEFAULT :flock);\n\
+         my ($lock, $app, $staged, $previous, $req) = @ARGV;\n\
+         sysopen(my $fh, $lock, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600) or exit 1;\n\
+         my $ok = 0;\n\
+         for (1..300) {{\n\
+           if (flock($fh, LOCK_EX | LOCK_NB)) {{ $ok = 1; last; }}\n\
+           select(undef, undef, undef, 0.1);\n\
+         }}\n\
+         exit 1 unless $ok;\n\
+         my $rc = system(\"/bin/sh\", \"-c\", q{{\n\
+           if ! /usr/bin/codesign --verify --deep --strict \"$4\" \"$2\"; then exit 1; fi\n\
+           rm -rf \"$3\"\n\
+           if mv \"$1\" \"$3\"; then\n\
+             if mv \"$2\" \"$1\"; then exit 0; fi\n\
+             mv \"$3\" \"$1\"\n\
+           fi\n\
+           exit 1\n\
+         }}, \"swap\", $app, $staged, $previous, $req);\n\
+         close($fh);\n\
+         exit($rc == 0 ? 0 : 1);\n\
+         ' -- \"$lock\" \"$app\" \"$staged\" \"$previous\" \"$req\"\n\
          rm -f \"$0\"\n\
          exec open -n \"$app\"\n"
     )
@@ -412,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_script_rechecks_the_signature_then_backs_up_swaps_rolls_back_and_quotes_paths() {
+    fn swap_script_holds_updater_lock_across_verify_swap_rollback_and_quotes_paths() {
         let _gate = crate::updater::fsops::spawn_gate::no_spawns();
         let bundle = Path::new("/Users/o'neil/Applications/Somewhere.app");
         let staged = staged_path(bundle, RELEASE).unwrap();
@@ -426,24 +453,64 @@ mod tests {
         assert!(
             script.contains("previous='/Users/o'\\''neil/Applications/Somewhere.app.previous'")
         );
+        assert!(script.contains(
+            "lock='/Users/o'\\''neil/Applications/.Somewhere.app.updater.lock'"
+        ));
         assert!(script.contains(&format!("req='-R{}'", macos_requirement(TEAM))));
         let wait = script.find("kill -0 \"$pid\"").unwrap();
+        let take_lock = script.find("flock($fh, LOCK_EX | LOCK_NB)").unwrap();
         let recheck = script
-            .find("if ! /usr/bin/codesign --verify --deep --strict \"$req\" \"$staged\"; then")
+            .find("if ! /usr/bin/codesign --verify --deep --strict \"$4\" \"$2\"; then exit 1; fi")
             .unwrap();
-        let backup = script.find("mv \"$app\" \"$previous\"").unwrap();
-        let swap = script.find("mv \"$staged\" \"$app\"").unwrap();
-        let rollback = script.find("mv \"$previous\" \"$app\"").unwrap();
+        let rm_prev = script.find("rm -rf \"$3\"").unwrap();
+        let backup = script.find("mv \"$1\" \"$3\"").unwrap();
+        let swap = script.find("mv \"$2\" \"$1\"").unwrap();
+        let rollback = script.find("mv \"$3\" \"$1\"").unwrap();
+        let release_lock = script.find("close($fh);").unwrap();
+        let reopen = script.find("exec open -n \"$app\"").unwrap();
         assert!(
-            wait < recheck && recheck < backup,
-            "re-verify after the wait, before any move"
+            wait < take_lock && take_lock < recheck && recheck < rm_prev && rm_prev < backup,
+            "acquire lock after wait, re-verify under lock before touching previous or app"
         );
-        assert!(backup < swap && swap < rollback);
-        // A failed re-check opens the old bundle without moving anything.
-        let refused = &script[recheck..backup];
-        assert!(refused.contains("exec open -n \"$app\"") && !refused.contains("mv "));
-        assert!(script.contains("open -n \"$app\""));
+        assert!(
+            backup < swap && swap < rollback && rollback < release_lock && release_lock < reopen,
+            "hold lock through swap and rollback, release before reopening"
+        );
+        assert!(script.contains("O_NOFOLLOW"));
         assert_eq!(sh_quote("a b"), "'a b'");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn swap_script_perl_lock_interlocks_with_rust_updater_lock() {
+        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("Somewhere.app");
+        let staged = staged_path(&bundle, RELEASE).unwrap();
+        let lock_file = lock_path(&bundle).unwrap();
+        let script = swap_script(&bundle, &staged, 999_999, TEAM);
+        assert!(
+            script.contains("flock($fh, LOCK_EX | LOCK_NB)"),
+            "script uses flock"
+        );
+        // Hold Rust's UpdaterLock and confirm perl's non-blocking flock sees it as locked.
+        let held = lock(&bundle);
+        let probe = "use Fcntl qw(:DEFAULT :flock); \
+            sysopen(my $fh, $ARGV[0], O_WRONLY | O_CREAT | O_NOFOLLOW, 0600) or exit 2; \
+            exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1);";
+        let args = ["-e".into(), probe.into(), lock_file.display().to_string()];
+        let locked_out = crate::updater::verify::run_tool("/usr/bin/perl", &args, &[]).unwrap();
+        assert!(
+            !locked_out.success,
+            "perl flock must fail with EWOULDBLOCK while UpdaterLock is held"
+        );
+        drop(held);
+        let free_out = crate::updater::verify::run_tool("/usr/bin/perl", &args, &[]).unwrap();
+        assert!(
+            free_out.success,
+            "perl flock must succeed once UpdaterLock is dropped: {}",
+            free_out.stderr
+        );
     }
 
     #[test]
