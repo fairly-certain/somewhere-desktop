@@ -79,7 +79,7 @@ pub(super) struct SomewhereScreenHost {
     pub(super) cursor_update_scheduled: Arc<AtomicBool>,
     /// Flipped once when the first non-warmup frame presents so UI transitions from
     /// `"Waiting for video"` to `"Live"` immediately without waiting for the 4 Hz stats tick.
-    pub(super) first_frame_seen: AtomicBool,
+    pub(super) first_frame_seen: Arc<AtomicBool>,
     /// Ensures GPU presentation or decode errors surface once without flooding UI updates.
     pub(super) presentation_error_reported: AtomicBool,
 }
@@ -195,8 +195,18 @@ impl ScreenShareHost for SomewhereScreenHost {
                     .screen_viewer
                     .error
                     .clone()
-                    .unwrap_or_else(|| "Disconnected from remote screen host".into());
-                s.devices.screen_viewer.reset(Some(reason));
+                    .unwrap_or_else(|| {
+                        if s.devices.screen_viewer.frames_rendered == 0 {
+                            format!(
+                                "{} disconnected before sending video. Check for a screen sharing prompt on the host and try again.",
+                                s.devices.screen_viewer.peer_label
+                            )
+                        } else {
+                            "Disconnected from remote screen host".into()
+                        }
+                    });
+                s.devices.screen_viewer.reset(Some(reason.clone()));
+                s.set_error(reason);
                 if let Some(worker) = &s.backend {
                     worker.send(crate::backend::BackendCommand::DeviceScreenStop {
                         peer,

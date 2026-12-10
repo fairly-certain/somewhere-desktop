@@ -299,6 +299,9 @@ impl ActivePinnedViewer {
         match self.0 {}
     }
     pub(crate) fn shutdown(&self) {}
+    pub(crate) fn has_first_frame(&self) -> bool {
+        match self.0 {}
+    }
 }
 
 /// Owned handle to a live dual-channel (`VO` + `VI`) mutually-pinned screen viewer on `DeviceWorker`.
@@ -313,6 +316,7 @@ pub(crate) struct ActivePinnedViewer {
     session_id: String,
     peer_daemon: String,
     intentional_shutdown: Arc<AtomicBool>,
+    first_frame_seen: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "plugged-in-live")]
@@ -420,6 +424,7 @@ impl ActivePinnedViewer {
         });
 
         let intentional_shutdown = Arc::new(AtomicBool::new(false));
+        let first_frame_seen = Arc::new(AtomicBool::new(false));
         let surface_for_observer = surface.clone();
         // The viewer's legs run through the process-wide stress controller, so the recorder
         // shares it: a preset started here masks and drops on this side too.
@@ -438,7 +443,7 @@ impl ActivePinnedViewer {
             intentional_shutdown: Arc::clone(&intentional_shutdown),
             pending_cursor: Arc::new(Mutex::new(None)),
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
-            first_frame_seen: AtomicBool::new(false),
+            first_frame_seen: Arc::clone(&first_frame_seen),
             presentation_error_reported: AtomicBool::new(false),
         });
 
@@ -460,7 +465,12 @@ impl ActivePinnedViewer {
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
             intentional_shutdown,
+            first_frame_seen,
         })
+    }
+
+    pub(crate) fn has_first_frame(&self) -> bool {
+        self.first_frame_seen.load(Ordering::Acquire)
     }
 
     #[must_use]

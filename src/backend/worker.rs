@@ -19,9 +19,9 @@ use crate::state::AppState;
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "local UI toast and copied-indicator auto-dismiss deadlines in desktop client worker"
+    reason = "local desktop worker deadlines for notices and screen startup"
 )]
-fn now_monotonic() -> Instant {
+pub(super) fn now_monotonic() -> Instant {
     Instant::now()
 }
 

@@ -5,14 +5,36 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::Core;
 
-use super::{push_error_detailed, push_notice};
+use super::{push_error_detailed, push_notice, worker::now_monotonic};
 use crate::errors::format_core_error;
 use crate::screen_viewer::ActivePinnedViewer;
 use crate::state::AppState;
+
+// The Linux ScreenCast portal gives the host 30 seconds to approve capture.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(35);
+
+struct ActiveView {
+    viewer: ActivePinnedViewer,
+    core: Arc<Core>,
+    first_frame_deadline: Option<Instant>,
+}
+
+impl ActiveView {
+    fn stop(self) {
+        self.viewer.shutdown();
+        if let Err(err) = self.core.devices_screen_stop(
+            Some(self.viewer.peer_daemon().to_owned()),
+            Some(self.viewer.session_id().to_owned()),
+        ) {
+            eprintln!("[somewhere-desktop] Could not stop remote screen session: {err}");
+        }
+    }
+}
 
 enum DeviceTask {
     Refresh(Arc<Core>),
@@ -204,9 +226,47 @@ fn run_device_loop(
     rx: mpsc::Receiver<DeviceTask>,
     refresh_queued: Arc<AtomicBool>,
 ) {
-    let mut active_viewer: Option<ActivePinnedViewer> = None;
+    let mut active_viewer: Option<ActiveView> = None;
 
-    while let Ok(task) = rx.recv() {
+    loop {
+        let deadline = active_viewer.as_mut().and_then(|view| {
+            if view.first_frame_deadline.is_some() && view.viewer.has_first_frame() {
+                view.first_frame_deadline = None;
+            }
+            view.first_frame_deadline
+        });
+        let task = if let Some(deadline) = deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(now_monotonic())) {
+                Ok(task) => task,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if active_viewer
+                        .as_ref()
+                        .is_some_and(|view| !view.viewer.has_first_frame())
+                        && let Some(view) = active_viewer.take()
+                    {
+                        let session = view.viewer.session_id().to_owned();
+                        app.update(move |state, _tx| {
+                            let viewer = &mut state.devices.screen_viewer;
+                            if viewer.session_id.as_deref() == Some(session.as_str()) {
+                                let message = format!("No video arrived from {}. If the host shows a screen sharing prompt, approve it and try again.", viewer.peer_label);
+                                viewer.reset(Some(message.clone()));
+                                state.devices.screen_busy = false;
+                                state.set_error(message);
+                            }
+                        });
+                        view.stop();
+                        if let Some(ref surface) = surface {
+                            surface.clear();
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            let Ok(task) = rx.recv() else { break };
+            task
+        };
         match task {
             DeviceTask::Refresh(core) => {
                 refresh_queued.store(false, Ordering::Release);
@@ -285,7 +345,7 @@ fn run_device_loop(
                 allow_input,
             } => {
                 if let Some(prev) = active_viewer.take() {
-                    prev.shutdown();
+                    prev.viewer.shutdown();
                     drop(prev);
                 }
                 if let Some(ref surf) = surface {
@@ -309,7 +369,11 @@ fn run_device_loop(
                     allow_input,
                 ) {
                     Ok(viewer) => {
-                        active_viewer = Some(viewer);
+                        active_viewer = Some(ActiveView {
+                            viewer,
+                            core: Arc::clone(&core),
+                            first_frame_deadline: Some(now_monotonic() + FIRST_FRAME_TIMEOUT),
+                        });
                         app.update(|s, _tx| s.devices.screen_busy = false);
                         push_notice(
                             &app,
@@ -330,23 +394,26 @@ fn run_device_loop(
                 }
             }
             DeviceTask::ScreenStop {
-                core,
+                mut core,
                 peer,
                 session_id,
             } => {
                 let mut stop_peer = peer;
                 let mut stop_sid = session_id;
                 let stop_local = active_viewer.as_ref().is_some_and(|v| {
-                    should_stop_local_viewer(v, stop_peer.as_deref(), stop_sid.as_deref())
+                    should_stop_local_viewer(&v.viewer, stop_peer.as_deref(), stop_sid.as_deref())
                 });
                 if stop_local && let Some(prev) = active_viewer.take() {
                     if stop_peer.is_none() {
-                        stop_peer = Some(prev.peer_daemon().to_owned());
+                        stop_peer = Some(prev.viewer.peer_daemon().to_owned());
                     }
                     if stop_sid.is_none() {
-                        stop_sid = Some(prev.session_id().to_owned());
+                        stop_sid = Some(prev.viewer.session_id().to_owned());
                     }
-                    prev.shutdown();
+                    prev.viewer.shutdown();
+                    if core.is_none() {
+                        core = Some(Arc::clone(&prev.core));
+                    }
                     drop(prev);
                     if let Some(ref surf) = surface {
                         surf.clear();
@@ -381,14 +448,14 @@ fn run_device_loop(
             }
             DeviceTask::ScreenForceKeyframe => {
                 if let Some(ref viewer) = active_viewer {
-                    viewer.force_keyframe();
+                    viewer.viewer.force_keyframe();
                     push_notice(&app, "Requested fresh video keyframe".into(), false);
                 }
             }
             DeviceTask::ScreenStress(directive) => {
                 let sent = active_viewer
                     .as_ref()
-                    .is_some_and(|viewer| viewer.send_stress(directive));
+                    .is_some_and(|view| view.viewer.send_stress(directive));
                 if !sent {
                     app.update(|s, _tx| {
                         let _directive = s.devices.screen_viewer.waterfall.stop_stress();
@@ -401,7 +468,7 @@ fn run_device_loop(
                 }
             }
             DeviceTask::ScreenExportFlightBundle => {
-                export_flight_bundle(&app, active_viewer.as_ref())
+                export_flight_bundle(&app, active_viewer.as_ref().map(|view| &view.viewer));
             }
             DeviceTask::Presleep {
                 core,
@@ -413,8 +480,7 @@ fn run_device_loop(
     }
 
     if let Some(viewer) = active_viewer.take() {
-        viewer.shutdown();
-        drop(viewer);
+        viewer.stop();
     }
     if let Some(ref surf) = surface {
         surf.clear();
