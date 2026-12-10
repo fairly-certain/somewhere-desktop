@@ -1,55 +1,219 @@
 #!/usr/bin/env bash
-# Build and install somewhere-desktop binary, hicolor icons, and .desktop launcher on Linux.
+# Install somewhere-desktop on Linux in the managed, self-updating layout, plus hicolor icons
+# and a .desktop launcher.
+#
+#   ~/.local/share/somewhere-desktop/
+#     install.json             receipt: {"schema_version": 1, "app": "somewhere-desktop",
+#                                         "managed_root": "<canonical root>"}
+#     managed-versions.json    {"schema_version": 1, "versions": ["<version>-<sha12>", ...]}
+#     versions/<version>-<sha12>/somewhere-desktop
+#     current  -> versions/<version>-<sha12>    (relative symlink, flipped atomically)
+#     previous -> versions/<older>              (kept for rollback)
+#   ~/.local/bin/somewhere-desktop -> ~/.local/share/somewhere-desktop/current/somewhere-desktop
+#
+# The desktop detects this layout as a `Direct` install (src/updater/install.rs) and updates
+# itself in place; startup cleanup only prunes directories listed in managed-versions.json.
+#
+# Usage: install-linux.sh [--binary PATH] [--version VERSION] [--no-desktop-integration]
+#   --binary PATH   install this executable instead of building one with cargo
+#   --version V     the release version (default: Cargo.toml's)
+#   PROFILE=dev     build a debug binary (ignored with --binary)
 
 set -euo pipefail
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PROFILE="${PROFILE:-release}"
+ROOT="${HOME}/.local/share/somewhere-desktop"
 BIN_DIR="${HOME}/.local/bin"
 ICON_ROOT="${HOME}/.local/share/icons/hicolor"
 APP_DIR="${HOME}/.local/share/applications"
+EXE_NAME="somewhere-desktop"
 
-CARGO_FLAGS=(--release)
-TARGET_SUBDIR="release"
-if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  CARGO_FLAGS=()
-  TARGET_SUBDIR="debug"
-fi
+binary=""
+version=""
+desktop_integration=1
 
-echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
-cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+die() {
+  echo "install-linux: $*" >&2
+  exit 1
+}
 
-mkdir -p "$BIN_DIR" "$APP_DIR"
-install -m 0755 "$DESKTOP_DIR/target/$TARGET_SUBDIR/somewhere-desktop" "$BIN_DIR/somewhere-desktop"
-
-for size in 16 32 48 64 128 256 512; do
-  src="$DESKTOP_DIR/assets/icons/png/icon_${size}.png"
-  if [[ -f "$src" ]]; then
-    mkdir -p "$ICON_ROOT/${size}x${size}/apps"
-    install -m 0644 "$src" "$ICON_ROOT/${size}x${size}/apps/somewhere-desktop.png"
-  fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --binary)
+      [[ $# -ge 2 ]] || die "--binary needs a path"
+      binary="$2"
+      shift 2
+      ;;
+    --version)
+      [[ $# -ge 2 ]] || die "--version needs a value"
+      version="$2"
+      shift 2
+      ;;
+    --no-desktop-integration)
+      desktop_integration=0
+      shift
+      ;;
+    -h | --help)
+      sed -n '2,22p' "${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
 done
-if [[ -f "$DESKTOP_DIR/assets/brand/somewhere-icon-fullbleed.svg" ]]; then
-  mkdir -p "$ICON_ROOT/scalable/apps"
-  install -m 0644 "$DESKTOP_DIR/assets/brand/somewhere-icon-fullbleed.svg" "$ICON_ROOT/scalable/apps/somewhere-desktop.svg"
+
+if [[ -z "$version" ]]; then
+  version="$(awk -F'"' '/^version = /{print $2; exit}' "$DESKTOP_DIR/Cargo.toml")"
+fi
+version="${version#v}"
+if [[ ! "$version" =~ ^[0-9A-Za-z.+-]+$ || "$version" == .* || ${#version} -gt 64 ]]; then
+  die "$version is not a usable release version"
 fi
 
-cat >"$APP_DIR/somewhere-desktop.desktop" <<EOF
+if [[ -z "$binary" ]]; then
+  CARGO_FLAGS=(--release)
+  TARGET_SUBDIR="release"
+  if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
+    CARGO_FLAGS=()
+    TARGET_SUBDIR="debug"
+  fi
+  echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
+  cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+  binary="$DESKTOP_DIR/target/$TARGET_SUBDIR/$EXE_NAME"
+fi
+[[ -f "$binary" ]] || die "$binary is not a file"
+
+# The managed root and versions/ must be real directories this user owns, never symlinks and
+# never group- or world-writable (the self-updater refuses a Direct install otherwise).
+for dir in "$ROOT" "$ROOT/versions"; do
+  [[ -L "$dir" ]] && die "$dir is a symlink; refusing to install through it"
+  install -d -m 0755 "$dir"
+  chmod 0755 "$dir"
+done
+canonical_root="$(cd "$ROOT" && pwd -P)"
+if [[ "$canonical_root" == *[[:cntrl:]\"\\]* ]]; then
+  die "$canonical_root contains characters the install receipt can't hold"
+fi
+
+sha="$(sha256sum "$binary" | cut -c1-64)"
+name="${version}-${sha:0:12}"
+dest="$ROOT/versions/$name"
+current_link="$(readlink "$ROOT/current" 2>/dev/null || true)"
+
+tmp=""
+tmp_links=()
+cleanup() {
+  if [[ -n "$tmp" ]]; then rm -rf -- "$tmp"; fi
+  for link in "${tmp_links[@]}"; do rm -f -- "$link"; done
+}
+trap cleanup EXIT
+
+# Writes stdin to "$1" through a private sibling temp file and an atomic rename.
+write_private() {
+  local target="$1" part
+  part="$(dirname "$target")/.$(basename "$target").tmp-$$"
+  tmp_links+=("$part")
+  (umask 077 && cat >"$part")
+  chmod 0600 "$part"
+  mv -f -- "$part" "$target"
+}
+
+# Points symlink "$2" at "$1" atomically (temp link renamed over the old one).
+link_atomic() {
+  local target="$1" link="$2" part
+  part="$(dirname "$link")/.$(basename "$link").tmp-$$"
+  tmp_links+=("$part")
+  rm -f -- "$part"
+  ln -s -- "$target" "$part"
+  mv -Tf -- "$part" "$link"
+}
+
+if [[ -f "$dest/$EXE_NAME" && "$(sha256sum "$dest/$EXE_NAME" | cut -c1-64)" == "$sha" ]]; then
+  echo "Version $name is already staged."
+else
+  [[ "$current_link" == "versions/$name" ]] && die "refusing to restage the running version $name"
+  tmp="$ROOT/versions/.${name}.tmp-$$"
+  mkdir -m 0755 -- "$tmp"
+  install -m 0755 "$binary" "$tmp/$EXE_NAME"
+  [[ "$(sha256sum "$tmp/$EXE_NAME" | cut -c1-64)" == "$sha" ]] || die "the staged copy of $binary changed while copying"
+  rm -rf -- "$dest"
+  mv -T -- "$tmp" "$dest"
+  tmp=""
+fi
+
+printf '{"schema_version": 1, "app": "somewhere-desktop", "managed_root": "%s"}\n' "$canonical_root" |
+  write_private "$ROOT/install.json"
+
+# Record every version directory this installer created, so startup cleanup prunes only those.
+previous_name=""
+if [[ "$current_link" == versions/* ]]; then previous_name="${current_link#versions/}"; fi
+if command -v python3 >/dev/null 2>&1; then
+  python3 -I -c '
+import json, pathlib, re, sys
+root, new, prev = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+plain = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
+names = []
+try:
+    doc = json.loads((root / "managed-versions.json").read_text(encoding="utf-8"))
+    if isinstance(doc, dict) and isinstance(doc.get("versions"), list):
+        names = [n for n in doc["versions"] if isinstance(n, str)]
+except (OSError, ValueError):
+    pass
+names += [prev, new]
+seen = []
+for n in names:
+    if n and plain.match(n) and n not in seen and (root / "versions" / n).is_dir():
+        seen.append(n)
+print(json.dumps({"schema_version": 1, "versions": seen}))
+' "$ROOT" "$name" "$previous_name" | write_private "$ROOT/managed-versions.json"
+else
+  if [[ -n "$previous_name" && "$previous_name" != "$name" ]]; then
+    printf '{"schema_version": 1, "versions": ["%s", "%s"]}\n' "$previous_name" "$name"
+  else
+    printf '{"schema_version": 1, "versions": ["%s"]}\n' "$name"
+  fi | write_private "$ROOT/managed-versions.json"
+fi
+
+if [[ -n "$current_link" && "$current_link" != "versions/$name" ]]; then
+  link_atomic "$current_link" "$ROOT/previous"
+fi
+link_atomic "versions/$name" "$ROOT/current"
+
+install -d -m 0755 "$BIN_DIR"
+link_atomic "$ROOT/current/$EXE_NAME" "$BIN_DIR/$EXE_NAME"
+
+if [[ "$desktop_integration" == 1 ]]; then
+  install -d -m 0755 "$APP_DIR"
+  for size in 16 32 48 64 128 256 512; do
+    src="$DESKTOP_DIR/assets/icons/png/icon_${size}.png"
+    if [[ -f "$src" ]]; then
+      mkdir -p "$ICON_ROOT/${size}x${size}/apps"
+      install -m 0644 "$src" "$ICON_ROOT/${size}x${size}/apps/somewhere-desktop.png"
+    fi
+  done
+  if [[ -f "$DESKTOP_DIR/assets/brand/somewhere-icon-fullbleed.svg" ]]; then
+    mkdir -p "$ICON_ROOT/scalable/apps"
+    install -m 0644 "$DESKTOP_DIR/assets/brand/somewhere-icon-fullbleed.svg" "$ICON_ROOT/scalable/apps/somewhere-desktop.svg"
+  fi
+
+  cat >"$APP_DIR/somewhere-desktop.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Somewhere
 Comment=Manage isolated development machines, unified ingress, and multi-VPN tunnels
-Exec=$BIN_DIR/somewhere-desktop
+Exec=$BIN_DIR/$EXE_NAME
 Icon=somewhere-desktop
 Terminal=false
 Categories=Development;System;Network;
 StartupWMClass=somewhere-desktop
 EOF
 
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+  fi
 fi
 
-echo "Installed $BIN_DIR/somewhere-desktop, hicolor icons, and $APP_DIR/somewhere-desktop.desktop"
+echo "Installed $dest/$EXE_NAME (current), linked $BIN_DIR/$EXE_NAME"
