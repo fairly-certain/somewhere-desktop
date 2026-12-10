@@ -111,78 +111,107 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let streaming = same_machine && state.logs.active;
     let has_lines = same_machine && !state.logs.lines.is_empty();
 
-    let controls = row()
+    let controls = col()
         .w_full()
         .min_w(0.0)
-        .items_end()
         .gap(METRICS.gap_sm)
-        .child(field_group(
-            "Components (optional)",
-            TextInput::new(&state.log_components_input)
-                .label("Log components")
-                .placeholder("e.g. web,api")
-                .width(Some(156.0))
-                .disabled(!can_stream)
-                .on_edit(|s: &mut AppState| &mut s.log_components_input)
-                .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                    let follow = s.log_follow_input;
-                    s.start_logs(key_for_comp.clone(), machine_for_comp.clone(), follow);
-                })
-                .build(p.k)
-                .key("log-components-input"),
-            p,
-        ))
         .child(
-            field_group(
-                "Filter",
-                TextInput::new(&state.log_filter_input)
-                    .label("Log filter")
-                    .placeholder("Substring filter…")
-                    .width(None)
-                    .disabled(!can_stream)
-                    .on_edit(|s: &mut AppState| &mut s.log_filter_input)
-                    .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                        let follow = s.log_follow_input;
-                        s.start_logs(key_for_filter.clone(), machine_for_filter.clone(), follow);
-                    })
-                    .build(p.k)
-                    .key("log-filter-input")
-                    .w_full(),
-                p,
-            )
-            .grow(1.0),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_end()
+                .gap(METRICS.gap_sm)
+                .child(
+                    field_group(
+                        "Components (optional)",
+                        TextInput::new(&state.log_components_input)
+                            .label("Log components")
+                            .placeholder("e.g. web,api")
+                            .width(None)
+                            .disabled(!can_stream)
+                            .on_edit(|s: &mut AppState| &mut s.log_components_input)
+                            .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                                let follow = s.log_follow_input;
+                                s.start_logs(
+                                    key_for_comp.clone(),
+                                    machine_for_comp.clone(),
+                                    follow,
+                                );
+                            })
+                            .build(p.k)
+                            .key("log-components-input")
+                            .w_full(),
+                        p,
+                    )
+                    .grow(1.0),
+                )
+                .child(
+                    field_group(
+                        "Filter",
+                        TextInput::new(&state.log_filter_input)
+                            .label("Log filter")
+                            .placeholder("Substring filter…")
+                            .width(None)
+                            .disabled(!can_stream)
+                            .on_edit(|s: &mut AppState| &mut s.log_filter_input)
+                            .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                                let follow = s.log_follow_input;
+                                s.start_logs(
+                                    key_for_filter.clone(),
+                                    machine_for_filter.clone(),
+                                    follow,
+                                );
+                            })
+                            .build(p.k)
+                            .key("log-filter-input")
+                            .w_full(),
+                        p,
+                    )
+                    .grow(1.0),
+                ),
         )
         .child(
-            labelled_switch(
-                "log-follow-switch",
-                "Follow",
-                state.log_follow_input,
-                !can_stream || streaming,
-                |s: &mut AppState| s.log_follow_input = !s.log_follow_input,
-                p,
-            )
-            .self_center()
-            .help("Off fetches the current backlog once; on keeps following live output"),
-        )
-        .child(if streaming {
-            Button::new("Stop")
-                .variant(ButtonVariant::Neutral)
-                .icon(&icons::STOP)
-                .on_press(|s: &mut AppState| s.stop_logs())
-                .build(p.k)
-                .key("log-stop-btn")
-        } else {
-            Button::new("Stream logs")
-                .variant(ButtonVariant::Contrast)
-                .icon(&icons::TERMINAL)
-                .disabled(!can_stream)
-                .on_press(move |s: &mut AppState| {
-                    let follow = s.log_follow_input;
-                    s.start_logs(key_for_btn.clone(), machine_name.clone(), follow);
-                })
-                .build(p.k)
-                .key("log-start-btn")
-        });
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    labelled_switch(
+                        "log-follow-switch",
+                        "Follow",
+                        if streaming {
+                            state.logs.follow
+                        } else {
+                            state.log_follow_input
+                        },
+                        !can_stream || streaming,
+                        |s: &mut AppState| s.log_follow_input = !s.log_follow_input,
+                        p,
+                    )
+                    .help("Off fetches the current backlog once; on keeps following live output"),
+                )
+                .child(rune::el().grow(1.0))
+                .child(if streaming {
+                    Button::new("Stop")
+                        .variant(ButtonVariant::Neutral)
+                        .icon(&icons::STOP)
+                        .on_press(|s: &mut AppState| s.stop_logs())
+                        .build(p.k)
+                        .key("log-stop-btn")
+                } else {
+                    Button::new("Stream logs")
+                        .variant(ButtonVariant::Contrast)
+                        .icon(&icons::TERMINAL)
+                        .disabled(!can_stream)
+                        .on_press(move |s: &mut AppState| {
+                            let follow = s.log_follow_input;
+                            s.start_logs(key_for_btn.clone(), machine_name.clone(), follow);
+                        })
+                        .build(p.k)
+                        .key("log-start-btn")
+                }),
+        );
 
     let note = if same_machine && !state.logs.status_note.is_empty() {
         state.logs.status_note.as_str()

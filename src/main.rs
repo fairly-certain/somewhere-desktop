@@ -135,7 +135,7 @@ fn main() {
         return;
     }
 
-    let app = App::new(spec);
+    let app = App::new(spec).transparent(true);
     let handle = app.handle();
     let screen_surface = rune::NativeSurface::new();
     let socket_path = platform::resolve_socket_path();

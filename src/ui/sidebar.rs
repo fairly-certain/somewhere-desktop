@@ -415,13 +415,15 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     col()
         .key("sidebar")
-        .w(METRICS.sidebar_w)
+        .w(METRICS.sidebar_w + METRICS.gap_sm * 2.0)
         .h_full()
-        // Opt-in native sidebar backdrop. The opaque theme fill is the fallback everywhere the
-        // OS draws no material (opaque windows, X11, headless snaps), keeping contrast exact.
-        .fill(p.bg_shell())
+        // Translucent tint over native sidebar vibrancy/blur (macOS, Wayland, Windows 11);
+        // `App::transparent(true)` enables the backing window and `shell` stays transparent
+        // behind this column while `content-shell` remains opaque.
+        .fill(p.bg_sidebar_material())
         .system_material(SystemMaterial::Sidebar)
-        .py(METRICS.gap_xs)
+        .px(METRICS.gap_sm)
+        .py(METRICS.gap_sm)
         .gap(METRICS.gap_sm)
         .child(header)
         .child(nav)

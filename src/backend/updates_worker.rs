@@ -144,9 +144,7 @@ pub(super) fn stage_desktop(
 ) -> Result<(), String> {
     let version = update.version.clone();
     let fetcher = deadline.map_or_else(HttpsFetcher::new, HttpsFetcher::with_deadline);
-    if let Err(err) = fetcher.remaining_timeout(super::worker::now_monotonic()) {
-        return Err(err);
-    }
+    fetcher.remaining_timeout(super::worker::now_monotonic())?;
     let result = (|| {
         let platform = Platform::current().ok_or("This platform can't update itself.")?;
         // Held until the release is staged: another launch's cleanup skips this install.
@@ -176,22 +174,23 @@ pub(super) fn stage_desktop(
         };
         let staged = fetch_release(&fetcher, &update.download, &scratch, &mut progress).and_then(
             |fetched| {
-            set_phase(
-                app,
-                SelfUpdatePhase::Verifying {
-                    version: version.clone(),
-                },
-            );
-            stage::stage_release(
-                install,
-                platform,
-                &version,
-                &fetched,
-                &TrustAnchors::pinned(),
-                &run_tool,
-                &lock,
-            )
-        });
+                set_phase(
+                    app,
+                    SelfUpdatePhase::Verifying {
+                        version: version.clone(),
+                    },
+                );
+                stage::stage_release(
+                    install,
+                    platform,
+                    &version,
+                    &fetched,
+                    &TrustAnchors::pinned(),
+                    &run_tool,
+                    &lock,
+                )
+            },
+        );
         drop(fsops::remove_any(&scratch));
         staged
     })();

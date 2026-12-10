@@ -41,7 +41,7 @@ mod vpn_profile_form;
 mod vpn_profiles;
 mod workspace_scope;
 
-use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, row};
+use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, col, row};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
@@ -161,17 +161,25 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut layer = Vec::new();
     let hover_anim = Anim::new(Curve::tween(0.10, Easing::EASE));
 
+    let content_shell = col()
+        .key("content-shell")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(p.bg_shell())
+        .py(METRICS.gap_sm)
+        .pr(METRICS.gap_sm)
+        .child(panes::view(state, cx, p, &mut layer));
+
     let shell = row()
         .key("shell")
         .w_full()
         .h_full()
-        .fill(p.bg_shell())
-        .padding(METRICS.gap_sm)
-        .gap(METRICS.gap_sm)
         .hover_motion_within(hover_anim, hover_anim)
         .on_key_preview(handle_global_shortcut)
         .child(sidebar::view(state, p))
-        .child(panes::view(state, cx, p, &mut layer));
+        .child(content_shell);
 
     rune_kit::root(shell, layer)
 }

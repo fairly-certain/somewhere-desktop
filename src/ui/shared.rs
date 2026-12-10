@@ -100,9 +100,10 @@ pub(crate) fn copy_button(state: &AppState, key: &str, text_to_copy: String, p: 
         .help("Copy to clipboard")
 }
 
-/// A `rune_kit::Switch` with its visible label in body ink: the kit draws switch labels in
-/// `text_faint`, under 4.5:1 on card surfaces. The switch keeps the label as its accessible
-/// name, and pressing the visible label toggles it too.
+/// A `rune_kit::Switch` with its visible label in body ink and a >= 3:1 off-state outline:
+/// the kit draws switch labels in `text_faint` (under 4.5:1 on card surfaces) and light-mode
+/// off tracks in `#dbdbdb` against `#fafafa` (1.33:1). The switch keeps the label as its
+/// accessible name, and pressing the visible label toggles it too.
 #[must_use]
 pub(crate) fn labelled_switch(
     key: &str,
@@ -112,13 +113,16 @@ pub(crate) fn labelled_switch(
     toggle: fn(&mut AppState),
     p: Paint,
 ) -> El {
-    let control = Switch::new(on)
+    let mut control = Switch::new(on)
         .label(label)
         .hide_label()
         .disabled(disabled)
         .on_toggle(toggle)
         .build(p.k)
         .key(key.to_owned());
+    if !on {
+        control = control.radius(999.0).border(1.0, p.switch_off_border());
+    }
     let mut caption = text(label)
         .font(p.k.ty.ui)
         .color(if disabled { p.muted() } else { p.text() })

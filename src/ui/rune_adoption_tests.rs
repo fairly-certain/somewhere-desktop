@@ -357,6 +357,85 @@ mod kit_components {
     }
 
     #[test]
+    fn log_follow_switch_announces_live_stream_state_across_machine_switches() {
+        let mut s = AppState::scene_machines();
+        s.machine_tab = MachineDetailTab::Logs;
+        s.logs = Default::default();
+        let first_key = s.machines[0].unique_key();
+        let second_key = s.machines[1].unique_key();
+        s.selected_machine = Some(first_key.clone());
+        let mut rt = runtime(s);
+        // Start following machine A.
+        rt.click("log-start-btn");
+        assert!(rt.state.logs.active && rt.state.logs.follow);
+        assert_eq!(switch_state(&rt, "Follow"), Some(Toggled::True));
+        // Switch to machine B and turn off Follow for the next stream.
+        rt.update(move |s, _tx| s.selected_machine = Some(second_key.clone()));
+        rt.frame(0.0);
+        rt.click("log-follow-switch");
+        assert!(!rt.state.log_follow_input);
+        assert_eq!(switch_state(&rt, "Follow"), Some(Toggled::False));
+        // Return to machine A: it is still following live, so the disabled switch announces on.
+        rt.update(move |s, _tx| s.selected_machine = Some(first_key.clone()));
+        rt.frame(0.0);
+        assert_eq!(
+            switch_state(&rt, "Follow"),
+            Some(Toggled::True),
+            "streaming machine must announce its active follow state, not the next-stream preference"
+        );
+    }
+
+    #[test]
+    fn log_filter_and_components_inputs_stay_usable_at_minimum_window_size() {
+        let mut s = AppState::scene_machines();
+        s.machine_tab = MachineDetailTab::Logs;
+        let mut rt = Runtime::new(s, view, (860.0, 560.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        for key in ["log-components-input", "log-filter-input"] {
+            let elem = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("expected {key} at 860x560"));
+            assert!(
+                elem.rect[2] >= 100.0,
+                "{key} width {} px is too narrow at 860x560",
+                elem.rect[2]
+            );
+        }
+    }
+
+    #[test]
+    fn off_state_switch_outline_meets_wcag_non_text_contrast() {
+        let luminance = |c: rune::Color| {
+            let lin = |ch: f32| {
+                let v = f64::from(ch.clamp(0.0, 1.0));
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        let contrast = |a: rune::Color, b: rune::Color| {
+            let (la, lb) = (luminance(a), luminance(b));
+            let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+        for dark in [true, false] {
+            let p = crate::theme::Paint::new(dark);
+            for (name, bg) in [("bg_panel", p.bg_panel()), ("bg_subtle", p.bg_subtle())] {
+                let ratio = contrast(p.switch_off_border(), bg);
+                assert!(
+                    ratio >= 3.0,
+                    "switch off-state border contrast against {name} (dark={dark}) is {ratio:.2}:1 (< 3.0:1)"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fleet_batch_size_field_shows_and_clears_its_validation_error() {
         let mut rt = runtime(AppState::scene_fleet_convergence());
         assert!(rt.find("fleet-batch-size-field/error").is_none());
@@ -417,12 +496,18 @@ mod kit_components {
     #[test]
     fn sidebar_requests_the_sidebar_material_and_falls_back_to_its_theme_fill() {
         for dark in [true, false] {
+            let p = crate::theme::Paint::new(dark);
+            assert!(
+                p.bg_sidebar_material().a < 1.0,
+                "sidebar tint must be translucent so Wayland/Windows/macOS activate material blur (dark={dark})"
+            );
             let mut rt = Runtime::new(
                 AppState::scene_overview(),
                 view,
                 (METRICS.window_w, METRICS.window_h),
                 Env::new(dark, 2.0),
             );
+            rt.set_transparent(true);
             rt.frame(0.0);
             assert!(
                 rt.system_materials()
@@ -430,15 +515,31 @@ mod kit_components {
                     .any(|m| m.material == rune::SystemMaterial::Sidebar),
                 "the sidebar asks for the native sidebar material (dark={dark})"
             );
+            let by_key = |rt: &Runtime<AppState>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing element {key}"))
+            };
+            assert_eq!(
+                by_key(&rt, "shell").fill.a,
+                0.0,
+                "shell stays transparent behind the sidebar material (dark={dark})"
+            );
+            assert!(
+                by_key(&rt, "sidebar").fill.a < 1.0,
+                "sidebar fill stays translucent so blur activates (dark={dark})"
+            );
+            assert_eq!(
+                by_key(&rt, "content-shell").fill.a,
+                1.0,
+                "content shell stays opaque (dark={dark})"
+            );
             // A snapshot frame (what `--snap` renders) always draws the fallback fill.
             let _frame = rt.frame_snapshot(0.0);
-            let sidebar = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some("sidebar"));
             assert!(
-                sidebar.is_some_and(|e| e.material_fallback),
-                "headless renders draw the opaque theme fill (dark={dark})"
+                by_key(&rt, "sidebar").material_fallback,
+                "headless renders draw the fallback fill (dark={dark})"
             );
         }
     }
