@@ -386,4 +386,31 @@ mod kit_components {
         rt.click("offline-retry");
         assert!(rt.state.toast.is_some());
     }
+
+    fn help_of(rt: &Runtime<AppState>, key: &str) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.help)
+    }
+
+    #[test]
+    fn compact_controls_carry_native_tooltips() {
+        let mut rt = runtime(AppState::scene_overview());
+        let shortcut = if cfg!(target_os = "macos") {
+            "Cmd+2"
+        } else {
+            "Ctrl+2"
+        };
+        assert_eq!(help_of(&rt, "nav-machines").as_deref(), Some(shortcut));
+        rt.update(|s, _tx| s.set_toast("Saved"));
+        rt.frame(0.0);
+        assert_eq!(help_of(&rt, "dismiss-banner").as_deref(), Some("Dismiss"));
+
+        let mut s = AppState::scene_machines();
+        s.machine_tab = MachineDetailTab::Logs;
+        let rt = runtime(s);
+        assert!(help_of(&rt, "log-follow-switch").is_some());
+        assert!(help_of(&rt, "log-copy-btn").is_some());
+    }
 }

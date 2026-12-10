@@ -198,7 +198,8 @@ fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint
         .key(section.key())
         .role("button")
         .label(section.label())
-        .shortcut_hint(shortcut)
+        .shortcut_hint(shortcut.clone())
+        .help(shortcut)
         .focusable(true)
         .focus_selected(selected)
         .focus_ring(2.0, 1.0, p.focus_ring())
@@ -337,6 +338,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             row()
                 .items_center()
                 .gap(METRICS.gap_sm)
+                .help(state.daemon_status.label())
                 .child(daemon_dot(state.daemon_status, p))
                 .child(
                     text(state.daemon_status.short_label())
@@ -370,6 +372,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .radius(p.k.radius.sm)
                 .fill(colors.bg)
                 .border(1.0, colors.border)
+                .help("Open approval settings")
                 .on_press(|s: &mut AppState| {
                     s.section = Section::Settings;
                     s.settings_pane = SettingsPane::Approvals;

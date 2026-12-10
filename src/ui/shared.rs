@@ -96,6 +96,7 @@ pub(crate) fn copy_button(state: &AppState, key: &str, text_to_copy: String, p: 
         })
         .build(p.k)
         .key(key_owned)
+        .help("Copy to clipboard")
 }
 
 /// Live activity status strip with animated loader (pauses under Reduced Motion) and optional Cancel.

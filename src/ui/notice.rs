@@ -94,7 +94,8 @@ pub(crate) fn notice_banner(state: &AppState, message: &str, is_error: bool, p: 
         })
         .build(p.k)
         .key("dismiss-banner")
-        .label("Dismiss notification");
+        .label("Dismiss notification")
+        .help("Dismiss");
 
     let top_row = row()
         .key("notice-top")
