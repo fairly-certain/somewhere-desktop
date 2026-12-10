@@ -7,7 +7,7 @@
 pub(crate) const MAX_LOG_LINES: usize = 5_000;
 
 /// Maximum recent Operations displayed in the desktop journal list.
-pub(crate) const MAX_OPERATIONS: usize = 50;
+pub(crate) const MAX_OPERATIONS: usize = 500;
 
 /// High-level daemon socket status reflected from `forge-client-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

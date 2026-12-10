@@ -149,14 +149,18 @@ impl AppState {
     pub(crate) fn filtered_operations(&self) -> Vec<&OperationItem> {
         self.operations
             .iter()
-            .filter(|op| {
-                op.context
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none_or(|ctx| self.matches_workspace_filter(ctx))
-            })
+            .filter(|op| self.operation_in_scope(op))
             .collect()
+    }
+
+    /// Whether `op` shows under the current workspace filter (context-less ops always do).
+    #[must_use]
+    pub(crate) fn operation_in_scope(&self, op: &OperationItem) -> bool {
+        op.context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|ctx| self.matches_workspace_filter(ctx))
     }
 
     /// Returns issues matching the current workspace filter (host/global issues always stay visible).

@@ -1,6 +1,10 @@
 //! Operations & Approvals pane: pending decisions and live session activity history.
 
-use rune::{El, col, row, text};
+use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
+use rune::{El, GrowthSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, Loader};
 
 use crate::format::{format_status_pill, is_undoable_capability};
@@ -9,6 +13,58 @@ use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::decisions;
 use crate::ui::shared::{card, neutral_badge, status_pill};
+
+/// Estimated height of one operation row (summary, meta line, padding and border).
+const OP_ROW_ESTIMATE: f32 = 64.0;
+pub(crate) const OPS_ROWS_KEY: &str = "ops-rows";
+
+/// Recent operations as a virtual list windowed by the page scroll: only rows near the
+/// viewport mount, so hundreds of recorded operations lay out in bounded time.
+fn operations_list(state: &AppState, show_context: bool, live: bool, p: Paint) -> El {
+    // Indices into `state.operations` of the rows in scope, in display order.
+    let scoped: Rc<[usize]> = state
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| state.operation_in_scope(op))
+        .map(|(i, _)| i)
+        .collect();
+    let mut ids = DefaultHasher::new();
+    for &i in scoped.iter() {
+        state.operations[i].id.hash(&mut ids);
+    }
+    let count = scoped.len();
+    let keys = Rc::clone(&scoped);
+    col()
+        .key(OPS_ROWS_KEY)
+        .w_full()
+        .min_w(0.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            OP_ROW_ESTIMATE,
+            move |s: &AppState, i| {
+                keys.get(i)
+                    .and_then(|&at| s.operations.get(at))
+                    .map_or(Cow::Owned(format!("op-row-missing-{i}")), |op| {
+                        Cow::Owned(format!("op-row-{}", op.id))
+                    })
+            },
+            move |s: &AppState, i| {
+                let Some(op) = scoped.get(i).and_then(|&at| s.operations.get(at)) else {
+                    return col();
+                };
+                let row = operation_row(op, show_context, live, p);
+                if i + 1 < count {
+                    col().w_full().min_w(0.0).pb(METRICS.gap_sm).child(row)
+                } else {
+                    row
+                }
+            },
+        )
+        // Keys change only when the scoped ids do (insert, truncate, filter switch).
+        .virtual_rows_version(ids.finish())
+}
 
 fn operation_row(op: &OperationItem, show_context: bool, live: bool, p: Paint) -> El {
     let status_label = format_status_pill(&op.state);
@@ -190,9 +246,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         );
     } else {
         let show_context = state.workspace_filter.is_none();
-        for op in scoped_ops {
-            ops_card = ops_card.child(operation_row(op, show_context, live, p));
-        }
+        ops_card = ops_card.child(operations_list(state, show_context, live, p));
     }
 
     root.child(ops_card)

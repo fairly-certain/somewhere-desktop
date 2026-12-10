@@ -5,13 +5,15 @@
 mod virtual_lists {
     use rune::{Env, Runtime};
 
-    use crate::model::{LogLine, MAX_LOG_LINES};
-    use crate::state::{AppState, MachineDetailTab};
+    use crate::model::{LogLine, MAX_LOG_LINES, OperationItem};
+    use crate::state::{AppState, MachineDetailTab, Section};
     use crate::theme::METRICS;
     use crate::ui::machine_logs::LOG_ROWS_KEY;
+    use crate::ui::operations::OPS_ROWS_KEY;
     use crate::ui::view;
 
     const LOG_LINES: usize = 500;
+    const OPERATIONS: usize = 200;
     /// Far fewer than the list lengths: only the viewport and its overscan mount.
     const MAX_MOUNTED_ROWS: usize = 120;
 
@@ -108,5 +110,67 @@ mod virtual_lists {
         assert_eq!(s.logs.row_key(0), "log-5");
         s.logs.clear_lines();
         assert_eq!(s.logs.row_key(0), format!("log-{}", MAX_LOG_LINES + 5));
+    }
+
+    fn op(n: usize, terminal: bool) -> OperationItem {
+        OperationItem {
+            id: format!("op_bulk_{n:03}"),
+            capability: "machine.start.v1".into(),
+            state: if terminal { "succeeded" } else { "running" }.into(),
+            terminal,
+            cancel_requested: false,
+            summary: format!("Start sandbox {n}"),
+            stages: vec!["queued".into(), "running".into()],
+            error: None,
+            machine: None,
+            context: None,
+            owner_label: None,
+            forward_port: None,
+            forward_listen: None,
+            open_when_ready: false,
+        }
+    }
+
+    #[test]
+    fn operations_list_windows_hundreds_of_rows_and_stays_interactive() {
+        let mut s = AppState::scene_operations();
+        s.decisions.clear();
+        // Newest first, as the backend inserts them; the newest is still running.
+        s.operations = (0..OPERATIONS)
+            .rev()
+            .map(|n| op(n, n + 1 != OPERATIONS))
+            .collect();
+        let mut rt = runtime(s);
+        assert_eq!(rt.state.section, Section::Operations);
+
+        let rows = mounted_rows(&rt, OPS_ROWS_KEY, "op-row-");
+        assert!(
+            rows.iter().any(|k| k == "op-row-op_bulk_199"),
+            "rows: {rows:?}"
+        );
+        assert!(
+            rows.len() < MAX_MOUNTED_ROWS,
+            "{} of {OPERATIONS} operation rows mounted; the list must window",
+            rows.len()
+        );
+        assert!(!rows.iter().any(|k| k == "op-row-op_bulk_000"));
+
+        // Row controls keep their keys and handlers.
+        rt.click("op-cancel-op_bulk_199");
+        let newest = rt
+            .state
+            .operations
+            .first()
+            .map(|o| (o.id.clone(), o.cancel_requested));
+        assert_eq!(newest, Some(("op_bulk_199".to_owned(), true)));
+
+        // A new operation at the head shows at once (the version bumps on the new id).
+        rt.update(|s, _tx| s.operations.insert(0, op(OPERATIONS, false)));
+        rt.frame(0.0);
+        let rows = mounted_rows(&rt, OPS_ROWS_KEY, "op-row-");
+        assert!(
+            rows.iter().any(|k| k == "op-row-op_bulk_200"),
+            "rows: {rows:?}"
+        );
     }
 }
