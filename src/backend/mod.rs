@@ -366,6 +366,7 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
     let vpn_discover_update = crate::vpn_discover::decode_vpn_discover_operation(record);
     let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(record);
     let secrets_update = crate::secrets::decode_secrets_operation(record);
+    let privileged_update = crate::updates::decode_operation_pending_privileged(record);
     let op_id = record.id.clone();
     let capability = record.capability.clone().unwrap_or_default();
     let state = record.state.clone();
@@ -444,6 +445,8 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
         apply_vpn_gateway_operation_update(s, vpn_gateway_update);
         apply_secrets_operation_update(s, secrets_update);
         apply_ingress_operation_update(s, ingress_update);
+        s.updates
+            .apply_operation_pending_privileged(privileged_update);
     });
 }
 

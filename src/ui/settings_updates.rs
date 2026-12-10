@@ -20,12 +20,17 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
     }
     let daemon_api = state.daemon_info.as_ref().map(|d| d.api_max);
     let desktop = u.available_desktop_download(daemon_api);
-    let badge = match &desktop {
-        Some(d) if d.required => {
-            status_pill(&format!("Required: {}", d.version), p.warning_colors(), p)
+    let check_error = u.host_check_error();
+    let badge = if check_error.is_some() {
+        status_pill("Check failed", p.warning_colors(), p)
+    } else {
+        match &desktop {
+            Some(d) if d.required => {
+                status_pill(&format!("Required: {}", d.version), p.warning_colors(), p)
+            }
+            Some(d) => status_pill(&format!("{} available", d.version), p.info_colors(), p),
+            None => status_pill("Up to date", p.success_colors(), p),
         }
-        Some(d) => status_pill(&format!("{} available", d.version), p.info_colors(), p),
-        None => status_pill("Up to date", p.success_colors(), p),
     };
     let check = Button::new(if u.checking {
         "Checking…"
@@ -73,6 +78,13 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
         ))
         .child(kv_row("Host (swd)", &host, p));
 
+    if let Some(err) = &check_error {
+        out = out.child(warning_banner(
+            "settings-updates-check-error",
+            &format!("Update check failed: {err}"),
+            p,
+        ));
+    }
     if u.incompatible_with_daemon() {
         out = out.child(warning_banner(
             "settings-updates-incompatible",

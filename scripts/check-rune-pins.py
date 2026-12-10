@@ -109,6 +109,7 @@ def check_patches(data: dict, errors: list[str], revs: set[str]) -> None:
 def check_lock(want: str, errors: list[str]) -> int:
     lock = tomllib.loads(LOCKFILE.read_text(encoding="utf-8"))
     count = 0
+    seen_names: set[str] = set()
     for pkg in lock.get("package", []):
         if not isinstance(pkg, dict):
             continue
@@ -117,6 +118,8 @@ def check_lock(want: str, errors: list[str]) -> int:
             continue
         count += 1
         name = pkg.get("name")
+        if isinstance(name, str):
+            seen_names.add(name)
         if name in OBSOLETE_PATCHES:
             errors.append(f"Cargo.lock still resolves obsolete Rune patch {name!r}")
         parsed = urlparse(source.removeprefix("git+"))
@@ -129,6 +132,9 @@ def check_lock(want: str, errors: list[str]) -> int:
             errors.append(f"Cargo.lock {name}: source rev={rev_param!r}#{resolved!r} != pin {want}")
     if count == 0:
         errors.append("Cargo.lock resolves no Rune git packages")
+    for crate in REQUIRED_PATCHES:
+        if crate not in seen_names:
+            errors.append(f"Cargo.lock does not resolve required Rune patch {crate!r} from Rune")
     return count
 
 

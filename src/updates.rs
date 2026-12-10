@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sw_client_core::{
-    ClientDownload, ClientPresence, ClientPresenceInput, UpdatesConvergenceSnapshot, ViewPage,
+    ClientDownload, ClientPresence, ClientPresenceInput, OperationRecord, UpdateState,
+    UpdatesConvergenceSnapshot, ViewPage,
 };
 
 /// The `client_kind` this desktop registers as, and its key in the release catalogue.
@@ -62,25 +63,60 @@ pub(crate) struct UpdatesState {
     pub(crate) my_client_id: String,
     pub(crate) presence: Presence,
     pub(crate) reload: Option<ReloadRequest>,
-    /// The command a person runs to finish a host update that needs root.
+    /// Last reload request that already raised a toast, preventing duplicate toasts.
+    last_toasted_reload: Option<ReloadRequest>,
+    /// Monotonic `(daemon:epoch, seq)` cursor of the newest `updates` View page applied.
+    last_cursor: Option<(String, u64)>,
+    /// The command a person runs to finish a host update that needs root (from View or op).
     pub(crate) pending_privileged: Option<String>,
+    /// Privileged hint captured from a `host.upgrade.v1` / `fleet.converge.v1` operation output.
+    op_pending_privileged: Option<String>,
     /// An `updates.check.v1` request is in flight.
     pub(crate) checking: bool,
 }
 
 impl UpdatesState {
     /// Folds one complete `updates` View page. Returns `Ok(true)` when the page newly raises a
-    /// reload request for this desktop. A page that does not decode leaves the state unchanged.
+    /// reload request for this desktop. Older out-of-order pages for the same daemon epoch and
+    /// pages that do not decode leave the state unchanged.
     pub(crate) fn apply_page(&mut self, page: &ViewPage) -> Result<bool, String> {
+        let parsed_cursor = page.cursor.as_deref().and_then(parse_cursor_seq);
+        if let (Some((cur_epoch, cur_seq)), Some((new_epoch, new_seq))) =
+            (&self.last_cursor, &parsed_cursor)
+            && cur_epoch == new_epoch
+            && *new_seq < *cur_seq
+        {
+            return Ok(false);
+        }
         let snapshot =
             UpdatesConvergenceSnapshot::from_view_page(page).map_err(|e| e.to_string())?;
+        if parsed_cursor.is_some() {
+            self.last_cursor = parsed_cursor;
+        }
         self.snapshot = snapshot;
         self.loaded = true;
-        self.pending_privileged = decode_pending_privileged(page);
+        match decode_pending_privileged(page) {
+            Some(Some(cmd)) => self.pending_privileged = Some(cmd),
+            Some(None) => {
+                self.op_pending_privileged = None;
+                self.pending_privileged = None;
+            }
+            None => self.pending_privileged = self.op_pending_privileged.clone(),
+        }
         Ok(self.refresh_reload())
     }
 
-    /// Recomputes the reload request from this desktop's row; returns true on a new request.
+    /// Applies `pending_privileged` extracted from a settled `host.upgrade.v1` or
+    /// `fleet.converge.v1` operation output.
+    pub(crate) fn apply_operation_pending_privileged(&mut self, update: Option<Option<String>>) {
+        if let Some(cmd) = update {
+            self.op_pending_privileged = cmd.clone();
+            self.pending_privileged = cmd;
+        }
+    }
+
+    /// Recomputes the reload request from this desktop's row; returns true only on a new
+    /// request that has not already toasted.
     ///
     /// The row is authoritative only after this process registered: registering clears any
     /// reload asked of an earlier run, so a stale row never prompts a fresh launch to reload.
@@ -88,7 +124,6 @@ impl UpdatesState {
         if self.presence != Presence::Registered {
             return false;
         }
-        let was_requested = self.reload.is_some();
         let current = current_desktop_version();
         self.reload = self
             .my_client_row()
@@ -97,7 +132,33 @@ impl UpdatesState {
                 reason: row.reload_reason.clone().unwrap_or_default(),
                 target_version: row.reload_target_version.clone(),
             });
-        !was_requested && self.reload.is_some()
+        match &self.reload {
+            Some(req) if self.last_toasted_reload.as_ref() != Some(req) => {
+                self.last_toasted_reload = Some(req.clone());
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.last_toasted_reload = None;
+                false
+            }
+        }
+    }
+
+    /// Error message when the host's last update check failed (`state == Error` or `error` set).
+    pub(crate) fn host_check_error(&self) -> Option<String> {
+        let host = self.snapshot.host.as_ref()?;
+        if let Some(err) = &host.error {
+            let msg = err.message.trim();
+            if !msg.is_empty() {
+                return Some(msg.to_owned());
+            }
+            let reason = err.reason.trim();
+            if !reason.is_empty() {
+                return Some(reason.to_owned());
+            }
+        }
+        (host.state == UpdateState::Error).then(|| "Manifest check returned an error.".to_owned())
     }
 
     /// This desktop's presence row, once registered and folded.
@@ -153,16 +214,20 @@ impl UpdatesState {
         target: &str,
         daemon_api: Option<u32>,
     ) -> Option<DesktopUpdate> {
+        if self.my_client_id.is_empty() {
+            return None;
+        }
         let entry = self.snapshot.host.as_ref()?.clients.get(CLIENT_KIND)?;
         if !version_is_newer(&entry.version, current_desktop_version())
             || !entry.in_rollout(&self.my_client_id)
         {
             return None;
         }
-        if let (Some(min), Some(api)) = (entry.min_daemon_api, daemon_api)
-            && min > u64::from(api)
-        {
-            return None;
+        if let Some(min) = entry.min_daemon_api {
+            let api = daemon_api?;
+            if min > u64::from(api) {
+                return None;
+            }
         }
         Some(DesktopUpdate {
             version: entry.version.clone(),
@@ -229,22 +294,58 @@ fn fixture_body() -> Value {
     ]})
 }
 
-/// Reads `pending_privileged` and its command from the host release row, when `swd` reports it.
-fn decode_pending_privileged(page: &ViewPage) -> Option<String> {
+/// Reads `pending_privileged` from the host release row when explicitly present (`Some(Some(cmd))`
+/// for true, `Some(None)` for explicit false, `None` when the row omits the field).
+fn decode_pending_privileged(page: &ViewPage) -> Option<Option<String>> {
     let body: Value = serde_json::from_str(&page.body).ok()?;
     let host = body.get("rows")?.as_array()?.iter().rev().find_map(|row| {
         let cur = row.get("current").unwrap_or(row);
         (cur.get("kind").and_then(Value::as_str) == Some("release")).then_some(cur)
     })?;
-    if host.get("pending_privileged").and_then(Value::as_bool) != Some(true) {
-        return None;
+    let flag = host.get("pending_privileged")?.as_bool()?;
+    if !flag {
+        return Some(None);
     }
     let hint = host
         .get("privileged_hint")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|h| !h.is_empty());
-    Some(hint.unwrap_or(DEFAULT_PRIVILEGED_COMMAND).to_owned())
+    Some(Some(hint.unwrap_or(DEFAULT_PRIVILEGED_COMMAND).to_owned()))
+}
+
+/// Extracts `pending_privileged` from a settled `host.upgrade.v1` or `fleet.converge.v1`
+/// operation output so real host upgrades surface the privileged step immediately.
+pub(crate) fn decode_operation_pending_privileged(op: &OperationRecord) -> Option<Option<String>> {
+    if !op.terminal {
+        return None;
+    }
+    let cap = op.capability.as_deref()?;
+    if cap != sw_names::HOST_UPGRADE_V1 && cap != sw_names::FLEET_CONVERGE_V1 {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&op.body).ok()?;
+    let result = val.get("result")?;
+    let output = result.get("output").unwrap_or(result);
+    if output.get("pending_privileged").and_then(Value::as_bool) == Some(true) {
+        let hint = output
+            .get("privileged_hint")
+            .or_else(|| output.get("next_action"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+        return Some(Some(hint.unwrap_or(DEFAULT_PRIVILEGED_COMMAND).to_owned()));
+    }
+    if output.get("pending_privileged").and_then(Value::as_bool) == Some(false) {
+        return Some(None);
+    }
+    None
+}
+
+fn parse_cursor_seq(cursor: &str) -> Option<(String, u64)> {
+    let (epoch_prefix, seq_str) = cursor.rsplit_once(':')?;
+    let seq = seq_str.parse::<u64>().ok()?;
+    Some((epoch_prefix.to_owned(), seq))
 }
 
 /// This build's version, as registered and compared against the catalogue.
@@ -321,17 +422,44 @@ pub(crate) fn presence_input(client_id: &str) -> ClientPresenceInput {
 }
 
 /// True when `candidate` is a strictly newer `MAJOR.MINOR.PATCH[-pre]` than `current`.
-/// A leading `v` is ignored; a release outranks its pre-releases; unparseable is never newer.
+/// A leading `v` is ignored; pre-release dot-separated identifiers compare numerically per
+/// SemVer 2.0.0 §11.4 (e.g. `beta.10 > beta.2`); unparseable is never newer.
 pub(crate) fn version_is_newer(candidate: &str, current: &str) -> bool {
     fn parse(v: &str) -> Option<([u64; 3], Option<&str>)> {
         let v = v.trim().trim_start_matches('v');
-        let (core, pre) = match v.split_once('-') {
-            Some((core, pre)) => (core, Some(pre)),
-            None => (v.split('+').next()?, None),
+        let v_no_build = v.split('+').next()?;
+        let (core, pre) = match v_no_build.split_once('-') {
+            Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
+            Some(_) => return None,
+            None => (v_no_build, None),
         };
         let mut parts = core.split('.').map(|n| n.parse::<u64>().ok());
         let triple = [parts.next()??, parts.next()??, parts.next()??];
         parts.next().is_none().then_some((triple, pre))
+    }
+    fn cmp_pre(a: &str, b: &str) -> std::cmp::Ordering {
+        let mut ia = a.split('.');
+        let mut ib = b.split('.');
+        loop {
+            match (ia.next(), ib.next()) {
+                (None, None) => return std::cmp::Ordering::Equal,
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (Some(sa), Some(sb)) => {
+                    let na = sa.parse::<u64>().ok();
+                    let nb = sb.parse::<u64>().ok();
+                    let ord = match (na, nb) {
+                        (Some(x), Some(y)) => x.cmp(&y),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => sa.cmp(sb),
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+        }
     }
     let (Some((cand, cand_pre)), Some((cur, cur_pre))) = (parse(candidate), parse(current)) else {
         return false;
@@ -341,7 +469,7 @@ pub(crate) fn version_is_newer(candidate: &str, current: &str) -> bool {
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Equal => match (cand_pre, cur_pre) {
             (None, Some(_)) => true,
-            (Some(a), Some(b)) => a > b,
+            (Some(a), Some(b)) => cmp_pre(a, b) == std::cmp::Ordering::Greater,
             _ => false,
         },
     }
@@ -353,36 +481,66 @@ pub(crate) fn client_id_path(store_path: &Path) -> PathBuf {
     store_path.with_file_name(CLIENT_ID_FILE)
 }
 
-/// Loads this desktop's client ID, or makes one (`desk_` + 32 hex digits, owner-only).
-pub(crate) fn load_or_create_client_id(path: &Path) -> Result<String, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) if is_valid_client_id(text.trim()) => return Ok(text.trim().to_owned()),
-        Ok(_) => std::fs::remove_file(path).map_err(|e| {
-            format!(
-                "Couldn't replace the malformed client ID at {}: {e}",
-                path.display()
-            )
-        })?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+/// Reads and validates an existing client ID file without following symlinks and enforcing
+/// owner-only (`0600`) permissions on Unix.
+fn read_verified_client_id(path: &Path) -> Result<Option<String>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(format!(
-                "Couldn't read the client ID at {}: {err}",
+                "Couldn't inspect the client ID at {}: {err}",
                 path.display()
             ));
         }
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing non-regular file or symlink for client ID at {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return Err(format!(
+                "Refusing overly permissive client ID file at {} (expected owner-only 0600)",
+                path.display()
+            ));
+        }
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read the client ID at {}: {e}", path.display()))?;
+    let trimmed = text.trim();
+    if is_valid_client_id(trimmed) {
+        Ok(Some(trimmed.to_owned()))
+    } else {
+        Err(format!("Malformed client ID at {}", path.display()))
+    }
+}
+
+/// Loads this desktop's client ID, or publishes one atomically (`desk_` + 32 hex digits, 0600)
+/// via a temp file + `hard_link` so concurrent launches never observe a half-written file.
+pub(crate) fn load_or_create_client_id(path: &Path) -> Result<String, String> {
+    if let Some(id) = read_verified_client_id(path)? {
+        return Ok(id);
     }
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| format!("Couldn't make a client ID: {e}"))?;
     let id: String = std::iter::once(CLIENT_ID_PREFIX.to_owned())
         .chain(bytes.iter().map(|b| format!("{b:02x}")))
         .collect();
-    match write_new_private(path, id.as_bytes()) {
+    match publish_new_private(path, id.as_bytes()) {
         Ok(()) => Ok(id),
-        // Another process won the race: use what it wrote.
+        // Another process won the atomic link race: validate and adopt its ID.
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::read_to_string(path)
-                .map(|t| t.trim().to_owned())
-                .map_err(|e| format!("Couldn't read the client ID at {}: {e}", path.display()))
+            read_verified_client_id(path)?.ok_or_else(|| {
+                format!(
+                    "Client ID disappeared after concurrent creation at {}",
+                    path.display()
+                )
+            })
         }
         Err(err) => Err(format!(
             "Couldn't save the client ID at {}: {err}",
@@ -398,13 +556,16 @@ fn is_valid_client_id(id: &str) -> bool {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "debt(files): desktop client creates its 0600 client ID once with create_new + sync_all"
+    reason = "debt(files): desktop client atomically publishes its 0600 client ID via temp file + hard_link"
 )]
-fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn publish_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = parent.join(format!(".{CLIENT_ID_FILE}.tmp.{hex}"));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -412,9 +573,18 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        drop(std::fs::remove_file(&tmp));
+        return Err(err);
+    }
+    let link_res = std::fs::hard_link(&tmp, path);
+    drop(std::fs::remove_file(&tmp));
+    link_res
 }
 
 #[cfg(test)]
@@ -616,7 +786,7 @@ mod tests {
             .unwrap();
         assert_eq!(inside.desktop_update_for("linux-x64", Some(9)), None);
         assert!(inside.desktop_update_for("linux-x64", Some(12)).is_some());
-        assert!(inside.desktop_update_for("linux-x64", None).is_some());
+        assert_eq!(inside.desktop_update_for("linux-x64", None), None);
 
         // Not newer than this build: nothing to offer.
         inside
@@ -811,11 +981,121 @@ mod tests {
                 0o600
             );
         }
+        // Malformed file is refused (not blindly unlinked).
         std::fs::remove_file(&path).unwrap();
-        write_new_private(&path, b"garbage").unwrap();
-        let replaced = load_or_create_client_id(&path).unwrap();
-        assert!(is_valid_client_id(&replaced));
-        assert_ne!(replaced, first);
+        publish_new_private(&path, b"garbage").unwrap();
+        assert!(load_or_create_client_id(&path).is_err());
+
+        // Symlink and overly permissive files are refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_or_create_client_id(&path).is_err());
+            std::fs::remove_file(&path).unwrap();
+            let target = dir.path().join("other-id");
+            publish_new_private(&target, first.as_bytes()).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(load_or_create_client_id(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn semver_prerelease_compares_numeric_segments_and_prerequisites_fail_closed() {
+        assert!(version_is_newer("0.2.0-beta.10", "0.2.0-beta.2"));
+        assert!(!version_is_newer("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(version_is_newer("0.2.0", "0.2.0-beta.10"));
+
+        // Empty client_id must not hash "" into rollout bucket 37.
+        let mut state = UpdatesState::default();
+        let entry = desktop_entry(json!({ "rollout_percent": 50, "min_daemon_api": 9 }));
+        state
+            .apply_page(&page(json!([host_row(entry, json!({}))])))
+            .unwrap();
+        assert!(state.desktop_update_for("linux-x64", Some(9)).is_none());
+
+        // With client ID set, unknown daemon_api (None) must fail closed when min_daemon_api is set.
+        state.my_client_id = "desk_00000000000000000000000000000001".into();
+        let entry_all = desktop_entry(json!({ "rollout_percent": 100, "min_daemon_api": 9 }));
+        state
+            .apply_page(&page(json!([host_row(entry_all, json!({}))])))
+            .unwrap();
+        assert!(state.desktop_update_for("linux-x64", None).is_none());
+        assert!(state.desktop_update_for("linux-x64", Some(9)).is_some());
+    }
+
+    #[test]
+    fn host_check_error_and_operation_pending_privileged_and_cursor_monotonicity() {
+        let mut state = UpdatesState {
+            my_client_id: FIXTURE_CLIENT_ID.into(),
+            presence: Presence::Registered,
+            ..UpdatesState::default()
+        };
+        let err_page = ViewPage {
+            name: UPDATES_VIEW.into(),
+            cursor: Some("dmn_test:1:10".into()),
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+            body: json!({
+                "rows": [{
+                    "key": "host", "kind": "release", "state": "error",
+                    "error": { "reason": "SW_UPDATES_MANIFEST_UNREADABLE", "message": "manifest fetch failed" }
+                }]
+            })
+            .to_string(),
+        };
+        assert_eq!(state.apply_page(&err_page), Ok(false));
+        assert_eq!(
+            state.host_check_error().as_deref(),
+            Some("manifest fetch failed")
+        );
+
+        // Older cursor for the same daemon epoch is ignored.
+        let stale_page = ViewPage {
+            cursor: Some("dmn_test:1:9".into()),
+            ..page(json!([host_row(desktop_entry(json!({})), json!({}))]))
+        };
+        assert_eq!(state.apply_page(&stale_page), Ok(false));
+        assert_eq!(
+            state.host_check_error().as_deref(),
+            Some("manifest fetch failed")
+        );
+
+        // Operation output pending_privileged survives View refreshes that omit the field.
+        let op = OperationRecord {
+            id: "op_1".into(),
+            capability: Some(sw_names::HOST_UPGRADE_V1.into()),
+            authority: None,
+            state: "succeeded".into(),
+            terminal: true,
+            cancel_requested: false,
+            cursor: None,
+            epoch: None,
+            body: json!({
+                "result": {
+                    "pending_privileged": true,
+                    "privileged_hint": "sudo sw update finalize-privileged"
+                }
+            })
+            .to_string(),
+        };
+        let priv_update = decode_operation_pending_privileged(&op);
+        assert_eq!(
+            priv_update,
+            Some(Some("sudo sw update finalize-privileged".into()))
+        );
+        state.apply_operation_pending_privileged(priv_update);
+        let newer_page = ViewPage {
+            cursor: Some("dmn_test:1:11".into()),
+            ..page(json!([host_row(desktop_entry(json!({})), json!({}))]))
+        };
+        assert_eq!(state.apply_page(&newer_page), Ok(false));
+        assert_eq!(
+            state.pending_privileged.as_deref(),
+            Some("sudo sw update finalize-privileged")
+        );
     }
 
     #[test]

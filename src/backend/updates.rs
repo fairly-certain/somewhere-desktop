@@ -63,6 +63,26 @@ pub(crate) fn apply_page(s: &mut AppState, page: &ViewPage) {
 }
 
 fn register_and_refresh(core: &Core, app: &AppHandle<AppState>, store_path: &Path) {
+    // Probe first so `sw-client-core` refreshes the daemon epoch and capability registry after
+    // a daemon upgrade (avoiding stale `UnknownCapability` responses).
+    if let Ok(info) = core.probe() {
+        let id = info.id;
+        let build = info.build.unwrap_or_else(|| "unknown".into());
+        let epoch = info.epoch.unwrap_or(0);
+        let api_max = info.api_max.unwrap_or(8);
+        let api_min = info.api_min.unwrap_or(api_max);
+        app.update(move |s, _tx| {
+            s.daemon_info = Some(crate::model::DaemonInfoView {
+                id,
+                build,
+                epoch,
+                api_min,
+                api_max,
+                cached: false,
+                age_ms: 0,
+            });
+        });
+    }
     let (client_id, presence) = match load_or_create_client_id(&client_id_path(store_path)) {
         Ok(id) => {
             let presence = register(core, &id);
@@ -79,20 +99,75 @@ fn register_and_refresh(core: &Core, app: &AppHandle<AppState>, store_path: &Pat
     refresh(core, app);
 }
 
-/// Registers `client_id` with `swd`. Refusals and unknown capabilities mean an older daemon.
+/// Registers `client_id` with `swd` and waits briefly for the registration Operation to settle
+/// so any prior run's `reload_requested` row is cleared before subsequent View refreshes run.
+/// Refusals and unknown capabilities mean an older daemon.
 pub(super) fn register(core: &Core, client_id: &str) -> Presence {
     let arguments = match serde_json::to_string(&presence_input(client_id)) {
         Ok(json) => json,
         Err(err) => return Presence::Failed(err.to_string()),
     };
     match core.submit(sw_names::UPDATES_CLIENT_REGISTER_V1.into(), arguments, None) {
-        Ok(sub) if sub.outcome == Outcome::Accepted => Presence::Registered,
+        Ok(sub) if sub.outcome == Outcome::Accepted => {
+            if let Some(op) = sub.operation {
+                return wait_for_registration(core, op);
+            }
+            Presence::Registered
+        }
         Ok(sub) if sub.refusal.is_some() || sub.outcome == Outcome::Refused => {
             Presence::Unsupported
         }
         Ok(sub) => Presence::Failed(format!("Registration ended with {:?}", sub.outcome)),
         Err(err) if is_older_daemon(&err) => Presence::Unsupported,
         Err(err) => Presence::Failed(err.to_string()),
+    }
+}
+
+fn wait_for_registration(core: &Core, op: sw_client_core::OperationRecord) -> Presence {
+    if op.terminal {
+        return settled_presence(&op.state);
+    }
+    struct SettleSignal(std::sync::mpsc::Sender<()>);
+    impl sw_client_core::StreamListener for SettleSignal {
+        fn on_frame(&self, _frame: sw_client_core::Frame) {
+            if self.0.send(()).is_err() {}
+        }
+        fn on_snapshot(&self, _page: ViewPage) {}
+        fn on_operation(&self, _record: sw_client_core::OperationRecord) {
+            if self.0.send(()).is_err() {}
+        }
+        fn on_state(&self, state: sw_client_core::StreamState) {
+            if matches!(state, sw_client_core::StreamState::Ended { .. })
+                && self.0.send(()).is_err()
+            {}
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sub = core.events(op.id.clone(), op.cursor.clone(), Arc::new(SettleSignal(tx)));
+    let mut outcome = Presence::Registered;
+    for _ in 0..5 {
+        if let Ok(cur) = core.operation(op.id.clone())
+            && cur.terminal
+        {
+            outcome = settled_presence(&cur.state);
+            break;
+        }
+        if rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err()
+        {
+            break;
+        }
+    }
+    sub.cancel();
+    outcome
+}
+
+fn settled_presence(state: &str) -> Presence {
+    if state.eq_ignore_ascii_case("succeeded") {
+        Presence::Registered
+    } else {
+        Presence::Failed(format!("Registration operation ended with {state}"))
     }
 }
 
