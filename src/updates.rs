@@ -390,22 +390,11 @@ pub(crate) fn platform_label_for(os: &str, arch: &str) -> Option<&'static str> {
     })
 }
 
-/// How this desktop gets updated. Phase 3 replaces this with full install-method detection;
-/// until then a debug build or a binary inside a Cargo `target/` directory is `source` and
-/// anything else is `unknown`.
+/// How this desktop gets updated (`self`, `brew`, `deb`, `rpm`, `nix`, `source`,
+/// `download-only`, `unknown`, ...), from [`crate::updater::install`]'s detection.
 #[must_use]
 pub(crate) fn detect_update_driver() -> &'static str {
-    let exe = std::env::current_exe().ok();
-    update_driver_for(exe.as_deref(), cfg!(debug_assertions))
-}
-
-pub(crate) fn update_driver_for(exe: Option<&Path>, debug_build: bool) -> &'static str {
-    let in_cargo_target = exe.is_some_and(|p| p.components().any(|c| c.as_os_str() == "target"));
-    if debug_build || in_cargo_target {
-        "source"
-    } else {
-        "unknown"
-    }
+    crate::updater::InstallMethod::current().update_driver()
 }
 
 /// The `updates.client.register.v1` arguments for this desktop.
@@ -934,22 +923,8 @@ mod tests {
             input.api_version,
             Some(sw_client_core::session::CONTRACT_VERSION)
         );
-        assert_eq!(
-            update_driver_for(
-                Some(Path::new("/repo/target/debug/somewhere-desktop")),
-                false
-            ),
-            "source"
-        );
-        assert_eq!(
-            update_driver_for(Some(Path::new("/opt/somewhere/somewhere-desktop")), true),
-            "source"
-        );
-        assert_eq!(
-            update_driver_for(Some(Path::new("/opt/somewhere/somewhere-desktop")), false),
-            "unknown"
-        );
-        assert_eq!(update_driver_for(None, false), "unknown");
+        // Tests run a debug build from `target/`.
+        assert_eq!(detect_update_driver(), "source");
     }
 
     #[test]

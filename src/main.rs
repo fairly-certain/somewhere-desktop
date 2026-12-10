@@ -39,6 +39,7 @@ mod state_activity;
 mod state_logs;
 mod theme;
 mod ui;
+mod updater;
 mod updates;
 mod vpn_discover;
 mod vpn_gateway;
