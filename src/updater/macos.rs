@@ -1,18 +1,31 @@
 //! macOS: unpack a verified `.zip` beside `Somewhere.app` (same volume, so the final moves are
-//! renames), check its Developer ID signature and bundle ID, and hand the swap to a detached
+//! renames) after a bounded inspection of the archive ([`super::zipcheck`]), check its
+//! Developer ID signature, pinned Team ID and bundle ID, and hand the swap to a detached
 //! `/bin/sh` script that waits for this process to exit, moves `Somewhere.app` to
 //! `Somewhere.app.previous`, moves the staged bundle into place (rolling back if that fails)
-//! and opens it. The next launch removes `Somewhere.app.previous` and stale staging.
+//! and opens it. The next launch removes `Somewhere.app.previous` and stale staging, unless
+//! another process holds the updater lock beside the bundle; a staged bundle waiting for a
+//! restart is kept.
 
 use std::path::{Path, PathBuf};
 
 use super::fsops;
+use super::managed::UpdaterLock;
 use super::verify::{ToolRunner, verify_macos_bundle};
+use super::zipcheck::{self, ZipLimits};
 
 const STAGED_SUFFIX: &str = ".staged";
 const PREVIOUS_SUFFIX: &str = ".previous";
 const STAGING_PREFIX: &str = ".Somewhere.app.staging-";
 const SCRIPT_PREFIX: &str = ".somewhere-swap-";
+const LOCK_SUFFIX: &str = ".updater.lock";
+
+/// The updater lock beside the bundle (`<parent>/.Somewhere.app.updater.lock`): never inside
+/// the bundle, where a stray file would break its code signature.
+pub(crate) fn lock_path(bundle: &Path) -> Option<PathBuf> {
+    let name = bundle.file_name()?.to_string_lossy().into_owned();
+    Some(bundle.with_file_name(format!(".{name}{LOCK_SUFFIX}")))
+}
 
 fn sibling(bundle: &Path, suffix: &str) -> Option<PathBuf> {
     let name = bundle.file_name()?.to_string_lossy().into_owned();
@@ -25,9 +38,16 @@ pub(crate) fn staged_path(bundle: &Path) -> Option<PathBuf> {
     Some(bundle.with_file_name(format!(".{name}{STAGED_SUFFIX}")))
 }
 
-/// Unpacks `zip` with `ditto` into a private staging directory beside `bundle`, verifies the
-/// `.app` inside, and moves it to [`staged_path`]. Returns the staged bundle.
-pub(crate) fn stage(bundle: &Path, zip: &Path, run: ToolRunner<'_>) -> Result<PathBuf, String> {
+/// Inspects `zip` against [`ZipLimits::UPDATE`], unpacks it with `ditto` into a private
+/// staging directory beside `bundle`, verifies the `.app` inside against `team_id`, and moves
+/// it to [`staged_path`]. Returns the staged bundle.
+pub(crate) fn stage(
+    bundle: &Path,
+    zip: &Path,
+    team_id: Option<&str>,
+    run: ToolRunner<'_>,
+) -> Result<PathBuf, String> {
+    zipcheck::inspect(zip, ZipLimits::UPDATE)?;
     let parent = bundle
         .parent()
         .ok_or("The app bundle has no parent directory.")?;
@@ -41,12 +61,13 @@ pub(crate) fn stage(bundle: &Path, zip: &Path, run: ToolRunner<'_>) -> Result<Pa
             zip.display().to_string(),
             staging.display().to_string(),
         ];
-        let out = run("/usr/bin/ditto", &args)?;
+        let out = run("/usr/bin/ditto", &args, &[])?;
         if !out.success {
             return Err(format!("Couldn't unpack the update: {}", out.stderr.trim()));
         }
+        zipcheck::check_extracted(&staging, ZipLimits::UPDATE)?;
         let app = find_app(&staging)?;
-        verify_macos_bundle(&app, run)?;
+        verify_macos_bundle(&app, team_id, run)?;
         fsops::remove_any(&staged).map_err(|e| e.to_string())?;
         fsops::rename(&app, &staged).map_err(|e| e.to_string())
     })();
@@ -112,13 +133,17 @@ pub(crate) fn write_swap_script(bundle: &Path, staged: &Path, pid: u32) -> Resul
     Ok(path)
 }
 
-/// Removes `Somewhere.app.previous` from a finished swap, unpack staging, unused staged
-/// bundles and stale swap scripts beside `bundle`.
+/// Removes `Somewhere.app.previous` from a finished swap, unpack staging and stale swap
+/// scripts beside `bundle`. Skips everything while another process holds the updater lock;
+/// the staged bundle waiting for a restart is kept (the next stage replaces it).
 pub(crate) fn cleanup(bundle: &Path) -> Vec<PathBuf> {
     let Some(parent) = bundle.parent() else {
         return Vec::new();
     };
-    let mut targets: Vec<PathBuf> = [sibling(bundle, PREVIOUS_SUFFIX), staged_path(bundle)]
+    let Some(Ok(Some(_lock))) = lock_path(bundle).map(|p| UpdaterLock::try_acquire(&p)) else {
+        return Vec::new();
+    };
+    let mut targets: Vec<PathBuf> = [sibling(bundle, PREVIOUS_SUFFIX)]
         .into_iter()
         .flatten()
         .filter(|p| std::fs::symlink_metadata(p).is_ok())
@@ -138,7 +163,20 @@ pub(crate) fn cleanup(bundle: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::updater::verify::{BUNDLE_ID, ToolOutput};
+    use crate::updater::verify::tests::TEAM;
+    use crate::updater::verify::{BUNDLE_ID, ToolEnv, ToolOutput};
+    use crate::updater::zipcheck::tests::synthetic_zip;
+
+    /// A well-formed update archive for the inspector (`ditto` is faked).
+    fn good_zip(dir: &Path) -> PathBuf {
+        let zip = dir.join("update.zip");
+        let entries = [
+            ("Somewhere.app/", 0, 0o040_755),
+            ("Somewhere.app/Contents/Info.plist", 100, 0o100_644),
+        ];
+        fsops::write_atomic(&zip, &synthetic_zip(&entries)).unwrap();
+        zip
+    }
 
     fn make_app(dir: &Path, id: &str) {
         let app = dir.join("Somewhere.app/Contents");
@@ -153,8 +191,8 @@ mod tests {
     fn runner(
         id: &'static str,
         signed: bool,
-    ) -> impl Fn(&str, &[String]) -> Result<ToolOutput, String> {
-        move |prog: &str, args: &[String]| {
+    ) -> impl Fn(&str, &[String], ToolEnv<'_>) -> Result<ToolOutput, String> {
+        move |prog: &str, args: &[String], _: ToolEnv<'_>| {
             let success = if prog.ends_with("ditto") {
                 make_app(Path::new(args.last().unwrap()), id);
                 true
@@ -173,8 +211,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();
-        let zip = tmp.path().join("update.zip");
-        let staged = stage(&bundle, &zip, &runner(BUNDLE_ID, true)).unwrap();
+        let zip = good_zip(tmp.path());
+        let staged = stage(&bundle, &zip, Some(TEAM), &runner(BUNDLE_ID, true)).unwrap();
         assert_eq!(staged, tmp.path().join(".Somewhere.app.staged"));
         assert!(staged.join("Contents/Info.plist").is_file());
         assert!(
@@ -189,16 +227,56 @@ mod tests {
     fn refuses_unsigned_or_foreign_bundles() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
-        let zip = tmp.path().join("update.zip");
+        let src = tempfile::tempdir().unwrap();
+        let zip = good_zip(src.path());
         assert!(
-            stage(&bundle, &zip, &runner(BUNDLE_ID, false)).is_err_and(|e| e.contains("codesign"))
+            stage(&bundle, &zip, Some(TEAM), &runner(BUNDLE_ID, false))
+                .is_err_and(|e| e.contains("codesign"))
         );
         assert!(
-            stage(&bundle, &zip, &runner("com.example.other", true))
-                .is_err_and(|e| e.contains("identifier"))
+            stage(
+                &bundle,
+                &zip,
+                Some(TEAM),
+                &runner("com.example.other", true)
+            )
+            .is_err_and(|e| e.contains("identifier"))
+        );
+        assert!(
+            stage(&bundle, &zip, None, &runner(BUNDLE_ID, true))
+                .is_err_and(|e| e.contains("Team ID"))
         );
         assert!(staged_path(&bundle).is_some_and(|p| !p.exists()));
         assert!(fsops::entries(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn refuses_hostile_archives_before_ditto_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("Somewhere.app");
+        let src = tempfile::tempdir().unwrap();
+        let never = |_: &str, _: &[String], _: ToolEnv<'_>| -> Result<ToolOutput, String> {
+            panic!("ditto must not run on a refused archive")
+        };
+        let names: Vec<String> = (0..4097).map(|i| format!("Somewhere.app/f{i}")).collect();
+        let many: Vec<(&str, u32, u32)> =
+            names.iter().map(|n| (n.as_str(), 1, 0o100_644)).collect();
+        for (label, entries) in [
+            (
+                "traversal",
+                vec![("Somewhere.app/../../evil", 1, 0o100_644)],
+            ),
+            (
+                "oversize",
+                vec![("Somewhere.app/a", 600 * 1024 * 1024, 0o100_644)],
+            ),
+            ("too many", many),
+        ] {
+            let zip = src.path().join(format!("{label}.zip"));
+            fsops::write_atomic(&zip, &synthetic_zip(&entries)).unwrap();
+            assert!(stage(&bundle, &zip, Some(TEAM), &never).is_err(), "{label}");
+        }
+        assert!(fsops::entries(tmp.path()).is_empty(), "nothing extracted");
     }
 
     #[test]
@@ -238,8 +316,19 @@ mod tests {
         }
         std::fs::create_dir_all(tmp.path().join("Somewhere.app.previous/Contents")).unwrap();
         std::fs::create_dir_all(tmp.path().join(".Somewhere.app.staging-abc")).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        // Another process staging an update holds the lock: nothing is touched.
+        let held = UpdaterLock::try_acquire(&lock_path(&bundle).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(cleanup(&bundle).is_empty());
+        drop(held);
         let removed = cleanup(&bundle);
         assert_eq!(removed.len(), 3, "{removed:?}");
+        assert!(
+            staged.exists(),
+            "a staged bundle waiting for a restart is kept"
+        );
         assert!(bundle.exists(), "the live bundle is never touched");
         assert!(!script.exists());
     }

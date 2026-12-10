@@ -2,15 +2,18 @@
 //!
 //! Staging verifies before anything moves: the artifact's SHA-256 was checked while it
 //! streamed ([`super::download`]); here Linux checks the Ed25519 release signature, macOS the
-//! Developer ID signature and bundle ID, and Windows Authenticode. Applying flips the
-//! platform's pointer (symlink, bundle swap script, or receipt) and hands the relaunch to a
-//! detached helper that waits for this process to exit.
+//! Developer ID signature, Team ID and bundle ID, and Windows Authenticode against the pinned
+//! certificate. Staging runs under the per-install [`UpdaterLock`] ([`lock`]); applying
+//! re-checks the staged executable's digest under the lock, flips the platform's pointer
+//! (symlink, bundle swap script, or receipt) and hands the relaunch to a detached helper that
+//! waits for this process to exit.
 
 use std::path::{Path, PathBuf};
 
 use super::download::Fetched;
 use super::install::InstallMethod;
-use super::verify::{ReleaseKeys, ToolRunner, verify_linux_signature};
+use super::managed::{self, UpdaterLock};
+use super::verify::{ToolEnv, ToolRunner, TrustAnchors, verify_linux_signature};
 use super::{fsops, linux, macos, windows};
 
 /// The OS family a self-update targets.
@@ -42,6 +45,8 @@ pub(crate) struct StagedRelease {
     pub(crate) staged_path: PathBuf,
     pub(crate) root: PathBuf,
     pub(crate) platform: Platform,
+    /// The verified artifact's SHA-256 (the staged executable's, on Linux and Windows).
+    pub(crate) sha256: String,
 }
 
 /// `<version>-<sha12>`, refusing a version that is not a plain SemVer-ish token.
@@ -76,6 +81,20 @@ fn direct_root(install: &InstallMethod) -> Result<&Path, String> {
     }
 }
 
+/// Takes this install's updater lock for staging; refuses while another process holds it.
+pub(crate) fn lock(install: &InstallMethod, platform: Platform) -> Result<UpdaterLock, String> {
+    let root = direct_root(install)?;
+    match platform {
+        Platform::MacOs => {
+            let path = macos::lock_path(root).ok_or("The app bundle has no name.")?;
+            UpdaterLock::try_acquire(&path)?.ok_or_else(|| {
+                "Another Somewhere Desktop is updating this install right now.".into()
+            })
+        }
+        Platform::Linux | Platform::Windows => UpdaterLock::acquire(root),
+    }
+}
+
 /// A new private scratch directory for downloads, where the platform's cleanup finds it.
 pub(crate) fn scratch_dir(install: &InstallMethod, platform: Platform) -> Result<PathBuf, String> {
     let root = direct_root(install)?;
@@ -101,46 +120,66 @@ pub(crate) fn scratch_dir(install: &InstallMethod, platform: Platform) -> Result
     Ok(dir)
 }
 
-/// Verifies `fetched` for `platform` and stages it under the install's root.
+/// Verifies `fetched` for `platform` against `trust` and stages it under the install's root,
+/// holding `lock` (from [`lock`]).
 pub(crate) fn stage_release(
     install: &InstallMethod,
     platform: Platform,
     version: &str,
     fetched: &Fetched,
-    keys: &ReleaseKeys,
+    trust: &TrustAnchors,
     run: ToolRunner<'_>,
+    lock: &UpdaterLock,
 ) -> Result<StagedRelease, String> {
     let root = direct_root(install)?;
     let artifact = &fetched.artifact;
     let name = version_dir_name(version, &artifact.sha256)?;
+    if platform != Platform::MacOs {
+        managed::validate_layout(root)?;
+    }
     let staged_path = match platform {
         Platform::Linux => {
-            verify_linux_signature(keys, &artifact.sha256, fetched.signature.as_deref())?;
-            linux::stage(root, &name, &artifact.path, &artifact.sha256, true)?
+            verify_linux_signature(&trust.linux, &artifact.sha256, fetched.signature.as_deref())?;
+            linux::stage(root, &name, &artifact.path, &artifact.sha256, true, lock)?
         }
-        Platform::MacOs => macos::stage(root, &artifact.path, run)?,
-        Platform::Windows => windows::stage(root, &name, &artifact.path, run)?,
+        Platform::MacOs => macos::stage(root, &artifact.path, trust.apple_team_id.as_deref(), run)?,
+        Platform::Windows => windows::stage(
+            root,
+            &name,
+            &artifact.path,
+            &artifact.sha256,
+            trust.windows_thumbprint.as_deref(),
+            run,
+            lock,
+        )?,
     };
     Ok(StagedRelease {
         version: version.to_owned(),
         staged_path,
         root: root.to_path_buf(),
         platform,
+        sha256: artifact.sha256.clone(),
     })
 }
 
-/// Starts a detached helper; tests pass a recorder.
-pub(crate) type Spawner<'a> = &'a dyn Fn(&str, &[String]) -> Result<(), String>;
+/// Starts a detached helper with extra environment; tests pass a recorder.
+pub(crate) type Spawner<'a> = &'a dyn Fn(&str, &[String], ToolEnv<'_>) -> Result<(), String>;
 
-/// Starts `program` detached with no stdio; the helper must outlive this process.
+/// Starts `program` detached with `env` added and no stdio; the helper must outlive this
+/// process.
 #[expect(
     clippy::disallowed_methods,
     reason = "debt(spawn): the relaunch helper must outlive the desktop it replaces, so it is never joined"
 )]
-pub(crate) fn spawn_detached(program: &str, args: &[String]) -> Result<(), String> {
+pub(crate) fn spawn_detached(
+    program: &str,
+    args: &[String],
+    env: ToolEnv<'_>,
+) -> Result<(), String> {
     use std::process::Stdio;
     std::process::Command::new(program)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -154,19 +193,23 @@ pub(crate) fn spawn_detached(program: &str, args: &[String]) -> Result<(), Strin
 pub(crate) fn apply(staged: &StagedRelease, pid: u32, spawn: Spawner<'_>) -> Result<(), String> {
     match staged.platform {
         Platform::Linux => {
-            linux::activate(&staged.root, &staged.staged_path)?;
+            linux::activate(&staged.root, &staged.staged_path, &staged.sha256)?;
             let exe = linux::relaunch_exe(&staged.root);
-            spawn("/bin/sh", &linux::relaunch_args(pid, &exe))
+            spawn("/bin/sh", &linux::relaunch_args(pid, &exe), &[])
         }
         Platform::MacOs => {
             let script = macos::write_swap_script(&staged.root, &staged.staged_path, pid)?;
-            spawn("/bin/sh", &[script.display().to_string()])
+            spawn("/bin/sh", &[script.display().to_string()], &[])
         }
         Platform::Windows => {
-            windows::activate(&staged.root, &staged.staged_path)?;
+            windows::activate(&staged.root, &staged.staged_path, &staged.sha256)?;
             let exe = windows::relaunch_exe(&staged.root)
                 .ok_or("The current-version receipt is unreadable.")?;
-            spawn("powershell.exe", &windows::relaunch_args(pid, &exe))
+            spawn(
+                "powershell.exe",
+                &windows::relaunch_args(),
+                &windows::relaunch_env(pid, &exe),
+            )
         }
     }
 }
@@ -195,10 +238,11 @@ mod tests {
     use super::*;
     use crate::updater::download::Downloaded;
     use crate::updater::download::tests::sha;
-    use crate::updater::verify::{ToolOutput, signed_message};
+    use crate::updater::managed::tests::managed_root;
+    use crate::updater::verify::{ReleaseKeys, ToolOutput, signed_message};
     use ed25519_dalek::{Signer as _, SigningKey};
 
-    fn no_tools(_: &str, _: &[String]) -> Result<ToolOutput, String> {
+    fn no_tools(_: &str, _: &[String], _: ToolEnv<'_>) -> Result<ToolOutput, String> {
         Err("no tools in this test".into())
     }
 
@@ -221,15 +265,23 @@ mod tests {
     #[test]
     fn linux_end_to_end_stage_apply_and_cleanup_fail_closed_without_signature() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("install");
+        let root = managed_root(tmp.path());
         let install = InstallMethod::Direct { root: root.clone() };
+        let lock = lock(&install, Platform::Linux).unwrap();
+        assert!(
+            super::lock(&install, Platform::Linux).is_err(),
+            "one stager at a time"
+        );
         let scratch = scratch_dir(&install, Platform::Linux).unwrap();
         let bytes = b"\x7fELFnew".to_vec();
         let path = scratch.join("somewhere-desktop-linux-x64");
         fsops::write_atomic(&path, &bytes).unwrap();
         let digest = sha(&bytes);
         let key = SigningKey::from_bytes(&[3u8; 32]);
-        let keys = ReleaseKeys::new(vec![key.verifying_key().to_bytes()]);
+        let trust = TrustAnchors {
+            linux: ReleaseKeys::new(vec![key.verifying_key().to_bytes()]),
+            ..TrustAnchors::default()
+        };
         let mut fetched = Fetched {
             artifact: Downloaded {
                 path,
@@ -245,12 +297,13 @@ mod tests {
                 Platform::Linux,
                 "0.3.0",
                 &fetched,
-                &keys,
-                &no_tools
+                &trust,
+                &no_tools,
+                &lock
             )
             .is_err()
         );
-        assert!(!root.join("versions").exists());
+        assert!(fsops::entries(&root.join("versions")).is_empty());
 
         fetched.signature = Some(
             key.sign(signed_message(&digest).as_bytes())
@@ -262,10 +315,15 @@ mod tests {
             Platform::Linux,
             "0.3.0",
             &fetched,
-            &keys,
+            &trust,
             &no_tools,
+            &lock,
         )
         .unwrap();
+        assert_eq!(staged.sha256, digest);
+        // While the stager holds the lock, another launch's cleanup removes nothing.
+        assert!(startup_cleanup(&install, Platform::Linux).is_empty());
+        drop(lock);
         assert_eq!(
             staged.staged_path,
             root.join("versions")
@@ -273,7 +331,7 @@ mod tests {
         );
 
         let calls = RefCell::new(Vec::new());
-        let record = |p: &str, a: &[String]| {
+        let record = |p: &str, a: &[String], _: ToolEnv<'_>| {
             calls.borrow_mut().push((p.to_owned(), a.to_vec()));
             Ok(())
         };
@@ -302,11 +360,22 @@ mod tests {
             },
             signature: None,
         };
-        let keys = ReleaseKeys::default();
+        let trust = TrustAnchors::default();
         let pkg = InstallMethod::package(super::super::install::PackageManager::Deb);
+        assert!(lock(&pkg, Platform::Linux).is_err_and(|e| e.contains("apt")));
+        let tmp = tempfile::tempdir().unwrap();
+        let held = UpdaterLock::acquire(tmp.path()).unwrap();
         assert!(
-            stage_release(&pkg, Platform::Linux, "1.0.0", &fetched, &keys, &no_tools)
-                .is_err_and(|e| e.contains("apt"))
+            stage_release(
+                &pkg,
+                Platform::Linux,
+                "1.0.0",
+                &fetched,
+                &trust,
+                &no_tools,
+                &held
+            )
+            .is_err_and(|e| e.contains("apt"))
         );
         assert!(
             stage_release(
@@ -314,8 +383,25 @@ mod tests {
                 Platform::Linux,
                 "1.0.0",
                 &fetched,
-                &keys,
-                &no_tools
+                &trust,
+                &no_tools,
+                &held
+            )
+            .is_err()
+        );
+        // A `Direct` root whose receipt is missing is refused before anything is written.
+        let bare = InstallMethod::Direct {
+            root: tmp.path().to_path_buf(),
+        };
+        assert!(
+            stage_release(
+                &bare,
+                Platform::Linux,
+                "1.0.0",
+                &fetched,
+                &trust,
+                &no_tools,
+                &held
             )
             .is_err()
         );

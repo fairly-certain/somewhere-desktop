@@ -6,13 +6,12 @@
 //! command instead. Only two layouts update in place:
 //!
 //! - a writable macOS `Somewhere.app` outside App Translocation, and
-//! - the managed Linux/Windows layout `<root>/versions/<v>/somewhere-desktop` beside an
-//!   `<root>/install.json` receipt written by the installer.
+//! - the managed Linux/Windows layout `<root>/versions/<v>/somewhere-desktop` beside a valid
+//!   `<root>/install.json` receipt written by the installer ([`super::managed::validate_layout`]:
+//!   a private regular file naming this root, in unshared, non-symlinked directories).
 
 use std::path::{Component, Path, PathBuf};
 
-/// The installer receipt that marks a managed `<root>/versions/<v>/` layout.
-pub(crate) const RECEIPT_FILE: &str = "install.json";
 /// The macOS bundle directory name.
 pub(crate) const APP_BUNDLE: &str = "Somewhere.app";
 const PACKAGE_NAMES: &[&str] = &["somewhere-desktop", "somewhere"];
@@ -153,7 +152,7 @@ pub(crate) struct InstallProbe {
     pub(crate) linux_package: Option<PackageManager>,
     /// The directory that must be writable to self-update can be written by this user.
     pub(crate) writable: bool,
-    /// `<root>/install.json` exists for the managed `versions/` layout.
+    /// `<root>/install.json` is a valid receipt for the managed `versions/` layout.
     pub(crate) receipt: bool,
 }
 
@@ -164,11 +163,16 @@ impl InstallProbe {
         let exe = std::env::current_exe()
             .ok()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
-        let os = std::env::consts::OS;
+        Self::for_exe(exe, std::env::consts::OS, cfg!(debug_assertions))
+    }
+
+    /// Reads the facts for the canonical executable `exe` on `os`.
+    #[must_use]
+    pub(crate) fn for_exe(exe: Option<PathBuf>, os: &'static str, debug_build: bool) -> Self {
         let mut probe = Self {
             exe: exe.clone(),
             os,
-            debug_build: cfg!(debug_assertions),
+            debug_build,
             flatpak: os == "linux" && Path::new("/.flatpak-info").exists(),
             ..Self::default()
         };
@@ -186,7 +190,8 @@ impl InstallProbe {
             probe.linux_package = linux_package_owner(&exe);
         }
         let target = self_update_dir(&exe, os);
-        probe.receipt = managed_root(&exe).is_some_and(|r| r.join(RECEIPT_FILE).is_file());
+        probe.receipt =
+            managed_root(&exe).is_some_and(|r| super::managed::validate_layout(&r).is_ok());
         probe.writable = target.as_deref().is_some_and(dir_writable);
         probe
     }
@@ -490,6 +495,54 @@ mod tests {
             )),
             Some(PathBuf::from("/c/Somewhere"))
         );
+    }
+
+    /// `scripts/install-linux.sh --binary` lays out an install that detects as `Direct`
+    /// through the `~/.local/bin` link, and a second install keeps it `Direct`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn install_linux_script_layout_is_detected_as_direct() {
+        let home = tempfile::tempdir().unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-linux.sh");
+        let install = |bytes: &[u8], version: &str| {
+            let bin = home.path().join("built");
+            drop(crate::updater::fsops::remove_any(&bin));
+            crate::updater::fsops::write_atomic(&bin, bytes).unwrap();
+            let args = [
+                script.display().to_string(),
+                "--binary".into(),
+                bin.display().to_string(),
+                "--version".into(),
+                version.into(),
+                "--no-desktop-integration".into(),
+            ];
+            let env = [("HOME", home.path().display().to_string())];
+            let out = crate::updater::verify::run_tool("bash", &args, &env).unwrap();
+            assert!(out.success, "{}{}", out.stdout, out.stderr);
+        };
+        let detect_link = || {
+            let link = home.path().join(".local/bin/somewhere-desktop");
+            let exe = std::fs::canonicalize(&link).unwrap();
+            detect(&InstallProbe::for_exe(Some(exe), "linux", false))
+        };
+        let root = std::fs::canonicalize(home.path())
+            .unwrap()
+            .join(".local/share/somewhere-desktop");
+        install(b"\x7fELFone", "0.3.0");
+        assert_eq!(detect_link(), InstallMethod::Direct { root: root.clone() });
+        install(b"\x7fELFtwo", "0.4.0");
+        assert_eq!(detect_link(), InstallMethod::Direct { root: root.clone() });
+        let names = super::super::managed::managed_versions(&root);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.iter().all(|n| {
+            root.join("versions")
+                .join(n)
+                .join("somewhere-desktop")
+                .is_file()
+        }));
+        // A tampered receipt drops the install back to Unknown.
+        crate::updater::fsops::write_atomic(&root.join("install.json"), b"{}").unwrap();
+        assert_eq!(detect_link(), InstallMethod::Unknown);
     }
 
     #[test]

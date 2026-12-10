@@ -14,7 +14,7 @@ use super::views;
 use crate::state::AppState;
 use crate::updater::download::{HttpsFetcher, fetch_release};
 use crate::updater::stage::{self, Platform};
-use crate::updater::verify::{ReleaseKeys, run_tool};
+use crate::updater::verify::{TrustAnchors, run_tool};
 use crate::updater::{CoupledEvent, InstallMethod, SelfUpdatePhase, StagedRelease, fsops};
 use crate::updates::{DesktopUpdate, Presence, UPDATES_VIEW, UpdatesState, client_id_path};
 
@@ -121,6 +121,8 @@ fn stage_desktop(
     let version = update.version.clone();
     let result = (|| {
         let platform = Platform::current().ok_or("This platform can't update itself.")?;
+        // Held until the release is staged: another launch's cleanup skips this install.
+        let lock = stage::lock(install, platform)?;
         let scratch = stage::scratch_dir(install, platform)?;
         set_phase(
             app,
@@ -162,8 +164,9 @@ fn stage_desktop(
                 platform,
                 &version,
                 &fetched,
-                &ReleaseKeys::pinned(),
+                &TrustAnchors::pinned(),
                 &run_tool,
+                &lock,
             )
         });
         drop(fsops::remove_any(&scratch));

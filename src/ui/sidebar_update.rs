@@ -188,6 +188,7 @@ mod tests {
             staged_path: "/x".into(),
             root: "/r".into(),
             platform: Platform::Linux,
+            sha256: "a".repeat(64),
         });
     }
 
