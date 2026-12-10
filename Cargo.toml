@@ -54,8 +54,8 @@ macos-fast-udp = [
 ]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "70fa7621c55665e8245df7a9f1ab0cd2a53db7b7" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "70fa7621c55665e8245df7a9f1ab0cd2a53db7b7" }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", default-features = false }
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644" }
 plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", optional = true }
@@ -73,7 +73,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-t
 toml_edit = "0.25"
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690", features = ["fake-daemon"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "70fa7621c55665e8245df7a9f1ab0cd2a53db7b7", features = ["fake-daemon"] }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 
