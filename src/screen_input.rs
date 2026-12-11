@@ -1,4 +1,4 @@
-//! Pure letterbox geometry, USB HID keymap, and zero-hop input forwarding sink for
+//! USB HID keymap and zero-hop input forwarding sink for
 //! in-window interactive remote screen control in `Somewhere.app`.
 
 use std::fmt;
@@ -7,79 +7,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(feature = "plugged-in-live")]
 use arc_swap::ArcSwapOption;
+pub(crate) use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 use plugged_in_media::now_monotonic_us;
 use plugged_in_protocol::{InputEvent, InputKind, hid};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::PinnedViewerHandle;
 use rune::PhysicalKeyCode;
-
-/// Axis-aligned rectangle in logical element-local coordinates.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct FitRect {
-    pub(crate) x: f32,
-    pub(crate) y: f32,
-    pub(crate) w: f32,
-    pub(crate) h: f32,
-}
-
-/// Computes the exact letterboxed content rectangle for `SurfaceFit::Fit` inside a container
-/// of size `(container_w, container_h)` showing a stream of `(stream_w, stream_h)`.
-#[must_use]
-pub(crate) fn fit_rect(
-    container_w: f32,
-    container_h: f32,
-    stream_w: u32,
-    stream_h: u32,
-) -> FitRect {
-    if !container_w.is_finite()
-        || !container_h.is_finite()
-        || container_w <= 0.0
-        || container_h <= 0.0
-        || stream_w == 0
-        || stream_h == 0
-    {
-        return FitRect::default();
-    }
-    let sw = stream_w as f32;
-    let sh = stream_h as f32;
-    let scale = (container_w / sw).min(container_h / sh);
-    let w = sw * scale;
-    let h = sh * scale;
-    let x = (container_w - w) * 0.5;
-    let y = (container_h - h) * 0.5;
-    FitRect { x, y, w, h }
-}
-
-/// Maps an element-local pointer coordinate `(local_x, local_y)` through the `SurfaceFit::Fit`
-/// letterbox into normalized `[0.0, 1.0]` stream coordinates and `MouseAbs` `0..=65535` integers.
-///
-/// Returns `None` for non-finite coordinates, degenerate stream/container dimensions, or pointers
-/// falling inside the letterbox/pillarbox bars outside the fitted video surface.
-#[must_use]
-pub(crate) fn local_to_stream_norm(
-    local_x: f32,
-    local_y: f32,
-    container_w: f32,
-    container_h: f32,
-    stream_w: u32,
-    stream_h: u32,
-) -> Option<(f32, f32, u16, u16)> {
-    if !local_x.is_finite() || !local_y.is_finite() {
-        return None;
-    }
-    let r = fit_rect(container_w, container_h, stream_w, stream_h);
-    if r.w <= 1.0 || r.h <= 1.0 {
-        return None;
-    }
-    if local_x < r.x || local_x > r.x + r.w || local_y < r.y || local_y > r.y + r.h {
-        return None;
-    }
-    let nx = ((local_x - r.x) / r.w).clamp(0.0, 1.0);
-    let ny = ((local_y - r.y) / r.h).clamp(0.0, 1.0);
-    let ax = (nx * 65535.0).round() as u16;
-    let ay = (ny * 65535.0).round() as u16;
-    Some((nx, ny, ax, ay))
-}
 
 /// Maps a physical `rune::PhysicalKeyCode` (layout-independent scancode) to its
 /// USB HID Usage Page `0x07` usage ID for `InputEvent` (`InputKind::KeyDown` / `KeyUp`).
