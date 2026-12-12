@@ -161,6 +161,14 @@ includes a live `screen_attempt` snapshot. The attempt counter is process-local.
 Match the SHA-256 of the session ID across machines. Times are microseconds
 since the local start. A null stage means it was not observed.
 
+The **First frame** line in Devices shows those same milestones in milliseconds
+from start. A dash means the milestone is pending. Decoded marks the first real
+decoder output (`first_decoded_us`). Submitted marks the start of the first
+successful surface push (`first_submitted_us`). GPU render complete marks the
+first matched Rune completion (`first_gpu_complete_us`). Rune can skip frames,
+so the milestones may refer to different frames. Choose **Cancel** while
+waiting or **Stop Viewing** once live.
+
 The viewer HUD and `screen_attempt.receiver` share per-attempt counters.
 `gpu_confirmed` counts matched Rune completions. `session_submitted` is the
 last pinned session sample and can lag the live counter. Session FPS can fall

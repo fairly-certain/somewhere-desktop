@@ -11,6 +11,7 @@ use crate::backend::BackendCommand;
 use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_input::fit_rect;
+use crate::screen_viewer::attempt::FirstFrame;
 use crate::screen_viewer::{ScreenViewerState, source_mode_label};
 use crate::seat_custody::{ScreenDecision, ScreenOutcome, SourceMode};
 use crate::state::AppState;
@@ -136,11 +137,25 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
 fn viewer_status_colors(sv: &ScreenViewerState, p: Paint) -> rune_kit::StateColors {
     match sv.status_label.as_str() {
         "Live" => p.success_colors(),
-        "Connecting" | "Waiting for video" | "Waiting for GPU" | "Degraded" | "Disconnected" => {
-            p.warning_colors()
-        }
+        "Connecting" | "Waiting for video" | "Video decoded" | "Waiting for GPU" | "Degraded"
+        | "Disconnected" => p.warning_colors(),
         _ => p.info_colors(),
     }
+}
+
+fn first_frame_line(first: FirstFrame) -> String {
+    let time = |us: Option<u64>| {
+        us.map_or_else(
+            || "—".into(),
+            |us| format!("{}.{:03} ms", us / 1000, us % 1000),
+        )
+    };
+    format!(
+        "First frame from start · Decoded {} · Submitted {} · GPU render complete {}",
+        time(first.decoded_us),
+        time(first.submitted_us),
+        time(first.gpu_complete_us),
+    )
 }
 
 fn telemetry_item(label: &str, value: String, p: Paint) -> El {
@@ -339,7 +354,10 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
     } else {
         "—".into()
     };
-    let receiver = sv.attempt.as_ref().and_then(|a| a.receiver().snapshot());
+    let (receiver, first) = sv.attempt.as_ref().map_or((None, None), |a| {
+        let receiver = a.receiver();
+        (receiver.snapshot(), Some(a.first_frame()))
+    });
     let sampled = sv.waterfall.samples().next().is_some();
     let confirmed = receiver
         .map(|h| h.gpu_confirmed)
@@ -474,10 +492,17 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .max_h(available_height)
         .child(canvas);
     if sv.frames_rendered == 0 {
-        let (title, hint) = if sv.attempt.as_ref().is_some_and(|a| a.has_submitted()) {
+        let (title, hint) = if first.is_some_and(|f| f.submitted_us.is_some()) {
             (
                 format!("Video received from {peer_title}"),
-                "Waiting for this device to display the first frame.".to_owned(),
+                "Waiting for the GPU to confirm rendering. Choose Cancel to stop waiting."
+                    .to_owned(),
+            )
+        } else if first.is_some_and(|f| f.decoded_us.is_some()) {
+            (
+                format!("Video decoded from {peer_title}"),
+                "Waiting for the viewer to submit the first frame. Choose Cancel to stop waiting."
+                    .to_owned(),
             )
         } else {
             let linux_monitor = sv.source_mode == "display"
@@ -528,7 +553,15 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .min_w(0.0)
         .gap(METRICS.gap_sm)
         .child(header)
-        .child(telemetry_strip);
+        .child(telemetry_strip)
+        .children(first.map(|timing| {
+            text(first_frame_line(timing))
+                .key("devices-screen-first-frame")
+                .font(p.k.ty.mono)
+                .color(p.text())
+                .wrap()
+                .w_full()
+        }));
     if let Some(hud) = waterfall_panel(sv, receiver, p) {
         chrome = chrome.child(hud);
     }
@@ -649,4 +682,28 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
             "sidecar",
             "Open Sidecar Display",
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_frame_times_preserve_microseconds_and_distinguish_zero_from_pending() {
+        assert_eq!(
+            first_frame_line(FirstFrame {
+                decoded_us: Some(0),
+                submitted_us: Some(12_003),
+                gpu_complete_us: None,
+            }),
+            "First frame from start · Decoded 0.000 ms · Submitted 12.003 ms · GPU render complete —"
+        );
+        assert!(
+            first_frame_line(FirstFrame {
+                gpu_complete_us: Some(1_234_567),
+                ..FirstFrame::default()
+            })
+            .ends_with("GPU render complete 1234.567 ms")
+        );
+    }
 }

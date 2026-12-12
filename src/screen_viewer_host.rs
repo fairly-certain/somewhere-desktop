@@ -139,8 +139,14 @@ impl ScreenShareHost for SomewhereScreenHost {
             return FramePresentation::default();
         }
         let video = !is_warmup && frame.frame_id != 0;
-        if video {
-            self.attempt.decoded();
+        if video && self.attempt.decoded() {
+            let owner = Arc::clone(&self.attempt);
+            self.app.update(move |s, _tx| {
+                let sv = &mut s.devices.screen_viewer;
+                if sv.owns(&owner) && sv.frames_rendered == 0 && !owner.has_submitted() {
+                    sv.status_label = "Video decoded".into();
+                }
+            });
         }
         let mut push_start = None;
         let push_res = bridge_slot.resolve().and_then(|bridge| {
@@ -242,7 +248,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             let sv = &mut s.devices.screen_viewer;
             if sv.owns(&owner) {
                 sv.active = true;
-                if sv.frames_rendered == 0 && !owner.has_submitted() {
+                if sv.frames_rendered == 0 && owner.first_frame().decoded_us.is_none() {
                     sv.connecting = true;
                     sv.status_label = "Waiting for video".into();
                 }

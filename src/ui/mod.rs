@@ -1874,11 +1874,16 @@ mod tests {
         assert!(rt.state.devices.screen_busy);
         assert!(!rt.state.devices.screen_viewer.can_send_input());
         if submitted {
+            old.decoded();
+            rt.invalidate();
+            rt.frame(0.0);
+            assert!(rt.find("devices-screen-first-frame").is_some());
+            assert!(rt.a11y_json().contains("Waiting for the viewer to submit"));
             assert!(old.submitted(plugged_in_media::now_monotonic_us()));
             rt.invalidate();
             rt.frame(0.0);
             let a11y = rt.a11y_json();
-            assert!(a11y.contains("Waiting for this device to display the first frame"));
+            assert!(a11y.contains("Waiting for the GPU to confirm rendering"));
             assert!(!a11y.contains("approve the one-time ScreenCast dialog"));
             assert!(rt.find("devices-screen-waiting-overlay").is_some());
             assert!(!rt.state.devices.screen_viewer.can_send_input());

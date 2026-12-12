@@ -16,6 +16,13 @@ struct Route {
     simulated: Option<CarrierTier>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FirstFrame {
+    pub(crate) decoded_us: Option<u64>,
+    pub(crate) submitted_us: Option<u64>,
+    pub(crate) gpu_complete_us: Option<u64>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Attempt {
     pub(crate) id: u64,
@@ -109,8 +116,8 @@ impl Attempt {
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
-    pub(crate) fn decoded(&self) {
-        self.decoded.get_or_init(|| self.elapsed());
+    pub(crate) fn decoded(&self) -> bool {
+        self.decoded.get().is_none() && self.decoded.set(self.elapsed()).is_ok()
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
@@ -153,9 +160,19 @@ impl Attempt {
         route.media = if mask.is_some() { None } else { tier };
     }
 
+    pub(crate) fn first_frame(&self) -> FirstFrame {
+        // Read from the last stage backwards so a concurrent write cannot
+        // supply a completion without its preceding submission.
+        FirstFrame {
+            gpu_complete_us: self.presented.get().copied(),
+            submitted_us: self.submitted.get().copied(),
+            decoded_us: self.decoded.get().copied(),
+        }
+    }
+
     pub(crate) fn waiting_message(&self) -> &'static str {
         if self.has_submitted() {
-            "Video reached the viewer but the GPU did not confirm presentation."
+            "Video was submitted but the GPU did not confirm rendering."
         } else if self.decoded.get().is_some() {
             "The viewer decoded video but could not submit it to the GPU."
         } else if self.connected.get().is_some() {
@@ -176,6 +193,8 @@ impl Attempt {
             .route
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let receiver = self.receiver();
+        let first = self.first_frame();
         json!({
             "schema": "screen_attempt.v1",
             "attempt": self.id,
@@ -184,10 +203,10 @@ impl Attempt {
             "input_requested": self.request_input,
             "grant": self.grant.get(),
             "connected_us": self.connected.get(),
-            "first_decoded_us": self.decoded.get(),
-            "first_submitted_us": self.submitted.get(),
-            "first_gpu_complete_us": self.presented.get(),
-            "receiver": self.receiver().snapshot(),
+            "first_decoded_us": first.decoded_us,
+            "first_submitted_us": first.submitted_us,
+            "first_gpu_complete_us": first.gpu_complete_us,
+            "receiver": receiver.snapshot(),
             "media_carrier": route.media,
             "simulated_carrier": route.simulated,
         })
@@ -233,20 +252,26 @@ mod tests {
         a.start_us = 100;
         let t = a.start_us;
         assert!(!a.present(1, t));
-        a.decoded();
+        assert!(a.decoded());
+        assert!(!a.decoded());
         assert!(!a.present(1, t + 10));
         assert!(a.waiting_message().contains("submit"));
         assert!(a.submitted(t + 20));
         assert_eq!(a.snapshot()["first_submitted_us"], 20);
         assert!(a.snapshot()["first_gpu_complete_us"].is_null());
         let completed = t + 120;
-        assert!(a.waiting_message().contains("presentation"));
+        assert!(a.waiting_message().contains("rendering"));
         assert!(!a.present(9, t - 1));
         assert!(!a.present(0, completed));
         assert!(!a.has_presented());
         assert!(a.present(9, completed));
         assert!(!a.present(10, completed + 20));
-        assert_eq!(a.snapshot()["first_gpu_complete_us"], completed - t);
+        let snapshot = a.snapshot();
+        assert_eq!(snapshot["first_gpu_complete_us"], completed - t);
+        assert_eq!(
+            snapshot["first_decoded_us"].as_u64(),
+            a.first_frame().decoded_us
+        );
         assert!(Attempt::new("auto".into(), false).snapshot()["first_gpu_complete_us"].is_null());
     }
 
