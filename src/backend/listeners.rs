@@ -53,6 +53,10 @@ impl StreamListener for ViewListener {
                     s.daemon_status = DaemonStatus::Connected;
                 });
                 drop(self.worker_tx.send(BackendCommand::RefreshAuxiliaryViews));
+                // `swd` keeps presence in memory: register again on every (re)connect.
+                drop(self.worker_tx.send(BackendCommand::Update(
+                    super::UpdateCommand::RegisterUpdateClient,
+                )));
             }
             StreamState::Reconnecting { .. } => app.update(|s, _tx| {
                 s.daemon_status = DaemonStatus::Reconnecting;

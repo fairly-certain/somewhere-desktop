@@ -1,7 +1,10 @@
 //! Shared Swiss-grid UI primitives, semantic controls, scrollbars, and modal confirmation.
 
 use rune::{El, LiveRegion, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Dialog, Divider, Loader, StateColors};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Divider, Loader, StateColors,
+    Switch,
+};
 
 use crate::format::format_age_ms;
 use crate::model::ReadinessStep;
@@ -88,12 +91,51 @@ pub(crate) fn copy_button(state: &AppState, key: &str, text_to_copy: String, p: 
     Button::new(if copied { "Copied" } else { "Copy" })
         .variant(ButtonVariant::Neutral)
         .icon(if copied { &icons::CHECK } else { &icons::COPY })
-        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             tx.copy(text_to_copy.clone());
             s.mark_copied(key_for_cb.clone());
         })
         .build(p.k)
         .key(key_owned)
+        .help("Copy to clipboard")
+}
+
+/// A `rune_kit::Switch` with its visible label in body ink and a >= 3:1 off-state outline:
+/// the kit draws switch labels in `text_faint` (under 4.5:1 on card surfaces) and light-mode
+/// off tracks in `#dbdbdb` against `#fafafa` (1.33:1). The switch keeps the label as its
+/// accessible name, and pressing the visible label toggles it too.
+#[must_use]
+pub(crate) fn labelled_switch(
+    key: &str,
+    label: &str,
+    on: bool,
+    disabled: bool,
+    toggle: fn(&mut AppState),
+    p: Paint,
+) -> El {
+    let mut control = Switch::new(on)
+        .label(label)
+        .hide_label()
+        .disabled(disabled)
+        .on_toggle(toggle)
+        .build(p.k)
+        .key(key.to_owned());
+    if !on {
+        control = control.radius(999.0).border(1.0, p.switch_off_border());
+    }
+    let mut caption = text(label)
+        .font(p.k.ty.ui)
+        .color(if disabled { p.muted() } else { p.text() })
+        .a11y_hidden();
+    if !disabled {
+        caption = caption.on_press(toggle);
+    }
+    row()
+        .key(format!("{key}-row"))
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(caption)
+        .child(control)
 }
 
 /// Live activity status strip with animated loader (pauses under Reduced Motion) and optional Cancel.
@@ -183,35 +225,21 @@ pub(crate) fn selection_bar(active: bool, p: Paint) -> El {
     if active { bar.fill(p.accent()) } else { bar }
 }
 
-/// Static warning banner for inline card state (e.g. unreachable host inside machine details).
+/// In-flow warning callout (`rune_kit::Callout`) announced as a polite status. The message
+/// wraps inside narrow cards and reads in body text on the warning surface.
 #[must_use]
 pub(crate) fn warning_banner(key: impl Into<String>, message: &str, p: Paint) -> El {
-    let colors = p.warning_colors();
-    row()
-        .key(key.into())
+    Callout::warning()
+        .description(message)
         .role("status")
-        .w_full()
+        .build(p.k)
+        .key(key.into())
         .min_w(0.0)
-        .padding(METRICS.gap_sm)
-        .gap(METRICS.gap_sm)
-        .items_center()
-        .radius(p.k.radius.md)
-        .fill(colors.bg)
-        .border(1.0, colors.border)
-        .child(
-            text(message)
-                .font(p.k.ty.ui)
-                .color(colors.fg)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        )
 }
 
 /// In-flow warning strip for offline / stale coverage (never obscures page content).
 #[must_use]
 pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
-    let colors = p.warning_colors();
     let msg = if age_ms > 0 {
         format!(
             "Daemon unreachable — showing cached data ({}). Actions are paused until reconnected.",
@@ -220,28 +248,10 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
     } else {
         "Daemon unreachable — showing cached data. Actions are paused until reconnected.".into()
     };
-    row()
-        .key("offline-banner")
+    Callout::warning()
+        .description(msg)
         .role("status")
-        .live_region(LiveRegion::Polite)
-        .w_full()
-        .min_w(0.0)
-        .padding(METRICS.gap_sm)
-        .gap(METRICS.gap_sm)
-        .items_center()
-        .flex_wrap()
-        .radius(p.k.radius.md)
-        .fill(colors.bg)
-        .border(1.0, colors.border)
-        .child(
-            text(msg)
-                .font(p.k.ty.small_medium)
-                .color(colors.fg)
-                .wrap()
-                .grow(1.0)
-                .min_w(180.0),
-        )
-        .child(
+        .action(
             Button::new("Start / Repair")
                 .variant(ButtonVariant::Contrast)
                 .icon(&icons::PLAY)
@@ -249,7 +259,7 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
                 .build(p.k)
                 .key("offline-repair-daemon"),
         )
-        .child(
+        .action(
             Button::new("Retry now")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::REFRESH)
@@ -257,6 +267,10 @@ pub(crate) fn offline_banner(age_ms: u64, p: Paint) -> El {
                 .build(p.k)
                 .key("offline-retry"),
         )
+        .build(p.k)
+        .key("offline-banner")
+        .live_region(LiveRegion::Polite)
+        .min_w(0.0)
 }
 
 /// Centered modal confirmation dialog (with focus trap, scrim, and Escape dismissal) for destructive Intents.
@@ -338,6 +352,9 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                 Some(&icons::TRASH),
                 false,
             ),
+            ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet(_) => {
+                crate::ui::updates::confirm_copy(state, action)
+            }
             ConfirmAction::EnableAllAutoApprove => (
                 "Enable All non-MFA auto-approval?".to_owned(),
                 "Future daemon approval prompts—including machine deletions, reverts, and VPN profile deletions—will be approved automatically while Somewhere Desktop is open. Prompts already waiting now still require manual review, and one-shot MFA codes are never auto-approved.".to_owned(),
@@ -394,6 +411,9 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                 }
                 ConfirmAction::UnbindSecret(name) => {
                     s.submit_secret_unbind(name);
+                }
+                ConfirmAction::UpgradeHost { .. } | ConfirmAction::ConvergeFleet(_) => {
+                    s.run_update_confirm(&action_clone);
                 }
                 ConfirmAction::EnableAllAutoApprove => {
                     s.set_auto_approve(crate::prefs::AutoApproveMode::All);
@@ -528,7 +548,7 @@ pub(crate) fn readiness_card(
                     Button::new("Tailscale Admin")
                         .variant(ButtonVariant::Outline)
                         .icon(&icons::EXTERNAL)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             crate::ingress::open_validated_url(s, tx, TAILSCALE_ADMIN_MACHINES_URL);
                         })
                         .build(p.k)
@@ -544,7 +564,7 @@ pub(crate) fn readiness_card(
                 Button::new(label)
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::COPY)
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         if !cmd_text.is_empty() {
                             tx.copy(cmd_text.clone());
                             s.set_toast(format!("Copied: {cmd_text}"));

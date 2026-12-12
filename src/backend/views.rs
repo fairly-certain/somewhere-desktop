@@ -6,15 +6,24 @@
 //! `coverage` entries so federated Views never silently truncate.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, mpsc};
 
+use rune::AppHandle;
 use serde_json::{Value, json};
-use sw_client_core::{Core, CoreError, ViewPage};
+use sw_client_core::{Core, CoreError, Subscription, ViewPage};
+
+use crate::backend::BackendCommand;
+use crate::backend::listeners::ViewListener;
+use crate::state::AppState;
 
 /// Upper bound on pages followed per View read to guard against malformed loops.
 pub(crate) const MAX_VIEW_PAGES: usize = 32;
 
 /// Live Views the desktop subscribes to and refreshes on every probe.
-pub(crate) const LIVE_VIEW_NAMES: [&str; 14] = [
+///
+/// An older `swd` that refuses a View (such as `updates`) is tolerated: probe reads skip a View
+/// that errors, and its subscription never touches daemon status (only `machines` does).
+pub(crate) const LIVE_VIEW_NAMES: [&str; 15] = [
     "daemon",
     "contexts",
     "peers",
@@ -29,10 +38,59 @@ pub(crate) const LIVE_VIEW_NAMES: [&str; 14] = [
     "personas",
     "secrets_providers",
     "secrets_bindings",
+    "updates",
 ];
 
 /// Maximum restart attempts when a live View's cursor moves mid-pagination.
 const MAX_CURSOR_RESTARTS: usize = 2;
+
+/// Triggers auxiliary observe capabilities when connecting to `swd`.
+pub(crate) fn trigger_auxiliary_observes(core: &Arc<Core>) {
+    drop(core.submit(sw_names::VPN_PROFILES_OBSERVE_V1.into(), "{}".into(), None));
+    drop(core.submit(
+        crate::vpn_gateway::CAP_VPN_PACKS_OBSERVE.into(),
+        "{}".into(),
+        None,
+    ));
+    drop(core.submit(
+        crate::secrets::CAP_SECRETS_PROVIDERS_OBSERVE.into(),
+        "{}".into(),
+        None,
+    ));
+    drop(core.submit(
+        crate::secrets::CAP_SECRETS_BINDINGS_OBSERVE.into(),
+        "{}".into(),
+        None,
+    ));
+}
+
+/// Keeps all `LIVE_VIEW_NAMES` subscriptions active, pruning any subscription ended by an
+/// older daemon (such as `updates` before an upgrade) and re-subscribing it on reconnect.
+pub(crate) fn attach_view_subs(
+    core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    worker_tx: &mpsc::Sender<BackendCommand>,
+    view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
+) {
+    view_subs.retain(|(_, sub)| sub.is_active());
+    let first_attach = view_subs.is_empty();
+    for view_name in LIVE_VIEW_NAMES {
+        if view_subs.iter().any(|(name, _)| *name == view_name) {
+            continue;
+        }
+        let listener = Arc::new(ViewListener {
+            view_name: view_name.into(),
+            core: core.clone(),
+            app: app.clone(),
+            worker_tx: worker_tx.clone(),
+            refresh_guard: Mutex::new(()),
+        });
+        view_subs.push((view_name, core.subscribe(view_name.into(), None, listener)));
+    }
+    if first_attach {
+        trigger_auxiliary_observes(core);
+    }
+}
 
 /// Reads all pages of `view_name` (optionally scoped to `subject`), merging rows and coverage.
 pub(crate) fn read_full_view(

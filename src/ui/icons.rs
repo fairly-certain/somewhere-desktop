@@ -122,6 +122,12 @@ pub(crate) static SECRETS: Icon = Icon {
     body: r#"<circle cx="5.5" cy="8" r="3" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M8.5 8H14M11.75 8V10.5M13.75 8V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
 
+pub(crate) static UPDATES: Icon = Icon {
+    name: "sw-updates",
+    view: 16.0,
+    body: r#"<path d="M8 2.25V10.25M4.75 7L8 10.25L11.25 7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.75 11.5V12.5A1.25 1.25 0 0 0 4 13.75H12A1.25 1.25 0 0 0 13.25 12.5V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
+};
+
 pub(crate) static DEVICES: Icon = Icon {
     name: "sw-devices",
     view: 16.0,

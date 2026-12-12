@@ -120,8 +120,14 @@ pub(crate) struct AppState {
     pub(crate) resolved_preview: Option<ResolvedPreview>,
     pub(crate) log_components_input: TextEdit,
     pub(crate) log_filter_input: TextEdit,
+    /// Whether the next log stream keeps following new output (`follow`) or stops at the backlog.
+    pub(crate) log_follow_input: bool,
     pub(crate) confirm_action: Option<ConfirmAction>,
     pub(crate) devices: DevicesState,
+    /// Release, presence and reload state folded from the `updates` View.
+    pub(crate) updates: crate::updates::UpdatesState,
+    /// Peer releases and the rollout form for Fleet Convergence.
+    pub(crate) fleet: crate::fleet::FleetState,
 
     pub(crate) backend: Option<BackendHandle>,
 }
@@ -206,8 +212,11 @@ impl Default for AppState {
             resolved_preview: None,
             log_components_input: TextEdit::default(),
             log_filter_input: TextEdit::default(),
+            log_follow_input: true,
             confirm_action: None,
             devices: DevicesState::default(),
+            updates: crate::updates::UpdatesState::default(),
+            fleet: crate::fleet::FleetState::default(),
             backend: None,
         }
     }

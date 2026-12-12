@@ -134,6 +134,25 @@ pub(crate) fn format_count(count: u64, singular: &str, plural: &str) -> String {
     }
 }
 
+/// Formats a byte count with binary units (`"512 B"`, `"1.5 MiB"`).
+#[must_use]
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = UNITS[0];
+    for next in &UNITS[1..] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    format!("{value:.1} {unit}")
+}
+
 /// Formats cache age in human-readable form for the offline read-only banner.
 #[must_use]
 pub(crate) fn format_age_ms(age_ms: u64) -> String {

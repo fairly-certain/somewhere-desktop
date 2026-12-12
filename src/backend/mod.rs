@@ -9,6 +9,10 @@ pub(crate) mod decode_ingress;
 mod devices;
 mod listeners;
 pub(crate) mod repair;
+pub(crate) mod updates;
+mod updates_actions;
+mod updates_coupled;
+mod updates_worker;
 pub(crate) mod views;
 mod worker;
 mod worker_submit;
@@ -21,6 +25,7 @@ use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, OperationRecord, ViewPage, default_config};
 
 pub(crate) use custody::SeatCommand;
+pub(crate) use updates_actions::UpdateCommand;
 
 use crate::model::{DaemonStatus, ProxyStatusView, ResolvedPreview};
 use crate::prefs::DesktopPrefs;
@@ -128,6 +133,8 @@ pub(crate) enum BackendCommand {
     },
     /// Zero-trust seat custody and live stress commands (ADR-006, Wave 6).
     DeviceSeat(SeatCommand),
+    /// Desktop self-update, host upgrade and fleet-convergence commands.
+    Update(UpdateCommand),
     Shutdown,
 }
 
@@ -163,8 +170,9 @@ impl fmt::Debug for BackendHandle {
 }
 
 impl BackendHandle {
-    pub(crate) fn send(&self, cmd: BackendCommand) {
-        drop(self.tx.send(cmd));
+    /// Sends `cmd` to the worker; `false` when the worker has stopped.
+    pub(crate) fn send(&self, cmd: BackendCommand) -> bool {
+        self.tx.send(cmd).is_ok()
     }
 
     /// Signals shutdown and waits up to 800 ms for the worker & active screen viewer to flush
@@ -306,29 +314,19 @@ pub(crate) fn apply_view_page_scoped(
                 s.deliver_pending_oauth_secret();
                 s.apply_desktop_auto_approve();
             }
-            "issues" => {
-                s.issues = decode::decode_issues(&page);
-            }
-            "providers" => {
-                s.providers = decode::decode_providers(&page);
-            }
-            "endpoints" => {
-                s.ingress_endpoints = decode_ingress::decode_endpoints(&page);
-            }
-            "shares" => {
-                s.ingress_shares = decode_ingress::decode_shares(&page);
-            }
-            "grants" => {
-                s.ingress_grants = decode_ingress::decode_grants(&page);
-            }
-            "personas" => {
-                s.ingress_personas = decode_ingress::decode_personas(&page);
-            }
+            "issues" => s.issues = decode::decode_issues(&page),
+            "providers" => s.providers = decode::decode_providers(&page),
+            "endpoints" => s.ingress_endpoints = decode_ingress::decode_endpoints(&page),
+            "shares" => s.ingress_shares = decode_ingress::decode_shares(&page),
+            "grants" => s.ingress_grants = decode_ingress::decode_grants(&page),
+            "personas" => s.ingress_personas = decode_ingress::decode_personas(&page),
+            "updates" => updates::apply_page(s, &page),
             "peers" => {
                 s.peer_labels = decode_ingress::decode_peer_labels(&page);
                 let peers = decode_ingress::decode_peers(&page);
                 s.peer_names = decode_ingress::peer_names_map(&peers);
                 s.peer_reachable = decode_ingress::peer_reachable_map(&peers);
+                s.fleet.peers = crate::fleet::decode_peer_releases(&page);
             }
             "contexts" => {
                 if let Some(active) = decode::decode_active_context(&page) {
@@ -372,6 +370,7 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
     let vpn_discover_update = crate::vpn_discover::decode_vpn_discover_operation(record);
     let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(record);
     let secrets_update = crate::secrets::decode_secrets_operation(record);
+    let privileged_update = crate::updates::decode_operation_pending_privileged(record);
     let op_id = record.id.clone();
     let capability = record.capability.clone().unwrap_or_default();
     let state = record.state.clone();
@@ -450,6 +449,8 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
         apply_vpn_gateway_operation_update(s, vpn_gateway_update);
         apply_secrets_operation_update(s, secrets_update);
         apply_ingress_operation_update(s, ingress_update);
+        s.updates
+            .apply_operation_pending_privileged(privileged_update);
     });
 }
 

@@ -129,7 +129,7 @@ pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
                 ButtonVariant::Contrast
             })
             .disabled(sv.connecting)
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 if paused {
                     s.devices.screen_viewer.set_input_paused(false);
                     tx.focus("devices-screen-canvas", false);

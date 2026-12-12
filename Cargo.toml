@@ -28,16 +28,14 @@ codegen-units = 16
 
 # Rune is pre-release: pin a single dev rev across every rune crate and every
 # [patch.crates-io] entry below. Cargo does not inherit [patch.crates-io] from
-# dependencies. Run `python3 scripts/check-rune-pins.py` after any bump.
+# dependencies. Rune vendors AccessKit as internal `rune-accesskit-*` crates since
+# 1f013266, so no `accesskit_*` patches. Run `python3 scripts/check-rune-pins.py` after any bump.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-naga = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-winit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
+naga = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
 
 [features]
 plugged-in-live = [
@@ -56,26 +54,31 @@ macos-fast-udp = [
 ]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "9351dda00d4c46965aeaa5d9f1110f5db4c950bc" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "9351dda00d4c46965aeaa5d9f1110f5db4c950bc" }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", default-features = false }
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644" }
 plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", optional = true }
 plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644" }
 plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", optional = true }
 plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", optional = true }
-plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "a35ed6de0235671a40e825a85445f4e275fad93e" }
+plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "332824214233973e6acb54c3c99e0c2e3ac59a81" }
 arc-swap = "1"
-rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
-rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
+getrandom = "0.3"
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8", default-features = false }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread"], optional = true }
 toml_edit = "0.25"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = { version = "0.11", default-features = false }
+ed25519-dalek = { version = "3", default-features = false }
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c96d31dc62f6ba56ac53ea76c0d046eef0398690", features = ["fake-daemon"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "9351dda00d4c46965aeaa5d9f1110f5db4c950bc", features = ["fake-daemon"] }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 

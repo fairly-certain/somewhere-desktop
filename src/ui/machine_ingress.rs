@@ -48,7 +48,7 @@ pub(crate) fn resolved_preview_row(
         Button::new("Open")
             .variant(ButtonVariant::Neutral)
             .icon(&icons::EXTERNAL)
-            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 open_validated_url(s, tx, &open_u);
             })
             .build(p.k)
@@ -251,7 +251,7 @@ pub(crate) fn ingress_endpoint_row(
                     ButtonVariant::Neutral
                 })
                 .icon(&icons::EXTERNAL)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     open_validated_url(s, tx, &open_url);
                 })
                 .build(p.k)
@@ -403,7 +403,7 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 Button::new("Open")
                     .variant(ButtonVariant::Neutral)
                     .icon(&icons::EXTERNAL)
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         open_validated_url(s, tx, &open_url);
                     })
                     .build(p.k)

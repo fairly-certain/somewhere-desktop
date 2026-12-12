@@ -1,0 +1,352 @@
+name: Release desktop
+# Builds, signs and publishes Somewhere Desktop for macOS (arm64, x64), Linux (x64, arm64) and
+# Windows (x64), and emits the `somewhere-desktop` catalogue entry swd's release manifest
+# serves to the desktop self-updater (src/updater/).
+#
+# Signing (each is optional; without it the artifact still ships, but the self-updater on that
+# platform refuses it and the user updates by downloading):
+# - Linux: secret RELEASE_ED25519_PRIVATE_KEY (PEM) signs each binary's digest
+#   (scripts/sign-linux-artifact.sh). Repository variable RELEASE_ED25519_PUBLIC_KEY (64 hex)
+#   is pinned into every build as the verifying key.
+# - macOS: secrets APPLE_DEVELOPER_ID_CERT (base64 .p12), APPLE_DEVELOPER_ID_CERT_PASSWORD,
+#   APPLE_DEVELOPER_ID_IDENTITY, and for notarization APPLE_ID, APPLE_TEAM_ID,
+#   APPLE_APP_PASSWORD. Without them the bundle is ad-hoc signed. Repository variable
+#   APPLE_TEAM_ID (10 alphanumerics) is pinned into every build as SOMEWHERE_APPLE_TEAM_ID:
+#   macOS self-update requires `certificate leaf[subject.OU]` to match it, and fails closed
+#   when it is unset.
+# - Windows: repository variable WINDOWS_CERT_THUMBPRINT (40-hex SHA-1 or 64-hex SHA-256 of
+#   the Authenticode signing certificate) is pinned into every build as
+#   SOMEWHERE_WINDOWS_CERT_THUMBPRINT. Windows self-update requires a Valid signature from
+#   that exact certificate, and fails closed when it is unset.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (vMAJOR.MINOR.PATCH)
+        required: true
+      rollout_percent:
+        description: Share of clients offered the release (0-100)
+        default: '100'
+      min_daemon_api:
+        description: Oldest swd contract version this release works with (blank for none)
+        default: ''
+      required:
+        description: Clients older than this release must update
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # Resolves the release tag to one immutable commit before any job that can read a secret.
+  # No environment and no secrets here: a dispatch naming a branch, a pull request ref or a
+  # bare commit is refused, and every later checkout uses the SHA this job outputs.
+  resolve:
+    name: resolve release tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Validate the tag name
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$TAG is not a release tag (vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2
+            exit 1
+          fi
+
+      # actions/checkout fetches exactly refs/tags/$TAG over its authenticated token (the
+      # repository may be private), and fails when the tag does not exist: a branch or other
+      # ref never matches a fully qualified tag ref.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve the tag to a commit and check Cargo.toml
+        id: tag
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --verify 'HEAD^{commit}')"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::refs/tags/${TAG} did not resolve to a commit SHA ($sha)" >&2
+            exit 1
+          fi
+          pkg="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          version="${TAG#v}"
+          if [[ "$pkg" != "$version" ]]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $pkg at $sha" >&2
+            exit 1
+          fi
+          echo "Release $TAG is commit $sha"
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: resolve
+    environment: private-core-read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, os: macos-15, rust: aarch64-apple-darwin, features: plugged-in-live }
+          - { target: macos-x64, os: macos-15, rust: x86_64-apple-darwin, features: plugged-in-live }
+          - { target: linux-x64, os: ubuntu-24.04, rust: x86_64-unknown-linux-gnu, features: plugged-in-live }
+          - { target: linux-arm64, os: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu, features: plugged-in-live }
+          - { target: windows-x64, os: windows-2022, rust: x86_64-pc-windows-msvc, features: '' }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check the checkout is the resolved release commit
+        id: version
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          pkg="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          if [[ "$head" != "$SHA" || "$pkg" != "$VERSION" ]]; then
+            echo "::error::Checked out $head (Cargo.toml $pkg), expected $SHA ($VERSION)" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >>"$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
+
+      - name: Add the Rust target
+        run: rustup target add "${{ matrix.rust }}"
+
+      - name: Fetch locked dependencies
+        env:
+          CORE_READ_DEPLOY_KEY: ${{ secrets.CORE_READ_DEPLOY_KEY }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: url.git@github.com:fairly-certain/somewhere.git.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/fairly-certain/somewhere.git
+        run: |
+          set -euo pipefail
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "${CORE_READ_DEPLOY_KEY:?missing core read key}" > "$ssh_dir/key"
+          unset CORE_READ_DEPLOY_KEY
+          # GitHub's Ed25519 host key from https://api.github.com/meta (ssh_keys).
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          printf -v GIT_SSH_COMMAND 'ssh -F /dev/null -i %q -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=%q' "$ssh_dir/key" "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND
+          cargo fetch --locked
+
+      - name: Build
+        env:
+          # Compile-time pins read by src/updater/verify.rs (`option_env!`): the Linux release
+          # verifying key, the macOS Developer ID Team ID and the Windows signing certificate
+          # thumbprint. An unset pin makes self-update on that platform fail closed.
+          SOMEWHERE_RELEASE_ED25519_PUBLIC_KEY: ${{ vars.RELEASE_ED25519_PUBLIC_KEY }}
+          SOMEWHERE_APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          SOMEWHERE_WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" && ! "${SOMEWHERE_APPLE_TEAM_ID:-}" =~ ^[0-9A-Za-z]{10}$ ]]; then
+            echo "::warning::APPLE_TEAM_ID is unset or malformed: macOS self-update in this build fails closed."
+          fi
+          if [[ "$RUNNER_OS" == "Windows" && ! "${SOMEWHERE_WINDOWS_CERT_THUMBPRINT:-}" =~ ^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$ ]]; then
+            echo "::warning::WINDOWS_CERT_THUMBPRINT is unset or malformed: Windows self-update in this build fails closed."
+          fi
+          features=()
+          if [[ -n "${{ matrix.features }}" ]]; then features=(--features "${{ matrix.features }}"); fi
+          cargo build --locked --offline --release --target "${{ matrix.rust }}" "${features[@]}"
+
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          out="dist/somewhere-desktop-${{ steps.version.outputs.version }}-${{ matrix.target }}"
+          install -m 0755 "target/${{ matrix.rust }}/release/somewhere-desktop" "$out"
+          if [[ -n "${RELEASE_ED25519_PRIVATE_KEY:-}" ]]; then
+            umask 077
+            key_dir=$(mktemp -d)
+            trap 'rm -rf -- "$key_dir"' EXIT
+            printf '%s\n' "$RELEASE_ED25519_PRIVATE_KEY" >"$key_dir/key.pem"
+            unset RELEASE_ED25519_PRIVATE_KEY
+            bash scripts/sign-linux-artifact.sh "$out" "$key_dir/key.pem"
+          else
+            echo "::warning::RELEASE_ED25519_PRIVATE_KEY is not set: $out ships unsigned and Linux self-update will refuse it."
+          fi
+
+      - name: Import the Developer ID certificate
+        id: apple
+        if: runner.os == 'macOS'
+        env:
+          CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CERT:-}" || -z "${IDENTITY:-}" ]]; then
+            echo "::warning::No Developer ID certificate: the bundle is ad-hoc signed and macOS self-update will refuse it."
+            echo "identity=-" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          printf '%s' "$CERT" | base64 --decode >"$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
+          existing=()
+          while IFS= read -r line; do existing+=("$(printf '%s' "$line" | tr -d '" ')"); done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "identity=$IDENTITY" >>"$GITHUB_OUTPUT"
+
+      - name: Bundle, sign and notarize Somewhere.app
+        if: runner.os == 'macOS'
+        env:
+          IDENTITY: ${{ steps.apple.outputs.identity }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          app="$RUNNER_TEMP/bundle/Somewhere.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          install -m 0755 "target/${{ matrix.rust }}/release/somewhere-desktop" "$app/Contents/MacOS/somewhere-desktop"
+          icon_plist=""
+          if [[ -f assets/icons/Somewhere.icns ]]; then
+            cp assets/icons/Somewhere.icns "$app/Contents/Resources/Somewhere.icns"
+            icon_plist="<key>CFBundleIconFile</key><string>Somewhere</string>"
+          fi
+          cat >"$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key><string>Somewhere</string>
+            <key>CFBundleExecutable</key><string>somewhere-desktop</string>
+            ${icon_plist}
+            <key>CFBundleIdentifier</key><string>dev.fairlycertain.somewhere</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Somewhere</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+            <key>SWBuildSHA</key><string>${GITHUB_SHA::7}</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          if [[ "$IDENTITY" == "-" ]]; then
+            codesign --force --deep --identifier dev.fairlycertain.somewhere --sign - "$app"
+          else
+            codesign --force --deep --options runtime --timestamp --identifier dev.fairlycertain.somewhere --sign "$IDENTITY" "$app"
+          fi
+          codesign --verify --deep --strict "$app"
+          zip="dist/somewhere-desktop-${version}-${{ matrix.target }}.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          if [[ "$IDENTITY" != "-" && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+            xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "$app"
+            rm -f "$zip"
+            ditto -c -k --keepParent "$app" "$zip"
+          elif [[ "$IDENTITY" != "-" ]]; then
+            echo "::warning::Notarization credentials are not set: $zip is signed but not notarized."
+          fi
+
+      - name: Remove the release keychain
+        if: always() && runner.os == 'macOS'
+        run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.rust }}/release/somewhere-desktop.exe" "dist/somewhere-desktop-${{ steps.version.outputs.version }}-${{ matrix.target }}.exe"
+          echo "::warning::Windows Authenticode signing is not configured: Windows self-update will refuse this executable."
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write the catalogue entry and checksums
+        env:
+          ROLLOUT: ${{ github.event.inputs.rollout_percent || '100' }}
+          MIN_API: ${{ github.event.inputs.min_daemon_api || '' }}
+          REQUIRED: ${{ github.event.inputs.required || 'false' }}
+        run: |
+          set -euo pipefail
+          args=(--dist dist --version "$TAG" --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+                --notes-url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+                --rollout-percent "$ROLLOUT" --out dist/clients-somewhere-desktop.json)
+          if [[ -n "$MIN_API" ]]; then args+=(--min-daemon-api "$MIN_API"); fi
+          if [[ "$REQUIRED" == "true" ]]; then args+=(--required); fi
+          python3 -I scripts/test_release_catalog.py
+          python3 -I scripts/release-catalog.py "${args[@]}"
+          cat dist/clients-somewhere-desktop.json
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "Somewhere Desktop ${TAG#v}" --generate-notes --verify-tag --target "$SHA"
+          fi

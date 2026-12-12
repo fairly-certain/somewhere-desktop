@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, SegmentedControl, TextInput};
+use rune_kit::{Button, ButtonVariant, Callout, SegmentedControl, TextInput};
 
 use crate::format::format_status_pill;
 use crate::model::{MachineActivity, MachineInfo};
@@ -13,7 +13,7 @@ use crate::ui::shared::{
     card, field_group, neutral_badge, readiness_card, scroll_pane, selection_bar, status_pill,
     warning_banner,
 };
-use crate::ui::{decisions, icons, machine_controls, machine_tabs, onboarding};
+use crate::ui::{decisions, icons, machine_controls, machine_logs, machine_tabs, onboarding};
 
 fn machine_list_row(
     state: &AppState,
@@ -377,7 +377,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 machine_controls::controls_tab(state, m, activity.as_ref(), &machine_decisions, p)
             }
             MachineDetailTab::Access => machine_tabs::access_tab(state, m, p),
-            MachineDetailTab::Logs => machine_tabs::logs_tab(state, m, p),
+            MachineDetailTab::Logs => machine_logs::logs_tab(state, m, p),
             MachineDetailTab::Readiness => {
                 let is_local = m.is_local_owner(state.self_daemon_id());
                 let instance = m.provider_instance.clone();
@@ -449,37 +449,23 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 p,
             ));
         if !selected_in_filtered {
-            let colors = p.info_colors();
             detail_col_inner = detail_col_inner.child(
-                row()
-                    .key("machine-selection-filtered-banner")
+                Callout::info()
+                    .description(format!(
+                        "Showing {} — currently hidden by your list filter.",
+                        m.name
+                    ))
                     .role("status")
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(METRICS.gap_sm)
-                    .gap(METRICS.gap_sm)
-                    .items_center()
-                    .radius(p.k.radius.sm)
-                    .fill(colors.bg)
-                    .border(1.0, colors.border)
-                    .child(
-                        text(format!(
-                            "Showing {} — currently hidden by your list filter.",
-                            m.name
-                        ))
-                        .font(p.k.ty.small)
-                        .color(colors.fg)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .child(
+                    .trailing(
                         Button::new("Clear filter")
                             .variant(ButtonVariant::Outline)
                             .on_press(AppState::clear_machine_filters)
                             .build(p.k)
                             .key("machine-clear-filter-btn"),
-                    ),
+                    )
+                    .build(p.k)
+                    .key("machine-selection-filtered-banner")
+                    .min_w(0.0),
             );
         }
         detail_col_inner.child(tabs).child(scroll_pane(

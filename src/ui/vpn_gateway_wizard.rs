@@ -319,7 +319,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                         Button::new("Copy ACL snippet")
                             .variant(ButtonVariant::Neutral)
                             .icon(&icons::COPY)
-                            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
                                 tx.copy(TAILSCALE_ACL_SNIPPET.to_owned());
                                 s.set_toast("Copied Tailscale ACL snippet");
                             })
@@ -329,7 +329,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                     .child(
                         Button::new("Open Tailscale Tags ↗")
                             .variant(ButtonVariant::Outline)
-                            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            .on_press(|s: &mut AppState, tx: &mut Tx| {
                                 open_url(s, tx, TAILSCALE_TAGS_CONSOLE_URL);
                             })
                             .build(p.k)
@@ -399,7 +399,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Open Tailscale OAuth console ↗")
                         .variant(ButtonVariant::Outline)
-                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             open_url(s, tx, TAILSCALE_OAUTH_URL);
                         })
                         .build(p.k)
@@ -511,7 +511,7 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
                 Button::new("Copy helper upgrade command")
                     .variant(ButtonVariant::Contrast)
                     .icon(&icons::COPY)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
                         tx.copy(HELPER_UPGRADE_CMD.to_owned());
                         s.set_toast(format!("Copied: {HELPER_UPGRADE_CMD}"));
                     })

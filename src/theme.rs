@@ -75,6 +75,14 @@ impl Paint {
         self.k.c.bg_deep
     }
 
+    /// Translucent sidebar tint (`alpha < 1.0`) over [`rune::SystemMaterial::Sidebar`], so
+    /// Wayland compositor blur, Windows 11 Acrylic, and macOS vibrancy activate while keeping
+    /// sidebar text readable over varied wallpapers.
+    #[must_use]
+    pub(crate) fn bg_sidebar_material(self) -> Color {
+        self.k.c.bg_deep.alpha(if self.dark { 0.80 } else { 0.86 })
+    }
+
     #[must_use]
     pub(crate) fn bg_panel(self) -> Color {
         self.k.c.bg_base
@@ -98,6 +106,13 @@ impl Paint {
     #[must_use]
     pub(crate) fn border_strong(self) -> Color {
         self.k.c.border_strong
+    }
+
+    /// Contrasting outline for off-state switches (>= 3:1 WCAG 1.4.11 non-text contrast
+    /// against both `bg_panel` and `bg_subtle` in light and dark themes).
+    #[must_use]
+    pub(crate) fn switch_off_border(self) -> Color {
+        self.k.c.text_muted
     }
 
     #[must_use]

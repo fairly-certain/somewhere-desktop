@@ -434,6 +434,7 @@ impl AppState {
                         text: "VITE ready on http://0.0.0.0:3000/".into(),
                     },
                 ],
+                first_seq: 0,
             },
             ..Self::default()
         }

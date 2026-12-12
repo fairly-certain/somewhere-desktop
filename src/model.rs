@@ -4,10 +4,10 @@
 //! matching the Forge thin-client contract (`docs/proposals/clients/README.md`).
 
 /// Maximum log lines retained in the in-memory raw-output ring buffer.
-pub(crate) const MAX_LOG_LINES: usize = 300;
+pub(crate) const MAX_LOG_LINES: usize = 5_000;
 
 /// Maximum recent Operations displayed in the desktop journal list.
-pub(crate) const MAX_OPERATIONS: usize = 50;
+pub(crate) const MAX_OPERATIONS: usize = 500;
 
 /// High-level daemon socket status reflected from `forge-client-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,6 +472,9 @@ pub(crate) struct LogStreamState {
     pub(crate) follow: bool,
     pub(crate) status_note: String,
     pub(crate) lines: Vec<LogLine>,
+    /// Stream sequence number of `lines[0]`: lines dropped or cleared so far. Keys rows stably
+    /// (`first_seq + i`) so the virtual log list appends without rekeying and never reuses a key.
+    pub(crate) first_seq: u64,
 }
 
 impl LogStreamState {
@@ -479,7 +482,20 @@ impl LogStreamState {
         if self.lines.len() >= MAX_LOG_LINES {
             let overflow = self.lines.len() + 1 - MAX_LOG_LINES;
             self.lines.drain(0..overflow);
+            self.first_seq += overflow as u64;
         }
         self.lines.push(line);
+    }
+
+    /// Drops every line while keeping row keys unique across the cleared and new lines.
+    pub(crate) fn clear_lines(&mut self) {
+        self.first_seq += self.lines.len() as u64;
+        self.lines.clear();
+    }
+
+    /// Stable virtual-row key for line `i`.
+    #[must_use]
+    pub(crate) fn row_key(&self, i: usize) -> String {
+        format!("log-{}", self.first_seq + i as u64)
     }
 }

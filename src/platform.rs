@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 /// Desktop operating systems targeted by `somewhere-desktop`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum HostOs {
     MacOs,
     Linux,

@@ -14,6 +14,8 @@ mod errors;
 mod fixtures;
 mod fixtures_devices;
 mod fixtures_mesh;
+mod fixtures_updates;
+mod fleet;
 mod format;
 mod host_approvals;
 mod host_config;
@@ -37,8 +39,11 @@ mod secrets_actions;
 mod state;
 mod state_activity;
 mod state_logs;
+mod state_updates;
 mod theme;
 mod ui;
+mod updater;
+mod updates;
 mod vpn_discover;
 mod vpn_gateway;
 mod vpn_gateway_setup;
@@ -115,6 +120,14 @@ fn main() {
             *s = AppState::scene_windows_settings()
         }),
         ("offline", |s| *s = AppState::scene_offline()),
+        ("updates", |s| *s = AppState::scene_updates()),
+        ("fleet-convergence", |s| {
+            *s = AppState::scene_fleet_convergence()
+        }),
+        ("settings-updates", |s| {
+            *s = AppState::scene_linux_settings();
+            s.updates = crate::updates::UpdatesState::fixture();
+        }),
     ];
 
     if is_headless_cli() {
@@ -122,7 +135,7 @@ fn main() {
         return;
     }
 
-    let app = App::new(spec);
+    let app = App::new(spec).transparent(true);
     let handle = app.handle();
     let screen_surface = rune::NativeSurface::new();
     let socket_path = platform::resolve_socket_path();

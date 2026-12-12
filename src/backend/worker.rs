@@ -1,13 +1,13 @@
 //! Background `forge-client-core` worker event loop and auto-dismiss timer scheduling.
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 
 use crate::backend::custody;
-use crate::backend::listeners::{RawLogListener, ViewListener};
+use crate::backend::listeners::RawLogListener;
 use crate::backend::repair;
 use crate::backend::worker_submit::{clear_pending_submit, handle_submit_intent};
 use crate::backend::{
@@ -19,62 +19,21 @@ use crate::state::AppState;
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "local UI toast and copied-indicator auto-dismiss deadlines in desktop client worker"
+    reason = "local desktop worker deadlines for notices and screen startup"
 )]
-fn now_monotonic() -> Instant {
+pub(super) fn now_monotonic() -> Instant {
     Instant::now()
-}
-
-fn trigger_auxiliary_observes(core: &Arc<Core>) {
-    drop(core.submit(sw_names::VPN_PROFILES_OBSERVE_V1.into(), "{}".into(), None));
-    drop(core.submit(
-        crate::vpn_gateway::CAP_VPN_PACKS_OBSERVE.into(),
-        "{}".into(),
-        None,
-    ));
-    drop(core.submit(
-        crate::secrets::CAP_SECRETS_PROVIDERS_OBSERVE.into(),
-        "{}".into(),
-        None,
-    ));
-    drop(core.submit(
-        crate::secrets::CAP_SECRETS_BINDINGS_OBSERVE.into(),
-        "{}".into(),
-        None,
-    ));
-}
-
-fn attach_view_subs(
-    core: &Arc<Core>,
-    app: &AppHandle<AppState>,
-    worker_tx: &mpsc::Sender<BackendCommand>,
-    view_subs: &mut Vec<Arc<Subscription>>,
-) {
-    if !view_subs.is_empty() {
-        return;
-    }
-    for view_name in views::LIVE_VIEW_NAMES {
-        let listener = Arc::new(ViewListener {
-            view_name: view_name.into(),
-            core: core.clone(),
-            app: app.clone(),
-            worker_tx: worker_tx.clone(),
-            refresh_guard: Mutex::new(()),
-        });
-        view_subs.push(core.subscribe(view_name.into(), None, listener));
-    }
-    trigger_auxiliary_observes(core);
 }
 
 fn ensure_core(
     config: &CoreConfig,
     core_slot: &mut Option<Arc<Core>>,
-    view_subs: &mut Vec<Arc<Subscription>>,
+    view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
     app: &AppHandle<AppState>,
     worker_tx: &mpsc::Sender<BackendCommand>,
 ) -> Option<Arc<Core>> {
     if let Some(existing) = core_slot.as_ref() {
-        attach_view_subs(existing, app, worker_tx, view_subs);
+        views::attach_view_subs(existing, app, worker_tx, view_subs);
         return Some(existing.clone());
     }
     match repair::open_core_with_recovery(config) {
@@ -93,7 +52,7 @@ fn ensure_core(
                 );
             }
             probe_and_refresh(&core, app);
-            attach_view_subs(&core, app, worker_tx, view_subs);
+            views::attach_view_subs(&core, app, worker_tx, view_subs);
             *core_slot = Some(core.clone());
             Some(core)
         }
@@ -117,7 +76,7 @@ pub(crate) fn run_worker(
     screen_surface: Option<NativeSurface>,
 ) {
     let mut core_slot: Option<Arc<Core>> = None;
-    let mut view_subs: Vec<Arc<Subscription>> = Vec::new();
+    let mut view_subs: Vec<(&'static str, Arc<Subscription>)> = Vec::new();
     repair::load_host_config_into(&app);
     let _ = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
 
@@ -129,6 +88,10 @@ pub(crate) fn run_worker(
         app.clone(),
         screen_surface,
     ));
+    let update_worker = super::updates_worker::UpdateWorker::start(
+        app.clone(),
+        std::path::PathBuf::from(&config.store_path),
+    );
     let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
     let mut presleep_woke = false;
 
@@ -250,13 +213,13 @@ pub(crate) fn run_worker(
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    trigger_auxiliary_observes(&core);
+                    views::trigger_auxiliary_observes(&core);
                 }
             }
             BackendCommand::RepairDaemon => {
                 match repair::start_or_repair_daemon(&config.store_path) {
                     Ok(msg) => {
-                        for sub in view_subs.drain(..) {
+                        for (_, sub) in view_subs.drain(..) {
                             sub.cancel();
                         }
                         if let Some(core) =
@@ -444,7 +407,7 @@ pub(crate) fn run_worker(
                     s.logs.machine = Some(mk);
                     s.logs.active = true;
                     s.logs.follow = follow;
-                    s.logs.lines.clear();
+                    s.logs.clear_lines();
                     s.logs.status_note = "Streaming live output…".into();
                 });
                 let query = OutputQuery {
@@ -592,6 +555,18 @@ pub(crate) fn run_worker(
                 let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
                 custody::handle(cmd, &device_worker, core, &app, &config.store_path);
             }
+            BackendCommand::Update(cmd) => {
+                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                let cx = super::updates::HandleCx {
+                    core,
+                    app: &app,
+                    worker_tx: &worker_tx,
+                    op_subs: &mut op_subs,
+                    store_path: &config.store_path,
+                    updater: &update_worker,
+                };
+                super::updates::handle(cmd, cx);
+            }
             BackendCommand::Shutdown => break,
         }
     }
@@ -604,7 +579,7 @@ pub(crate) fn run_worker(
     if let Some(prev) = active_logs.take() {
         prev.cancel();
     }
-    for sub in view_subs {
+    for (_, sub) in view_subs {
         sub.cancel();
     }
     for sub in op_subs {

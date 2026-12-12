@@ -283,7 +283,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     } else {
                         &icons::COPY
                     })
-                    .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         tx.copy(diag_text.clone());
                         s.mark_copied("settings-copy-diagnostics");
                     })
@@ -411,6 +411,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .min_w(0.0)
             .gap(METRICS.gap_md)
             .child(appearance)
+            .children(crate::ui::settings_updates::updates_card(state, p))
             .child(cap_card),
         SettingsPane::Approvals => col()
             .w_full()

@@ -11,6 +11,7 @@ mod devices_screen_input;
 mod icons;
 mod machine_controls;
 mod machine_ingress;
+mod machine_logs;
 mod machine_tabs;
 mod machines;
 mod notice;
@@ -25,9 +26,13 @@ mod settings;
 mod settings_config;
 mod settings_secrets;
 mod settings_secrets_forms;
+mod settings_updates;
 mod shared;
 mod sharing;
 mod sidebar;
+mod sidebar_update;
+mod updates;
+mod updates_fleet;
 mod vpn;
 mod vpn_discover;
 mod vpn_gateway;
@@ -36,7 +41,7 @@ mod vpn_profile_form;
 mod vpn_profiles;
 mod workspace_scope;
 
-use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, row};
+use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, col, row};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
@@ -86,6 +91,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         if let Some(worker) = &state.backend {
             worker.send(crate::backend::BackendCommand::RefreshDeviceSeats);
         }
+        return true;
+    }
+    if ev.is_command('9') {
+        state.section = Section::Updates;
         return true;
     }
     if ev.is_command(',') {
@@ -152,17 +161,25 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut layer = Vec::new();
     let hover_anim = Anim::new(Curve::tween(0.10, Easing::EASE));
 
+    let content_shell = col()
+        .key("content-shell")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(p.bg_shell())
+        .py(METRICS.gap_sm)
+        .pr(METRICS.gap_sm)
+        .child(panes::view(state, cx, p, &mut layer));
+
     let shell = row()
         .key("shell")
         .w_full()
         .h_full()
-        .fill(p.bg_shell())
-        .padding(METRICS.gap_sm)
-        .gap(METRICS.gap_sm)
         .hover_motion_within(hover_anim, hover_anim)
         .on_key_preview(handle_global_shortcut)
         .child(sidebar::view(state, p))
-        .child(panes::view(state, p, &mut layer));
+        .child(content_shell);
 
     rune_kit::root(shell, layer)
 }
@@ -1519,7 +1536,7 @@ mod tests {
         };
 
         type SceneFactory = (&'static str, fn() -> AppState);
-        let scenes: [SceneFactory; 17] = [
+        let scenes: [SceneFactory; 19] = [
             ("overview", AppState::scene_overview),
             ("machines", AppState::scene_machines),
             ("machines-controls", AppState::scene_machines_controls),
@@ -1537,6 +1554,8 @@ mod tests {
             ("linux-settings", AppState::scene_linux_settings),
             ("windows-settings", AppState::scene_windows_settings),
             ("offline", AppState::scene_offline),
+            ("updates", AppState::scene_updates),
+            ("fleet-convergence", AppState::scene_fleet_convergence),
         ];
         for (scene_name, make_scene) in scenes {
             for dark in [true, false] {
@@ -2174,6 +2193,54 @@ mod tests {
     }
 
     #[test]
+    fn screen_viewer_resizes_with_devices_pane_and_maps_pointer_to_remote_screen() {
+        use plugged_in_protocol::InputKind;
+
+        let mut state = AppState::scene_devices_screen();
+        state.devices.active_screen_session = None;
+        let mut rt = Runtime::new(state, view, (860.0, 560.0), Env::new(true, 2.0));
+        let mut canvas_sizes = Vec::new();
+
+        for size in [(860.0, 560.0), (1440.0, 960.0), (1440.0, 560.0)] {
+            rt.set_viewport(size, 2.0);
+            for _ in 0..3 {
+                rt.frame(0.0);
+            }
+            let (canvas, _) = rt
+                .presented("devices-screen-canvas")
+                .expect("screen canvas");
+            let (pane, _) = rt.presented("content-scroll-area").expect("Devices pane");
+            assert!(canvas[0] >= pane[0] && canvas[0] + canvas[2] <= pane[0] + pane[2] + 0.5);
+            assert!(
+                canvas[1] >= pane[1] && canvas[1] + canvas[3] <= pane[1] + pane[3] + 0.5,
+                "window {size:?} placed canvas {canvas:?} outside pane {pane:?}"
+            );
+            canvas_sizes.push([canvas[2], canvas[3]]);
+
+            // The test stream is 16:9. Point three quarters down the fitted picture.
+            let picture_height = canvas[3].min(canvas[2] * 9.0 / 16.0);
+            let x = canvas[0] + canvas[2] * 0.5;
+            let y = canvas[1] + canvas[3] * 0.5 + picture_height * 0.25;
+            rt.state.devices.screen_viewer.input_sink.clear_recorded();
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            let event = rt
+                .state
+                .devices
+                .screen_viewer
+                .input_sink
+                .last_event()
+                .unwrap_or_else(|| panic!("window {size:?} did not forward pointer at ({x}, {y})"));
+            assert_eq!(event.kind, InputKind::MouseAbs);
+            assert!(event.val_a.abs_diff(32768) <= 64);
+            assert!(event.val_b.abs_diff(49151) <= 128);
+        }
+
+        assert!(canvas_sizes[1][0] > canvas_sizes[0][0]);
+        assert!(canvas_sizes[1][1] > canvas_sizes[2][1] + 200.0);
+    }
+
+    #[test]
     fn screen_control_pause_fires_release_all_suppresses_input_and_honors_focus_lost() {
         use plugged_in_protocol::InputKind;
         use rune::{PhysicalInput, PhysicalKeyCode, WheelEvent};
@@ -2502,3 +2569,6 @@ mod tests {
         assert!(rt.state.devices.screen_viewer.can_send_input());
     }
 }
+
+#[cfg(test)]
+mod rune_adoption_tests;
