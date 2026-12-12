@@ -12,9 +12,8 @@ fn validate_pin_hex(hex_str: &str) -> Result<(), String> {
     if s.len() != 64 {
         return Err(format!("expected 64 hex chars, got {}", s.len()));
     }
-    for idx in (0..64).step_by(2) {
-        u8::from_str_radix(&s[idx..idx + 2], 16)
-            .map_err(|e| format!("invalid hex byte at {idx}: {e}"))?;
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected a hexadecimal pin".into());
     }
     Ok(())
 }
@@ -50,7 +49,7 @@ pub(crate) struct ParsedScreenStart {
 /// `POST /v1/devices/screen/start` under Seat Wire Protocol v2 (ADR-004).
 ///
 /// Fails closed on legacy `protocol_version < 2`, missing/mismatched `viewer_grant`, invalid
-/// 32-hex `session_binding_token`, or empty `VO`/`VI` candidates for `ViewerDialsHost`. Orders
+/// 32-hex `session_binding_token`, or no route for `ViewerDialsHost`. Orders
 /// both `control_candidates` and `media_candidates` with `DirectLan` before `Tailscale`, and
 /// clamps `viewer_grant.permissions` against requested and host-authoritative interaction flags.
 pub(crate) fn parse_screen_start_response(
@@ -112,6 +111,14 @@ pub(crate) fn parse_screen_start_response(
         ));
     }
     let cleanup_sid = Some(resolved_session_id.clone());
+
+    if answer.session_id != resolved_session_id {
+        return Err((
+            cleanup_peer,
+            cleanup_sid,
+            "answer session_id mismatch".into(),
+        ));
+    }
 
     if answer.protocol_version < SEAT_PROTOCOL_VERSION {
         return Err((
@@ -176,16 +183,33 @@ pub(crate) fn parse_screen_start_response(
 
     grant.control_candidates = sort_lan_before_tailscale(&grant.control_candidates);
     grant.media_candidates = sort_lan_before_tailscale(&grant.media_candidates);
-    if grant.direction == ScreenDialDirection::ViewerDialsHost
-        && (grant.control_candidates.is_empty() || grant.media_candidates.is_empty())
-    {
-        return Err((
-            cleanup_peer,
-            cleanup_sid,
-            format!(
-                "peer {peer_label} returned incomplete dual-channel (VO+VI) QUIC candidates for screen sharing"
-            ),
-        ));
+    if grant.direction == ScreenDialDirection::ViewerDialsHost {
+        // The daemon may legitimately strip every direct address. Use the same
+        // dialability rules as PinnedViewerConfig, including descriptor fallback.
+        if let Some(endpoints) = grant.iroh.as_ref() {
+            let relay = grant.relay.as_ref();
+            if relay.is_some_and(|r| r.validate().is_err())
+                || endpoints
+                    .clone()
+                    .with_relay_fallback(relay)
+                    .validate_dialable()
+                    .is_err()
+            {
+                return Err((
+                    cleanup_peer,
+                    cleanup_sid,
+                    "Invalid iroh screen route".into(),
+                ));
+            }
+        } else if grant.control_candidates.is_empty() || grant.media_candidates.is_empty() {
+            return Err((
+                cleanup_peer,
+                cleanup_sid,
+                format!(
+                    "peer {peer_label} returned incomplete dual-channel (VO+VI) QUIC candidates for screen sharing"
+                ),
+            ));
+        }
     }
 
     let effective_interactive = requested_allow_input
@@ -327,6 +351,35 @@ mod tests {
             parse_screen_start_response(&no_media, "01MAYBEPEER", "maybe", false).unwrap_err();
         assert_eq!(nm_err.1.as_deref(), Some("screen-42"));
         assert!(nm_err.2.contains("incomplete dual-channel"));
+    }
+
+    #[test]
+    fn relay_grants_require_a_dialable_pair_and_keep_view_only_scope() {
+        let empty = serde_json::json!([]);
+        let mut raw: Value =
+            serde_json::from_str(&sample_v2_response(2, true, empty.clone(), empty)).unwrap();
+        raw["viewer_grant"]["iroh"] = serde_json::json!({
+            "vo_endpoint_id": "c".repeat(64), "vi_endpoint_id": "d".repeat(64),
+            "relay_urls": ["https://relay.example.org"]
+        });
+        let parse = |v: &Value| parse_screen_start_response(&v.to_string(), "peer", "label", false);
+        let parsed = parse(&raw).expect("iroh is a complete route");
+        assert_eq!(parsed.viewer_grant.permissions, ScreenPermission::ViewOnly);
+        assert!(!parsed.allow_input);
+        raw["viewer_grant"]["iroh"]["relay_urls"] = serde_json::json!([]);
+        assert!(parse(&raw).is_err());
+        let direct = serde_json::json!([{"addr":"192.168.1.1:5001", "kind":"direct_lan"}]);
+        raw["viewer_grant"]["control_candidates"] = direct.clone();
+        raw["viewer_grant"]["media_candidates"] = direct;
+        raw["viewer_grant"]["iroh"]["relay_urls"] =
+            serde_json::json!(["https://relay.example.org"]);
+        assert!(parse(&raw).is_ok());
+        raw["viewer_grant"]["iroh"]["vi_endpoint_id"] = Value::String("c".repeat(64));
+        let (_, cleanup, reason) = parse(&raw).unwrap_err();
+        assert_eq!(cleanup.as_deref(), Some("screen-42"));
+        assert!(reason.contains("iroh"));
+        raw["answer"]["session_id"] = Value::String("another-attempt".into());
+        assert!(parse(&raw).unwrap_err().2.contains("session_id mismatch"));
     }
 
     #[test]
