@@ -142,3 +142,29 @@ physical scanout. A simulated tier hides the live carrier in this record.
 Stop acknowledgement describes the daemon response. Verify host release
 independently. Only the attempt object has this reduced set of fields. Treat
 the rest of the bundle and other application logs as private.
+
+### Verify a synthetic session between enrolled machines
+
+Use an idle test pair with no existing viewer on either machine. The daemon
+can replace an existing locally owned view. The script only checks occupancy
+visible in the seat descriptor. Both machines need a running agent, existing
+authorisation and the standard local daemon socket. The viewer also needs
+`plugged-in-bench` on PATH with pinned sessions and test-card readback.
+
+Start the read-only witness on the host. It prints a host digest and watches
+for up to 45 seconds. Run the viewer command on the other machine with that
+digest while the witness is running.
+
+```sh
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --witness
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --peer-sha256 HOST_DIGEST
+```
+
+Require both final records to pass and both `session_sha256` values to match.
+The viewer requests only a synthetic card with view-only permission and an
+idle workload. It checks matching trace frame IDs, zero injected sequence and
+a readable barcode. It passes the grant over stdin and sends a session-specific
+stop in cleanup. A lost start reply without an ID leaves cleanup unconfirmed.
+The host checks the sampled media carrier, sent frames and seat release.
+The viewer's diagnostic route may differ. The two clocks have separate origins.
+A headless presentation says nothing about window visibility or real capture.
