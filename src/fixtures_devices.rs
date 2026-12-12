@@ -344,6 +344,14 @@ impl AppState {
         s
     }
 
+    /// Studio Mac views us while mouse sharing points at a different peer.
+    #[cfg(test)]
+    pub(crate) fn scene_devices_host_only() -> Self {
+        let mut s = Self::scene_devices_screen();
+        s.devices.screen_viewer = ScreenViewerState::default();
+        s
+    }
+
     /// Relayed screen session in default-on `CappedRecovery` (`Relayed · Low-Bandwidth`) with
     /// the 10 Hz Live Waterfall & Stress Suite HUD open.
     #[must_use]

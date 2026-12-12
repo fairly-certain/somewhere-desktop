@@ -1938,6 +1938,33 @@ mod tests {
     }
 
     #[test]
+    fn devices_host_reverse_view_is_explicit_view_only_and_stops_independently() {
+        let mut rt = Runtime::new(
+            AppState::scene_devices_host_only(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(!rt.state.devices.screen_viewer.active);
+        assert!(rt.state.devices.screen_interactive_requested);
+        assert!(rt.find("devices-host-mirror-warning").is_some());
+        click(&mut rt, "devices-host-view-screen");
+        let viewer = &rt.state.devices.screen_viewer;
+        assert!(viewer.is_viewing_peer("01STUDIOMAC0000000000000000"));
+        assert!(!viewer.allow_input);
+        assert!(rt.state.devices.screen_interactive_requested);
+        assert!(rt.find("devices-host-view-screen").is_none());
+        assert!(rt.find("devices-host-mirror-warning").is_some());
+        click(&mut rt, "devices-screen-stop-viewing");
+        assert!(rt.state.devices.active_screen_session.is_some());
+        click(&mut rt, "devices-host-view-screen");
+        click(&mut rt, "devices-host-screen-stop");
+        assert!(rt.state.devices.active_screen_session.is_none());
+        assert!(rt.state.devices.screen_viewer.active);
+    }
+
+    #[test]
     fn devices_screen_viewer_host_banner_and_peer_buttons_work() {
         let mut rt = Runtime::new(
             AppState::scene_devices_screen(),
@@ -1948,6 +1975,7 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("devices-host-screen-banner").is_some());
+        assert!(rt.find("devices-host-view-screen").is_none());
         assert!(rt.find("devices-host-screen-stop").is_some());
         assert!(rt.find("devices-screen-viewer-card").is_some());
         assert!(rt.find("devices-screen-canvas").is_some());
