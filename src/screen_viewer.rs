@@ -439,8 +439,12 @@ impl ActivePinnedViewer {
             })
         };
         check_grant()?;
-        let cfg = match PinnedViewerConfig::from_grant(&parsed.viewer_grant, transport) {
-            Ok(cfg) => cfg,
+        let cfg = match PinnedViewerConfig::from_grant_with_network(
+            &parsed.viewer_grant,
+            transport,
+            Some(plugged_in_platform::NetworkCoordinator::system()),
+        ) {
+            Ok(cfg) => cfg.with_power(plugged_in_platform::PowerCoordinator::system()),
             Err(msg) => {
                 attempt.rolled_back(
                     core.devices_screen_stop(Some(parsed.peer_daemon), Some(parsed.session_id))
