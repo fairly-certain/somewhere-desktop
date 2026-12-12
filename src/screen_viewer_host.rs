@@ -85,20 +85,26 @@ pub(super) struct SomewhereScreenHost {
 
 impl SomewhereScreenHost {
     pub(super) fn confirm_presented(&self, frame_id: u32, drawn: Instant, completed: Instant) {
-        if self.intentional_shutdown.load(Ordering::Acquire)
-            || self.attempt.cancelled()
-            || !self.attempt.receiver().frames.complete(frame_id, drawn)
-        {
-            return;
-        }
-        // Match the bridge's monotonic clock conversion, including delayed GPU readback.
-        let lag = u64::try_from(completed.elapsed().as_micros()).unwrap_or(0);
-        let at_us = now_monotonic_us().saturating_sub(lag);
-        // A draw can complete before push_frame returns. It proves submission too.
-        if !self.attempt.has_submitted() {
-            self.attempt.submitted(at_us);
-        }
-        let first = self.attempt.present(frame_id, at_us);
+        self.record_render(frame_id, |frames| {
+            frames.complete(frame_id, drawn, completed)
+        });
+    }
+
+    fn record_render(
+        &self,
+        frame_id: u32,
+        update: impl FnOnce(&mut crate::screen_viewer::presentation::Presentations) -> Option<u64>,
+    ) {
+        let (at_us, first) = {
+            let mut receiver = self.attempt.receiver();
+            if self.intentional_shutdown.load(Ordering::Acquire) || self.attempt.cancelled() {
+                return;
+            }
+            let Some(at_us) = update(&mut receiver.frames) else {
+                return;
+            };
+            (at_us, self.attempt.present(frame_id, at_us))
+        };
         if let Some(viewer) = self
             .viewer
             .lock()
@@ -136,12 +142,11 @@ impl ScreenShareHost for SomewhereScreenHost {
         if video {
             self.attempt.decoded();
         }
-        let mut first_push = None;
+        let mut push_start = None;
         let push_res = bridge_slot.resolve().and_then(|bridge| {
             if video {
-                if !self.attempt.has_submitted() {
-                    first_push = Some(now_monotonic_us());
-                }
+                let start_us = now_monotonic_us();
+                push_start = Some(start_us);
                 #[allow(
                     clippy::disallowed_methods,
                     reason = "compare with Rune FrameTiming::submitted_at"
@@ -149,30 +154,33 @@ impl ScreenShareHost for SomewhereScreenHost {
                 self.attempt
                     .receiver()
                     .frames
-                    .begin(frame.frame_id, Instant::now());
+                    .begin(frame.frame_id, Instant::now(), start_us);
             }
             bridge.push_frame(&self.surface, frame)
         });
         match push_res {
             Ok(res) => {
-                if let Some(start_us) = first_push {
-                    self.attempt.submitted(start_us);
-                    let owner = Arc::clone(&self.attempt);
-                    let w = frame.width;
-                    let h = frame.height;
-                    self.app.update(move |s, _tx| {
-                        let sv = &mut s.devices.screen_viewer;
-                        if sv.owns(&owner) {
-                            if w > 0 && h > 0 {
-                                sv.width = w;
-                                sv.height = h;
+                if let Some(start_us) = push_start {
+                    let first = self.attempt.submitted(start_us);
+                    self.record_render(frame.frame_id, |frames| frames.accepted(frame.frame_id));
+                    if first {
+                        let owner = Arc::clone(&self.attempt);
+                        let w = frame.width;
+                        let h = frame.height;
+                        self.app.update(move |s, _tx| {
+                            let sv = &mut s.devices.screen_viewer;
+                            if sv.owns(&owner) {
+                                if w > 0 && h > 0 {
+                                    sv.width = w;
+                                    sv.height = h;
+                                }
+                                if sv.frames_rendered == 0 {
+                                    sv.connecting = true;
+                                    sv.status_label = "Waiting for GPU".into();
+                                }
                             }
-                            if sv.frames_rendered == 0 {
-                                sv.connecting = true;
-                                sv.status_label = "Waiting for display".into();
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
                 // The decoder treats false as a dropped push. Only the Rune callback
                 // counts towards the viewer's displayed frames and input gate.

@@ -2,43 +2,75 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+#[derive(Debug)]
+struct Pending {
+    id: u32,
+    start: Instant,
+    start_us: u64,
+    accepted: bool,
+    early_us: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Presentations {
     // Rune can skip intermediate frames. Bound memory even if the window stays hidden.
-    pending: VecDeque<(u32, Instant)>,
+    pending: VecDeque<Pending>,
     pub(crate) completed: u64,
 }
 
 impl Presentations {
-    // Register before push_bytes wakes Rune. A static screen may only get one callback,
-    // and that callback can race the return from push_frame.
-    pub(crate) fn begin(&mut self, id: u32, start: Instant) {
+    // Register before push_bytes wakes Rune. A static screen may only get one callback.
+    pub(crate) fn begin(&mut self, id: u32, start: Instant, start_us: u64) {
         if id == 0 {
             return;
         }
         if self.pending.len() == 128 {
             self.pending.pop_front();
         }
-        self.pending.push_back((id, start));
+        self.pending.push_back(Pending {
+            id,
+            start,
+            start_us,
+            accepted: false,
+            early_us: None,
+        });
     }
 
     pub(crate) fn failed(&mut self, id: u32) {
-        self.pending.retain(|&(pending, _)| pending != id);
+        self.pending.retain(|pending| pending.id != id);
     }
 
-    pub(crate) fn complete(&mut self, id: u32, drawn: Instant) -> bool {
-        // clear() drops the latest image but cannot retract an in-flight draw.
-        // Its completion can reach the new observer even when frame IDs restart.
-        let Some(index) = self
-            .pending
-            .iter()
-            .position(|&(pending, start)| pending == id && drawn >= start)
-        else {
-            return false;
-        };
+    // Only the second of push success and render completion releases the timestamp.
+    pub(crate) fn accepted(&mut self, id: u32) -> Option<u64> {
+        let index = self.pending.iter().rposition(|p| p.id == id)?;
+        let pending = self.pending.get_mut(index)?;
+        pending.accepted = true;
+        let at_us = pending.early_us?;
         self.pending.remove(index);
         self.completed += 1;
-        true
+        Some(at_us)
+    }
+
+    pub(crate) fn complete(&mut self, id: u32, drawn: Instant, completed: Instant) -> Option<u64> {
+        // clear() cannot retract an in-flight draw from a previous attempt using this ID.
+        let index = self
+            .pending
+            .iter()
+            .rposition(|p| p.id == id && drawn >= p.start)?;
+        let pending = self.pending.get_mut(index)?;
+        if completed < drawn {
+            return None;
+        }
+        // Anchor Rune's Instant to the media clock at push, independent of callback delay.
+        let delta = u64::try_from(completed.duration_since(pending.start).as_micros()).ok()?;
+        let at_us = pending.start_us.checked_add(delta)?;
+        if !pending.accepted {
+            pending.early_us.get_or_insert(at_us);
+            return None;
+        }
+        self.pending.remove(index);
+        self.completed += 1;
+        Some(at_us)
     }
 }
 
@@ -53,30 +85,51 @@ mod tests {
         let old = Instant::now();
         let retry = old + Duration::from_secs(1);
         let mut frames = Presentations::default();
-        frames.begin(0, retry);
-        frames.begin(7, retry);
-        assert!(!frames.complete(0, retry));
-        assert!(!frames.complete(7, old));
-        assert!(!frames.complete(8, retry));
+        frames.begin(0, retry, 100);
+        frames.begin(7, retry, 100);
+        assert_eq!(frames.accepted(7), None);
+        assert_eq!(frames.complete(0, retry, retry), None);
+        assert_eq!(frames.complete(7, old, retry), None);
+        assert_eq!(frames.complete(7, retry, old), None);
+        assert_eq!(frames.complete(8, retry, retry), None);
         assert_eq!(frames.completed, 0);
-        assert!(frames.complete(7, retry));
-        assert!(!frames.complete(7, retry + Duration::from_secs(1)));
+        assert_eq!(frames.complete(7, retry, retry), Some(100));
+        assert_eq!(frames.complete(7, retry, retry), None);
         assert_eq!(frames.completed, 1);
     }
 
     #[test]
     #[allow(clippy::disallowed_methods)]
-    fn failed_and_skipped_pushes_do_not_count_or_block_later_frames() {
+    fn early_completion_needs_a_successful_push_and_keeps_the_first_timestamp() {
+        let t = Instant::now();
+        let mut frames = Presentations::default();
+        for id in [1, 2] {
+            frames.begin(id, t, 100);
+            assert_eq!(frames.complete(id, t, t + Duration::from_micros(17)), None);
+            assert_eq!(frames.complete(id, t, t + Duration::from_micros(23)), None);
+            assert_eq!(frames.completed, 0);
+            if id == 1 {
+                frames.failed(id);
+                assert_eq!(frames.complete(id, t, t), None);
+            }
+        }
+        assert_eq!(frames.accepted(2), Some(117));
+        assert_eq!(frames.complete(2, t, t), None);
+        assert_eq!(frames.completed, 1);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn skipped_pushes_do_not_block_later_frames() {
         let mut frames = Presentations::default();
         let t = Instant::now();
         for id in 1..=200 {
-            frames.begin(id, t);
+            frames.begin(id, t, 100);
+            assert_eq!(frames.accepted(id), None);
         }
-        frames.failed(200);
-        assert!(!frames.complete(200, t));
-        assert!(!frames.complete(1, t));
-        assert!(frames.complete(199, t));
-        assert!(frames.complete(198, t));
+        assert_eq!(frames.complete(1, t, t), None);
+        assert_eq!(frames.complete(199, t, t), Some(100));
+        assert_eq!(frames.complete(198, t, t), Some(100));
         assert_eq!(frames.completed, 2);
     }
 }

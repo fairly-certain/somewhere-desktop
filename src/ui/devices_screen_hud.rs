@@ -391,7 +391,8 @@ mod tests {
         let t = Instant::now();
         {
             let mut receiver = attempt.receiver();
-            receiver.frames.begin(7, t);
+            receiver.frames.begin(7, t, 100);
+            assert_eq!(receiver.frames.accepted(7), None);
             let health = receiver.health.as_mut().expect("started");
             health.stats(5, 0, true, 2.125, 0.0);
             health.control_rtt_ms = Some(0.0);
@@ -409,8 +410,8 @@ mod tests {
         }
         assert_eq!(attempt.snapshot()["receiver"]["gpu_confirmed"], 0);
         assert!(!sv.can_send_input());
-        assert!(attempt.receiver().frames.complete(7, t));
-        assert!(!attempt.receiver().frames.complete(7, t));
+        assert_eq!(attempt.receiver().frames.complete(7, t, t), Some(100));
+        assert_eq!(attempt.receiver().frames.complete(7, t, t), None);
         let line = receiver_line(attempt.receiver().snapshot());
         let export = &attempt.snapshot()["receiver"];
         assert!(line.contains(

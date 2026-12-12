@@ -136,11 +136,9 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
 fn viewer_status_colors(sv: &ScreenViewerState, p: Paint) -> rune_kit::StateColors {
     match sv.status_label.as_str() {
         "Live" => p.success_colors(),
-        "Connecting"
-        | "Waiting for video"
-        | "Waiting for display"
-        | "Degraded"
-        | "Disconnected" => p.warning_colors(),
+        "Connecting" | "Waiting for video" | "Waiting for GPU" | "Degraded" | "Disconnected" => {
+            p.warning_colors()
+        }
         _ => p.info_colors(),
     }
 }
