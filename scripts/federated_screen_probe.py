@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import http.client
+import itertools
 import json
 import math
 import os
@@ -133,8 +134,44 @@ def check_image(report):
     require(finite(ssim) and 0.97 <= ssim <= 1, "ssim_failed_or_unavailable")
 
 
+def timing_summary(frames, presented):
+    """Only matched frames and the viewer's monotonic clock. No host clock offset."""
+    calls = []
+    receive = []
+    for frame in presented:
+        first, call = frames[frame]
+        if type(call) is not int or not 0 < call < 2**64:
+            continue
+        calls.append(call)
+        if type(first) is int and 0 < first <= call:
+            receive.append(call - first)
+    calls.sort()
+    gaps = [b - a for a, b in itertools.pairwise(calls)]
+
+    def summary(samples):
+        if not samples:
+            return None
+        samples.sort()
+        return {
+            "samples": len(samples),
+            "p50": samples[(len(samples) - 1) // 2],
+            "p95": samples[(95 * len(samples) - 1) // 100],
+            "max": samples[-1],
+        }
+
+    # A missing timestamp would turn a recording gap into an apparent video stall.
+    complete = len(calls) == len(presented)
+    span = calls[-1] - calls[0] if complete and calls else 0
+    return {
+        "timed_frames": len(calls),
+        "first_to_last_fps": round(len(gaps) * 1_000_000 / span, 2) if span else None,
+        "present_call_gap_us": summary(gaps) if complete else None,
+        "first_slice_to_present_call_us": summary(receive),
+    }
+
+
 def analyse(trace, report):
-    frames, presented = set(), set()
+    frames, presented = {}, set()
     for line in trace:
         row = json.loads(line, object_pairs_hook=unique_object)
         if row.get("role") != "viewer":
@@ -183,11 +220,19 @@ def analyse(trace, report):
                 seq = event.get("last_injected_input_seq")
                 require(type(seq) is int and seq == 0, "input_or_missing_metadata")
                 if frame:
-                    frames.add(frame)
+                    frames.setdefault(
+                        frame,
+                        (
+                            event.get("viewer_first_slice_us"),
+                            event.get("viewer_present_call_us"),
+                        ),
+                    )
             elif frame:
                 presented.add(frame)
-    report.update(decoded=len(frames), headless_presented=len(frames & presented))
-    require(frames & presented, "no_presented_frame")
+    matched = presented.intersection(frames)
+    report.update(decoded=len(frames), headless_presented=len(matched))
+    require(matched, "no_presented_frame")
+    report["viewer_timing"] = timing_summary(frames, matched)
     report["last_injected_input_seq"] = 0
     check_image(report)
 

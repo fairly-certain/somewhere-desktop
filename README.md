@@ -224,6 +224,11 @@ IDs, zero injected input, a valid barcode, finite PSNR ≥ 38 dB and SSIM ≥ 0.
 and no readback error. To diagnose a failed image, the viewer also records
 luma PSNR, text PSNR and SSIM, maximum colour bar error and mean chroma
 delta when available. Missing diagnostics are null and cannot override a failure.
+The `viewer_timing` field uses distinct matched frame IDs and the viewer clock
+only. It reports the rate between the first and last headless presentation
+calls, gaps between calls and time from first received slice to the call.
+The rate and gaps are null if any matched frame lacks a call timestamp.
+These measurements exclude startup, the earlier network transit and physical scanout.
 Cleanup requires a clean Stop reply for the request
 naming that session. A lost Start reply without an ID leaves cleanup unconfirmed.
 The host independently checks the synthetic source, disabled input, sent

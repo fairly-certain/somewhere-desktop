@@ -32,6 +32,30 @@ def response():
 
 
 class ProbeTests(unittest.TestCase):
+    def test_timing_uses_only_matched_viewer_clock_samples(self):
+        frames = {1: (1, 200), 2: (210, 300), 3: (500, 5300), 4: (1, 9000000)}
+        result = probe.timing_summary(frames, {3, 1, 2})
+        self.assertEqual(result["first_to_last_fps"], 392.16)
+        self.assertEqual(
+            result["present_call_gap_us"],
+            {
+                "samples": 2,
+                "p50": 100,
+                "p95": 5000,
+                "max": 5000,
+            },
+        )
+        self.assertEqual(result["first_slice_to_present_call_us"]["p50"], 199)
+
+    def test_recording_gaps_do_not_look_like_bad_video_or_zero_latency(self):
+        for missing in [None, False, 0, -1, "1000", 2**64]:
+            frames = {1: (0, 100), 2: (100, missing), 3: (901, 900)}
+            result = probe.timing_summary(frames, {1, 2, 3})
+            self.assertEqual(result["timed_frames"], 2)
+            self.assertIsNone(result["first_to_last_fps"])
+            self.assertIsNone(result["present_call_gap_us"])
+            self.assertIsNone(result["first_slice_to_present_call_us"])
+
     def test_witness_requires_live_media_then_release(self):
         def sample(active):
             return {
