@@ -3,7 +3,10 @@
 import io
 import json
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import federated_screen_probe as probe
@@ -205,9 +208,9 @@ class ProbeTests(unittest.TestCase):
             patch("select.select", side_effect=[([1], [], []), ([], [], [])]),
             patch("os.read", return_value=b"PINNED_READY "),
             patch("time.monotonic", side_effect=[0, 1, 7]),
+            self.assertRaisesRegex(probe.Failure, "ready_timeout"),
         ):
-            with self.assertRaisesRegex(probe.Failure, "ready_timeout"):
-                probe.read_ready(Mock())
+            probe.read_ready(Mock())
 
     def test_lost_start_never_stops_and_no_match_is_not_acknowledged(self):
         peer = {"daemon": "peer", "reachable": True, "agent_running": True}
@@ -239,6 +242,125 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(rpc.call_count, len(replies))
                 self.assertFalse(report.get("stop_acknowledged"))
                 self.assertNotIn("private", json.dumps(report))
+
+
+class CompareTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.witness = Path(tmp.name) / "private-host"
+        self.viewer = Path(tmp.name) / "private-viewer"
+        common = {
+            "stage": "complete",
+            "passed": True,
+            "peer_sha256": probe.digest("host"),
+            "viewer_sha256": probe.digest("viewer"),
+            "session_sha256": probe.digest("session"),
+            "allow_input": False,
+            "source_mode": "synthetic",
+        }
+        self.ready = {"ready": True, "peer_sha256": common["peer_sha256"]}
+        self.host = dict(
+            common,
+            schema="synthetic_host.v1",
+            frames_sent=3,
+            carriers=["iroh_direct"],
+            released=True,
+            observed_ms=250,
+            released_ms=700,
+        )
+        self.view = dict(
+            common,
+            schema="synthetic_viewer.v1",
+            permissions="view_only",
+            last_injected_input_seq=0,
+            decoded=4,
+            headless_presented=2,
+            psnr_db=38.0,
+            ssim=0.97,
+            barcode=True,
+            readback_error=False,
+            stop_session_sha256=common["session_sha256"],
+            stop_acknowledged=True,
+            private_token="private",
+        )
+
+    def verdict(self, host, viewer, reason=None):
+        self.witness.write_text(host)
+        self.viewer.write_text(viewer)
+        result = subprocess.run(
+            [sys.executable, probe.__file__, "--compare", self.witness, self.viewer],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.returncode, int(reason is not None))
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "schema": "synthetic_pair.v1",
+                "passed": reason is None,
+                "reasons": [reason] if reason else [],
+            },
+        )
+
+    def test_pair_with_or_without_readiness(self):
+        host, viewer = json.dumps(self.host), json.dumps(self.view)
+        self.verdict(host, viewer)
+        self.verdict(json.dumps(self.ready) + "\n" + host, viewer)
+        self.verdict(
+            json.dumps(dict(self.ready, peer_sha256="private")) + "\n" + host,
+            viewer,
+            "wrong_readiness",
+        )
+        self.verdict(host, viewer + "\n" + viewer, "wrong_record_count")
+        self.verdict(host, "private", "invalid_evidence")
+        self.verdict(host, '{"passed":false,"passed":true}', "duplicate_field")
+
+    def test_stale_lost_or_contradictory_evidence(self):
+        for row, changes, reason in [
+            (
+                self.host,
+                {"session_sha256": probe.digest("old")},
+                "mismatch_session_sha256",
+            ),
+            (
+                self.host,
+                {"viewer_sha256": probe.digest("other")},
+                "mismatch_viewer_sha256",
+            ),
+            (self.host, {"peer_sha256": "private"}, "mismatch_peer_sha256"),
+            (self.host, {"frames_sent": True}, "invalid_frames"),
+            (self.host, {"carriers": ["iroh_direct", "private"]}, "no_live_carrier"),
+            (self.host, {"released": False}, "release_unconfirmed"),
+            (self.host, {"released_ms": 20}, "release_unconfirmed"),
+            (self.host, {"allow_input": True}, "unsafe_session"),
+            (self.view, {"source_mode": "display"}, "unsafe_session"),
+            (self.view, {"permissions": "interactive"}, "wrong_permission"),
+            (self.view, {"stage": "start", "passed": False}, "viewer_incomplete"),
+            (self.view, {"error": "private"}, "viewer_incomplete"),
+            (self.view, {"stop_acknowledged": False}, "stop_unconfirmed"),
+            (
+                self.view,
+                {"stop_session_sha256": probe.digest("old")},
+                "stop_unconfirmed",
+            ),
+            (self.view, {"headless_presented": 5}, "invalid_frames"),
+            (
+                self.view,
+                {"last_injected_input_seq": False},
+                "input_or_missing_metadata",
+            ),
+            (self.view, {"psnr_db": float("inf")}, "psnr_failed_or_unavailable"),
+            (self.view, {"ssim": "0.99"}, "ssim_failed_or_unavailable"),
+            (self.view, {"barcode": 1}, "barcode_failed_or_unavailable"),
+            (self.view, {"readback_error": "private"}, "readback_error_or_unknown"),
+        ]:
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                self.verdict(json.dumps(self.host), json.dumps(self.view), reason)
 
 
 if __name__ == "__main__":

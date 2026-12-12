@@ -14,7 +14,6 @@ import tempfile
 import time
 from pathlib import Path
 
-
 CARRIERS = (
     "direct_lan",
     "tailscale_direct",
@@ -343,6 +342,95 @@ def witness(report):
     raise Failure("host_timeout")
 
 
+def records(path):
+    # Reject pipes and oversized files before parsing untrusted local evidence.
+    file = Path(path)
+    require(file.is_file(), "invalid_file")
+    with file.open("rb") as stream:
+        raw = stream.read(65537)
+    require(len(raw) <= 65536, "oversized_file")
+    rows = [
+        json.loads(line, object_pairs_hook=unique_object)
+        for line in raw.splitlines()
+        if line.strip()
+    ]
+    require(all(isinstance(row, dict) for row in rows), "invalid_record")
+    return rows
+
+
+def compare(witness_path, viewer_path):
+    host_rows, viewer_rows = records(witness_path), records(viewer_path)
+    require(len(host_rows) in (1, 2) and len(viewer_rows) == 1, "wrong_record_count")
+    host, viewer = host_rows[-1], viewer_rows[0]
+    if len(host_rows) == 2:
+        ready = host_rows[0]
+        require(
+            ready.get("ready") is True
+            and ready.get("peer_sha256") == host.get("peer_sha256")
+            and set(ready) == {"ready", "peer_sha256"},
+            "wrong_readiness",
+        )
+    for row, role in ((host, "host"), (viewer, "viewer")):
+        require(row.get("schema") == f"synthetic_{role}.v1", "wrong_schema")
+        require(
+            row.get("passed") is True
+            and row.get("stage") == "complete"
+            and "error" not in row,
+            f"{role}_incomplete",
+        )
+        require(
+            row.get("source_mode") == "synthetic" and row.get("allow_input") is False,
+            "unsafe_session",
+        )
+    for key in ("peer_sha256", "viewer_sha256", "session_sha256"):
+        value = host.get(key)
+        require(
+            isinstance(value, str)
+            and re.fullmatch("[0-9a-f]{64}", value)
+            and value == viewer.get(key),
+            f"mismatch_{key}",
+        )
+    require(host["peer_sha256"] != host["viewer_sha256"], "self_target")
+    require(
+        viewer.get("permissions") == "view_only"
+        and host.get("permissions", "view_only") == "view_only",
+        "wrong_permission",
+    )
+    seq = viewer.get("last_injected_input_seq")
+    require(type(seq) is int and seq == 0, "input_or_missing_metadata")
+    sent, decoded, presented = (
+        host.get("frames_sent"),
+        viewer.get("decoded"),
+        viewer.get("headless_presented"),
+    )
+    require(
+        all(type(n) is int and n > 0 for n in (sent, decoded, presented))
+        and presented <= decoded,
+        "invalid_frames",
+    )
+    carriers = host.get("carriers")
+    require(
+        isinstance(carriers, list)
+        and carriers
+        and all(kind in CARRIERS for kind in carriers),
+        "no_live_carrier",
+    )
+    check_image(viewer)
+    require(
+        viewer.get("stop_acknowledged") is True
+        and viewer.get("stop_session_sha256") == host["session_sha256"],
+        "stop_unconfirmed",
+    )
+    observed, released = host.get("observed_ms"), host.get("released_ms")
+    require(
+        host.get("released") is True
+        and type(observed) is int
+        and type(released) is int
+        and 0 <= observed < released,
+        "release_unconfirmed",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -352,7 +440,31 @@ def main():
         help="observe the host seat for up to 45 seconds",
     )
     mode.add_argument("--peer-sha256", help="SHA-256 of the host daemon ID")
+    mode.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("WITNESS", "VIEWER"),
+        help="compare saved JSON reports offline",
+    )
     args = parser.parse_args()
+    if args.compare:
+        reasons = []
+        try:
+            compare(*args.compare)
+        except Failure as err:
+            reasons.append(str(err))
+        except (OSError, ValueError, RecursionError, OverflowError):
+            reasons.append("invalid_evidence")
+        print(
+            json.dumps(
+                {
+                    "schema": "synthetic_pair.v1",
+                    "passed": not reasons,
+                    "reasons": reasons,
+                }
+            )
+        )
+        return int(bool(reasons))
     report = {"schema": "synthetic_viewer.v1", "stage": "preflight", "passed": False}
     try:
         if args.witness:

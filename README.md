@@ -151,20 +151,30 @@ visible in the seat descriptor. Both machines need a running agent, existing
 authorisation and the standard local daemon socket. The viewer also needs
 `plugged-in-bench` on PATH with pinned sessions and test-card readback.
 
-Start the read-only witness on the host. It prints a host digest and watches
-for up to 45 seconds. Run the viewer command on the other machine with that
-digest while the witness is running.
+Start the read-only witness on the host. Copy the `peer_sha256` value from
+its readiness line and run the viewer on the other machine within 45 seconds.
 
 ```sh
-uv run --no-project --python 3.14 scripts/federated_screen_probe.py --witness
-uv run --no-project --python 3.14 scripts/federated_screen_probe.py --peer-sha256 HOST_DIGEST
+# Host
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --witness | tee witness.jsonl
+# Viewer
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --peer-sha256 HOST_DIGEST > viewer.json
+# Once both files are on one machine
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --compare witness.jsonl viewer.json
 ```
 
-Require both final records to pass and both `session_sha256` values to match.
-The viewer requests only a synthetic card with view-only permission and an
-idle workload. It checks matching trace frame IDs, zero injected sequence and
-a readable barcode. It passes the grant over stdin and sends a session-specific
-stop in cleanup. A lost start reply without an ID leaves cleanup unconfirmed.
-The host checks the sampled media carrier, sent frames and seat release.
-The viewer's diagnostic route may differ. The two clocks have separate origins.
+The offline comparison accepts one host result with an optional preceding
+readiness line and one viewer result. It prints one `synthetic_pair.v1` JSON
+object with `passed` and `reasons`. Failure reports the first reason and exits
+nonzero. Use fresh files for each attempt. The check matches both daemon
+digests and the session digest. It cannot detect replay of a complete pair.
+
+The viewer requests a view-only synthetic card, passes the grant over stdin
+and runs an idle workload. It requires matching decoded and presented frame
+IDs, zero injected input, a valid barcode, finite PSNR ≥ 38 dB and SSIM ≥ 0.97,
+and no readback error. Cleanup requires a clean Stop reply for the request
+naming that session. A lost Start reply without an ID leaves cleanup unconfirmed.
+The host independently checks the synthetic source, disabled input, sent
+frames, live carrier and subsequent seat release. Its last sample may precede
+the last decoded frame. The viewer's diagnostic route may differ.
 A headless presentation says nothing about window visibility or real capture.
