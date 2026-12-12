@@ -251,7 +251,43 @@ def read_ready(stream):
     return json.loads(raw.splitlines()[0].split(b" ", 1)[1])
 
 
-def viewer(target, report):
+def hosted_card(local, peer, *, previous=None):
+    """Observe only a view-only synthetic host. Never change or stop it."""
+    seats = rpc("seats", timeout=3)
+    require(seats.get("seat_locked_down") is False, "lockdown_or_unknown")
+    seat = seats["local"]
+    require(seat["daemon"] == local and seat["agent_running"] is True, "host_changed")
+    current = seat["descriptor"].get("active_screen_session")
+    if current is None and previous is None:
+        return None
+    require(
+        isinstance(current, dict)
+        and current.get("role") == "host"
+        and current.get("source_mode") == "synthetic"
+        and current.get("peer_daemon_id") == peer
+        and current.get("allow_input") is False,
+        "unexpected_session",
+    )
+    sid = digest(current.get("session_id"))
+    require(previous is None or sid == previous, "session_changed")
+    count = current.get("frames_sent")
+    return sid, count if current.get("connected") is True and type(count) is int else 0
+
+
+def wait_for_card(local, peer):
+    deadline = time.monotonic() + 20
+    sid = None
+    while time.monotonic() < deadline:
+        sample = hosted_card(local, peer, previous=sid)
+        if sample:
+            sid, count = sample
+            if count > 0:
+                return sid, count
+        time.sleep(0.25)
+    raise Failure("card_timeout")
+
+
+def viewer(target, report, *, reciprocal=False):
     seats = idle()
     peers = [p for p in seats["peers"] if digest(p["daemon"]) == target]
     require(
@@ -270,6 +306,12 @@ def viewer(target, report):
         in ("tailscale_direct", "direct_lan", "derp_relay", "tailscale_peer_relay")
         else None
     )
+    if reciprocal:
+        report["stage"] = "waiting_for_card"
+        local = seats["local"]["daemon"]
+        hosted, initial = wait_for_card(local, peer)
+        # Stagger the two short probes so the first direction normally stops first.
+        time.sleep(1)
     with tempfile.TemporaryDirectory() as tmp:
         trace = Path(tmp) / "trace.jsonl"
         cmd = [
@@ -299,6 +341,10 @@ def viewer(target, report):
         ) as proc:
             try:
                 ready = read_ready(proc.stdout)
+                if reciprocal:
+                    _, count = hosted_card(local, peer, previous=hosted)
+                    require(count > initial, "host_not_advancing")
+                    report["hosting_at_start_sha256"] = hosted
                 report["stage"] = "start"
                 start = time.monotonic()
                 reply = rpc(
@@ -486,6 +532,19 @@ def compare(witness_path, viewer_path):
         and 0 <= observed < released,
         "release_unconfirmed",
     )
+    return viewer
+
+
+def compare_reciprocal(host_a, viewer_b, host_b, viewer_a):
+    first = compare(host_a, viewer_b)
+    second = compare(host_b, viewer_a)
+    require(
+        first["viewer_sha256"] == second["peer_sha256"]
+        and first["peer_sha256"] == second["viewer_sha256"]
+        and first["session_sha256"] != second["session_sha256"]
+        and second.get("hosting_at_start_sha256") == first["session_sha256"],
+        "unmatched_return_view",
+    )
 
 
 def main():
@@ -498,16 +557,29 @@ def main():
     )
     mode.add_argument("--peer-sha256", help="SHA-256 of the host daemon ID")
     mode.add_argument(
+        "--return-to-sha256",
+        help="from idle, wait for this peer to view our synthetic card before opening theirs",
+    )
+    mode.add_argument(
+        "--compare-reciprocal",
+        nargs=4,
+        metavar=("HOST_A", "VIEWER_B", "HOST_B", "VIEWER_A"),
+        help="check the first pair and its return view offline",
+    )
+    mode.add_argument(
         "--compare",
         nargs=2,
         metavar=("WITNESS", "VIEWER"),
         help="compare saved JSON reports offline",
     )
     args = parser.parse_args()
-    if args.compare:
+    if args.compare or args.compare_reciprocal:
         reasons = []
         try:
-            compare(*args.compare)
+            if args.compare:
+                compare(*args.compare)
+            else:
+                compare_reciprocal(*args.compare_reciprocal)
         except Failure as err:
             reasons.append(str(err))
         except (OSError, ValueError, RecursionError, OverflowError):
@@ -515,7 +587,9 @@ def main():
         print(
             json.dumps(
                 {
-                    "schema": "synthetic_pair.v1",
+                    "schema": "synthetic_pair.v1"
+                    if args.compare
+                    else "synthetic_reciprocal.v1",
                     "passed": not reasons,
                     "reasons": reasons,
                 }
@@ -527,6 +601,8 @@ def main():
         if args.witness:
             report["schema"] = "synthetic_host.v1"
             witness(report)
+        elif args.return_to_sha256 is not None:
+            viewer(args.return_to_sha256, report, reciprocal=True)
         else:
             viewer(args.peer_sha256, report)
         report.update(stage="complete", passed=True)

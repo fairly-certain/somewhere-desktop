@@ -32,6 +32,38 @@ def response():
 
 
 class ProbeTests(unittest.TestCase):
+    def test_return_view_is_bound_to_the_same_safe_host_and_peer(self):
+        card = {
+            "role": "host",
+            "source_mode": "synthetic",
+            "allow_input": False,
+            "session_id": "original",
+            "peer_daemon_id": "peer",
+            "frames_sent": 3,
+            "connected": True,
+        }
+        local = {"daemon": "local", "agent_running": True, "descriptor": {}}
+        seats = {"local": local, "seat_locked_down": False}
+        with patch.object(probe, "rpc", return_value=seats) as rpc:
+            local["descriptor"]["active_screen_session"] = card
+            sid, count = probe.wait_for_card("local", "peer")
+            self.assertEqual((sid, count), (probe.digest("original"), 3))
+            for other in (
+                None,
+                dict(card, allow_input=True),
+                dict(card, source_mode="display"),
+                dict(card, peer_daemon_id="other"),
+                dict(card, role="viewer"),
+                dict(card, session_id="new"),
+            ):
+                local["descriptor"]["active_screen_session"] = other
+                with self.assertRaises(probe.Failure):
+                    probe.hosted_card("local", "peer", previous=sid)
+            seats["seat_locked_down"] = True
+            with self.assertRaisesRegex(probe.Failure, "lockdown"):
+                probe.hosted_card("local", "peer", previous=sid)
+            self.assertTrue(all(call.args == ("seats",) for call in rpc.call_args_list))
+
     def test_timing_uses_only_matched_viewer_clock_samples(self):
         frames = {1: (1, 200), 2: (210, 300), 3: (500, 5300), 4: (1, 9000000)}
         result = probe.timing_summary(frames, {3, 1, 2})
@@ -328,6 +360,33 @@ class CompareTests(unittest.TestCase):
             stop_acknowledged=True,
             private_token="private",
         )
+
+    def test_reciprocal_comparison_binds_both_directions(self):
+        self.witness.write_text(json.dumps(self.host))
+        self.viewer.write_text(json.dumps(self.view))
+        other_host = self.witness.with_name("return-host")
+        other_view = self.viewer.with_name("return-viewer")
+        sid = probe.digest("second")
+        reverse = {
+            "peer_sha256": self.view["viewer_sha256"],
+            "viewer_sha256": self.view["peer_sha256"],
+            "session_sha256": sid,
+        }
+        other_host.write_text(json.dumps(dict(self.host, **reverse)))
+        returning = dict(
+            self.view,
+            **reverse,
+            stop_session_sha256=sid,
+            hosting_at_start_sha256=self.view["session_sha256"],
+        )
+        other_view.write_text(json.dumps(returning))
+        paths = self.witness, self.viewer, other_host, other_view
+        probe.compare_reciprocal(*paths)
+        other_view.write_text(json.dumps(dict(returning, hosting_at_start_sha256=sid)))
+        with self.assertRaisesRegex(probe.Failure, "unmatched_return_view"):
+            probe.compare_reciprocal(*paths)
+        with self.assertRaisesRegex(probe.Failure, "unmatched_return_view"):
+            probe.compare_reciprocal(*paths[:2], *paths[:2])
 
     def verdict(self, host, viewer, reason=None):
         self.witness.write_text(host)

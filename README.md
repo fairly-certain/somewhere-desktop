@@ -235,3 +235,25 @@ The host independently checks the synthetic source, disabled input, sent
 frames, live carrier and subsequent seat release. Its last sample may precede
 the last decoded frame. The viewer's diagnostic route may differ.
 A headless presentation says nothing about window visibility or real capture.
+
+### Stress two simultaneous directions
+
+Use the same idle pair. Start one `--witness` on each machine first and save
+their outputs as `host-a.jsonl` and `host-b.jsonl`. Use the printed digests in
+the commands below. A starts waiting before B opens its viewer.
+
+```sh
+# On A, while both machines are idle
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --return-to-sha256 B_DIGEST > viewer-a.json
+# On B within 20 seconds, in another shell
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --peer-sha256 A_DIGEST > viewer-b.json
+# Collect all four fresh outputs, then compare offline
+uv run --no-project --python 3.14 scripts/federated_screen_probe.py --compare-reciprocal host-a.jsonl viewer-b.json host-b.jsonl viewer-a.json
+```
+
+A waits for an advancing view-only synthetic stream to B. It rechecks the
+peer, session, source, permission and lockdown before requesting the return
+view. Each viewer stops only its own session. The comparison checks both pairs,
+opposite peer identities, distinct sessions and the first session observed at
+return startup. It cannot prove simultaneous physical presentation. Reconcile
+any missing Stop or host release before repeating the test.
