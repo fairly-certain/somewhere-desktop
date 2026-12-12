@@ -9,6 +9,7 @@ use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::{card, field_group, neutral_badge, status_pill};
+use crate::vpn_gateway_setup::GatewayVerifyReportItem;
 
 pub(crate) const TAILSCALE_TAGS_CONSOLE_URL: &str =
     "https://login.tailscale.com/admin/acls/visual/tags";
@@ -33,6 +34,36 @@ pub(crate) enum StatusPillTone {
     Success,
     Warning,
     Danger,
+}
+
+fn tag_auth_failed(report: &GatewayVerifyReportItem) -> bool {
+    report
+        .capabilities
+        .iter()
+        .any(|check| check.capability == "auth_keys" && check.state == "fail")
+}
+
+// An online bridge can keep serving traffic under its existing Tailscale identity.
+// Only soften the headline when no other check needs attention.
+fn tag_permission_warning(state: &AppState, report: &GatewayVerifyReportItem) -> bool {
+    let gw = &state.vpn_gateway;
+    gw.loaded
+        && gw.healthy
+        && gw.active_gateway_online
+        && gw.findings.is_empty()
+        && gw.placement != "off"
+        && report.setup_verdict == "fail"
+        && matches!(report.local_reachability.as_str(), "ok" | "unverified")
+        && matches!(report.peer_reachability.as_str(), "ok" | "unverified")
+        && tag_auth_failed(report)
+        && report
+            .capabilities
+            .iter()
+            .all(|check| match check.state.as_str() {
+                "fail" => check.capability == "auth_keys",
+                "warn" => check.capability == "gateway_tag",
+                _ => true,
+            })
 }
 
 #[must_use]
@@ -75,25 +106,38 @@ pub(crate) fn gateway_status_summary(state: &AppState) -> (String, SummaryTone) 
         return (msg, SummaryTone::Muted);
     }
     if let Some(ref report) = gw.setup.verify_report {
+        if tag_permission_warning(state, report) {
+            let local = if report.local_reachability == "ok" {
+                "Local access verified."
+            } else {
+                "Local access unverified."
+            };
+            return (
+                format!(
+                    "Gateway online. {local} Tailscale denied permission to create a key for tag:sw-vpn-gw. Check the tag and OAuth client below."
+                ),
+                SummaryTone::Warning,
+            );
+        }
         return match (
             report.setup_verdict.as_str(),
             report.local_reachability.as_str(),
             report.peer_reachability.as_str(),
         ) {
             (_, "fail", _) => (
-                "Local OS DNS or tunnel path failed — see Verify checklist".into(),
+                "Local OS DNS or tunnel path failed. See Live Gateway Verification below.".into(),
                 SummaryTone::Danger,
             ),
             ("fail", "ok", _) => (
-                "Setup issue detected (local path OK) — see Verify checklist".into(),
+                "Setup issue detected (local path OK). See Live Gateway Verification below.".into(),
                 SummaryTone::Danger,
             ),
             ("fail", _, _) => (
-                "Gateway setup failed — see Verify checklist".into(),
+                "Gateway setup failed. See Live Gateway Verification below.".into(),
                 SummaryTone::Danger,
             ),
             (_, "degraded", _) => (
-                "Local OS DNS or tunnel path failed — see Verify checklist".into(),
+                "Local OS DNS or tunnel path failed. See Live Gateway Verification below.".into(),
                 SummaryTone::Warning,
             ),
             ("ok", "ok", "ok") => (
@@ -105,15 +149,15 @@ pub(crate) fn gateway_status_summary(state: &AppState) -> (String, SummaryTone) 
                 SummaryTone::Muted,
             ),
             (_, "ok", "ok" | "unverified") => (
-                "Gateway setup needs attention (local path OK) — see Verify checklist".into(),
+                "Gateway setup needs attention (local path OK). See Live Gateway Verification below.".into(),
                 SummaryTone::Warning,
             ),
             (_, "ok", _) => (
-                "Local app path verified · Peer path failed — see Verify checklist".into(),
+                "Local app path verified · Peer path failed. See Live Gateway Verification below.".into(),
                 SummaryTone::Warning,
             ),
             (setup, _, _) if setup != "ok" => (
-                "Gateway setup needs attention — see Verify checklist".into(),
+                "Gateway setup needs attention. See Live Gateway Verification below.".into(),
                 SummaryTone::Warning,
             ),
             _ => (
@@ -166,6 +210,9 @@ pub(crate) fn gateway_status_pill_spec(
     } else if gw.loaded && !gw.active_gateway_online {
         ("Offline", StatusPillTone::Warning)
     } else if let Some(ref report) = gw.setup.verify_report {
+        if tag_permission_warning(state, report) {
+            return ("Tag permission", StatusPillTone::Warning);
+        }
         match (
             report.setup_verdict.as_str(),
             report.local_reachability.as_str(),
@@ -201,9 +248,7 @@ pub(crate) fn gateway_status_pill(state: &AppState, live: bool, p: Paint) -> El 
 }
 
 #[must_use]
-pub(crate) fn verify_report_metadata_line(
-    report: &crate::vpn_gateway_setup::GatewayVerifyReportItem,
-) -> Option<String> {
+pub(crate) fn verify_report_metadata_line(report: &GatewayVerifyReportItem) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(ref vp) = report.vantage_point
         && !vp.trim().is_empty()
@@ -301,7 +346,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
     if step == 0 {
         box_el = box_el
             .child(muted_wrap(
-                "Add `tag:sw-vpn-gw` once in Tailscale Access Controls so your gateway joins automatically without 180-day key expiry and its 198.18.0.0/16 split-tunnel range auto-approves.",
+                "Merge these entries into the existing Tailscale policy. Keep other tags and routes. This defines the gateway tag and lets Tailscale approve its split-tunnel routes automatically.",
                 p,
             ))
             .child(
@@ -425,7 +470,11 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
     let report = state.vpn_gateway.setup.verify_report.as_ref()?;
     let live = state.is_live();
 
-    let (header_pill_label, header_pill_colors) = if report.local_reachability == "fail" {
+    let tag_blocked = tag_auth_failed(report);
+    let permission_warning = tag_permission_warning(state, report);
+    let (header_pill_label, header_pill_colors) = if permission_warning {
+        ("Tag permission", p.warning_colors())
+    } else if report.local_reachability == "fail" {
         ("Path failed", p.danger_colors())
     } else if report.setup_verdict == "fail" {
         ("Setup failed", p.danger_colors())
@@ -462,13 +511,47 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
         .child(
             wrap_row(METRICS.gap_xs)
                 .key("vpn-gateway-verify-verdicts")
-                .child(verdict_pill("Setup", &report.setup_verdict, p))
+                .child(if permission_warning {
+                    status_pill("Setup needs attention", p.warning_colors(), p)
+                } else {
+                    verdict_pill("Setup", &report.setup_verdict, p)
+                })
                 .child(verdict_pill("Local App", &report.local_reachability, p))
                 .child(verdict_pill("Peer", &report.peer_reachability, p)),
         );
 
     if let Some(meta) = verify_report_metadata_line(report) {
         box_el = box_el.child(muted_wrap(meta, p).key("vpn-gateway-verify-metadata"));
+    }
+
+    if tag_blocked {
+        let mut links = wrap_row(METRICS.gap_sm);
+        for (label, url, key) in [
+            (
+                "Check Tailscale tags ↗",
+                TAILSCALE_TAGS_CONSOLE_URL,
+                "vpn-verify-check-tags",
+            ),
+            (
+                "Check OAuth clients ↗",
+                TAILSCALE_OAUTH_URL,
+                "vpn-verify-check-oauth",
+            ),
+        ] {
+            links = links.child(
+                Button::new(label)
+                    .variant(ButtonVariant::Outline)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| open_url(s, tx, url))
+                    .build(p.k)
+                    .key(key),
+            );
+        }
+        box_el = box_el
+            .child(muted_wrap(
+                "Check that tag:sw-vpn-gw exists in Tailscale Access Controls. Allow the gateway OAuth client to write Auth Keys for that tag, then click Verify gateway. You can leave the VPN connected.",
+                p,
+            ))
+            .child(links);
     }
 
     let mut needs_helper_upgrade = report.helper_protocol == 1;
@@ -478,20 +561,27 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
         if check.capability == "helper_v2" && check.state == "fail" {
             needs_helper_upgrade = true;
         }
-        if check.capability == "gateway_tag" && check.state == "warn" {
+        if check.capability == "gateway_tag" && check.state == "warn" && !tag_blocked {
             needs_tag_convert = true;
         }
         let (badge_label, colors) = match check.state.as_str() {
             "ok" => ("OK", p.success_colors()),
+            "skipped" => ("Skipped", p.info_colors()),
+            "unverified" => ("Unverified", p.info_colors()),
             "fail" => ("FAIL", p.danger_colors()),
             _ => ("WARN", p.warning_colors()),
+        };
+        let detail = if tag_blocked && check.capability == "gateway_tag" && check.state == "warn" {
+            "The gateway tag is unconfirmed. Fix the key permission before converting the gateway."
+        } else {
+            &check.detail
         };
         box_el = box_el.child(
             wrap_row(METRICS.gap_xs)
                 .child(status_pill(badge_label, colors, p))
                 .child(neutral_badge(&check.capability, p))
                 .child(
-                    text(&check.detail)
+                    text(detail)
                         .font(p.k.ty.small)
                         .color(p.text())
                         .wrap()
@@ -499,7 +589,9 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
                         .min_w(0.0),
                 ),
         );
-        if let Some(ref fix) = check.fix {
+        if let Some(ref fix) = check.fix
+            && !(tag_blocked && matches!(check.capability.as_str(), "auth_keys" | "gateway_tag"))
+        {
             box_el = box_el.child(muted_wrap(format!("Fix: {fix}"), p));
         }
     }
@@ -606,6 +698,87 @@ pub(crate) fn vpn_dropped_banner(state: &AppState, p: Paint) -> Option<El> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn online_gateway_with_denied_tag_explains_permissions_before_conversion() {
+        use super::{
+            StatusPillTone, SummaryTone, gateway_status_pill_spec, gateway_status_summary,
+        };
+        use crate::state::{AppState, Section};
+        use crate::theme::METRICS;
+        use crate::vpn_gateway_setup::decode_gateway_verify_result;
+        use rune::{Env, Runtime};
+
+        let mut state = AppState::scene_vpn();
+        state.section = Section::Routing;
+        let gw = &mut state.vpn_gateway;
+        gw.placement = "local-macos".into();
+        gw.loaded = true;
+        gw.healthy = true;
+        gw.active_gateway_online = true;
+        gw.findings.clear();
+        let mut report = decode_gateway_verify_result(&serde_json::json!({
+            "setup_verdict": "fail",
+            "capabilities": [
+                {"capability": "gateway_tag", "state": "warn"},
+                {"capability": "route_approved", "state": "ok"},
+                {"capability": "auth_keys", "state": "fail"},
+                {"capability": "tls_canary", "state": "skipped"}
+            ]
+        }))
+        .expect("gateway report");
+        gw.setup.verify_report = Some(report.clone());
+        let (message, tone) = gateway_status_summary(&state);
+        assert_eq!(tone, SummaryTone::Warning);
+        assert!(message.contains("Gateway online. Local access unverified."));
+        assert!(message.contains("tag:sw-vpn-gw"));
+        assert_eq!(
+            gateway_status_pill_spec(&state, true),
+            ("Tag permission", StatusPillTone::Warning)
+        );
+
+        let mut rt = Runtime::new(
+            state,
+            crate::ui::view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("vpn-verify-check-tags").is_some());
+        assert!(rt.find("vpn-verify-check-oauth").is_some());
+        assert!(rt.find("vpn-verify-convert-tagged").is_none());
+        report.local_reachability = "ok".into();
+        rt.update(|s, _| s.vpn_gateway.setup.verify_report = Some(report.clone()));
+        assert!(
+            gateway_status_summary(&rt.state)
+                .0
+                .contains("Local access verified.")
+        );
+
+        for (local, peer, route) in [
+            ("fail", "unverified", "ok"),
+            ("ok", "fail", "ok"),
+            ("ok", "unverified", "fail"),
+        ] {
+            let mut failed = report.clone();
+            failed.local_reachability = local.into();
+            failed.peer_reachability = peer.into();
+            failed.capabilities[1].state = route.into();
+            rt.update(|s, _| s.vpn_gateway.setup.verify_report = Some(failed));
+            assert_eq!(gateway_status_summary(&rt.state).1, SummaryTone::Danger);
+            assert_eq!(
+                gateway_status_pill_spec(&rt.state, true).1,
+                StatusPillTone::Danger
+            );
+        }
+
+        report.setup_verdict = "warn".into();
+        report.capabilities[2].state = "ok".into();
+        rt.update(|s, _| s.vpn_gateway.setup.verify_report = Some(report));
+        rt.frame(0.0);
+        assert!(rt.find("vpn-verify-check-oauth").is_none());
+        assert!(rt.find("vpn-verify-convert-tagged").is_some());
+    }
+
+    #[test]
     fn every_password_passphrase_and_secret_text_input_uses_secure_true() {
         let files = [
             include_str!("vpn_profile_form.rs"),
@@ -704,7 +877,7 @@ mod tests {
             let (summary, tone) = gateway_status_summary(&state);
             assert_eq!(
                 summary,
-                "Setup issue detected (local path OK) — see Verify checklist"
+                "Setup issue detected (local path OK). See Live Gateway Verification below."
             );
             assert_eq!(tone, SummaryTone::Danger);
             assert_eq!(
@@ -716,7 +889,10 @@ mod tests {
         state.vpn_gateway.setup.verify_report =
             Some(make_report("fail", "unverified", "unverified"));
         let (summary, tone) = gateway_status_summary(&state);
-        assert_eq!(summary, "Gateway setup failed — see Verify checklist");
+        assert_eq!(
+            summary,
+            "Gateway setup failed. See Live Gateway Verification below."
+        );
         assert_eq!(tone, SummaryTone::Danger);
         assert_eq!(
             gateway_status_pill_spec(&state, true),
@@ -727,7 +903,7 @@ mod tests {
         let (summary, tone) = gateway_status_summary(&state);
         assert_eq!(
             summary,
-            "Local OS DNS or tunnel path failed — see Verify checklist"
+            "Local OS DNS or tunnel path failed. See Live Gateway Verification below."
         );
         assert_eq!(tone, SummaryTone::Danger);
         assert_eq!(
@@ -739,7 +915,7 @@ mod tests {
         let (summary, tone) = gateway_status_summary(&state);
         assert_eq!(
             summary,
-            "Local OS DNS or tunnel path failed — see Verify checklist"
+            "Local OS DNS or tunnel path failed. See Live Gateway Verification below."
         );
         assert_eq!(tone, SummaryTone::Warning);
         assert_eq!(
