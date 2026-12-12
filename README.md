@@ -126,3 +126,19 @@ same approved revision for `sw-client-core` (including its dev dependency) and
 Check that each core package in the lockfile points to the official GitHub URL
 and the approved commit. Run the locked Clippy, test and build checks before
 committing the manifest and lockfile together.
+
+### Diagnose a screen attempt
+
+In a build with `plugged-in-live`, set `SW_SCREEN_TRACE=1` before launching.
+The device worker writes one `screen_attempt.v1` JSON record to stderr on
+failure, replacement, timeout, Stop or shutdown. The flight recorder also
+includes a live `screen_attempt` snapshot. The attempt counter is process-local.
+Match the SHA-256 of the session ID across machines. Times are microseconds
+since the local start. A null stage means it was not observed.
+
+The viewer waits for a non-warmup GPU completion before enabling remote
+input, subject to permission and pause state. GPU completion does not prove
+physical scanout. A simulated tier hides the live carrier in this record.
+Stop acknowledgement describes the daemon response. Verify host release
+independently. Only the attempt object has this reduced set of fields. Treat
+the rest of the bundle and other application logs as private.

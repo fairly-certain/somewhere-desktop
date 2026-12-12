@@ -13,24 +13,28 @@ use sw_client_core::Core;
 use super::{push_error_detailed, push_notice, worker::now_monotonic};
 use crate::errors::format_core_error;
 use crate::screen_viewer::ActivePinnedViewer;
+use crate::screen_viewer::attempt::Attempt;
 use crate::state::AppState;
 
 // The Linux ScreenCast portal gives the host 30 seconds to approve capture.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(35);
 
 struct ActiveView {
+    attempt: Arc<Attempt>,
     viewer: ActivePinnedViewer,
     core: Arc<Core>,
     first_frame_deadline: Option<Instant>,
 }
 
 impl ActiveView {
-    fn stop(self) {
+    fn stop(self, reason: &'static str) {
         self.viewer.shutdown();
-        if let Err(err) = self.core.devices_screen_stop(
+        let result = self.core.devices_screen_stop(
             Some(self.viewer.peer_daemon().to_owned()),
             Some(self.viewer.session_id().to_owned()),
-        ) {
+        );
+        self.attempt.finish(reason, Some(result.is_ok()));
+        if let Err(err) = result {
             eprintln!("[somewhere-desktop] Could not stop remote screen session: {err}");
         }
     }
@@ -246,16 +250,18 @@ fn run_device_loop(
                         && let Some(view) = active_viewer.take()
                     {
                         let session = view.viewer.session_id().to_owned();
+                        let waiting = view.attempt.waiting_message();
                         app.update(move |state, _tx| {
                             let viewer = &mut state.devices.screen_viewer;
                             if viewer.session_id.as_deref() == Some(session.as_str()) {
-                                let message = format!("No video arrived from {}. If the host shows a screen sharing prompt, approve it and try again.", viewer.peer_label);
+                                let message =
+                                    format!("Timed out viewing {}. {waiting}", viewer.peer_label);
                                 viewer.reset(Some(message.clone()));
                                 state.devices.screen_busy = false;
                                 state.set_error(message);
                             }
                         });
-                        view.stop();
+                        view.stop("first_frame_timeout");
                         if let Some(ref surface) = surface {
                             surface.clear();
                         }
@@ -345,8 +351,7 @@ fn run_device_loop(
                 allow_input,
             } => {
                 if let Some(prev) = active_viewer.take() {
-                    prev.viewer.shutdown();
-                    drop(prev);
+                    prev.stop("replaced");
                 }
                 if let Some(ref surf) = surface {
                     surf.clear();
@@ -359,17 +364,18 @@ fn run_device_loop(
                         .screen_viewer
                         .begin_connecting(p_ui, l_ui, m_ui, allow_input);
                 });
+                let attempt = Arc::new(Attempt::new(source_mode, allow_input));
                 match ActivePinnedViewer::start(
                     &core,
                     &app,
                     surface.clone(),
                     peer,
                     peer_label.clone(),
-                    source_mode,
-                    allow_input,
+                    Arc::clone(&attempt),
                 ) {
                     Ok(viewer) => {
                         active_viewer = Some(ActiveView {
+                            attempt,
                             viewer,
                             core: Arc::clone(&core),
                             first_frame_deadline: Some(now_monotonic() + FIRST_FRAME_TIMEOUT),
@@ -383,6 +389,7 @@ fn run_device_loop(
                         refresh_sync(&core, &app);
                     }
                     Err(err) => {
+                        attempt.finish("start_failed", None);
                         let err_ui = err.clone();
                         app.update(move |s, _tx| {
                             s.devices.screen_busy = false;
@@ -400,6 +407,7 @@ fn run_device_loop(
             } => {
                 let mut stop_peer = peer;
                 let mut stop_sid = session_id;
+                let mut stopped = None;
                 let stop_local = active_viewer.as_ref().is_some_and(|v| {
                     should_stop_local_viewer(&v.viewer, stop_peer.as_deref(), stop_sid.as_deref())
                 });
@@ -411,6 +419,7 @@ fn run_device_loop(
                         stop_sid = Some(prev.viewer.session_id().to_owned());
                     }
                     prev.viewer.shutdown();
+                    stopped = Some(Arc::clone(&prev.attempt));
                     if core.is_none() {
                         core = Some(Arc::clone(&prev.core));
                     }
@@ -425,7 +434,11 @@ fn run_device_loop(
                 }
 
                 if let Some(core) = core {
-                    match core.devices_screen_stop(stop_peer, stop_sid) {
+                    let result = core.devices_screen_stop(stop_peer, stop_sid);
+                    if let Some(attempt) = stopped {
+                        attempt.finish("stop", Some(result.is_ok()));
+                    }
+                    match result {
                         Ok(raw) => {
                             let msg = extract_message(&raw, "Screen sharing stopped");
                             app.update(|s, _tx| s.devices.screen_busy = false);
@@ -480,7 +493,7 @@ fn run_device_loop(
     }
 
     if let Some(viewer) = active_viewer.take() {
-        viewer.stop();
+        viewer.stop("shutdown");
     }
     if let Some(ref surf) = surface {
         surf.clear();

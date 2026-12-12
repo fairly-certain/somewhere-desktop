@@ -77,15 +77,36 @@ pub(super) struct SomewhereScreenHost {
     /// Latest-wins cursor slot + coalescing flag so 120 Hz `PICR` updates never flood Rune UI.
     pub(super) pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
     pub(super) cursor_update_scheduled: Arc<AtomicBool>,
-    /// Flipped once when the first non-warmup frame presents so UI transitions from
-    /// `"Waiting for video"` to `"Live"` immediately without waiting for the 4 Hz stats tick.
-    pub(super) first_frame_seen: Arc<AtomicBool>,
+    pub(super) attempt: Arc<crate::screen_viewer::attempt::Attempt>,
     /// Ensures GPU presentation or decode errors surface once without flooding UI updates.
     pub(super) presentation_error_reported: AtomicBool,
 }
 
+impl SomewhereScreenHost {
+    pub(super) fn confirm_presented(&self, frame_id: u32, at_us: u64) {
+        if self.intentional_shutdown.load(Ordering::Acquire)
+            || !self.attempt.present(frame_id, at_us)
+        {
+            return;
+        }
+        let sid = self.session_id.clone();
+        self.app.update(move |s, _tx| {
+            let sv = &mut s.devices.screen_viewer;
+            if sv.session_id.as_deref() == Some(&sid) {
+                sv.connecting = false;
+                sv.status_label = "Live".into();
+                sv.frames_rendered = sv.frames_rendered.max(1);
+                sv.waiting_hint = None;
+            }
+        });
+    }
+}
+
 impl ScreenShareHost for SomewhereScreenHost {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
+        if !is_warmup {
+            self.attempt.decoded();
+        }
         let mut bridge_slot = self
             .bridge
             .lock()
@@ -95,27 +116,15 @@ impl ScreenShareHost for SomewhereScreenHost {
             .and_then(|bridge| bridge.push_frame(&self.surface, frame));
         match push_res {
             Ok(res) => {
-                if !is_warmup && !self.first_frame_seen.swap(true, Ordering::AcqRel) {
+                if !is_warmup && self.attempt.submitted() {
                     let sid = self.session_id.clone();
                     let w = frame.width;
                     let h = frame.height;
                     self.app.update(move |s, _tx| {
                         let sv = &mut s.devices.screen_viewer;
-                        if sv.session_id.as_deref() == Some(sid.as_str()) {
-                            sv.connecting = false;
-                            if sv.status_label == "Waiting for video"
-                                || sv.status_label == "Connecting"
-                            {
-                                sv.status_label = "Live".into();
-                            }
-                            if w > 0 && h > 0 {
-                                sv.width = w;
-                                sv.height = h;
-                            }
-                            if sv.frames_rendered == 0 {
-                                sv.frames_rendered = 1;
-                            }
-                            sv.waiting_hint = None;
+                        if sv.session_id.as_deref() == Some(sid.as_str()) && w > 0 && h > 0 {
+                            sv.width = w;
+                            sv.height = h;
                         }
                     });
                 }
@@ -168,6 +177,7 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_peer_connected(&self, _peer_addr: SocketAddr) {
+        self.attempt.connected();
         let sid = self.session_id.clone();
         self.app.update(move |s, _tx| {
             let sv = &mut s.devices.screen_viewer;
@@ -187,24 +197,20 @@ impl ScreenShareHost for SomewhereScreenHost {
             return;
         }
         let sid = self.session_id.clone();
+        let waiting = self.attempt.waiting_message();
         self.app.update(move |s, _tx| {
             if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
                 let peer = s.devices.screen_viewer.peer_daemon.clone();
-                let reason = s
-                    .devices
-                    .screen_viewer
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| {
-                        if s.devices.screen_viewer.frames_rendered == 0 {
-                            format!(
-                                "{} disconnected before sending video. Check for a screen sharing prompt on the host and try again.",
-                                s.devices.screen_viewer.peer_label
-                            )
-                        } else {
-                            "Disconnected from remote screen host".into()
-                        }
-                    });
+                let reason = s.devices.screen_viewer.error.clone().unwrap_or_else(|| {
+                    if s.devices.screen_viewer.frames_rendered == 0 {
+                        format!(
+                            "{} disconnected. {waiting}",
+                            s.devices.screen_viewer.peer_label
+                        )
+                    } else {
+                        "Disconnected from remote screen host".into()
+                    }
+                });
                 s.devices.screen_viewer.reset(Some(reason.clone()));
                 s.set_error(reason);
                 if let Some(worker) = &s.backend {
@@ -229,6 +235,10 @@ impl ScreenShareHost for SomewhereScreenHost {
                 CarrierTier::Idle | CarrierTier::Unavailable => None,
                 tier => Some(LinkRoute::from_carrier(tier, &h.network_path())),
             });
+        self.attempt.route(
+            live_route.map(|r| r.tier),
+            self.recorder.stress().masked_tier(),
+        );
         let recorder = Arc::clone(&self.recorder);
         let status_label = match stats.status {
             SessionLinkStatus::Waiting => "Waiting for video",
@@ -242,8 +252,12 @@ impl ScreenShareHost for SomewhereScreenHost {
             if sv.session_id.as_deref() != Some(sid.as_str()) {
                 return;
             }
-            sv.connecting = stats.status == SessionLinkStatus::Waiting;
-            sv.status_label = status_label.to_owned();
+            // A decoder submission or a warm-up count cannot open the input gate.
+            if sv.frames_rendered > 0 {
+                sv.connecting = stats.status == SessionLinkStatus::Waiting;
+                sv.status_label = status_label.to_owned();
+                sv.frames_rendered = sv.frames_rendered.max(stats.frames_rendered);
+            }
             if stats.width > 0 && stats.height > 0 {
                 sv.width = stats.width;
                 sv.height = stats.height;
@@ -264,8 +278,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             let _stored = sv.waterfall.record(sample);
             let _recorded = recorder.record_waterfall(sample.snapshot(sv.route));
             sv.zero_copy = stats.zero_copy;
-            sv.frames_rendered = stats.frames_rendered;
-            if stats.frames_rendered > 0 {
+            if sv.frames_rendered > 0 {
                 sv.waiting_hint = None;
             }
             if let Some(note) = stats.notice {
@@ -275,7 +288,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                     || lower.contains("timed out")
                 {
                     sv.error = Some(note);
-                } else if stats.frames_rendered == 0 {
+                } else if sv.frames_rendered == 0 {
                     sv.waiting_hint = Some(note);
                 }
             }

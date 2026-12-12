@@ -6,14 +6,18 @@
 //! ordering (`DirectLan` first, `Tailscale` fallback), and zero-copy frame presentation through
 //! `RuneVideoBridge` into Rune's [`NativeSurface`].
 
+pub(crate) mod attempt;
+use attempt::Attempt;
+use std::sync::Arc;
+
 #[cfg(feature = "plugged-in-live")]
 use std::fmt;
 #[cfg(feature = "plugged-in-live")]
 use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "plugged-in-live")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 #[cfg(feature = "plugged-in-live")]
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
@@ -277,8 +281,7 @@ impl ActivePinnedViewer {
         _s: Option<NativeSurface>,
         _d: String,
         _l: String,
-        _m: String,
-        _i: bool,
+        _attempt: Arc<Attempt>,
     ) -> Result<Self, String> {
         Err("Live QUIC screen viewing requires `--features plugged-in-live`.".into())
     }
@@ -316,7 +319,7 @@ pub(crate) struct ActivePinnedViewer {
     session_id: String,
     peer_daemon: String,
     intentional_shutdown: Arc<AtomicBool>,
-    first_frame_seen: Arc<AtomicBool>,
+    attempt: Arc<Attempt>,
 }
 
 #[cfg(feature = "plugged-in-live")]
@@ -340,9 +343,10 @@ impl ActivePinnedViewer {
         surface: Option<NativeSurface>,
         peer_daemon: String,
         peer_label: String,
-        source_mode: String,
-        allow_input: bool,
+        attempt: Arc<Attempt>,
     ) -> Result<Self, String> {
+        let source_mode = attempt.source.clone();
+        let allow_input = attempt.request_input;
         let surface = surface
             .ok_or_else(|| "GPU video surface is unavailable in headless mode".to_owned())?;
 
@@ -396,16 +400,21 @@ impl ActivePinnedViewer {
             Ok(p) => p,
             Err((cleanup_peer, cleanup_sid, msg)) => {
                 if cleanup_sid.is_some() {
-                    drop(core.devices_screen_stop(cleanup_peer, cleanup_sid));
+                    attempt
+                        .rolled_back(core.devices_screen_stop(cleanup_peer, cleanup_sid).is_ok());
                 }
                 return Err(msg);
             }
         };
 
+        attempt.granted(&parsed.session_id, &parsed.source_mode, parsed.allow_input);
         let cfg = match PinnedViewerConfig::from_grant(&parsed.viewer_grant, transport) {
             Ok(cfg) => cfg,
             Err(msg) => {
-                drop(core.devices_screen_stop(Some(parsed.peer_daemon), Some(parsed.session_id)));
+                attempt.rolled_back(
+                    core.devices_screen_stop(Some(parsed.peer_daemon), Some(parsed.session_id))
+                        .is_ok(),
+                );
                 return Err(msg);
             }
         };
@@ -424,7 +433,7 @@ impl ActivePinnedViewer {
         });
 
         let intentional_shutdown = Arc::new(AtomicBool::new(false));
-        let first_frame_seen = Arc::new(AtomicBool::new(false));
+
         let surface_for_observer = surface.clone();
         // The viewer's legs run through the process-wide stress controller, so the recorder
         // shares it: a preset started here masks and drops on this side too.
@@ -443,18 +452,28 @@ impl ActivePinnedViewer {
             intentional_shutdown: Arc::clone(&intentional_shutdown),
             pending_cursor: Arc::new(Mutex::new(None)),
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
-            first_frame_seen: Arc::clone(&first_frame_seen),
+            attempt: Arc::clone(&attempt),
             presentation_error_reported: AtomicBool::new(false),
         });
 
+        let presenter = Arc::downgrade(&host);
+        install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
+            if let Some(host) = presenter.upgrade() {
+                if let Some(viewer) = host
+                    .viewer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    viewer.frame_presented(frame_id, present_ts_us);
+                }
+                host.confirm_presented(frame_id, present_ts_us);
+            }
+        });
         let handle = spawn_pinned_viewer(cfg, host);
         *viewer_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.clone());
-        let handle_for_observer = handle.clone();
-        install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
-            handle_for_observer.frame_presented(frame_id, present_ts_us);
-        });
         input_sink.attach_live(handle.clone());
 
         Ok(Self {
@@ -465,12 +484,12 @@ impl ActivePinnedViewer {
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
             intentional_shutdown,
-            first_frame_seen,
+            attempt,
         })
     }
 
     pub(crate) fn has_first_frame(&self) -> bool {
-        self.first_frame_seen.load(Ordering::Acquire)
+        self.attempt.has_presented()
     }
 
     #[must_use]
@@ -507,12 +526,17 @@ impl ActivePinnedViewer {
     /// The `schema_version: 1` flight-recorder bundle for this session.
     #[must_use]
     pub(crate) fn export_flight_bundle_json(&self) -> String {
-        self.recorder.export_bundle_json(
+        let raw = self.recorder.export_bundle_json(
             Some(&self.session_id),
             self.handle.network_path(),
             self.handle.carrier_tier(),
             0,
-        )
+        );
+        let Ok(mut bundle) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return raw;
+        };
+        bundle["screen_attempt"] = self.attempt.snapshot();
+        bundle.to_string()
     }
 
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
