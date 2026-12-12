@@ -12,6 +12,29 @@ use crate::state::{AppState, MachineDetailTab, Section};
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, field_group, neutral_badge, status_pill};
 
+/// A selection can change while an ask is waiting. Only the matching operation
+/// carries the direction and name that Desktop reviewed before submission.
+fn approval_summary<'a>(state: &'a AppState, item: &'a DecisionItem) -> &'a str {
+    if item.interaction.is_some() {
+        return &item.summary;
+    }
+    if item.action == crate::network_setup::ENROLL {
+        if state.network_setup.operation.as_ref() == Some(&item.operation)
+            && let Some(op) = state
+                .operations
+                .iter()
+                .find(|op| op.id == item.operation && op.capability == item.action && !op.terminal)
+        {
+            return &op.summary;
+        }
+        return "Review the device and permissions where you started setup.";
+    }
+    if item.action == sw_names::UPDATES_CLIENT_REGISTER_V1 {
+        return "Register a client’s version and platform for restart requests from this host.";
+    }
+    &item.summary
+}
+
 /// Global inline approval tray mounted below the page header on every section whenever
 /// `swd` awaits a reply — lets the person approve/deny right from Secrets, VPN, Routing, or
 /// Settings without losing their place.
@@ -35,15 +58,13 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
     let colors = p.warning_colors();
     let count = state.decisions.len();
     let title = human_capability_title(&first.action);
+    let summary = approval_summary(state, first);
     let headline = if first.is_code_entry() {
         format!("MFA code required — {}", first.summary)
     } else if count == 1 {
-        format!("Approval needed — {title}: {}", first.summary)
+        format!("Approval needed — {title}: {summary}")
     } else {
-        format!(
-            "Approval needed (1 of {count}) — {title}: {}",
-            first.summary
-        )
+        format!("Approval needed (1 of {count}) — {title}: {summary}")
     };
 
     let mut actions = row().items_center().flex_wrap().gap(METRICS.gap_xs);
@@ -157,12 +178,13 @@ pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
     let colors = p.warning_colors();
     let count = state.decisions.len();
     let title = human_capability_title(&first.action);
+    let summary = approval_summary(state, first);
     let headline = if first.is_code_entry() {
         format!("MFA code required ({}): {}", first.subject, first.summary)
     } else if count == 1 {
-        format!("Action required — {title}: {}", first.summary)
+        format!("Action required — {title}: {summary}")
     } else {
-        format!("{count} actions waiting — earliest: {}", first.summary)
+        format!("{count} actions waiting — earliest: {summary}")
     };
     let jump_label = if first.is_code_entry() {
         "Enter code"
@@ -282,7 +304,7 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
                 )),
         )
         .child(
-            text(&item.summary)
+            text(approval_summary(state, item))
                 .font(p.k.ty.ui)
                 .color(p.text())
                 .wrap()
@@ -528,4 +550,37 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
     }
 
     box_el
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_approval_uses_only_the_reviewed_operation_not_the_current_selection() {
+        let mut state = AppState::scene_operations();
+        let mut ask = state.decisions.pop().unwrap();
+        ask.action = crate::network_setup::ENROLL.into();
+        ask.summary = format!("{}.", ask.action);
+        state.network_setup.selected = Some("unrelated".into());
+        state.network_setup.operation = Some(ask.operation.clone());
+        let op = &mut state.operations[0];
+        op.id = ask.operation.clone();
+        op.capability = ask.action.clone();
+        for summary in [
+            "Trust mac.example.ts.net to provide fleet information",
+            "Allow mac.example.ts.net to read this computer’s fleet",
+        ] {
+            state.operations[0].summary = summary.into();
+            assert_eq!(approval_summary(&state, &ask), summary);
+        }
+        ask.operation = "other".into();
+        assert!(!approval_summary(&state, &ask).contains("mac.example"));
+        ask.operation = state.operations[0].id.clone();
+        state.operations[0].terminal = true;
+        assert!(!approval_summary(&state, &ask).contains("mac.example"));
+        ask.action = sw_names::MACHINE_DELETE_V1.into();
+        ask.summary = "Delete sandbox?".into();
+        assert_eq!(approval_summary(&state, &ask), "Delete sandbox?");
+    }
 }

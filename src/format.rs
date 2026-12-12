@@ -40,6 +40,8 @@ pub(crate) fn vpn_transition_verb(capability: &str) -> (&'static str, &'static s
 #[must_use]
 pub(crate) fn human_capability_title(capability: &str) -> &'static str {
     match capability {
+        sw_names::KERNEL_DAEMON_ENROLL_V1 => "Device connection",
+        sw_names::UPDATES_CLIENT_REGISTER_V1 => "Update notifications",
         sw_names::MACHINE_START_V1 => "Start machine",
         sw_names::MACHINE_STOP_V1 => "Stop machine",
         sw_names::MACHINE_REFRESH_V1 => "Refresh machine",

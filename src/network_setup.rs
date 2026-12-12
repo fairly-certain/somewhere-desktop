@@ -230,9 +230,9 @@ impl AppState {
             return;
         }
         let summary = if catalogue {
-            format!("Allow {} to read this fleet", c.dns_name)
+            format!("Allow {} to read this computer’s fleet", c.dns_name)
         } else {
-            format!("Connect to {}", c.dns_name)
+            format!("Trust {} to provide fleet information", c.dns_name)
         };
         let Some(worker) = &self.backend else { return };
         if worker.send(BackendCommand::ConnectDevice(reviewed.clone(), summary)) {
