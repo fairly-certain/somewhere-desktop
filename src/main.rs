@@ -23,6 +23,7 @@ mod ingress;
 mod link_hud;
 mod model;
 mod nav;
+mod network_setup;
 mod platform;
 mod plugged_in;
 mod prefs;

@@ -170,6 +170,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         root = root.child(attention);
     }
 
+    if live && state.network_setup.offer() && state.devices.federated_peers.is_empty() {
+        root = root.child(super::network_setup::offer(state, true, p));
+    }
+
     // Hero 1: Actionable Machines launchpad card (full fleet by default, or scoped by header filter).
     let shortlist = state.overview_machines();
     let shortlist_running = shortlist.iter().filter(|m| m.is_running()).count();

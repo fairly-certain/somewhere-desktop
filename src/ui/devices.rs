@@ -436,7 +436,7 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
     );
     if state.devices.federated_peers.is_empty() {
         peers_card = peers_card.child(
-            text("No enrolled Tailscale peers discovered yet. Enrol peers with `sw daemon enroll --peer` and click Refresh Peers.")
+            text("Connected computers with device sharing enabled will appear here.")
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()
@@ -510,6 +510,9 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
     }
     if let Some(viewer) = screen_viewer_card(state, cx, p) {
         root = root.child(viewer);
+    }
+    if state.network_setup.checked || state.network_setup.expanded {
+        root = root.child(super::network_setup::panel(state, p));
     }
     root = root.child(status_card);
     if state.capabilities.plugged_in {

@@ -14,6 +14,7 @@ mod machine_ingress;
 mod machine_logs;
 mod machine_tabs;
 mod machines;
+mod network_setup;
 mod notice;
 mod onboarding;
 mod operations;
@@ -1720,6 +1721,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn network_setup_is_optional_keyboard_reachable_and_reviews_both_directions() {
+        let mut state = AppState::scene_overview();
+        state.decisions.clear();
+        state
+            .network_setup
+            .observe(Some(crate::network_setup::fixture()));
+        let mut rt = Runtime::new(state, view, (1100.0, 850.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "network-setup-dismiss");
+        assert!(rt.find("network-setup-offer").is_none());
+        rt.key(KeyEvent {
+            key: Key::Command(','),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        click(&mut rt, "network-setup-open");
+        assert_eq!(rt.state.section, Section::Devices);
+        assert!(rt.find("network-setup-connect").is_none());
+        click(&mut rt, "network-review-nLinux");
+        assert!(rt.find("network-setup-connect").is_some());
+        assert!(rt.find("network-setup-catalogue").is_some());
+        assert!(rt.find("network-setup-request").is_some());
+        let tree = rt.accessibility_tree();
+        for label in [
+            "Connect to linux.example.ts.net",
+            "Allow linux.example.ts.net to read this fleet",
+        ] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == rune::accesskit::Role::Button
+                        && node.label() == Some(label)),
+                "missing {label}"
+            );
+        }
+        click(&mut rt, "network-setup-back");
+        assert!(rt.find("network-setup-connect").is_none());
+        let mut signed_out = crate::network_setup::fixture();
+        signed_out.state = "sign_in".into();
+        rt.update(move |s, _| s.network_setup.observe(Some(signed_out)));
+        rt.frame(0.0);
+        assert!(rt.find("network-setup-sign-in").is_some());
+        assert!(!rt.state.tailscale_reauth_busy);
+        rt.update(|s, _| s.network_setup.observe(None));
+        rt.frame(0.0);
+        assert!(rt.find("network-setup-sign-in").is_none());
+        assert!(rt.find("network-setup-refresh").is_some());
     }
 
     #[test]

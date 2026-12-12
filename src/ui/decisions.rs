@@ -76,7 +76,9 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
                 .key("global-approval-once"),
             );
         }
-        if first.replies.iter().any(|r| r == "always") {
+        if first.action != crate::network_setup::ENROLL
+            && first.replies.iter().any(|r| r == "always")
+        {
             let op_always = op_id.clone();
             let att_always = attempt.clone();
             actions = actions.child(
@@ -481,6 +483,9 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
 
     let mut actions = row().w_full().items_center().gap(METRICS.gap_sm);
     for reply in &item.replies {
+        if reply == "always" && item.action == crate::network_setup::ENROLL {
+            continue;
+        }
         let label = match reply.as_str() {
             "once" => "Approve once",
             "always" => "Always approve",
@@ -508,7 +513,8 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
     }
     box_el = box_el.child(actions);
 
-    if item.replies.iter().any(|r| r == "always")
+    if item.action != crate::network_setup::ENROLL
+        && item.replies.iter().any(|r| r == "always")
         && let Some(pattern) = &item.save_pattern
         && !pattern.trim().is_empty()
     {

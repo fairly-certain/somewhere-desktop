@@ -124,6 +124,7 @@ pub(crate) struct AppState {
     pub(crate) log_follow_input: bool,
     pub(crate) confirm_action: Option<ConfirmAction>,
     pub(crate) devices: DevicesState,
+    pub(crate) network_setup: crate::network_setup::NetworkSetup,
     /// Release, presence and reload state folded from the `updates` View.
     pub(crate) updates: crate::updates::UpdatesState,
     /// Peer releases and the rollout form for Fleet Convergence.
@@ -215,6 +216,7 @@ impl Default for AppState {
             log_follow_input: true,
             confirm_action: None,
             devices: DevicesState::default(),
+            network_setup: Default::default(),
             updates: crate::updates::UpdatesState::default(),
             fleet: crate::fleet::FleetState::default(),
             backend: None,
@@ -243,6 +245,7 @@ impl AppState {
             ..Self::default()
         };
         state.devices.screen_viewer.surface = screen_surface;
+        state.network_setup.dismissed = loaded.dismissed_network_accounts;
         state
     }
 
@@ -254,6 +257,7 @@ impl AppState {
             appearance: self.appearance,
             auto_approve: self.auto_approve,
             auto_approve_save_always: self.auto_approve_save_always,
+            dismissed_network_accounts: self.network_setup.dismissed.clone(),
         };
         if let Some(backend) = &self.backend {
             backend.send(BackendCommand::SavePrefs { path, prefs });

@@ -100,7 +100,7 @@ impl AutoApproveMode {
         triggered_by_desktop: bool,
         save_always: bool,
     ) -> Option<String> {
-        if self == Self::Off {
+        if self == Self::Off || item.action == crate::network_setup::ENROLL {
             return None;
         }
         if let Some(inter) = &item.interaction {
@@ -198,7 +198,7 @@ impl From<SavedAppearance> for ColorScheme {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct DesktopPrefsFile {
     #[serde(default)]
     appearance: SavedAppearance,
@@ -206,14 +206,17 @@ struct DesktopPrefsFile {
     auto_approve: AutoApproveMode,
     #[serde(default)]
     auto_approve_save_always: bool,
+    #[serde(default)]
+    dismissed_network_accounts: std::collections::BTreeSet<String>,
 }
 
 /// Persisted client-only preferences loaded on startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DesktopPrefs {
     pub(crate) appearance: ColorScheme,
     pub(crate) auto_approve: AutoApproveMode,
     pub(crate) auto_approve_save_always: bool,
+    pub(crate) dismissed_network_accounts: std::collections::BTreeSet<String>,
 }
 
 impl Default for DesktopPrefs {
@@ -222,6 +225,7 @@ impl Default for DesktopPrefs {
             appearance: ColorScheme::System,
             auto_approve: AutoApproveMode::Off,
             auto_approve_save_always: false,
+            dismissed_network_accounts: Default::default(),
         }
     }
 }
@@ -239,6 +243,7 @@ pub(crate) fn load_prefs(path: &Path) -> DesktopPrefs {
         appearance: parsed.appearance.into(),
         auto_approve: parsed.auto_approve,
         auto_approve_save_always: parsed.auto_approve_save_always,
+        dismissed_network_accounts: parsed.dismissed_network_accounts,
     }
 }
 
@@ -255,6 +260,7 @@ pub(crate) fn save_prefs(path: &Path, prefs: DesktopPrefs) -> std::io::Result<()
         appearance: prefs.appearance.into(),
         auto_approve: prefs.auto_approve,
         auto_approve_save_always: prefs.auto_approve_save_always,
+        dismissed_network_accounts: prefs.dismissed_network_accounts,
     };
     let json = serde_json::to_string_pretty(&file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -289,6 +295,18 @@ mod tests {
             replies: vec!["once".into(), "always".into(), "reject".into()],
             save_pattern: None,
             interaction: None,
+        }
+    }
+
+    #[test]
+    fn network_setup_never_auto_approves_a_new_peer() {
+        let ask = policy_decision(crate::network_setup::ENROLL);
+        for mode in [
+            AutoApproveMode::Triggered,
+            AutoApproveMode::Safe,
+            AutoApproveMode::All,
+        ] {
+            assert_eq!(mode.auto_answer_json_for(&ask, true, true), None);
         }
     }
 
@@ -381,8 +399,9 @@ mod tests {
             appearance: ColorScheme::Dark,
             auto_approve: AutoApproveMode::Triggered,
             auto_approve_save_always: true,
+            dismissed_network_accounts: ["hash".to_string()].into(),
         };
-        save_prefs(&path, saved).expect("save prefs");
+        save_prefs(&path, saved.clone()).expect("save prefs");
         assert_eq!(load_prefs(&path), saved);
     }
 }

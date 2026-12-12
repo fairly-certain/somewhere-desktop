@@ -84,6 +84,7 @@ enum DeviceTask {
 }
 
 pub(super) struct DeviceWorker {
+    pub(super) network: super::network::Observer,
     tx: mpsc::Sender<DeviceTask>,
     refresh_queued: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -91,6 +92,7 @@ pub(super) struct DeviceWorker {
 
 impl DeviceWorker {
     pub(super) fn start(app: AppHandle<AppState>, surface: Option<NativeSurface>) -> Self {
+        let network = super::network::Observer::start(app.clone());
         let (tx, rx) = mpsc::channel();
         let refresh_queued = Arc::new(AtomicBool::new(false));
         let rq_thread = Arc::clone(&refresh_queued);
@@ -100,6 +102,7 @@ impl DeviceWorker {
             .spawn(move || run_device_loop(app, surface, rx, rq_thread))
             .ok();
         Self {
+            network,
             tx,
             refresh_queued,
             handle,

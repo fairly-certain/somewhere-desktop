@@ -411,6 +411,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .min_w(0.0)
             .gap(METRICS.gap_md)
             .child(appearance)
+            .child(super::network_setup::offer(state, false, p))
             .children(crate::ui::settings_updates::updates_card(state, p))
             .child(cap_card),
         SettingsPane::Approvals => col()

@@ -102,6 +102,7 @@ pub(crate) fn run_worker(
             presleep_woke = true;
             device_worker.enqueue_presleep(Arc::clone(core), "wake", "desktop-active");
             device_worker.enqueue_refresh(Arc::clone(core));
+            device_worker.network.check(core);
         }
         let now = now_monotonic();
         if now >= devices_poll_at {
@@ -115,6 +116,9 @@ pub(crate) fn run_worker(
                         || s.devices.active_screen_session.is_some()
                         || s.devices.screen_viewer.active;
                     if should_poll && let Some(dw) = dw.upgrade() {
+                        if s.section == crate::nav::Section::Devices {
+                            dw.network.check(&core_c);
+                        }
                         dw.enqueue_refresh(core_c);
                     }
                 });
@@ -263,6 +267,17 @@ pub(crate) fn run_worker(
                     );
                 }
             }
+            BackendCommand::ConnectDevice(plan, summary) => {
+                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                super::worker_submit::connect_device(
+                    core.as_ref(),
+                    &app,
+                    &worker_tx,
+                    &mut op_subs,
+                    plan,
+                    summary,
+                );
+            }
             BackendCommand::SubmitIntent {
                 capability,
                 arguments_json,
@@ -287,9 +302,10 @@ pub(crate) fn run_worker(
                         context,
                         forward_port,
                         open_when_ready,
+                        None,
                     );
                 } else {
-                    clear_pending_submit(&app, machine, &capability);
+                    clear_pending_submit(&app, machine, &capability, None);
                 }
             }
             BackendCommand::AnswerDecision {
@@ -478,6 +494,7 @@ pub(crate) fn run_worker(
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_refresh(Arc::clone(&core));
+                    device_worker.network.check(&core);
                 }
             }
             BackendCommand::DeviceShare { peer, edge } => {

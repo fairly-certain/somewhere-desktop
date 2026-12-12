@@ -8,6 +8,7 @@ pub(crate) mod decode;
 pub(crate) mod decode_ingress;
 mod devices;
 mod listeners;
+mod network;
 pub(crate) mod repair;
 pub(crate) mod updates;
 mod updates_actions;
@@ -100,6 +101,7 @@ pub(crate) enum BackendCommand {
         open_in_browser: bool,
     },
     ReauthTailscale,
+    ConnectDevice(crate::network_setup::Enrollment, String),
     RefreshDeviceSeats,
     DeviceShare {
         peer: String,

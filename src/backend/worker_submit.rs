@@ -14,6 +14,48 @@ use crate::backend::{
 use crate::model::{MAX_OPERATIONS, OperationItem, ProxyStatusView, ResolvedPreview};
 use crate::state::AppState;
 
+pub(super) fn connect_device(
+    core: Option<&Arc<Core>>,
+    app: &AppHandle<AppState>,
+    worker_tx: &mpsc::Sender<BackendCommand>,
+    op_subs: &mut Vec<Arc<Subscription>>,
+    plan: crate::network_setup::Enrollment,
+    summary: String,
+) {
+    if let Some(core) = core
+        && let Some(key) = core
+            .host_tailscale_status_json()
+            .ok()
+            .and_then(|raw| crate::network_setup::Snapshot::decode(&raw))
+            .and_then(|setup| setup.refreshed_key(&plan))
+    {
+        handle_submit_intent(
+            core,
+            app,
+            worker_tx,
+            op_subs,
+            crate::network_setup::ENROLL.into(),
+            plan.arguments.to_string(),
+            summary,
+            None,
+            None,
+            None,
+            false,
+            Some((plan.key, key)),
+        );
+    } else {
+        app.update(move |s, _| {
+            if s.network_setup.submitting.as_ref() == Some(&plan.key) {
+                s.network_setup.submitting = None;
+                s.set_error(
+                    "Device details changed or are unavailable. Review the connection again.",
+                );
+            }
+        });
+        drop(worker_tx.send(BackendCommand::RefreshDeviceSeats));
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal worker dispatch helper")]
 pub(super) fn handle_submit_intent(
     core: &Arc<Core>,
@@ -27,10 +69,16 @@ pub(super) fn handle_submit_intent(
     context: Option<String>,
     forward_port: Option<u16>,
     open_when_ready: bool,
+    enrollment_keys: Option<(String, String)>,
 ) {
     let clear_machine = machine.clone();
     let is_vpn = capability.starts_with("vpn.");
-    match core.submit_in_context(capability.clone(), arguments_json, None, context.clone()) {
+    match core.submit_in_context(
+        capability.clone(),
+        arguments_json,
+        enrollment_keys.as_ref().map(|(_, current)| current.clone()),
+        context.clone(),
+    ) {
         Ok(sub) => match sub.outcome {
             Outcome::Accepted => {
                 if let Some(op) = sub.operation {
@@ -100,6 +148,9 @@ pub(super) fn handle_submit_intent(
                             s.pending_vpn_submit = None;
                         }
                         let triggered_id = item.id.clone();
+                        if let Some((key, _)) = &enrollment_keys {
+                            s.network_setup.bind_operation(key, triggered_id.clone());
+                        }
                         let is_secrets_store =
                             capability == crate::vpn_gateway_setup::CAP_SECRETS_STORE;
                         if is_secrets_store && s.vpn_gateway.setup.pending_oauth_secret.is_some() {
@@ -167,11 +218,11 @@ pub(super) fn handle_submit_intent(
                         probe_and_refresh(core, app);
                     }
                 } else {
-                    clear_pending_submit(app, clear_machine, &capability);
+                    clear_pending_submit(app, clear_machine, &capability, enrollment_keys);
                 }
             }
             Outcome::Refused => {
-                clear_pending_submit(app, clear_machine, &capability);
+                clear_pending_submit(app, clear_machine, &capability, enrollment_keys);
                 let detail = sub
                     .refusal
                     .map(|r| crate::errors::format_human_error(&r.message, r.reason.as_deref()))
@@ -179,7 +230,7 @@ pub(super) fn handle_submit_intent(
                 push_notice(app, detail, true);
             }
             other => {
-                clear_pending_submit(app, clear_machine, &capability);
+                clear_pending_submit(app, clear_machine, &capability, enrollment_keys);
                 push_notice(
                     app,
                     format!("{summary}: unexpected outcome ({other:?})"),
@@ -188,7 +239,7 @@ pub(super) fn handle_submit_intent(
             }
         },
         Err(err) => {
-            clear_pending_submit(app, clear_machine, &capability);
+            clear_pending_submit(app, clear_machine, &capability, enrollment_keys);
             push_notice(
                 app,
                 crate::errors::format_human_error(&format!("{summary} failed: {err}"), None),
@@ -202,12 +253,18 @@ pub(super) fn clear_pending_submit(
     app: &AppHandle<AppState>,
     target: Option<String>,
     capability: &str,
+    enrollment_keys: Option<(String, String)>,
 ) {
     let is_vpn = capability.starts_with("vpn.");
     let is_secret_items = capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS;
     let is_vpn_discover = capability == sw_names::VPN_PROFILES_DISCOVER_V1;
     let is_vpn_verify = capability == crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY;
     app.update(move |s, _tx| {
+        if let Some((key, _)) = enrollment_keys
+            && s.network_setup.submitting.as_ref() == Some(&key)
+        {
+            s.network_setup.submitting = None;
+        }
         if let Some(t) = target {
             s.pending_machine_submits.remove(&t);
         }
