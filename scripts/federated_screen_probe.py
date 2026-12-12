@@ -135,11 +135,21 @@ def check_image(report):
 
 
 def timing_summary(frames, presented):
-    """Only matched frames and the viewer's monotonic clock. No host clock offset."""
+    """Matched frames only. Never subtract timestamps from different machines."""
     calls = []
     receive = []
+    capture_gaps = []
     for frame in presented:
-        first, call = frames[frame]
+        first, call, capture = frames[frame]
+        # A dropped or reordered source frame must not look like slow capture.
+        if frame - 1 in presented:
+            previous = frames[frame - 1][2]
+            if (
+                type(previous) is int
+                and type(capture) is int
+                and 0 < previous < capture < 2**64
+            ):
+                capture_gaps.append(capture - previous)
         if type(call) is not int or not 0 < call < 2**64:
             continue
         calls.append(call)
@@ -166,6 +176,7 @@ def timing_summary(frames, presented):
         "timed_frames": len(calls),
         "first_to_last_fps": round(len(gaps) * 1_000_000 / span, 2) if span else None,
         "present_call_gap_us": summary(gaps) if complete else None,
+        "consecutive_capture_gap_us": summary(capture_gaps),
         "first_slice_to_present_call_us": summary(receive),
     }
 
@@ -225,6 +236,7 @@ def analyse(trace, report):
                         (
                             event.get("viewer_first_slice_us"),
                             event.get("viewer_present_call_us"),
+                            event.get("host_capture_ts_us"),
                         ),
                     )
             elif frame:
