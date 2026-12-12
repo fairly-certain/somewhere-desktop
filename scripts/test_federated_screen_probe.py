@@ -178,6 +178,26 @@ class ProbeTests(unittest.TestCase):
         probe.analyse(trace(), report)
         self.assertEqual(report["headless_presented"], 1)
         self.assertEqual((report["psnr_db"], report["ssim"]), (38, 0.97))
+        self.assertIsNone(report["luma_psnr_db"])
+        self.assertIsNone(report["color_bar_max_err"])
+        failed = {}
+        with self.assertRaises(probe.Failure):
+            probe.analyse(
+                trace(
+                    visual_psnr_db="25.1",
+                    visual_luma_psnr_db="28",
+                    visual_text_psnr_db="27.25",
+                    visual_text_ssim="0.74",
+                    visual_color_bar_max_err="0",
+                    visual_mean_chroma_delta="NaN",
+                ),
+                failed,
+            )
+        self.assertEqual(failed["luma_psnr_db"], 28)
+        self.assertEqual(failed["text_psnr_db"], 27.25)
+        self.assertEqual(failed["text_ssim"], 0.74)
+        self.assertEqual(failed["color_bar_max_err"], 0)
+        self.assertIsNone(failed["mean_chroma_delta"])
         for incomplete in [
             trace(seq=False),
             trace(visual_ssim="NaN"),

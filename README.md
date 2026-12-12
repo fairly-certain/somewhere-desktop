@@ -189,7 +189,10 @@ digests and the session digest. It cannot detect replay of a complete pair.
 The viewer requests a view-only synthetic card, passes the grant over stdin
 and runs an idle workload. It requires matching decoded and presented frame
 IDs, zero injected input, a valid barcode, finite PSNR ≥ 38 dB and SSIM ≥ 0.97,
-and no readback error. Cleanup requires a clean Stop reply for the request
+and no readback error. To diagnose a failed image, the viewer also records
+luma PSNR, text PSNR and SSIM, maximum colour bar error and mean chroma
+delta when available. Missing diagnostics are null and cannot override a failure.
+Cleanup requires a clean Stop reply for the request
 naming that session. A lost Start reply without an ID leaves cleanup unconfirmed.
 The host independently checks the synthetic source, disabled input, sent
 frames, live carrier and subsequent seat release. Its last sample may precede

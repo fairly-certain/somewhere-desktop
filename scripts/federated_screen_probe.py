@@ -118,6 +118,13 @@ def metric(value):
     return value
 
 
+def diagnostic(value):
+    try:
+        return metric(value)
+    except (Failure, OverflowError):
+        return None
+
+
 def check_image(report):
     require(report.get("readback_error") is False, "readback_error_or_unknown")
     require(report.get("barcode") is True, "barcode_failed_or_unavailable")
@@ -158,6 +165,11 @@ def analyse(trace, report):
                 barcode=tags.get("visual_barcode_ok") == "true",
                 psnr_db=metric(tags.get("visual_psnr_db")),
                 ssim=metric(tags.get("visual_ssim")),
+                luma_psnr_db=diagnostic(tags.get("visual_luma_psnr_db")),
+                text_psnr_db=diagnostic(tags.get("visual_text_psnr_db")),
+                text_ssim=diagnostic(tags.get("visual_text_ssim")),
+                color_bar_max_err=diagnostic(tags.get("visual_color_bar_max_err")),
+                mean_chroma_delta=diagnostic(tags.get("visual_mean_chroma_delta")),
                 readback_error=False,
             )
         elif any(
