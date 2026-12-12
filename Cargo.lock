@@ -97,7 +97,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -217,7 +216,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1461,7 +1460,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4580,7 +4579,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5421,7 +5420,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5480,7 +5479,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5624,7 +5623,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a253edfdea34032da21af84e16fcc94f4c7a6ba237f9f3bc2dbf43cea8535c44"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -6078,7 +6077,7 @@ dependencies = [
 [[package]]
 name = "sw-client-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=9351dda00d4c46965aeaa5d9f1110f5db4c950bc#9351dda00d4c46965aeaa5d9f1110f5db4c950bc"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "base64 0.23.1",
  "p256",
@@ -6099,7 +6098,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=9351dda00d4c46965aeaa5d9f1110f5db4c950bc#9351dda00d4c46965aeaa5d9f1110f5db4c950bc"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "jiff",
  "regress",
@@ -6110,7 +6109,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=9351dda00d4c46965aeaa5d9f1110f5db4c950bc#9351dda00d4c46965aeaa5d9f1110f5db4c950bc"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -6119,12 +6118,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=9351dda00d4c46965aeaa5d9f1110f5db4c950bc#9351dda00d4c46965aeaa5d9f1110f5db4c950bc"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 
 [[package]]
 name = "sw-store"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=9351dda00d4c46965aeaa5d9f1110f5db4c950bc#9351dda00d4c46965aeaa5d9f1110f5db4c950bc"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -6214,10 +6213,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7361,7 +7360,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

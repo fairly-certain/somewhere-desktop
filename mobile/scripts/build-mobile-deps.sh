@@ -94,7 +94,7 @@ if [[ "$DO_IOS" -eq 1 ]]; then
   rm -rf "$HEADERS"
   mkdir -p "$HEADERS"
   cp "$PLUGGED_IN_ROOT/packages/apple-surface/include/plugged_in_ffi.h" "$HEADERS/"
-  # sw-client-core c96d31dc exports `devices_seat_lockdown_signed_json(signed: ...)`; `signed`
+  # sw-client-core 8f890e2f exports `devices_seat_lockdown_signed_json(signed: ...)`; `signed`
   # is a C keyword, so rename C prototype parameters that collide (names are not ABI).
   for h in sw_client_coreFFI.h sw_client_remoteFFI.h; do
     perl -pe 's/\b(RustBuffer|uint64_t|int8_t|int32_t|int64_t) (signed|unsigned|const|volatile|register|default|char|int)\b/$1 $2_/g' \
@@ -233,7 +233,7 @@ if [[ "$DO_ANDROID" -eq 1 ]]; then
   cp "$SO" "$JNI_DIR/libplugged_in_ffi.so"
   # Library mode names the JNA library after the file: "plugged_in_ffi", the same .so as JNI.
   (cd "$FFI_DIR" && "$BINDGEN" generate --library "$JNI_DIR/libplugged_in_ffi.so" --language kotlin --no-format --out-dir "$APP/vendor/uniffi")
-  # sw-client-core c96d31dc: CoreError::Refused has a field named `message`, which clashes with
+  # sw-client-core 8f890e2f: CoreError::Refused has a field named `message`, which clashes with
   # Throwable.message in Kotlin. Rename it inside each sealed exception and its converter only.
   find "$APP/vendor/uniffi" -name '*.kt' -print0 | xargs -0 python3 -c '
 import re, sys

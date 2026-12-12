@@ -10,8 +10,8 @@ Both apps drive the host's `swd` through `RemoteSomewhereController` from **`som
 
 | Crate | Pinned rev | Gives the apps |
 | --- | --- | --- |
-| `sw-client-core` | somewhere `c96d31dc` | UniFFI client core |
-| `sw-client-remote` | somewhere `c96d31dc` | `RemoteSomewhereController`, `HardwareP256SignerFfi`, `RelayDescriptorFfi` |
+| `sw-client-core` | somewhere `8f890e2f` | UniFFI client core |
+| `sw-client-remote` | somewhere `8f890e2f` | `RemoteSomewhereController`, `HardwareP256SignerFfi`, `RelayDescriptorFfi` |
 | `plugged-in-ffi` | plugged-in `3fb86fd7` | `plugged_in_ios_*` C ABI and `PluggedInNativeBridge` JNI |
 
 They share one Tokio runtime, one iroh stack and one aws-lc-rs provider (no `ring`), so nothing

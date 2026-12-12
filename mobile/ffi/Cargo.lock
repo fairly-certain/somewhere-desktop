@@ -3628,7 +3628,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sw-client-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=c96d31dc62f6ba56ac53ea76c0d046eef0398690#c96d31dc62f6ba56ac53ea76c0d046eef0398690"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "base64 0.23.1",
  "p256",
@@ -3648,7 +3648,7 @@ dependencies = [
 [[package]]
 name = "sw-client-remote"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=c96d31dc62f6ba56ac53ea76c0d046eef0398690#c96d31dc62f6ba56ac53ea76c0d046eef0398690"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3669,7 +3669,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=c96d31dc62f6ba56ac53ea76c0d046eef0398690#c96d31dc62f6ba56ac53ea76c0d046eef0398690"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "jiff",
  "regress",
@@ -3680,7 +3680,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=c96d31dc62f6ba56ac53ea76c0d046eef0398690#c96d31dc62f6ba56ac53ea76c0d046eef0398690"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -3689,12 +3689,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=c96d31dc62f6ba56ac53ea76c0d046eef0398690#c96d31dc62f6ba56ac53ea76c0d046eef0398690"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 
 [[package]]
 name = "sw-store"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=c96d31dc62f6ba56ac53ea76c0d046eef0398690#c96d31dc62f6ba56ac53ea76c0d046eef0398690"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=8f890e2f457923543bd28d3414ca626d25adaa3f#8f890e2f457923543bd28d3414ca626d25adaa3f"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -3773,7 +3773,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
