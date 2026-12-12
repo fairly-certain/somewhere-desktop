@@ -12,7 +12,7 @@ use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_input::fit_rect;
 use crate::screen_viewer::{ScreenViewerState, source_mode_label};
-use crate::seat_custody::{ScreenDecision, SourceMode};
+use crate::seat_custody::{ScreenDecision, ScreenOutcome, SourceMode};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::devices_screen_hud::{
@@ -463,12 +463,24 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
                 "Waiting for this device to display the first frame.".to_owned(),
             )
         } else {
-            (
-                format!("Waiting for video stream from {peer_title}…"),
-                sv.waiting_hint.clone().unwrap_or_else(|| {
-                    format!("If prompted on {peer_title}, approve the one-time ScreenCast dialog.")
-                }),
-            )
+            let linux_monitor = sv.source_mode == "display"
+                && state.devices.federated_peers.iter().any(|peer| {
+                    Some(&peer.daemon) == sv.peer_daemon.as_ref() && peer.os == "linux"
+                });
+            // The core's generic first-use notice can arrive after the overlay
+            // opens. Keep host-specific guidance, but surface other notices.
+            let hint = match sv.waiting_hint.as_deref() {
+                Some(note) if !note.starts_with("Waiting for remote video stream — if sharing") => {
+                    note.to_owned()
+                }
+                _ if linux_monitor => format!(
+                    "On {peer_title}, check for a screen sharing prompt. If it appears, select the monitor and choose Share. A saved permission may need approval again."
+                ),
+                _ => format!(
+                    "Check {peer_title} for a screen sharing prompt and approve it if shown."
+                ),
+            };
+            (format!("Waiting for video stream from {peer_title}…"), hint)
         };
         stage = stage.child(
             col()
@@ -561,7 +573,16 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
             .key(format!("devices-peer-{key}-{}", peer.daemon))
             .label(format!("{label} on {}", peer.display_name));
 
-        let reason = decision.outcome.reason();
+        let reason = if decision.outcome == ScreenOutcome::SavedToken
+            && peer.os == "linux"
+            && decision
+                .observed
+                .is_some_and(|row| row.mode == plugged_in_protocol::SourceMode::Display)
+        {
+            "Saved permission. Linux may ask you to select the monitor and choose Share again."
+        } else {
+            decision.outcome.reason()
+        };
         let detail = match mode {
             SourceMode::PhysicalDisplay => format!("Monitor · {reason}"),
             SourceMode::VirtualDisplay => format!("Sidecar · {reason}"),

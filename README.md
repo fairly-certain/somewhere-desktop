@@ -146,6 +146,14 @@ committing the manifest and lockfile together.
 
 ### Diagnose a screen attempt
 
+To see an existing Linux monitor from the Mac, open **Devices**, select
+**Physical Display**, set **Mode: View-Only** and choose **View Screen** on
+the Linux peer. Sidecar creates a virtual display. If GNOME asks on Linux,
+select the monitor and choose **Share** promptly. The host waits up to 30
+seconds for approval and the viewer can time out sooner. A saved permission
+means the host can try to restore access. GNOME may ask again. If the attempt
+ends before approval, retry while you can see both screens.
+
 In a build with `plugged-in-live`, set `SW_SCREEN_TRACE=1` before launching.
 The device worker writes one `screen_attempt.v1` JSON record to stderr on
 failure, replacement, timeout, Stop or shutdown. The flight recorder also

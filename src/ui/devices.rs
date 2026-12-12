@@ -210,9 +210,9 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
             .items_center()
             .flex_wrap()
             .gap(METRICS.gap_sm)
-            .child(edge_row)
+            .child(peer_screen_actions(state, peer, p))
             .child(action_btn)
-            .child(peer_screen_actions(state, peer, p)),
+            .child(edge_row),
     )
 }
 
@@ -510,16 +510,62 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
     }
     if let Some(viewer) = screen_viewer_card(state, cx, p) {
         root = root.child(viewer);
+    } else if let Some(error) = &state.devices.screen_viewer.error {
+        // A successful cleanup can replace the error toast. Keep the failed
+        // attempt visible until the user dismisses it or starts a new one.
+        let previous = error.clone();
+        root = root.child(
+            card(p).key("devices-screen-last-error").child(
+                row()
+                    .items_center()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text(error.clone())
+                            .role("alert")
+                            .label(format!("Screen sharing stopped. {error}"))
+                            .font(p.k.ty.small)
+                            .color(p.warning_colors().fg)
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .wrap(),
+                    )
+                    .child(
+                        Button::new("Dismiss")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(move |s: &mut AppState| {
+                                let viewer = &mut s.devices.screen_viewer;
+                                if !viewer.active
+                                    && !viewer.connecting
+                                    && viewer.error.as_ref() == Some(&previous)
+                                {
+                                    viewer.error = None;
+                                }
+                            })
+                            .build(p.k)
+                            .key("devices-screen-dismiss-error")
+                            .label("Dismiss screen sharing error"),
+                    ),
+            ),
+        );
+    }
+    // Put the actual screen actions above the setup and diagnostics for a
+    // paired machine. Keep setup first when there is no peer yet.
+    let mut peers = state.capabilities.plugged_in.then_some(peers_card);
+    if !state.devices.federated_peers.is_empty()
+        && let Some(card) = peers.take()
+    {
+        root = root.child(card);
     }
     if state.network_setup.checked || state.network_setup.expanded {
         root = root.child(super::network_setup::panel(state, p));
     }
     root = root.child(status_card);
     if state.capabilities.plugged_in {
-        root = root
-            .child(custody_card(state, p))
-            .child(peers_card)
-            .child(permissions_card(state, p));
+        root = root.child(custody_card(state, p));
+        if let Some(card) = peers {
+            root = root.child(card);
+        }
+        root = root.child(permissions_card(state, p));
     }
     root.child(metrics_row).child(log_card)
 }

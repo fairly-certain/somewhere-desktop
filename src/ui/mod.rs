@@ -1903,6 +1903,36 @@ mod tests {
     }
 
     #[test]
+    fn linux_monitor_approval_and_failed_attempt_survive_cleanup_toast() {
+        let mut state = AppState::scene_devices_starting();
+        state.devices.federated_peers[0].sources[0].token_persisted = true;
+        state.devices.screen_viewer.waiting_hint = Some(
+            "Waiting for remote video stream — if sharing a Linux screen or Sidecar Display for the first time, approve the ScreenCast prompt on the remote host.".into(),
+        );
+        let mut rt = Runtime::new(state, view, (1000.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(
+            rt.a11y_json()
+                .contains("On maybe, check for a screen sharing prompt")
+        );
+        let reason = "No video decoded. Check for a screen sharing prompt on the host.";
+        rt.state.devices.screen_viewer.reset(Some(reason.into()));
+        rt.state.devices.screen_busy = false;
+        rt.state.set_toast("Screen sharing stopped cleanly");
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let labels = rt.a11y_json();
+        assert!(labels.contains(reason));
+        assert!(labels.contains("Linux may ask you to select the monitor"));
+        assert!(rt.find("devices-screen-last-error").is_some());
+        click(&mut rt, "devices-screen-dismiss-error");
+        assert!(rt.state.devices.screen_viewer.error.is_none());
+        assert!(rt.find("devices-screen-last-error").is_none());
+    }
+
+    #[test]
     fn devices_screen_viewer_host_banner_and_peer_buttons_work() {
         let mut rt = Runtime::new(
             AppState::scene_devices_screen(),
