@@ -162,6 +162,20 @@ seconds for approval and the viewer can time out sooner. A saved permission
 means the host can try to restore access. GNOME may ask again. If the attempt
 ends before approval, retry while you can see both screens.
 
+For the other direction, choose **View Screen** on the Mac peer from Linux.
+If the Mac is already viewing Linux, the sharing banner also offers
+**View Screen (View-Only)**. Stop Viewing closes the return view. Stop Sharing
+Screen closes the stream you host. If the picture repeats inside itself, move
+one viewer to a display outside the share.
+
+On x86-64 Linux, a vendor AMD library can shadow the system Mesa driver.
+If the host sends frames but Linux shows none, check `gst-inspect-1.0 vah265dec`.
+With AMD's stack installed under `/opt/amdgpu`, the installer probes both
+library paths using fresh GStreamer registries. If only the system path can
+load the decoder, it selects that path and a separate registry for the app
+menu launcher. Quit and reopen Somewhere from the menu to use the change.
+This leaves the desktop binary, shell environment and system drivers alone.
+
 In a build with `plugged-in-live`, set `SW_SCREEN_TRACE=1` before launching.
 The device worker writes one `screen_attempt.v1` JSON record to stderr on
 failure, replacement, timeout, Stop or shutdown. The flight recorder also

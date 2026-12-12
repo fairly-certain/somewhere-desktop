@@ -255,12 +255,29 @@ if [[ "$desktop_integration" == 1 ]]; then
     install -m 0644 "$DESKTOP_DIR/assets/brand/somewhere-icon-fullbleed.svg" "$ICON_ROOT/scalable/apps/somewhere-desktop.svg"
   fi
 
+  # A vendor libdrm can shadow the version used by Mesa. Probe fresh
+  # registries so a cached negative result can't decide which stack wins.
+  launcher="$BIN_DIR/$EXE_NAME"
+  system_lib=/usr/lib/x86_64-linux-gnu
+  if [[ -d /opt/amdgpu && -f "$system_lib/libdrm_amdgpu.so.1" ]] &&
+      command -v gst-inspect-1.0 >/dev/null && command -v timeout >/dev/null; then
+    probe_dir="$(mktemp -d)"
+    if ! GST_REGISTRY="$probe_dir/default.bin" timeout 6 gst-inspect-1.0 vah265dec >/dev/null 2>&1 &&
+        LD_LIBRARY_PATH="$system_lib" GST_REGISTRY="$probe_dir/system.bin" timeout 6 gst-inspect-1.0 vah265dec >/dev/null 2>&1; then
+      registry="$HOME/.cache/somewhere-desktop/va-ubuntu-registry.bin"
+      mkdir -p "$(dirname "$registry")"
+      launcher="/usr/bin/env LD_LIBRARY_PATH=$system_lib \"GST_REGISTRY=$registry\" \"$launcher\""
+      echo "Using system Mesa for Somewhere Desktop (VA-API H.265 decoder verified)."
+    fi
+    rm -rf -- "$probe_dir"
+  fi
+
   cat >"$APP_DIR/somewhere-desktop.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Somewhere
 Comment=Manage isolated development machines, unified ingress, and multi-VPN tunnels
-Exec=$BIN_DIR/$EXE_NAME
+Exec=$launcher
 Icon=somewhere-desktop
 Terminal=false
 Categories=Development;System;Network;
