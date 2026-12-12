@@ -231,6 +231,21 @@ impl AppState {
         s
     }
 
+    /// Freeze before the start RPC replies. No daemon, timers or media are involved.
+    #[must_use]
+    pub(crate) fn scene_devices_starting() -> Self {
+        let mut s = Self::scene_devices();
+        let peer = &s.devices.federated_peers[0];
+        let _attempt = s.devices.screen_viewer.begin_connecting(
+            peer.daemon.clone(),
+            peer.display_name.clone(),
+            "display".into(),
+            true,
+        );
+        s.devices.screen_busy = true;
+        s
+    }
+
     /// Deterministic Devices scene showcasing both a live zero-copy GPU screen-viewing card,
     /// an active Host "Being Viewed By" banner, and federated peers with 1-click Screen / Sidecar controls.
     #[must_use]

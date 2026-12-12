@@ -89,10 +89,10 @@ impl SomewhereScreenHost {
         {
             return;
         }
-        let sid = self.session_id.clone();
+        let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
             let sv = &mut s.devices.screen_viewer;
-            if sv.session_id.as_deref() == Some(&sid) {
+            if sv.owns(&owner) {
                 sv.connecting = false;
                 sv.status_label = "Live".into();
                 sv.frames_rendered = sv.frames_rendered.max(1);
@@ -111,18 +111,21 @@ impl ScreenShareHost for SomewhereScreenHost {
             .bridge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            return FramePresentation::default();
+        }
         let push_res = bridge_slot
             .resolve()
             .and_then(|bridge| bridge.push_frame(&self.surface, frame));
         match push_res {
             Ok(res) => {
                 if !is_warmup && self.attempt.submitted() {
-                    let sid = self.session_id.clone();
+                    let owner = Arc::clone(&self.attempt);
                     let w = frame.width;
                     let h = frame.height;
                     self.app.update(move |s, _tx| {
                         let sv = &mut s.devices.screen_viewer;
-                        if sv.session_id.as_deref() == Some(sid.as_str()) && w > 0 && h > 0 {
+                        if sv.owns(&owner) && w > 0 && h > 0 {
                             sv.width = w;
                             sv.height = h;
                         }
@@ -144,10 +147,10 @@ impl ScreenShareHost for SomewhereScreenHost {
                 {
                     let msg = format!("Video presentation failed: {e}");
                     eprintln!("[somewhere-desktop] {msg}");
-                    let sid = self.session_id.clone();
+                    let owner = Arc::clone(&self.attempt);
                     self.app.update(move |s, _tx| {
                         let sv = &mut s.devices.screen_viewer;
-                        if sv.session_id.as_deref() == Some(sid.as_str()) {
+                        if sv.owns(&owner) {
                             sv.error = Some(msg);
                         }
                     });
@@ -167,9 +170,9 @@ impl ScreenShareHost for SomewhereScreenHost {
             SessionTransportKind::TailscaleDirect => "Tailscale",
             SessionTransportKind::DerpRelay => "Tailscale DERP",
         };
-        let sid = self.session_id.clone();
+        let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
+            if s.devices.screen_viewer.owns(&owner) {
                 s.devices.screen_viewer.transport_label = transport_label.to_owned();
                 s.devices.screen_viewer.route = LinkRoute::from_transport_label(transport_label);
             }
@@ -178,10 +181,10 @@ impl ScreenShareHost for SomewhereScreenHost {
 
     fn on_peer_connected(&self, _peer_addr: SocketAddr) {
         self.attempt.connected();
-        let sid = self.session_id.clone();
+        let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
             let sv = &mut s.devices.screen_viewer;
-            if sv.session_id.as_deref() == Some(sid.as_str()) {
+            if sv.owns(&owner) {
                 sv.active = true;
                 if sv.frames_rendered == 0 {
                     sv.connecting = true;
@@ -196,10 +199,11 @@ impl ScreenShareHost for SomewhereScreenHost {
         if self.intentional_shutdown.load(Ordering::Acquire) {
             return;
         }
+        let owner = Arc::clone(&self.attempt);
         let sid = self.session_id.clone();
         let waiting = self.attempt.waiting_message();
         self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
+            if s.devices.screen_viewer.owns(&owner) {
                 let peer = s.devices.screen_viewer.peer_daemon.clone();
                 let reason = s.devices.screen_viewer.error.clone().unwrap_or_else(|| {
                     if s.devices.screen_viewer.frames_rendered == 0 {
@@ -211,6 +215,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                         "Disconnected from remote screen host".into()
                     }
                 });
+                s.devices.screen_busy = s.backend.is_some();
                 s.devices.screen_viewer.reset(Some(reason.clone()));
                 s.set_error(reason);
                 if let Some(worker) = &s.backend {
@@ -246,10 +251,10 @@ impl ScreenShareHost for SomewhereScreenHost {
             SessionLinkStatus::IdleSkipping => "Idle",
             SessionLinkStatus::Degraded => "Degraded",
         };
-        let sid = self.session_id.clone();
+        let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
             let sv = &mut s.devices.screen_viewer;
-            if sv.session_id.as_deref() != Some(sid.as_str()) {
+            if !sv.owns(&owner) {
                 return;
             }
             // A decoder submission or a warm-up count cannot open the input gate.
@@ -309,10 +314,10 @@ impl ScreenShareHost for SomewhereScreenHost {
         {
             let msg = format!("Video decode error: {detail}");
             eprintln!("[somewhere-desktop] {msg}");
-            let sid = self.session_id.clone();
+            let owner = Arc::clone(&self.attempt);
             self.app.update(move |s, _tx| {
                 let sv = &mut s.devices.screen_viewer;
-                if sv.session_id.as_deref() == Some(sid.as_str()) {
+                if sv.owns(&owner) {
                     sv.error = Some(msg);
                 }
             });
@@ -334,7 +339,7 @@ impl ScreenShareHost for SomewhereScreenHost {
         {
             let pending = Arc::clone(&self.pending_cursor);
             let scheduled = Arc::clone(&self.cursor_update_scheduled);
-            let sid = self.session_id.clone();
+            let owner = Arc::clone(&self.attempt);
             self.app.update_if(move |s, _tx| {
                 scheduled.store(false, Ordering::Release);
                 let latest = pending
@@ -345,7 +350,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                     return false;
                 };
                 let sv = &mut s.devices.screen_viewer;
-                if sv.session_id.as_deref() != Some(sid.as_str()) {
+                if !sv.owns(&owner) {
                     return false;
                 }
                 let nx = c.norm_x.clamp(0.0, 1.0);
@@ -380,21 +385,21 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_rtt_ms(&self, rtt_ms: f64) {
-        let sid = self.session_id.clone();
+        let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() == Some(sid.as_str()) {
+            if s.devices.screen_viewer.owns(&owner) {
                 s.devices.screen_viewer.rtt_ms = rtt_ms;
             }
         });
     }
 
     fn on_notice(&self, message: String) {
-        let sid = self.session_id.clone();
+        let owner = Arc::clone(&self.attempt);
         let lower = message.to_ascii_lowercase();
         let is_err =
             lower.starts_with("error") || lower.contains("failed") || lower.contains("timed out");
         self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.session_id.as_deref() != Some(sid.as_str()) {
+            if !s.devices.screen_viewer.owns(&owner) {
                 return;
             }
             if is_err {

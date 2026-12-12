@@ -30,9 +30,17 @@ pub(crate) fn dispatch_screen_start(
     source_mode: &str,
     allow_input: bool,
 ) {
+    let lockdown = &s.devices.custody.lockdown;
+    if s.devices.screen_busy || lockdown.locked || lockdown.busy {
+        return;
+    }
     if let Some(worker) = &s.backend {
+        if let Some(previous) = &s.devices.screen_viewer.attempt {
+            previous.cancel();
+            worker.send(BackendCommand::DeviceScreenCancel(previous.clone()));
+        }
         s.devices.screen_busy = true;
-        s.devices.screen_viewer.begin_connecting(
+        let attempt = s.devices.screen_viewer.begin_connecting(
             peer_id.to_owned(),
             peer_name.to_owned(),
             source_mode.to_owned(),
@@ -41,8 +49,7 @@ pub(crate) fn dispatch_screen_start(
         worker.send(BackendCommand::DeviceScreenStart {
             peer: peer_id.to_owned(),
             peer_label: peer_name.to_owned(),
-            source_mode: source_mode.to_owned(),
-            allow_input,
+            attempt,
         });
         s.set_toast(format!(
             "Opening {} from {peer_name}...",
@@ -110,6 +117,7 @@ pub(crate) fn screen_mode_request_toggle(state: &AppState, p: Paint) -> El {
 #[must_use]
 pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
     let sv = &state.devices.screen_viewer;
+    let owner = sv.attempt_id();
     if sv.allow_input {
         let paused = sv.input_paused;
         let text_label = if paused {
@@ -130,6 +138,9 @@ pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
             })
             .disabled(sv.connecting)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if s.devices.screen_viewer.attempt_id() != owner {
+                    return;
+                }
                 if paused {
                     s.devices.screen_viewer.set_input_paused(false);
                     tx.focus("devices-screen-canvas", false);
@@ -151,6 +162,9 @@ pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
             .variant(ButtonVariant::Neutral)
             .disabled(disabled)
             .on_press(move |s: &mut AppState| {
+                if s.devices.screen_viewer.attempt_id() != owner {
+                    return;
+                }
                 let Some(ref peer) = peer_id else {
                     return;
                 };
@@ -337,6 +351,9 @@ pub(crate) fn attach_canvas_input_handlers(canvas: El, sv: &ScreenViewerState, p
     if !sv.active || !sv.allow_input {
         return canvas;
     }
+    // A drag or key callback retained by Rune must never target a replacement sink.
+    let owner = sv.attempt_id();
+    let current = move |s: &AppState| s.devices.screen_viewer.attempt_id() == owner;
     canvas
         .focusable(true)
         .pointer_buttons([
@@ -345,8 +362,18 @@ pub(crate) fn attach_canvas_input_handlers(canvas: El, sv: &ScreenViewerState, p
             PointerButton::Back,
             PointerButton::Forward,
         ])
-        .on_physical_input(handle_canvas_physical_input)
-        .on_pointer_move_local(handle_canvas_pointer_move)
-        .on_drag(handle_canvas_drag)
-        .on_wheel(handle_canvas_wheel)
+        .on_physical_input(move |s: &mut AppState, ev, tx| {
+            current(s) && handle_canvas_physical_input(s, ev, tx)
+        })
+        .on_pointer_move_local(move |s: &mut AppState, pe, tx| {
+            if current(s) {
+                handle_canvas_pointer_move(s, pe, tx);
+            }
+        })
+        .on_drag(move |s: &mut AppState, d, tx| {
+            if current(s) {
+                handle_canvas_drag(s, d, tx);
+            }
+        })
+        .on_wheel(move |s: &mut AppState, w, tx| current(s) && handle_canvas_wheel(s, w, tx))
 }

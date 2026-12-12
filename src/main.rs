@@ -112,6 +112,9 @@ fn main() {
         ("devices", |s| *s = AppState::scene_devices()),
         ("devices-mixed", |s| *s = AppState::scene_devices_mixed()),
         ("devices-remote", |s| *s = AppState::scene_devices_remote()),
+        ("devices-starting", |s| {
+            *s = AppState::scene_devices_starting()
+        }),
         ("devices-screen", |s| *s = AppState::scene_devices_screen()),
         ("devices-relayed", |s| {
             *s = AppState::scene_devices_relayed()

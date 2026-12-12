@@ -47,6 +47,7 @@ use crate::state::AppState;
 /// The owning [`ActivePinnedViewer`] lives exclusively on `DeviceWorker`.
 #[derive(Debug, Clone)]
 pub(crate) struct ScreenViewerState {
+    pub(crate) attempt: Option<Arc<Attempt>>,
     pub(crate) surface: Option<NativeSurface>,
     pub(crate) active: bool,
     pub(crate) connecting: bool,
@@ -87,6 +88,7 @@ pub(crate) struct ScreenViewerState {
 impl Default for ScreenViewerState {
     fn default() -> Self {
         Self {
+            attempt: None,
             surface: None,
             active: false,
             connecting: false,
@@ -124,6 +126,17 @@ impl Default for ScreenViewerState {
 }
 
 impl ScreenViewerState {
+    pub(crate) fn attempt_id(&self) -> Option<u64> {
+        self.attempt.as_ref().map(|a| a.id)
+    }
+
+    pub(crate) fn owns(&self, attempt: &Arc<Attempt>) -> bool {
+        self.attempt
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, attempt))
+            && !attempt.cancelled()
+    }
+
     /// Returns true when the viewer is currently active or connecting to `peer_daemon`.
     #[must_use]
     pub(crate) fn is_viewing_peer(&self, peer_daemon: &str) -> bool {
@@ -142,6 +155,7 @@ impl ScreenViewerState {
     #[must_use]
     pub(crate) fn can_send_input(&self) -> bool {
         self.active
+            && self.attempt.as_ref().is_none_or(|a| !a.cancelled())
             && !self.connecting
             && self.allow_input
             && !self.input_paused
@@ -183,7 +197,13 @@ impl ScreenViewerState {
         peer_label: String,
         source_mode: String,
         allow_input: bool,
-    ) {
+    ) -> Arc<Attempt> {
+        self.release_all_ungated();
+        #[cfg(feature = "plugged-in-live")]
+        self.input_sink.detach_live();
+        self.waterfall.clear();
+        let attempt = Arc::new(Attempt::new(source_mode.clone(), allow_input));
+        self.attempt = Some(Arc::clone(&attempt));
         self.active = true;
         self.connecting = true;
         self.session_id = None;
@@ -196,7 +216,6 @@ impl ScreenViewerState {
         self.status_label = "Connecting".into();
         self.transport_label = "Negotiating".into();
         self.route = LinkRoute::default();
-        self.waterfall.clear();
         self.width = 0;
         self.height = 0;
         self.fps = 0.0;
@@ -208,6 +227,7 @@ impl ScreenViewerState {
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
         self.waiting_hint = None;
         self.error = None;
+        attempt
     }
 
     /// Records the negotiated session identity and host-authoritative mode/input flags.
@@ -311,6 +331,7 @@ impl ActivePinnedViewer {
 #[cfg(feature = "plugged-in-live")]
 pub(crate) struct ActivePinnedViewer {
     handle: PinnedViewerHandle,
+    host: std::sync::Weak<SomewhereScreenHost>,
     /// 10 Hz waterfall ring + stress state for the flight-recorder bundle.
     recorder: Arc<SessionFlightRecorder>,
     /// The host adapter's handle slot, cleared on shutdown so no handle outlives the session.
@@ -383,6 +404,9 @@ impl ActivePinnedViewer {
         )
         .map_err(|e| format!("failed to bind dual-channel viewer QUIC endpoints: {e}"))?;
 
+        if attempt.cancelled() {
+            return Err("Screen start cancelled".into());
+        }
         let raw = core
             .devices_screen_start_v2(
                 peer_daemon.clone(),
@@ -408,6 +432,13 @@ impl ActivePinnedViewer {
         };
 
         attempt.granted(&parsed.session_id, &parsed.source_mode, parsed.allow_input);
+        let check_grant = || {
+            attempt.check_grant(&parsed.peer_daemon, &parsed.session_id, |peer, sid| {
+                core.devices_screen_stop(Some(peer.to_owned()), Some(sid.to_owned()))
+                    .is_ok()
+            })
+        };
+        check_grant()?;
         let cfg = match PinnedViewerConfig::from_grant(&parsed.viewer_grant, transport) {
             Ok(cfg) => cfg,
             Err(msg) => {
@@ -426,7 +457,11 @@ impl ActivePinnedViewer {
         let label_ui = parsed.peer_label.clone();
         let mode_ui = parsed.source_mode.clone();
         let allow_ui = parsed.allow_input;
+        let owner = Arc::clone(&attempt);
         app.update(move |s, _tx| {
+            if !s.devices.screen_viewer.owns(&owner) {
+                return;
+            }
             s.devices
                 .screen_viewer
                 .mark_negotiated(sid_ui, peer_ui, label_ui, mode_ui, allow_ui, sink_ui);
@@ -456,9 +491,12 @@ impl ActivePinnedViewer {
             presentation_error_reported: AtomicBool::new(false),
         });
 
-        let presenter = Arc::downgrade(&host);
+        let host_ref = Arc::downgrade(&host);
+        let presenter = host_ref.clone();
         install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
-            if let Some(host) = presenter.upgrade() {
+            if let Some(host) = presenter.upgrade()
+                && !host.attempt.cancelled()
+            {
                 if let Some(viewer) = host
                     .viewer
                     .lock()
@@ -470,6 +508,7 @@ impl ActivePinnedViewer {
                 host.confirm_presented(frame_id, present_ts_us);
             }
         });
+        check_grant()?;
         let handle = spawn_pinned_viewer(cfg, host);
         *viewer_slot
             .lock()
@@ -478,6 +517,7 @@ impl ActivePinnedViewer {
 
         Ok(Self {
             handle,
+            host: host_ref,
             recorder,
             viewer_slot,
             input_sink,
@@ -545,6 +585,14 @@ impl ActivePinnedViewer {
         self.input_sink.detach_live();
         self.clear_viewer_slot();
         self.handle.shutdown();
+        // Drain a push already inside the bridge before the worker clears and reuses the surface.
+        if let Some(host) = self.host.upgrade() {
+            drop(
+                host.bridge
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
     }
 
     fn clear_viewer_slot(&self) {
@@ -569,6 +617,30 @@ impl Drop for ActivePinnedViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_closes_even_a_retained_interactive_state_and_retry_has_a_new_owner() {
+        let mut viewer = ScreenViewerState::default();
+        let start = |sv: &mut ScreenViewerState| {
+            sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true)
+        };
+        let old = start(&mut viewer);
+        viewer.session_id = Some("session".into());
+        viewer.connecting = false;
+        viewer.frames_rendered = 1;
+        viewer.width = 640;
+        viewer.height = 480;
+        let retained = viewer.clone();
+        assert!(retained.can_send_input());
+        old.cancel();
+        assert!(!retained.send_input(InputKind::MouseButton, 0, 1, 0));
+        let retry = start(&mut viewer);
+        viewer.session_id = Some("session".into());
+        assert_ne!(retained.attempt_id(), viewer.attempt_id());
+        assert!(!viewer.owns(&old));
+        assert!(viewer.owns(&retry));
+        assert!(!viewer.can_send_input());
+    }
 
     #[test]
     fn screen_viewer_defaults_to_embedded_cursor_and_blocks_input_until_first_frame() {

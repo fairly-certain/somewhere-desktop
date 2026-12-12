@@ -1,5 +1,5 @@
 //! One bounded, redacted record per viewer attempt. No raw RPC, peer, input or frame data.
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use plugged_in_media::now_monotonic_us;
@@ -18,7 +18,8 @@ struct Route {
 
 #[derive(Debug)]
 pub(crate) struct Attempt {
-    id: u64,
+    pub(crate) id: u64,
+    cancelled: AtomicBool,
     start_us: u64,
     pub(crate) source: String,
     pub(crate) request_input: bool,
@@ -34,6 +35,7 @@ pub(crate) struct Attempt {
 impl Attempt {
     pub(crate) fn new(source: String, request_input: bool) -> Self {
         Self {
+            cancelled: AtomicBool::new(false),
             id: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed),
             start_us: now_monotonic_us(),
             source,
@@ -46,6 +48,29 @@ impl Attempt {
             presented: OnceLock::new(),
             route: Mutex::default(),
         }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// The start RPC cannot be interrupted. A late reply still owns an exact remote seat.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn check_grant(
+        &self,
+        peer: &str,
+        session: &str,
+        stop: impl FnOnce(&str, &str) -> bool,
+    ) -> Result<(), String> {
+        if self.cancelled() {
+            self.rolled_back(stop(peer, session));
+            return Err("Screen start cancelled".into());
+        }
+        Ok(())
     }
 
     fn elapsed(&self) -> u64 {
@@ -94,7 +119,8 @@ impl Attempt {
     /// Frame zero is the decoder warm-up. Never let it authorise input.
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn present(&self, frame_id: u32, ts_us: u64) -> bool {
-        frame_id != 0
+        !self.cancelled()
+            && frame_id != 0
             && self
                 .submitted
                 .get()
@@ -164,6 +190,25 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_grant_rolls_back_only_the_returned_session_and_blocks_presentation() {
+        let a = Attempt::new("display".into(), true);
+        a.granted("late-session", "display", false);
+        a.check_grant("peer", "late-session", |_, _| panic!("still active"))
+            .expect("active");
+        assert!(a.submitted());
+        a.cancel();
+        let result = a.check_grant("peer", "late-session", |peer, sid| {
+            assert_eq!((peer, sid), ("peer", "late-session"));
+            false
+        });
+        assert!(result.is_err());
+        assert_eq!(a.rollback.get(), Some(&false));
+        assert!(!a.present(1, u64::MAX));
+        assert!(a.snapshot()["first_gpu_complete_us"].is_null());
+        assert!(!a.snapshot().to_string().contains("late-session"));
+    }
 
     #[test]
     fn only_a_real_gpu_completion_opens_the_gate() {

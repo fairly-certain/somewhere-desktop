@@ -210,6 +210,72 @@ fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
     )
 }
 
+fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDevicePeer>) -> El {
+    let viewer = &state.devices.screen_viewer;
+    let owner = viewer.attempt.clone();
+    let session_id = viewer.session_id.clone();
+    let peer_id = viewer.peer_daemon.clone();
+    let cancelling = owner.is_some() && viewer.frames_rendered == 0;
+    let (title, key, label) = match (cancelling, peer) {
+        (true, None) => (
+            "Cancel",
+            "devices-screen-cancel".to_owned(),
+            format!("Cancel screen start on {}", viewer.peer_label),
+        ),
+        (true, Some(peer)) => (
+            "Cancel",
+            format!("devices-peer-screen-cancel-{}", peer.daemon),
+            format!("Cancel screen start on {}", peer.display_name),
+        ),
+        (false, None) => (
+            "Stop Viewing",
+            "devices-screen-stop-viewing".to_owned(),
+            format!("Stop viewing {}", viewer.peer_label),
+        ),
+        (false, Some(peer)) => (
+            "Stop Viewing",
+            format!("devices-peer-screen-stop-{}", peer.daemon),
+            format!("Stop Viewing {}", peer.display_name),
+        ),
+    };
+    Button::new(title)
+        .variant(ButtonVariant::Contrast)
+        .disabled(!cancelling && state.devices.screen_busy)
+        .on_press(move |s: &mut AppState| {
+            let sv = &mut s.devices.screen_viewer;
+            if owner.as_ref().is_some_and(|a| !sv.owns(a)) {
+                return;
+            }
+            if cancelling && let Some(attempt) = &owner {
+                attempt.cancel();
+                sv.release_all_ungated();
+                sv.reset(None);
+                s.devices.screen_busy = false;
+                if let Some(worker) = &s.backend {
+                    worker.send(BackendCommand::DeviceScreenCancel(attempt.clone()));
+                }
+                s.set_toast("Screen start cancelled");
+            } else if let Some(worker) = &s.backend {
+                if session_id.is_none() || sv.session_id != session_id {
+                    return;
+                }
+                sv.set_input_paused(true);
+                s.devices.screen_busy = true;
+                worker.send(BackendCommand::DeviceScreenStop {
+                    peer: peer_id.clone(),
+                    session_id: session_id.clone(),
+                });
+                s.set_toast("Stopping screen viewer...");
+            } else if s.devices.scene_preview {
+                sv.reset(None);
+                s.set_toast("Stopped viewing screen (preview)");
+            }
+        })
+        .build(p.k)
+        .key(key)
+        .label(label)
+}
+
 /// Embedded live zero-copy GPU screen viewer card rendered whenever a viewing session is active.
 #[must_use]
 pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) -> Option<El> {
@@ -224,9 +290,6 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         sv.peer_label.as_str()
     };
     let status_colors = viewer_status_colors(sv, p);
-
-    let stop_peer = sv.peer_daemon.clone();
-    let stop_sid = sv.session_id.clone();
 
     let header = row()
         .w_full()
@@ -267,27 +330,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
                 .key("devices-screen-force-keyframe")
                 .label("Refresh video keyframe"),
         )
-        .child(
-            Button::new("Stop Viewing")
-                .variant(ButtonVariant::Contrast)
-                .disabled(state.devices.screen_busy)
-                .on_press(move |s: &mut AppState| {
-                    if let Some(worker) = &s.backend {
-                        s.devices.screen_busy = true;
-                        worker.send(BackendCommand::DeviceScreenStop {
-                            peer: stop_peer.clone(),
-                            session_id: stop_sid.clone(),
-                        });
-                        s.set_toast("Stopping screen viewer...");
-                    } else if s.devices.scene_preview {
-                        s.devices.screen_viewer.reset(None);
-                        s.set_toast("Stopped viewing screen (preview)");
-                    }
-                })
-                .build(p.k)
-                .key("devices-screen-stop-viewing")
-                .label(format!("Stop viewing {peer_title}")),
-        );
+        .child(viewer_stop_button(state, p, None));
 
     let res_value = if sv.width > 0 && sv.height > 0 {
         format!("{}x{}", sv.width, sv.height)
@@ -470,32 +513,13 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
 pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
     let viewing_this = state.devices.screen_viewer.is_viewing_peer(&peer.daemon);
     if viewing_this {
-        let stop_peer = Some(peer.daemon.clone());
-        let stop_sid = state.devices.screen_viewer.session_id.clone();
-        let label = format!("Stop Viewing {}", peer.display_name);
-        return row().gap(METRICS.gap_xs).items_center().child(
-            Button::new("Stop Viewing")
-                .variant(ButtonVariant::Contrast)
-                .disabled(state.devices.screen_busy)
-                .on_press(move |s: &mut AppState| {
-                    if let Some(worker) = &s.backend {
-                        s.devices.screen_busy = true;
-                        worker.send(BackendCommand::DeviceScreenStop {
-                            peer: stop_peer.clone(),
-                            session_id: stop_sid.clone(),
-                        });
-                        s.set_toast("Stopping screen viewer...");
-                    } else if s.devices.scene_preview {
-                        s.devices.screen_viewer.reset(None);
-                        s.set_toast("Stopped viewing screen (preview)");
-                    }
-                })
-                .build(p.k)
-                .key(format!("devices-peer-screen-stop-{}", peer.daemon))
-                .label(label),
-        );
+        return row()
+            .gap(METRICS.gap_xs)
+            .items_center()
+            .child(viewer_stop_button(state, p, Some(peer)));
     }
 
+    let owner = state.devices.screen_viewer.attempt_id();
     let action = |mode, title: &'static str, key: &str, label: &str| {
         let decision = ScreenDecision::for_peer(
             peer,
@@ -511,6 +535,9 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
             .variant(ButtonVariant::Neutral)
             .disabled(blocked)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if s.devices.screen_viewer.attempt_id() != owner {
+                    return;
+                }
                 if let Some(source) = decision.wire_source() {
                     dispatch_screen_start(s, &peer_id, &name, source, decision.request_input);
                     tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);

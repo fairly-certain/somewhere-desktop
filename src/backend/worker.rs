@@ -515,8 +515,7 @@ pub(crate) fn run_worker(
             BackendCommand::DeviceScreenStart {
                 peer,
                 peer_label,
-                source_mode,
-                allow_input,
+                attempt,
             } => {
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
@@ -525,17 +524,30 @@ pub(crate) fn run_worker(
                         Arc::clone(&core),
                         peer,
                         peer_label,
-                        source_mode,
-                        allow_input,
+                        attempt,
                     );
                 } else {
-                    app.update(|s, _tx| {
+                    attempt.finish(
+                        if attempt.cancelled() {
+                            "cancelled"
+                        } else {
+                            "offline"
+                        },
+                        None,
+                    );
+                    app.update(move |s, _tx| {
+                        if !s.devices.screen_viewer.owns(&attempt) {
+                            return;
+                        }
                         s.devices.screen_busy = false;
                         s.devices
                             .screen_viewer
                             .reset(Some("Local daemon is offline".into()));
                     });
                 }
+            }
+            BackendCommand::DeviceScreenCancel(attempt) => {
+                device_worker.enqueue_screen_cancel(attempt);
             }
             BackendCommand::DeviceScreenStop { peer, session_id } => {
                 let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);

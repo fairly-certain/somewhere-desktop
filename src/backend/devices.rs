@@ -64,9 +64,9 @@ enum DeviceTask {
         core: Arc<Core>,
         peer: String,
         peer_label: String,
-        source_mode: String,
-        allow_input: bool,
+        attempt: Arc<Attempt>,
     },
+    ScreenCancel(Arc<Attempt>),
     ScreenStop {
         core: Option<Arc<Core>>,
         peer: Option<String>,
@@ -147,16 +147,18 @@ impl DeviceWorker {
         core: Arc<Core>,
         peer: String,
         peer_label: String,
-        source_mode: String,
-        allow_input: bool,
+        attempt: Arc<Attempt>,
     ) {
         drop(self.tx.send(DeviceTask::ScreenStart {
             core,
             peer,
             peer_label,
-            source_mode,
-            allow_input,
+            attempt,
         }));
+    }
+
+    pub(super) fn enqueue_screen_cancel(&self, attempt: Arc<Attempt>) {
+        drop(self.tx.send(DeviceTask::ScreenCancel(attempt)));
     }
 
     pub(super) fn enqueue_screen_stop(
@@ -249,11 +251,11 @@ fn run_device_loop(
                         .is_some_and(|view| !view.viewer.has_first_frame())
                         && let Some(view) = active_viewer.take()
                     {
-                        let session = view.viewer.session_id().to_owned();
+                        let owner = Arc::clone(&view.attempt);
                         let waiting = view.attempt.waiting_message();
                         app.update(move |state, _tx| {
                             let viewer = &mut state.devices.screen_viewer;
-                            if viewer.session_id.as_deref() == Some(session.as_str()) {
+                            if viewer.owns(&owner) {
                                 let message =
                                     format!("Timed out viewing {}. {waiting}", viewer.peer_label);
                                 viewer.reset(Some(message.clone()));
@@ -347,24 +349,18 @@ fn run_device_loop(
                 core,
                 peer,
                 peer_label,
-                source_mode,
-                allow_input,
+                attempt,
             } => {
+                if attempt.cancelled() {
+                    attempt.finish("cancelled", None);
+                    continue;
+                }
                 if let Some(prev) = active_viewer.take() {
                     prev.stop("replaced");
                 }
                 if let Some(ref surf) = surface {
                     surf.clear();
                 }
-                let p_ui = peer.clone();
-                let l_ui = peer_label.clone();
-                let m_ui = source_mode.clone();
-                app.update(move |s, _tx| {
-                    s.devices
-                        .screen_viewer
-                        .begin_connecting(p_ui, l_ui, m_ui, allow_input);
-                });
-                let attempt = Arc::new(Attempt::new(source_mode, allow_input));
                 match ActivePinnedViewer::start(
                     &core,
                     &app,
@@ -374,29 +370,58 @@ fn run_device_loop(
                     Arc::clone(&attempt),
                 ) {
                     Ok(viewer) => {
-                        active_viewer = Some(ActiveView {
-                            attempt,
+                        let view = ActiveView {
+                            attempt: Arc::clone(&attempt),
                             viewer,
                             core: Arc::clone(&core),
                             first_frame_deadline: Some(now_monotonic() + FIRST_FRAME_TIMEOUT),
+                        };
+                        if attempt.cancelled() {
+                            view.stop("cancelled");
+                            if let Some(ref surf) = surface {
+                                surf.clear();
+                            }
+                            continue;
+                        }
+                        active_viewer = Some(view);
+                        app.update(move |s, _tx| {
+                            if s.devices.screen_viewer.owns(&attempt) {
+                                s.devices.screen_busy = false;
+                                s.set_toast(format!("Screen viewer connecting to {peer_label}"));
+                            }
                         });
-                        app.update(|s, _tx| s.devices.screen_busy = false);
-                        push_notice(
-                            &app,
-                            format!("Screen viewer connecting to {peer_label}"),
-                            false,
-                        );
-                        refresh_sync(&core, &app);
                     }
                     Err(err) => {
-                        attempt.finish("start_failed", None);
-                        let err_ui = err.clone();
+                        attempt.finish(
+                            if attempt.cancelled() {
+                                "cancelled"
+                            } else {
+                                "start_failed"
+                            },
+                            None,
+                        );
                         app.update(move |s, _tx| {
-                            s.devices.screen_busy = false;
-                            s.devices.screen_viewer.reset(Some(err_ui));
+                            if s.devices.screen_viewer.owns(&attempt) {
+                                s.devices.screen_busy = false;
+                                s.devices.screen_viewer.reset(Some(err.clone()));
+                                s.set_error(format!("Screen sharing failed: {err}"));
+                            }
                         });
-                        push_notice(&app, format!("Screen sharing failed: {err}"), true);
-                        refresh_sync(&core, &app);
+                    }
+                }
+                refresh_sync(&core, &app);
+            }
+            DeviceTask::ScreenCancel(attempt) => {
+                // A queued cancellation can arrive after rollback or after a retry.
+                // Never fall back to stopping a peer or a daemon-wide session.
+                if active_viewer
+                    .as_ref()
+                    .is_some_and(|view| Arc::ptr_eq(&view.attempt, &attempt))
+                    && let Some(view) = active_viewer.take()
+                {
+                    view.stop("cancelled");
+                    if let Some(ref surf) = surface {
+                        surf.clear();
                     }
                 }
             }
@@ -419,7 +444,8 @@ fn run_device_loop(
                         stop_sid = Some(prev.viewer.session_id().to_owned());
                     }
                     prev.viewer.shutdown();
-                    stopped = Some(Arc::clone(&prev.attempt));
+                    let owner = Arc::clone(&prev.attempt);
+                    stopped = Some(Arc::clone(&owner));
                     if core.is_none() {
                         core = Some(Arc::clone(&prev.core));
                     }
@@ -427,7 +453,10 @@ fn run_device_loop(
                     if let Some(ref surf) = surface {
                         surf.clear();
                     }
-                    app.update(|s, _tx| {
+                    app.update(move |s, _tx| {
+                        if !s.devices.screen_viewer.owns(&owner) {
+                            return;
+                        }
                         let prev_err = s.devices.screen_viewer.error.clone();
                         s.devices.screen_viewer.reset(prev_err);
                     });

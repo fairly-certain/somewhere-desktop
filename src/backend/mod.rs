@@ -118,9 +118,9 @@ pub(crate) enum BackendCommand {
     DeviceScreenStart {
         peer: String,
         peer_label: String,
-        source_mode: String,
-        allow_input: bool,
+        attempt: Arc<crate::screen_viewer::attempt::Attempt>,
     },
+    DeviceScreenCancel(Arc<crate::screen_viewer::attempt::Attempt>),
     DeviceScreenStop {
         peer: Option<String>,
         session_id: Option<String>,

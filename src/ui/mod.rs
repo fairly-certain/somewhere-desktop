@@ -1707,6 +1707,43 @@ mod tests {
     }
 
     #[test]
+    fn cancel_busy_screen_start_then_retry_on_the_same_peer() {
+        let mut rt = Runtime::new(
+            AppState::scene_devices_starting(),
+            view,
+            (1200.0, 800.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let old = rt
+            .state
+            .devices
+            .screen_viewer
+            .attempt
+            .clone()
+            .expect("pending start");
+        assert!(rt.state.devices.screen_busy);
+        assert!(!rt.state.devices.screen_viewer.can_send_input());
+        click(&mut rt, "devices-screen-cancel");
+        assert!(old.cancelled());
+        assert!(!rt.state.devices.screen_busy);
+        assert!(!rt.state.devices.screen_viewer.active);
+        assert!(rt.find("devices-screen-viewer-card").is_none());
+        let viewer = &mut rt.state.devices.screen_viewer;
+        let retry = viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            false,
+        );
+        assert!(viewer.owns(&retry));
+        assert!(!viewer.owns(&old));
+        assert!(!viewer.can_send_input());
+        assert!(!retry.cancelled());
+    }
+
+    #[test]
     fn devices_screen_viewer_host_banner_and_peer_buttons_work() {
         let mut rt = Runtime::new(
             AppState::scene_devices_screen(),

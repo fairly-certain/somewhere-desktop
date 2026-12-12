@@ -93,6 +93,12 @@ fn device_custody_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) ->
 /// Emergency Seat Lockdown: closes every session and revokes every unattended lease.
 pub(crate) fn dispatch_lockdown(s: &mut AppState) {
     if let Some(worker) = &s.backend {
+        if let Some(attempt) = &s.devices.screen_viewer.attempt {
+            attempt.cancel();
+            s.devices.screen_viewer.release_all_ungated();
+            s.devices.screen_viewer.reset(None);
+            s.devices.screen_busy = false;
+        }
         s.devices.custody.begin_lockdown();
         worker.send(BackendCommand::DeviceSeat(SeatCommand::Lockdown {
             locked: true,
@@ -109,6 +115,10 @@ pub(crate) fn dispatch_lockdown(s: &mut AppState) {
             .values()
             .filter(|g| matches!(g.status, GrantStatus::Unattended(_)))
             .count();
+        if let Some(attempt) = &s.devices.screen_viewer.attempt {
+            attempt.cancel();
+        }
+        s.devices.screen_busy = false;
         s.devices.screen_viewer.reset(None);
         s.devices.active_session = None;
         s.devices.active_screen_session = None;
