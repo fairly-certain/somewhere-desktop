@@ -37,6 +37,7 @@ mod vpn;
 mod vpn_discover;
 mod vpn_gateway;
 mod vpn_gateway_wizard;
+mod vpn_otp;
 mod vpn_profile_form;
 mod vpn_profiles;
 mod workspace_scope;
@@ -123,16 +124,16 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
             state.show_create_machine = false;
             return true;
         }
+        if state.secrets.discovery.open {
+            state.secrets.discovery.open = false;
+            return true;
+        }
         if state.vpn_profile_form.open {
             state.close_vpn_profile_form();
             return true;
         }
         if state.vpn_discover.open {
             state.close_vpn_discover_panel();
-            return true;
-        }
-        if state.secrets.discovery.open {
-            state.secrets.discovery.open = false;
             return true;
         }
         if state.secrets.provider_form.open {
@@ -1021,6 +1022,94 @@ mod tests {
         );
     }
 
+    fn click_vpn_field(rt: &mut Runtime<AppState>, key: &str) {
+        rt.update(|_, tx| tx.scroll_center_in_instant("vpn-modal-scroll", key));
+        rt.frame(0.25);
+        rt.frame(0.25);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.05);
+        click(rt, key);
+    }
+
+    #[test]
+    fn vpn_otp_setup_requires_verification_and_preserves_the_draft() {
+        use crate::secrets::{
+            CAP_SECRETS_BIND, CAP_SECRETS_PROVIDER_UPSERT, CAP_SECRETS_TEST, SecretTestBadge,
+        };
+        let mut rt = Runtime::new(
+            AppState::scene_vpn(),
+            view,
+            (METRICS.window_w, 1280.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        click(&mut rt, "vpn-profile-add-open");
+        rt.update(|s, _| {
+            s.vpn_profile_form.id_input.text = "client-c".into();
+            s.vpn_profile_form.config_content_input.text =
+                "client\nremote vpn.example.org 1194\n".into();
+        });
+        rt.frame(0.0);
+        click_vpn_field(&mut rt, "vpn-otp-desktop");
+        assert!(!rt.state.vpn_otp_ready());
+        click_vpn_field(&mut rt, "vpn-form-pick-otp-none");
+        assert!(rt.state.vpn_otp_ready());
+        click_vpn_field(&mut rt, "vpn-otp-service");
+        click_vpn_field(&mut rt, "vpn-otp-connect");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            CAP_SECRETS_PROVIDER_UPSERT
+        );
+        rt.update(|s, _| {
+            let mut pr = s.secrets.providers[0].clone();
+            pr.id = "vpn-1password-service".into();
+            s.secrets.providers.push(pr);
+            s.vpn_profile_form.otp_vault.text = "Work".into();
+            s.vpn_profile_form.otp_item.text = "VPN".into();
+        });
+        rt.frame(0.0);
+        click_vpn_field(&mut rt, "vpn-otp-allow");
+        assert_eq!(rt.state.operations[0].capability, CAP_SECRETS_BIND);
+        rt.update(|s, _| {
+            let mut b = s.secrets.bindings[0].clone();
+            b.name = "client-c-otp".into();
+            b.item = "VPN".into();
+            b.provider = "vpn-1password-service".into();
+            b.policy = "allow".into();
+            s.secrets.bindings.push(b);
+        });
+        rt.frame(0.0);
+        click_vpn_field(&mut rt, "vpn-otp-verify");
+        assert_eq!(rt.state.operations[0].capability, CAP_SECRETS_TEST);
+        assert!(!rt.state.vpn_otp_ready());
+        rt.update(|s, _| {
+            s.secrets.test_results.insert(
+                "client-c-otp".into(),
+                SecretTestBadge {
+                    ok: true,
+                    detail: "Verified".into(),
+                },
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.state.vpn_otp_ready());
+        assert_eq!(
+            rt.state
+                .vpn_profile_form
+                .otp_guide
+                .as_ref()
+                .and_then(|g| g.binding.as_deref()),
+            Some("client-c-otp")
+        );
+        click(&mut rt, "vpn-form-save");
+        assert_eq!(
+            rt.state.operations[0].capability,
+            sw_names::VPN_PROFILE_UPSERT_V1
+        );
+        assert!(!rt.state.vpn_profile_form.open);
+    }
+
     #[test]
     fn vpn_split_gateway_drift_reconcile_pack_binding_and_profile_otp_pick_work() {
         let mut rt = Runtime::new(
@@ -1077,7 +1166,7 @@ mod tests {
         click(&mut rt, "vpn-profile-add-open");
         assert!(rt.find("vpn-form-routing-mode").is_some());
         assert!(rt.find("vpn-form-pick-otp-0").is_some());
-        click(&mut rt, "vpn-form-pick-otp-0");
+        click_vpn_field(&mut rt, "vpn-form-pick-otp-0");
         assert_eq!(
             rt.state.vpn_profile_form.otp_binding_input.text,
             "work-vpn-otp"

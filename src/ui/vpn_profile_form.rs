@@ -114,6 +114,12 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                     .width(None)
                     .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
                         s.vpn_profile_form.driver_idx = idx;
+                        if !VPN_DRIVERS
+                            .get(idx)
+                            .is_some_and(|(slug, _)| matches!(*slug, "openvpn" | "openconnect"))
+                        {
+                            s.select_vpn_code_source(None);
+                        }
                     })
                     .build(p.k)
                     .key("vpn-form-driver"),
@@ -245,6 +251,12 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                     .width(None)
                     .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
                         s.vpn_profile_form.mfa_idx = idx;
+                        if VPN_MFA_MODES
+                            .get(idx)
+                            .is_some_and(|(slug, _)| *slug == "none")
+                        {
+                            s.select_vpn_code_source(None);
+                        }
                     })
                     .build(p.k)
                     .key("vpn-form-mfa"),
@@ -253,95 +265,14 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
             .w_full(),
         );
 
-    // Guided OTP secret binding picker (no free-text guessing!).
-    let selected_otp = form.otp_binding_input.text.trim().to_owned();
-    let otp_candidates: Vec<&str> = state
-        .secrets
-        .bindings
-        .iter()
-        .filter(|b| b.kind == "otp")
-        .map(|b| b.name.as_str())
-        .collect();
-    if otp_candidates.is_empty() {
-        form_col = form_col.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text("Want automatic 2FA codes? Connect 1Password or Bitwarden and bind an OTP item in Settings.")
-                        .font(p.k.ty.small)
-                        .color(p.muted())
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    Button::new("Bind OTP…")
-                        .variant(ButtonVariant::Outline)
-                        .disabled(!live)
-                        .on_press(|s: &mut AppState| {
-                            s.open_secret_binding_form(
-                                Some("work-vpn-otp"),
-                                None,
-                                None,
-                                Some("otp"),
-                                None,
-                            );
-                        })
-                        .build(p.k)
-                        .key("vpn-form-setup-otp"),
-                ),
-        );
-    } else {
-        let mut chips = row()
-            .w_full()
-            .min_w(0.0)
-            .items_center()
-            .flex_wrap()
-            .gap(METRICS.gap_xs)
-            .child(
-                text("Auto-2FA OTP binding:")
-                    .font(p.k.ty.small)
-                    .color(p.muted()),
-            )
-            .child(
-                Button::new("Manual prompt")
-                    .variant(if selected_otp.is_empty() {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| {
-                        s.vpn_profile_form.otp_binding_input.text.clear();
-                    })
-                    .build(p.k)
-                    .key("vpn-form-pick-otp-none"),
-            );
-        for (idx, binding_name) in otp_candidates.into_iter().enumerate() {
-            let active = selected_otp == binding_name;
-            let owned = binding_name.to_owned();
-            chips = chips.child(
-                Button::new(binding_name)
-                    .variant(if active {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .disabled(!live)
-                    .on_press(move |s: &mut AppState| {
-                        s.vpn_profile_form.otp_binding_input.text = owned.clone();
-                    })
-                    .build(p.k)
-                    .key(format!("vpn-form-pick-otp-{idx}")),
-            );
-        }
-        form_col = form_col.child(chips);
+    if matches!(driver_slug, "openvpn" | "openconnect")
+        && !VPN_MFA_MODES
+            .get(form.mfa_idx)
+            .is_some_and(|(slug, _)| *slug == "none")
+    {
+        form_col = form_col.child(crate::ui::vpn_otp::guide(state, p));
     }
 
-    // Guided password secret binding picker when non-OTP secrets exist.
     let selected_pw = form.password_binding_input.text.trim().to_owned();
     let pw_candidates: Vec<&str> = state
         .secrets

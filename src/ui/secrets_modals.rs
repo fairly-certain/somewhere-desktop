@@ -138,6 +138,7 @@ fn discovery_body(state: &AppState, p: Paint) -> El {
         for (idx, it) in disc.items.iter().enumerate() {
             let prov = disc.provider.clone();
             let title = it.title.clone();
+            let item_id = it.id.clone();
             let vault = it.vault.clone();
             let kind = if it.has_otp { "otp" } else { "secret" };
             let mut meta = row()
@@ -169,6 +170,20 @@ fn discovery_body(state: &AppState, p: Paint) -> El {
                             .variant(ButtonVariant::Contrast)
                             .on_press(move |s: &mut AppState| {
                                 s.secrets.discovery.open = false;
+                                if s.vpn_profile_form.open
+                                    && let Some(guide) = &mut s.vpn_profile_form.otp_guide
+                                    && guide.source.provider() == prov
+                                {
+                                    s.vpn_profile_form.otp_item.text = if item_id.is_empty() {
+                                        title.clone()
+                                    } else {
+                                        item_id.clone()
+                                    };
+                                    s.vpn_profile_form.otp_vault.text =
+                                        vault.clone().unwrap_or_default();
+                                    guide.binding = None;
+                                    return;
+                                }
                                 let existing_name =
                                     s.secrets.binding_form.name_input.text.trim().to_owned();
                                 let derived = if !existing_name.is_empty() {

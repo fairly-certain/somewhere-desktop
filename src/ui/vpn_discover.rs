@@ -227,7 +227,7 @@ pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) 
             .child(
                 Button::new("Save VPN")
                     .variant(ButtonVariant::Neutral)
-                    .disabled(!live)
+                    .disabled(!live || !state.vpn_otp_ready())
                     .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(false))
                     .build(p.k)
                     .key("vpn-form-save"),
@@ -236,7 +236,7 @@ pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) 
                 Button::new("Save & Connect")
                     .variant(ButtonVariant::Contrast)
                     .icon(&icons::PLAY)
-                    .disabled(!live)
+                    .disabled(!live || !state.vpn_otp_ready())
                     .on_press(|s: &mut AppState| s.submit_vpn_profile_upsert(true))
                     .build(p.k)
                     .key("vpn-form-save-connect"),
