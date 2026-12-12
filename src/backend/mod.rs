@@ -404,7 +404,9 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
         }
         // Always release loading spinners when an async read/discovery op settles (even on failure).
         if terminal {
-            if capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS {
+            if capability == sw_names::UPDATES_CLIENT_REGISTER_V1 {
+                s.updates.settle_registration(&op_id, &state);
+            } else if capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS {
                 s.secrets.discovery.loading = false;
             } else if capability == crate::vpn_gateway_setup::CAP_SECRETS_STORE
                 && !state.eq_ignore_ascii_case("succeeded")

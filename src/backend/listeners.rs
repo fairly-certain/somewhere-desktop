@@ -53,9 +53,9 @@ impl StreamListener for ViewListener {
                     s.daemon_status = DaemonStatus::Connected;
                 });
                 drop(self.worker_tx.send(BackendCommand::RefreshAuxiliaryViews));
-                // `swd` keeps presence in memory: register again on every (re)connect.
+                // Refresh the catalogue without asking for permission to register a client.
                 drop(self.worker_tx.send(BackendCommand::Update(
-                    super::UpdateCommand::RegisterUpdateClient,
+                    super::UpdateCommand::RefreshUpdateClient,
                 )));
             }
             StreamState::Reconnecting { .. } => app.update(|s, _tx| {

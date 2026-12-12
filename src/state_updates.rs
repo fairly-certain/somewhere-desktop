@@ -6,12 +6,14 @@ use crate::backend::{BackendCommand, UpdateCommand};
 use crate::model::{MAX_OPERATIONS, OperationItem};
 use crate::state::{AppState, ConfirmAction};
 use crate::updater::{CoupledEvent, SelfUpdatePhase};
+use crate::updates::Presence;
 
 impl UpdateCommand {
     /// The capability this command submits, when it submits one.
     #[must_use]
     pub(crate) fn capability(&self) -> Option<&'static str> {
         Some(match self {
+            Self::RegisterUpdateClient(_) => sw_names::UPDATES_CLIENT_REGISTER_V1,
             Self::SubmitHostUpgrade { .. } | Self::StartCoupledHostAndDesktopUpdate { .. } => {
                 sw_names::HOST_UPGRADE_V1
             }
@@ -24,6 +26,29 @@ impl UpdateCommand {
 }
 
 impl AppState {
+    pub(crate) fn restart_request_waiting(&self) -> bool {
+        self.decisions
+            .iter()
+            .any(|ask| ask.action == sw_names::UPDATES_CLIENT_REGISTER_V1)
+    }
+
+    pub(crate) fn enable_restart_notices(&mut self) {
+        if !self.updates.loaded
+            || self.updates.my_client_id.is_empty()
+            || !matches!(
+                self.updates.presence,
+                Presence::Unregistered | Presence::Failed(_)
+            )
+            || self.restart_request_waiting()
+        {
+            return;
+        }
+        let cmd = UpdateCommand::RegisterUpdateClient(self.updates.my_client_id.clone());
+        if self.send_update(cmd, "restart notice request") {
+            self.updates.presence = Presence::Submitting;
+        }
+    }
+
     /// Sends `cmd` to the worker; `false` when it was not sent. Offline is refused; a preview
     /// records a fixture Operation.
     pub(crate) fn send_update(&mut self, cmd: UpdateCommand, summary: &str) -> bool {
@@ -278,5 +303,31 @@ impl AppState {
             },
             &format!("Snooze {operation}"),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_notices_only_submit_once_and_respect_an_existing_approval() {
+        let mut state = AppState::scene_updates();
+        state.updates.presence = Presence::Unregistered;
+        let mut ask = AppState::scene_operations().decisions.pop().unwrap();
+        ask.action = sw_names::UPDATES_CLIENT_REGISTER_V1.into();
+        state.decisions.push(ask);
+        let before = state.operations.len();
+        state.enable_restart_notices();
+        assert_eq!(state.operations.len(), before);
+        drop(state.decisions.pop());
+        state.enable_restart_notices();
+        state.enable_restart_notices();
+        assert_eq!(state.operations.len(), before + 1);
+        assert_eq!(
+            state.operations[0].capability,
+            sw_names::UPDATES_CLIENT_REGISTER_V1
+        );
+        assert_eq!(state.updates.presence, Presence::Submitting);
     }
 }

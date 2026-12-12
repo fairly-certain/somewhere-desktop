@@ -26,8 +26,10 @@ use crate::updates::DesktopUpdate;
 pub(crate) enum UpdateCommand {
     /// Ask `swd` to check its release channel (`updates.check.v1`), then re-read `updates`.
     CheckUpdates,
-    /// Register this desktop's presence (`updates.client.register.v1`) on connect/reconnect.
-    RegisterUpdateClient,
+    /// Read the catalogue and prepare the local rollout ID on connect/reconnect.
+    RefreshUpdateClient,
+    /// Opt in to host restart notices for this session from Updates.
+    RegisterUpdateClient(String),
     /// Download, verify and stage a catalogue desktop release in the background.
     StageDesktopUpdate(DesktopUpdate),
     /// Swap in the staged release, start the relaunch helper and quit.
@@ -201,7 +203,7 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
 }
 
 /// Lists the admitted Operation in Activity and follows its events.
-fn track(
+pub(super) fn track(
     cx: &mut SubmitCx<'_>,
     capability: &str,
     summary: String,

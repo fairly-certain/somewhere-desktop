@@ -46,12 +46,16 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
         _ => {}
     }
     let Some(core) = core else {
+        let registering = matches!(cmd, UpdateCommand::RegisterUpdateClient(_));
         let coupled = match &cmd {
             UpdateCommand::StartCoupledHostAndDesktopUpdate { request_id, .. } => Some(*request_id),
             _ => None,
         };
         app.update(move |s, _tx| {
             s.updates.checking = false;
+            if registering {
+                s.updates.presence = Presence::Failed("The daemon is not connected.".into());
+            }
             s.fleet.form.dry_run_pending = false;
             if let Some(id) = coupled {
                 s.updates.self_update.coupled_event(
@@ -63,9 +67,42 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
         return;
     };
     match cmd {
-        UpdateCommand::RegisterUpdateClient => {
-            register_and_refresh(&core, app, Path::new(store_path));
+        UpdateCommand::RefreshUpdateClient => {
+            let (info, client_id) = read_client(&core, Path::new(store_path));
+            app.update(move |s, _| {
+                if let Some(info) = info {
+                    s.daemon_info = Some(info);
+                }
+                match client_id {
+                    Ok(id) => s.updates.my_client_id = id,
+                    Err(err) if s.updates.my_client_id.is_empty() => {
+                        s.updates.presence = Presence::Failed(err);
+                    }
+                    Err(_) => {}
+                }
+            });
+            refresh(&core, app);
         }
+        UpdateCommand::RegisterUpdateClient(client_id) => match register(&core, &client_id) {
+            Ok(op) => {
+                let id = op.id.clone();
+                app.update(move |s, _| s.updates.presence = Presence::Pending(id));
+                super::updates_actions::track(
+                    &mut SubmitCx {
+                        core: &core,
+                        app,
+                        worker_tx,
+                        op_subs,
+                    },
+                    sw_names::UPDATES_CLIENT_REGISTER_V1,
+                    "Enable restart notices".into(),
+                    None,
+                    op,
+                );
+                refresh(&core, app);
+            }
+            Err(presence) => app.update(move |s, _| s.updates.presence = presence),
+        },
         UpdateCommand::CheckUpdates => {
             let result = check(&core);
             app.update(|s, _tx| s.updates.checking = false);
@@ -128,112 +165,41 @@ pub(crate) fn apply_page(s: &mut AppState, page: &ViewPage) {
     ));
 }
 
-fn register_and_refresh(core: &Core, app: &AppHandle<AppState>, store_path: &Path) {
-    // Probe first so `sw-client-core` refreshes the daemon epoch and capability registry after
-    // a daemon upgrade (avoiding stale `UnknownCapability` responses).
-    if let Ok(info) = core.probe() {
-        let id = info.id;
-        let build = info.build.unwrap_or_else(|| "unknown".into());
-        let epoch = info.epoch.unwrap_or(0);
+/// Probe on reconnect to refresh the daemon epoch and capability registry. The local
+/// rollout ID is needed to select downloads even when restart notices are disabled.
+fn read_client(
+    core: &Core,
+    store_path: &Path,
+) -> (Option<crate::model::DaemonInfoView>, Result<String, String>) {
+    let info = core.probe().ok().map(|info| {
         let api_max = info.api_max.unwrap_or(8);
-        let api_min = info.api_min.unwrap_or(api_max);
-        app.update(move |s, _tx| {
-            s.daemon_info = Some(crate::model::DaemonInfoView {
-                id,
-                build,
-                epoch,
-                api_min,
-                api_max,
-                cached: false,
-                age_ms: 0,
-            });
-        });
-    }
-    let (client_id, presence) = match load_or_create_client_id(&client_id_path(store_path)) {
-        Ok(id) => {
-            let presence = register(core, &id);
-            (id, presence)
+        crate::model::DaemonInfoView {
+            id: info.id,
+            build: info.build.unwrap_or_else(|| "unknown".into()),
+            epoch: info.epoch.unwrap_or(0),
+            api_min: info.api_min.unwrap_or(api_max),
+            api_max,
+            cached: false,
+            age_ms: 0,
         }
-        Err(err) => (String::new(), Presence::Failed(err)),
-    };
-    app.update(move |s, _tx| {
-        if !client_id.is_empty() {
-            s.updates.my_client_id = client_id;
-        }
-        s.updates.presence = presence;
     });
-    refresh(core, app);
+    (info, load_or_create_client_id(&client_id_path(store_path)))
 }
 
-/// Registers `client_id` with `swd` and waits briefly for the registration Operation to settle
-/// so any prior run's `reload_requested` row is cleared before subsequent View refreshes run.
-/// Refusals and unknown capabilities mean an older daemon.
-pub(super) fn register(core: &Core, client_id: &str) -> Presence {
-    let arguments = match serde_json::to_string(&presence_input(client_id)) {
-        Ok(json) => json,
-        Err(err) => return Presence::Failed(err.to_string()),
-    };
+/// Registration can wait for approval. Follow the actual operation to completion.
+fn register(core: &Core, client_id: &str) -> Result<sw_client_core::OperationRecord, Presence> {
+    let arguments = serde_json::to_string(&presence_input(client_id))
+        .map_err(|err| Presence::Failed(err.to_string()))?;
     match core.submit(sw_names::UPDATES_CLIENT_REGISTER_V1.into(), arguments, None) {
-        Ok(sub) if sub.outcome == Outcome::Accepted => {
-            if let Some(op) = sub.operation {
-                return wait_for_registration(core, op);
-            }
-            Presence::Registered
-        }
-        Ok(sub) if sub.refusal.is_some() || sub.outcome == Outcome::Refused => {
-            Presence::Unsupported
-        }
-        Ok(sub) => Presence::Failed(format!("Registration ended with {:?}", sub.outcome)),
-        Err(err) if is_older_daemon(&err) => Presence::Unsupported,
-        Err(err) => Presence::Failed(err.to_string()),
-    }
-}
-
-fn wait_for_registration(core: &Core, op: sw_client_core::OperationRecord) -> Presence {
-    if op.terminal {
-        return settled_presence(&op.state);
-    }
-    struct SettleSignal(std::sync::mpsc::Sender<()>);
-    impl sw_client_core::StreamListener for SettleSignal {
-        fn on_frame(&self, _frame: sw_client_core::Frame) {
-            if self.0.send(()).is_err() {}
-        }
-        fn on_snapshot(&self, _page: ViewPage) {}
-        fn on_operation(&self, _record: sw_client_core::OperationRecord) {
-            if self.0.send(()).is_err() {}
-        }
-        fn on_state(&self, state: sw_client_core::StreamState) {
-            if matches!(state, sw_client_core::StreamState::Ended { .. })
-                && self.0.send(()).is_err()
-            {}
-        }
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let sub = core.events(op.id.clone(), op.cursor.clone(), Arc::new(SettleSignal(tx)));
-    let mut outcome = Presence::Registered;
-    for _ in 0..5 {
-        if let Ok(cur) = core.operation(op.id.clone())
-            && cur.terminal
-        {
-            outcome = settled_presence(&cur.state);
-            break;
-        }
-        if rx
-            .recv_timeout(std::time::Duration::from_millis(200))
-            .is_err()
-        {
-            break;
-        }
-    }
-    sub.cancel();
-    outcome
-}
-
-fn settled_presence(state: &str) -> Presence {
-    if state.eq_ignore_ascii_case("succeeded") {
-        Presence::Registered
-    } else {
-        Presence::Failed(format!("Registration operation ended with {state}"))
+        Ok(sub) if sub.outcome == Outcome::Accepted => sub.operation.ok_or_else(|| {
+            Presence::Failed("The host did not return a registration operation.".into())
+        }),
+        Ok(sub) => Err(Presence::Failed(sub.refusal.map_or_else(
+            || format!("Registration ended with {:?}", sub.outcome),
+            |r| crate::errors::format_human_error(&r.message, r.reason.as_deref()),
+        ))),
+        Err(err) if is_older_daemon(&err) => Err(Presence::Unsupported),
+        Err(err) => Err(Presence::Failed(err.to_string())),
     }
 }
 
@@ -534,9 +500,15 @@ pub(crate) mod tests {
             core, fake, store, ..
         } = &start("sw-updates-", &caps);
         let (core, fake) = (core.as_ref(), fake.as_ref());
-        let client_id = load_or_create_client_id(&client_id_path(store)).unwrap();
+        let client_id = read_client(core, store).1.unwrap();
+        assert_eq!(read_client(core, store).1.unwrap(), client_id);
+        assert_eq!(fake.counters().intents_posted, 0);
 
-        assert_eq!(register(core, &client_id), Presence::Registered);
+        let op = register(core, &client_id).unwrap();
+        assert_eq!(
+            op.capability.as_deref(),
+            Some(sw_names::UPDATES_CLIENT_REGISTER_V1)
+        );
         assert_eq!(check(core), Ok(()));
         // The fake admitted both root Intents as Operations carrying this desktop's arguments.
         let sent = core.intents().unwrap();
@@ -615,10 +587,10 @@ pub(crate) mod tests {
     #[test]
     fn an_older_daemon_without_presence_is_unsupported_not_an_error() {
         let Harness { core, fake, .. } = &start("sw-updates-old-", &[]);
-        assert_eq!(
+        assert!(matches!(
             register(core, "desk_00000000000000000000000000000001"),
-            Presence::Unsupported
-        );
+            Err(Presence::Unsupported)
+        ));
         assert!(check(core).is_err_and(|m| m.contains("can't check")));
         assert_eq!(fake.counters().intents_posted, 0);
         // Without the View, the probe read errors and is skipped; state stays unloaded.

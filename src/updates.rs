@@ -32,6 +32,8 @@ const CLIENT_ID_PREFIX: &str = "desk_";
 pub(crate) enum Presence {
     #[default]
     Unregistered,
+    Submitting,
+    Pending(String),
     Registered,
     /// An older `swd` without presence: registration is skipped quietly.
     Unsupported,
@@ -78,6 +80,16 @@ pub(crate) struct UpdatesState {
 }
 
 impl UpdatesState {
+    pub(crate) fn settle_registration(&mut self, operation: &str, state: &str) {
+        if matches!(&self.presence, Presence::Pending(id) if id == operation) {
+            self.presence = if state.eq_ignore_ascii_case("succeeded") {
+                Presence::Registered
+            } else {
+                Presence::Failed(format!("Restart notices were not enabled ({state})."))
+            };
+        }
+    }
+
     /// Folds one complete `updates` View page. Returns `Ok(true)` when the page newly raises a
     /// reload request for this desktop. Older out-of-order pages for the same daemon epoch and
     /// pages that do not decode leave the state unchanged.
@@ -92,6 +104,16 @@ impl UpdatesState {
         }
         let snapshot =
             UpdatesConvergenceSnapshot::from_view_page(page).map_err(|e| e.to_string())?;
+        // The daemon keeps presence in memory. A network reconnect preserves it,
+        // but a different daemon or a host restart needs a fresh opt-in.
+        if !page.cached
+            && let (Some((previous, _)), Some((current, _))) = (&self.last_cursor, &parsed_cursor)
+            && previous != current
+        {
+            self.presence = Presence::Unregistered;
+            self.reload = None;
+            self.last_toasted_reload = None;
+        }
         if parsed_cursor.is_some() {
             self.last_cursor = parsed_cursor;
         }
@@ -810,6 +832,27 @@ mod tests {
             )])))
             .unwrap();
         assert!(!other.incompatible_with_daemon());
+    }
+
+    #[test]
+    fn restart_notices_require_matching_success_and_expire_with_daemon_epoch() {
+        let mut state = UpdatesState {
+            presence: Presence::Pending("op_register".into()),
+            ..UpdatesState::default()
+        };
+        state.settle_registration("other", "succeeded");
+        assert!(matches!(state.presence, Presence::Pending(_)));
+        state.settle_registration("op_register", "denied");
+        assert!(matches!(state.presence, Presence::Failed(_)));
+        state.presence = Presence::Pending("op_next".into());
+        state.settle_registration("op_next", "succeeded");
+        let mut view = page(json!([]));
+        state.apply_page(&view).unwrap();
+        state.apply_page(&view).unwrap();
+        assert_eq!(state.presence, Presence::Registered);
+        view.cursor = Some("dmn_test:2:1".into());
+        state.apply_page(&view).unwrap();
+        assert_eq!(state.presence, Presence::Unregistered);
     }
 
     #[test]

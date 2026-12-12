@@ -35,6 +35,17 @@ fn approval_summary<'a>(state: &'a AppState, item: &'a DecisionItem) -> &'a str 
     &item.summary
 }
 
+// Older versions submitted restart registrations on every reconnect. Keep those
+// asks in Activity and Updates without interrupting unrelated work on startup.
+fn inline_decisions(state: &AppState) -> impl Iterator<Item = &DecisionItem> {
+    state.decisions.iter().filter(|ask| {
+        ask.action != sw_names::UPDATES_CLIENT_REGISTER_V1
+            || ask.interaction.is_some()
+            || state.section == Section::Updates
+            || state.triggered_operations.contains(&ask.operation)
+    })
+}
+
 /// Global inline approval tray mounted below the page header on every section whenever
 /// `swd` awaits a reply — lets the person approve/deny right from Secrets, VPN, Routing, or
 /// Settings without losing their place.
@@ -44,19 +55,17 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
         return None;
     }
     // Prefer decisions triggered from this Desktop session first, then earliest waiting.
-    let first = state
-        .decisions
-        .iter()
+    let first = inline_decisions(state)
         .find(|d| state.triggered_operations.contains(&d.operation))
-        .or_else(|| state.decisions.first())?;
+        .or_else(|| inline_decisions(state).next())?;
+    let count = inline_decisions(state).count();
     // On VPN, the full MFA card is already mounted at the top of the pane.
-    if first.is_code_entry() && state.section == Section::Vpn && state.decisions.len() == 1 {
+    if first.is_code_entry() && state.section == Section::Vpn && count == 1 {
         return None;
     }
     let live = state.is_live();
     let sending = state.pending_decision_answers.contains(&first.operation);
     let colors = p.warning_colors();
-    let count = state.decisions.len();
     let title = human_capability_title(&first.action);
     let summary = approval_summary(state, first);
     let headline = if first.is_code_entry() {
@@ -174,9 +183,9 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
 /// Compact alert bar shown on Overview when any Decision awaits a reply.
 #[must_use]
 pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
-    let first = state.decisions.first()?;
+    let first = inline_decisions(state).next()?;
     let colors = p.warning_colors();
-    let count = state.decisions.len();
+    let count = inline_decisions(state).count();
     let title = human_capability_title(&first.action);
     let summary = approval_summary(state, first);
     let headline = if first.is_code_entry() {
@@ -555,6 +564,31 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_registration_stays_in_activity_without_displacing_a_setup_approval() {
+        let mut state = AppState::scene_operations();
+        let mut old = state.decisions.pop().unwrap();
+        old.action = sw_names::UPDATES_CLIENT_REGISTER_V1.into();
+        let id = old.operation.clone();
+        state.decisions = vec![old];
+        state.section = Section::Vpn;
+        assert_eq!(inline_decisions(&state).count(), 0);
+        assert_eq!(state.decisions.len(), 1);
+        let mut setup = AppState::scene_operations().decisions.pop().unwrap();
+        setup.action = crate::network_setup::ENROLL.into();
+        setup.operation = "op_setup".into();
+        state.decisions.push(setup);
+        assert_eq!(
+            inline_decisions(&state).next().unwrap().operation,
+            "op_setup"
+        );
+        state.section = Section::Updates;
+        assert_eq!(inline_decisions(&state).count(), 2);
+        state.section = Section::Vpn;
+        state.triggered_operations.insert(id);
+        assert_eq!(inline_decisions(&state).count(), 2);
+    }
 
     #[test]
     fn device_approval_uses_only_the_reviewed_operation_not_the_current_selection() {

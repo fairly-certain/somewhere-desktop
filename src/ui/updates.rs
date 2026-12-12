@@ -11,7 +11,7 @@ use crate::ui::icons;
 use crate::ui::shared::{card, copy_button, kv_row, neutral_badge, status_pill, warning_banner};
 use crate::ui::updates_fleet;
 use crate::updater::InstallMethod;
-use crate::updates::{current_desktop_version, host_target_key};
+use crate::updates::{Presence, current_desktop_version, host_target_key};
 
 /// The whole Updates section.
 #[must_use]
@@ -195,6 +195,38 @@ fn desktop_card(state: &AppState, p: Paint) -> El {
             move |s, tx| {
                 let _opened = crate::ingress::open_validated_url(s, tx, &url);
             },
+        ));
+    }
+    if !u.loaded {
+        return c.child(actions);
+    }
+    let waiting = state.restart_request_waiting();
+    let notice = match &u.presence {
+        _ if waiting => "A restart notice request is waiting for approval in Activity.",
+        Presence::Submitting | Presence::Pending(_) => "Requesting restart notices…",
+        Presence::Registered => "Restart notices are on for this session.",
+        Presence::Unregistered => {
+            "Share this desktop’s version and platform so the host can suggest a restart after updates. Applies until the host or desktop restarts."
+        }
+        Presence::Failed(message) => message.as_str(),
+        Presence::Unsupported => return c.child(actions),
+    };
+    c = c.child(
+        text(notice.to_owned())
+            .font(p.k.ty.ui)
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+    );
+    if !waiting && matches!(u.presence, Presence::Unregistered | Presence::Failed(_)) {
+        actions = actions.child(button(
+            "Enable restart notices",
+            ButtonVariant::Outline,
+            !state.is_live() || u.my_client_id.is_empty(),
+            "updates-register",
+            p,
+            None,
+            |s, _| s.enable_restart_notices(),
         ));
     }
     c.child(actions)
