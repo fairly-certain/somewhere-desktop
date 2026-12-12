@@ -55,24 +55,6 @@ use rune::{App, AppSpec};
 use crate::state::AppState;
 use crate::theme::METRICS;
 
-/// Returns true when CLI flags invoke Rune's headless tooling (`--snap`, `--list-scenes`, etc.).
-fn is_headless_cli() -> bool {
-    std::env::args().skip(1).any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--snap"
-                | "--list-scenes"
-                | "--tree"
-                | "--script"
-                | "--check"
-                | "--inspect"
-                | "--dump"
-                | "--help"
-                | "-h"
-        )
-    })
-}
-
 fn main() {
     let mut spec = AppSpec::new(
         "Somewhere",
@@ -135,12 +117,38 @@ fn main() {
         }),
     ];
 
-    if is_headless_cli() {
+    // Let Rune classify its own flags before creating any daemon or store handles.
+    // A malformed fixture request must never fall through to the live app.
+    if rune::is_headless() {
         rune::run(spec);
         return;
     }
+    if std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some(
+                "--scene"
+                    | "--snap"
+                    | "--tree"
+                    | "--script"
+                    | "--list-scenes"
+                    | "--check"
+                    | "--inspect"
+                    | "--dump"
+            )
+        )
+    }) {
+        eprintln!(
+            "Somewhere: expected a headless fixture command. Use --list-scenes or --scene NAME --tree PATH."
+        );
+        std::process::exit(2);
+    }
 
     let app = App::new(spec).transparent(true);
+    // Release tooling is for offscreen fixtures. Do not pass automation flags
+    // or an inherited Rune inspector socket into the live desktop.
+    #[cfg(not(debug_assertions))]
+    let app = app.args([]);
     let handle = app.handle();
     let screen_surface = rune::NativeSurface::new();
     let socket_path = platform::resolve_socket_path();

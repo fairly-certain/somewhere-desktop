@@ -81,6 +81,11 @@ any code change cleanly quits the running app, replaces the bundle in place, and
 
 ### Render headless scenes (no daemon or live OS services required)
 
+Debug and release builds support the same fixture commands. On macOS, run
+`/Applications/Somewhere.app/Contents/MacOS/somewhere-desktop --list-scenes`
+with a build that includes release tooling. Pair `--scene` with an output
+such as `--tree /tmp/somewhere-tree.json`. A scene alone exits with status 2.
+
 Every screen is driven by pure fixture state so both humans and agents can verify layout, dark/light
 themes, and OS capability states headlessly:
 
