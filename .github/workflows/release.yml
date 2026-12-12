@@ -142,26 +142,23 @@ jobs:
       - name: Add the Rust target
         run: rustup target add "${{ matrix.rust }}"
 
+      # Run the credential helper from the workflow revision, even when
+      # dispatching from main to build a different release tag.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-tools
+          sparse-checkout: scripts/fetch-locked.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Fetch locked dependencies
+        shell: bash
         env:
           CORE_READ_DEPLOY_KEY: ${{ secrets.CORE_READ_DEPLOY_KEY }}
-          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          GIT_CONFIG_COUNT: '1'
-          GIT_CONFIG_KEY_0: url.git@github.com:fairly-certain/somewhere.git.insteadOf
-          GIT_CONFIG_VALUE_0: https://github.com/fairly-certain/somewhere.git
-        run: |
-          set -euo pipefail
-          umask 077
-          ssh_dir=$(mktemp -d)
-          trap 'rm -rf -- "$ssh_dir"' EXIT
-          printf '%s\n' "${CORE_READ_DEPLOY_KEY:?missing core read key}" > "$ssh_dir/key"
-          unset CORE_READ_DEPLOY_KEY
-          # GitHub's Ed25519 host key from https://api.github.com/meta (ssh_keys).
-          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-          printf -v GIT_SSH_COMMAND 'ssh -F /dev/null -i %q -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=%q' "$ssh_dir/key" "$ssh_dir/known_hosts"
-          export GIT_SSH_COMMAND
-          cargo fetch --locked
-
+          PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
+          PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
+        run: bash .ci-tools/scripts/fetch-locked.sh
       - name: Build
         env:
           # Compile-time pins read by src/updater/verify.rs (`option_env!`): the Linux release
