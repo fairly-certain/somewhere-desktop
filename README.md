@@ -42,6 +42,23 @@ Or directly with Cargo:
 cargo run --manifest-path Cargo.toml
 ```
 
+### Connect two computers over Tailscale
+
+Sign in to the same Tailscale network on both computers. Run a current Somewhere daemon with
+`--tailnet` on each. In **Devices**, choose **Review** beside the computer you recognise.
+You can also start from **Settings → General → Connect a device**. Dismissing the Overview
+offer only hides that reminder for the current Tailscale identity.
+
+1. On the computer where you want to see the other machine's fleet, choose **Connect**.
+2. On the computer sharing its fleet, select the first computer and choose **Allow fleet access**.
+3. Review each approval. Both roles let a peer request private previews and tunnels subject to
+   access checks. Viewing a screen and controlling input require separate permission.
+
+**Connected** means the daemon received a recent authenticated response. Check the preview or
+screen separately. If a network rule is missing, **Copy access request** copies a proposed grant
+for an administrator to review. It does not change policy. An older daemon can still show existing
+peers, but needs an update to offer this setup flow.
+
 ### Install & update on macOS (`/Applications/Somewhere.app`)
 
 Build, bundle, ad-hoc sign, and install `Somewhere.app` into `/Applications` (and open or relaunch
