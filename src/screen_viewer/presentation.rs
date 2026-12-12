@@ -2,7 +2,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Presentations {
     // Rune can skip intermediate frames. Bound memory even if the window stays hidden.
     pending: VecDeque<(u32, Instant)>,

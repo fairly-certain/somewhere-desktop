@@ -30,6 +30,7 @@ pub(crate) struct Attempt {
     submitted: OnceLock<u64>,
     presented: OnceLock<u64>,
     route: Mutex<Route>,
+    receiver: Mutex<super::receiver::Receiver>,
 }
 
 impl Attempt {
@@ -47,6 +48,7 @@ impl Attempt {
             submitted: OnceLock::new(),
             presented: OnceLock::new(),
             route: Mutex::default(),
+            receiver: Mutex::default(),
         }
     }
 
@@ -163,6 +165,12 @@ impl Attempt {
         }
     }
 
+    pub(crate) fn receiver(&self) -> std::sync::MutexGuard<'_, super::receiver::Receiver> {
+        self.receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn snapshot(&self) -> Value {
         let route = self
             .route
@@ -179,6 +187,7 @@ impl Attempt {
             "first_decoded_us": self.decoded.get(),
             "first_submitted_us": self.submitted.get(),
             "first_gpu_complete_us": self.presented.get(),
+            "receiver": self.receiver().snapshot(),
             "media_carrier": route.media,
             "simulated_carrier": route.simulated,
         })

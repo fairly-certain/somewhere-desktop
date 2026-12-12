@@ -161,6 +161,14 @@ includes a live `screen_attempt` snapshot. The attempt counter is process-local.
 Match the SHA-256 of the session ID across machines. Times are microseconds
 since the local start. A null stage means it was not observed.
 
+The viewer HUD and `screen_attempt.receiver` share per-attempt counters.
+`gpu_confirmed` counts matched Rune completions. `session_submitted` is the
+last pinned session sample and can lag the live counter. Session FPS can fall
+back to submissions. Drop counts are events, which may overlap for a frame.
+FEC counts recovered frames. A dash or JSON null means unavailable.
+Control RTT measures a clock ping. Reassembly to decode includes queue time.
+Bridge GPU timing is optional. None measures end-to-end display latency.
+
 The viewer waits for a non-warmup GPU completion before enabling remote
 input, subject to permission and pause state. GPU completion does not prove
 physical scanout. A simulated tier hides the live carrier in this record.

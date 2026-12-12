@@ -9,6 +9,7 @@
 pub(crate) mod attempt;
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
+pub(crate) mod receiver;
 use attempt::Attempt;
 use std::sync::Arc;
 
@@ -64,13 +65,13 @@ pub(crate) struct ScreenViewerState {
     pub(crate) transport_label: String,
     /// Carrier tier and relay flag driving the `Relayed · Low-Bandwidth` pill (ADR-006).
     pub(crate) route: LinkRoute,
-    /// Toggleable 10 Hz Live Waterfall & Stress Suite HUD.
+    /// Toggleable Live Waterfall & Stress Suite HUD.
     pub(crate) waterfall: WaterfallHud,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) fps: f64,
     pub(crate) bitrate_mbps: f64,
-    pub(crate) rtt_ms: f64,
+    pub(crate) rtt_ms: Option<f64>,
     pub(crate) zero_copy: bool,
     pub(crate) frames_rendered: u64,
     pub(crate) cursor_visible: bool,
@@ -109,7 +110,7 @@ impl Default for ScreenViewerState {
             height: 0,
             fps: 0.0,
             bitrate_mbps: 0.0,
-            rtt_ms: 0.0,
+            rtt_ms: None,
             zero_copy: false,
             frames_rendered: 0,
             cursor_visible: false,
@@ -222,7 +223,7 @@ impl ScreenViewerState {
         self.height = 0;
         self.fps = 0.0;
         self.bitrate_mbps = 0.0;
-        self.rtt_ms = 0.0;
+        self.rtt_ms = None;
         self.zero_copy = false;
         self.frames_rendered = 0;
         self.cursor_visible = false;
@@ -488,7 +489,6 @@ impl ActivePinnedViewer {
             viewer: Arc::clone(&viewer_slot),
             surface,
             bridge: Mutex::new(bridge_slot),
-            presentations: Mutex::default(),
             app: app.clone(),
             session_id: parsed.session_id.clone(),
             intentional_shutdown: Arc::clone(&intentional_shutdown),
@@ -511,6 +511,7 @@ impl ActivePinnedViewer {
             }
         }));
         check_grant()?;
+        attempt.receiver().health = Some(receiver::ReceiverHealth::default());
         let handle = spawn_pinned_viewer(cfg, host);
         *viewer_slot
             .lock()

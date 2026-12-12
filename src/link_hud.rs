@@ -196,7 +196,7 @@ pub(crate) struct WaterfallSample {
     pub(crate) at_ms: u64,
     pub(crate) fps: f64,
     pub(crate) bitrate_mbps: f64,
-    pub(crate) rtt_ms: f64,
+    pub(crate) rtt_ms: Option<f64>,
     pub(crate) capped: bool,
 }
 
@@ -214,7 +214,7 @@ impl WaterfallSample {
     pub(crate) fn snapshot(self, route: LinkRoute) -> plugged_in_session::WaterfallSnapshot {
         plugged_in_session::WaterfallSnapshot {
             ts_us: self.at_ms.saturating_mul(1_000),
-            wire_rtt_us: (self.rtt_ms * 1_000.0) as u32,
+            wire_rtt_us: (self.rtt_ms.unwrap_or_default() * 1_000.0) as u32,
             bitrate_kbps: (self.bitrate_mbps * 1_000.0) as u32,
             fps: self.fps as f32,
             carrier_tier: route.tier,
@@ -230,8 +230,8 @@ pub(crate) struct WaterfallSummary {
     pub(crate) samples: usize,
     pub(crate) fps_mean: f64,
     pub(crate) bitrate_peak_mbps: f64,
-    pub(crate) rtt_p50_ms: f64,
-    pub(crate) rtt_p99_ms: f64,
+    pub(crate) rtt_p50_ms: Option<f64>,
+    pub(crate) rtt_p99_ms: Option<f64>,
     pub(crate) cap_breaches: usize,
     pub(crate) idle_bins: usize,
 }
@@ -295,11 +295,15 @@ impl WaterfallHud {
         if n == 0 {
             return WaterfallSummary::default();
         }
-        let mut rtts: Vec<f64> = self.samples.iter().map(|s| s.rtt_ms).collect();
+        let mut rtts: Vec<f64> = self.samples.iter().filter_map(|s| s.rtt_ms).collect();
         rtts.sort_by(f64::total_cmp);
-        let pct = |q: f64| -> f64 {
+        let pct = |q: f64| {
+            let n = rtts.len();
+            if n == 0 {
+                return None;
+            }
             let idx = ((n - 1) as f64 * q).round() as usize;
-            rtts[idx.min(n - 1)]
+            rtts.get(idx).copied()
         };
         WaterfallSummary {
             samples: n,
@@ -330,7 +334,7 @@ mod tests {
             at_ms,
             fps,
             bitrate_mbps: bitrate,
-            rtt_ms: at_ms as f64 / 100.0,
+            rtt_ms: Some(at_ms as f64 / 100.0),
             capped,
         }
     }
@@ -464,6 +468,28 @@ mod tests {
         assert_eq!(stress_preset_label(StressPreset::PathRoam), "Path Roam");
         assert_eq!(hud.stop_stress(), StressDirective::Stop);
         assert_eq!(hud.stress, None);
+    }
+
+    #[test]
+    fn missing_control_rtt_is_excluded_but_measured_zero_counts() {
+        let mut hud = WaterfallHud::default();
+        let mut missing = sample(0, 0.0, 0.0, false);
+        missing.rtt_ms = None;
+        hud.record(missing);
+        assert_eq!(hud.summary().rtt_p50_ms, None);
+        hud.record(sample(100, 0.0, 0.0, false));
+        assert_eq!(hud.summary().rtt_p50_ms, Some(1.0));
+        hud.record(WaterfallSample {
+            at_ms: 200,
+            rtt_ms: Some(0.0),
+            ..missing
+        });
+        hud.record(WaterfallSample {
+            at_ms: 300,
+            rtt_ms: Some(0.0),
+            ..missing
+        });
+        assert_eq!(hud.summary().rtt_p50_ms, Some(0.0));
     }
 
     #[test]

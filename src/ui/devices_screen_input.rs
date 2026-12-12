@@ -72,7 +72,7 @@ pub(crate) fn dispatch_screen_start(
         sv.height = 1080;
         sv.fps = 60.0;
         sv.bitrate_mbps = 14.8;
-        sv.rtt_ms = 1.4;
+        sv.rtt_ms = Some(1.4);
         sv.zero_copy = true;
         sv.frames_rendered = 60;
         sv.error = None;

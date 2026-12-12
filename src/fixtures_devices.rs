@@ -287,7 +287,7 @@ impl AppState {
             height: 1080,
             fps: 60.0,
             bitrate_mbps: 14.8,
-            rtt_ms: 1.4,
+            rtt_ms: Some(1.4),
             zero_copy: true,
             frames_rendered: 3_640,
             cursor_visible: true,
@@ -355,7 +355,7 @@ impl AppState {
         sv.route = LinkRoute::new(CarrierTier::TailscaleRelay, true);
         sv.fps = 30.0;
         sv.bitrate_mbps = 1.42;
-        sv.rtt_ms = 46.0;
+        sv.rtt_ms = Some(46.0);
         sv.waterfall.visible = true;
         for i in 0..40_u64 {
             let idle = i % 10 >= 7;
@@ -367,7 +367,7 @@ impl AppState {
                 } else {
                     1.1 + (i % 4) as f64 * 0.1
                 },
-                rtt_ms: 42.0 + (i % 6) as f64,
+                rtt_ms: Some(42.0 + (i % 6) as f64),
                 capped: true,
             });
         }

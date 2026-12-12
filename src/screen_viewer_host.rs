@@ -15,7 +15,6 @@ use plugged_in_session::{
 use rune::{AppHandle, NativeSurface};
 
 use crate::link_hud::{LinkRoute, WaterfallSample, wall_clock_ms};
-use crate::screen_viewer::presentation::Presentations;
 use crate::state::AppState;
 
 pub(super) enum VideoBridgeSlot {
@@ -71,7 +70,6 @@ pub(super) struct SomewhereScreenHost {
     pub(super) viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
     pub(super) surface: NativeSurface,
     pub(super) bridge: Mutex<VideoBridgeSlot>,
-    pub(super) presentations: Mutex<Presentations>,
     pub(super) app: AppHandle<AppState>,
     pub(super) session_id: String,
     /// Set synchronously before local `PinnedViewerHandle::shutdown` so intentional teardown never
@@ -86,16 +84,10 @@ pub(super) struct SomewhereScreenHost {
 }
 
 impl SomewhereScreenHost {
-    fn frames(&self) -> std::sync::MutexGuard<'_, Presentations> {
-        self.presentations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     pub(super) fn confirm_presented(&self, frame_id: u32, drawn: Instant, completed: Instant) {
         if self.intentional_shutdown.load(Ordering::Acquire)
             || self.attempt.cancelled()
-            || !self.frames().complete(frame_id, drawn)
+            || !self.attempt.receiver().frames.complete(frame_id, drawn)
         {
             return;
         }
@@ -154,7 +146,10 @@ impl ScreenShareHost for SomewhereScreenHost {
                     clippy::disallowed_methods,
                     reason = "compare with Rune FrameTiming::submitted_at"
                 )]
-                self.frames().begin(frame.frame_id, Instant::now());
+                self.attempt
+                    .receiver()
+                    .frames
+                    .begin(frame.frame_id, Instant::now());
             }
             bridge.push_frame(&self.surface, frame)
         });
@@ -192,7 +187,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             }
             Err(e) => {
                 if video {
-                    self.frames().failed(frame.frame_id);
+                    self.attempt.receiver().frames.failed(frame.frame_id);
                 }
                 if !self
                     .presentation_error_reported
@@ -214,7 +209,7 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn presented_frame_count(&self) -> Option<u64> {
-        Some(self.frames().completed)
+        Some(self.attempt.receiver().frames.completed)
     }
 
     fn on_transport_discovered(&self, kind: SessionTransportKind, _label: String) {
@@ -282,6 +277,9 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_stats(&self, stats: SessionStats) {
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            return;
+        }
         // The live carrier (`IrohRelay`, DERP …) wins over the transport-discovery label once
         // the media leg reports one.
         let live_route = self
@@ -297,7 +295,19 @@ impl ScreenShareHost for SomewhereScreenHost {
             live_route.map(|r| r.tier),
             self.recorder.stress().masked_tier(),
         );
-        let completed = self.frames().completed;
+        let completed = {
+            let mut receiver = self.attempt.receiver();
+            if let Some(health) = receiver.health.as_mut() {
+                health.stats(
+                    stats.frames_rendered,
+                    stats.fec_recovered,
+                    stats.needs_keyframe,
+                    stats.decode_ms,
+                    stats.gpu_ms,
+                );
+            }
+            receiver.frames.completed
+        };
         let recorder = Arc::clone(&self.recorder);
         let status_label = match stats.status {
             SessionLinkStatus::Waiting => "Waiting for video",
@@ -363,6 +373,12 @@ impl ScreenShareHost for SomewhereScreenHost {
         _frame_id: Option<u32>,
         detail: &str,
     ) {
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(health) = self.attempt.receiver().health.as_mut() {
+            health.record_drop(stage);
+        }
         if stage == "viewer_decode_err"
             && !self
                 .presentation_error_reported
@@ -441,10 +457,16 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_rtt_ms(&self, rtt_ms: f64) {
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(health) = self.attempt.receiver().health.as_mut() {
+            health.control_rtt_ms = Some(rtt_ms);
+        }
         let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
             if s.devices.screen_viewer.owns(&owner) {
-                s.devices.screen_viewer.rtt_ms = rtt_ms;
+                s.devices.screen_viewer.rtt_ms = Some(rtt_ms);
             }
         });
     }

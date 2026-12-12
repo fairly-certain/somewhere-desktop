@@ -1,5 +1,5 @@
 //! Screen viewer link chrome (ADR-006): carrier tier badge, `Relayed · Low-Bandwidth` pill,
-//! and the toggleable 10 Hz Live Waterfall & Stress Suite HUD.
+//! and the toggleable Live Waterfall & Stress Suite HUD.
 
 use rune::{El, LiveRegion, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
@@ -12,6 +12,7 @@ use crate::link_hud::{
     WaterfallSample, stress_preset_label,
 };
 use crate::screen_viewer::ScreenViewerState;
+use crate::screen_viewer::receiver::ReceiverHealth;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{neutral_badge, status_pill};
@@ -57,15 +58,9 @@ pub(crate) fn relayed_pill(route: LinkRoute, p: Paint) -> Option<El> {
 #[must_use]
 pub(crate) fn waterfall_toggle(sv: &ScreenViewerState, p: Paint) -> El {
     let (label, a11y) = if sv.waterfall.visible {
-        (
-            "Hide Waterfall",
-            "Hide the 10 Hz live waterfall and stress HUD",
-        )
+        ("Hide Waterfall", "Hide the live waterfall and stress HUD")
     } else {
-        (
-            "Waterfall HUD",
-            "Show the 10 Hz live waterfall and stress HUD",
-        )
+        ("Waterfall HUD", "Show the live waterfall and stress HUD")
     };
     Button::new(label)
         .variant(if sv.waterfall.visible {
@@ -170,7 +165,7 @@ fn lane(
     title: &str,
     key: &'static str,
     samples: &[WaterfallSample],
-    metric: fn(&WaterfallSample) -> f64,
+    metric: fn(&WaterfallSample) -> Option<f64>,
     full_scale: f64,
     p: Paint,
 ) -> El {
@@ -182,8 +177,11 @@ fn lane(
             p.info_colors().fg
         };
         bars = bars.child(
-            el().size(BAR_W, bar_height(metric(sample), full_scale))
-                .fill(fill),
+            el().size(
+                BAR_W,
+                metric(sample).map_or(0.0, |value| bar_height(value, full_scale)),
+            )
+            .fill(fill),
         );
     }
     col()
@@ -194,9 +192,13 @@ fn lane(
         .child(bars)
 }
 
-/// 10 Hz Live Waterfall & Stress Suite HUD (hidden until toggled).
+/// Live Waterfall & Stress Suite HUD (hidden until toggled).
 #[must_use]
-pub(crate) fn waterfall_panel(sv: &ScreenViewerState, p: Paint) -> Option<El> {
+pub(crate) fn waterfall_panel(
+    sv: &ScreenViewerState,
+    receiver: Option<ReceiverHealth>,
+    p: Paint,
+) -> Option<El> {
     if !sv.waterfall.visible {
         return None;
     }
@@ -218,17 +220,23 @@ pub(crate) fn waterfall_panel(sv: &ScreenViewerState, p: Paint) -> Option<El> {
     } else {
         "CappedRecovery off (direct carrier)".to_owned()
     };
-    let stress_line = format!(
-        "{} bins @ 10 Hz · fps avg {:.1} · peak {:.2} Mbps · RTT p50 {:.1} / p99 {:.1} ms · idle bins {} · cap breaches {}",
-        summary.samples,
-        summary.fps_mean,
-        summary.bitrate_peak_mbps,
-        summary.rtt_p50_ms,
-        summary.rtt_p99_ms,
-        summary.idle_bins,
-        summary.cap_breaches,
-    );
-    let verdict = if summary.cap_breaches == 0 {
+    let stress_line = if summary.samples == 0 {
+        "Waiting for session statistics".to_owned()
+    } else {
+        format!(
+            "{} samples · session fps avg {:.1} · peak {:.2} Mbps · Control RTT p50 {} / p99 {} · idle bins {} · cap breaches {}",
+            summary.samples,
+            summary.fps_mean,
+            summary.bitrate_peak_mbps,
+            duration(summary.rtt_p50_ms),
+            duration(summary.rtt_p99_ms),
+            summary.idle_bins,
+            summary.cap_breaches,
+        )
+    };
+    let verdict = if summary.samples == 0 {
+        neutral_badge("No samples", p)
+    } else if summary.cap_breaches == 0 {
         status_pill("Caps Held", p.success_colors(), p)
     } else {
         status_pill("Cap Breach", p.danger_colors(), p)
@@ -266,6 +274,14 @@ pub(crate) fn waterfall_panel(sv: &ScreenViewerState, p: Paint) -> Option<El> {
             .border(1.0, p.border())
             .child(header)
             .child(
+                text(receiver_line(receiver))
+                    .key("devices-screen-receiver-health")
+                    .font(p.k.ty.mono)
+                    .color(p.text())
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
                 text(caps_line)
                     .font(p.k.ty.small)
                     .color(p.muted())
@@ -276,20 +292,20 @@ pub(crate) fn waterfall_panel(sv: &ScreenViewerState, p: Paint) -> Option<El> {
                 "Bitrate (Mbps)",
                 "devices-screen-waterfall-bitrate",
                 &samples,
-                |s| s.bitrate_mbps,
+                |s| Some(s.bitrate_mbps),
                 bitrate_scale,
                 p,
             ))
             .child(lane(
-                "Frame rate (fps)",
+                "Session FPS",
                 "devices-screen-waterfall-fps",
                 &samples,
-                |s| s.fps,
+                |s| Some(s.fps),
                 fps_scale,
                 p,
             ))
             .child(lane(
-                "RTT (ms)",
+                "Control RTT (ms)",
                 "devices-screen-waterfall-rtt",
                 &samples,
                 |s| s.rtt_ms,
@@ -316,4 +332,125 @@ pub(crate) fn waterfall_panel(sv: &ScreenViewerState, p: Paint) -> Option<El> {
                     .w_full()
             })),
     )
+}
+
+fn duration(ms: Option<f64>) -> String {
+    ms.map_or_else(|| "—".into(), |value| format!("{value:.3} ms"))
+}
+
+fn receiver_line(receiver: Option<ReceiverHealth>) -> String {
+    let Some(h) = receiver else {
+        return "Receiver statistics unavailable".into();
+    };
+    let keyframe = match h.needs_keyframe {
+        Some(true) => "waiting",
+        Some(false) => "not needed",
+        None => "—",
+    };
+    let submitted = h
+        .session_submitted
+        .map_or_else(|| "—".into(), |n| n.to_string());
+    let fec = h
+        .fec_recovered
+        .map_or_else(|| "—".into(), |n| n.to_string());
+    let d = h.drops;
+    format!(
+        "Submitted (last sample) {submitted} · GPU confirmed {} · FEC recovered {fec} · Keyframe {keyframe} · Reassembly to decode {} · Bridge GPU {}\nDrop events {} · incomplete {} · lost {} · suppressed {} · queue full {} · decode errors {} · surface {} · other {}",
+        h.gpu_confirmed,
+        duration(h.reassembly_to_decode_ms),
+        duration(h.bridge_gpu_ms),
+        d.total,
+        d.incomplete,
+        d.lost,
+        d.suppressed,
+        d.queue_full,
+        d.decode_error,
+        d.surface,
+        d.other,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "synthetic Rune draw timestamp")]
+    fn receiver_hud_and_attempt_export_share_confirmations_and_reset_on_retry() {
+        let mut sv = ScreenViewerState::default();
+        let start = |sv: &mut ScreenViewerState| {
+            sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true)
+        };
+        let attempt = start(&mut sv);
+        assert!(attempt.snapshot()["receiver"].is_null());
+        attempt.receiver().health = Some(ReceiverHealth::default());
+        let line = receiver_line(attempt.receiver().snapshot());
+        assert!(line.contains("GPU confirmed 0 · FEC recovered — · Keyframe —"));
+        assert!(line.contains("Drop events 0"));
+        let t = Instant::now();
+        {
+            let mut receiver = attempt.receiver();
+            receiver.frames.begin(7, t);
+            let health = receiver.health.as_mut().expect("started");
+            health.stats(5, 0, true, 2.125, 0.0);
+            health.control_rtt_ms = Some(0.0);
+            for stage in [
+                "wire_reasm_incomplete",
+                "wire_whole_frame_lost",
+                "viewer_keyframe_wait_suppressed",
+                "viewer_decode_queue_full",
+                "viewer_decode_err",
+                "viewer_surface_overwritten",
+                "secret-detail",
+            ] {
+                health.record_drop(stage);
+            }
+        }
+        assert_eq!(attempt.snapshot()["receiver"]["gpu_confirmed"], 0);
+        assert!(!sv.can_send_input());
+        assert!(attempt.receiver().frames.complete(7, t));
+        assert!(!attempt.receiver().frames.complete(7, t));
+        let line = receiver_line(attempt.receiver().snapshot());
+        let export = &attempt.snapshot()["receiver"];
+        assert!(line.contains(
+            "Submitted (last sample) 5 · GPU confirmed 1 · FEC recovered 0 · Keyframe waiting"
+        ));
+        assert!(line.contains("Reassembly to decode 2.125 ms · Bridge GPU —"));
+        assert!(line.contains("Drop events 7 · incomplete 1 · lost 1 · suppressed 1 · queue full 1 · decode errors 1 · surface 1 · other 1"));
+        assert_eq!(export["gpu_confirmed"], 1);
+        assert_eq!(export["session_submitted"], 5);
+        assert_eq!(export["fec_recovered"], 0);
+        assert_eq!(export["needs_keyframe"], true);
+        assert_eq!(export["control_rtt_ms"], 0.0);
+        assert_eq!(export["reassembly_to_decode_ms"], 2.125);
+        assert!(export["bridge_gpu_ms"].is_null());
+        assert_eq!(export["drops"]["total"], 7);
+        assert!(!export.to_string().contains("secret-detail"));
+
+        {
+            let mut receiver = attempt.receiver();
+            let health = receiver.health.as_mut().expect("started");
+            health.stats(8, 3, false, f64::NAN, 1.25);
+        }
+        let updated = attempt.snapshot();
+        assert_eq!(updated["receiver"]["gpu_confirmed"], 1);
+        assert_eq!(updated["receiver"]["fec_recovered"], 3);
+        assert_eq!(updated["receiver"]["needs_keyframe"], false);
+        assert!(updated["receiver"]["reassembly_to_decode_ms"].is_null());
+        assert_eq!(updated["receiver"]["bridge_gpu_ms"], 1.25);
+
+        attempt.cancel();
+        let retry = start(&mut sv);
+        assert!(!sv.owns(&attempt));
+        assert!(retry.snapshot()["receiver"].is_null());
+        retry.receiver().health = Some(ReceiverHealth::default());
+        assert_eq!(retry.snapshot()["receiver"]["gpu_confirmed"], 0);
+        assert_eq!(retry.snapshot()["receiver"]["drops"]["total"], 0);
+        assert!(retry.snapshot()["receiver"]["fec_recovered"].is_null());
+        assert!(!sv.can_send_input());
+        sv.reset(None);
+        assert!(sv.attempt.is_none());
+        assert!(sv.rtt_ms.is_none());
+    }
 }

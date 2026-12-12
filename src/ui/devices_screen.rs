@@ -341,23 +341,32 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
     } else {
         "—".into()
     };
-    let fps_value = if sv.fps > 0.0 {
+    let receiver = sv.attempt.as_ref().and_then(|a| a.receiver().snapshot());
+    let sampled = sv.waterfall.samples().next().is_some();
+    let confirmed = receiver
+        .map(|h| h.gpu_confirmed)
+        .or_else(|| sv.attempt.is_none().then_some(sv.frames_rendered));
+    let fps_value = if sampled || sv.fps > 0.0 {
         format!("{:.0} fps", sv.fps)
     } else {
         "—".into()
     };
-    let bitrate_value = if sv.bitrate_mbps > 0.0 {
+    let bitrate_value = if sampled || sv.bitrate_mbps > 0.0 {
         format!("{:.1} Mbps", sv.bitrate_mbps)
     } else {
         "—".into()
     };
-    let rtt_value = if sv.rtt_ms > 0.0 {
-        format!("{:.1} ms", sv.rtt_ms)
+    let rtt_value = if let Some(rtt) = receiver.and_then(|h| h.control_rtt_ms).or(sv.rtt_ms) {
+        format!("{rtt:.3} ms")
     } else {
         "—".into()
     };
 
-    let zero_copy_badge = if sv.zero_copy {
+    let zero_copy_badge = if sv.attempt.is_some()
+        && receiver.is_none_or(|h| h.session_submitted.unwrap_or_default() == 0)
+    {
+        neutral_badge("Renderer pending", p)
+    } else if sv.zero_copy {
         status_pill("Zero-Copy", p.success_colors(), p)
     } else {
         neutral_badge("GPU Upload", p)
@@ -371,10 +380,20 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .flex_wrap()
         .gap(METRICS.gap_xs)
         .child(telemetry_item("Resolution", res_value.clone(), p))
-        .child(telemetry_item("FPS", fps_value.clone(), p))
+        .child(telemetry_item("Session FPS", fps_value.clone(), p))
         .child(telemetry_item("Bitrate", bitrate_value, p))
-        .child(telemetry_item("RTT", rtt_value, p))
-        .child(telemetry_item("Frames", sv.frames_rendered.to_string(), p))
+        .child(telemetry_item("Control RTT", rtt_value, p))
+        .child(telemetry_item(
+            "GPU confirmed",
+            confirmed.map_or_else(|| "—".into(), |n| n.to_string()),
+            p,
+        ))
+        .children(receiver.map(|h| telemetry_item("Drop events", h.drops.total.to_string(), p)))
+        .children(
+            receiver
+                .filter(|h| h.needs_keyframe == Some(true))
+                .map(|_| status_pill("Waiting for keyframe", p.warning_colors(), p)),
+        )
         .child(zero_copy_badge)
         .child(control_status_badge(sv, p));
 
@@ -512,7 +531,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .gap(METRICS.gap_sm)
         .child(header)
         .child(telemetry_strip);
-    if let Some(hud) = waterfall_panel(sv, p) {
+    if let Some(hud) = waterfall_panel(sv, receiver, p) {
         chrome = chrome.child(hud);
     }
 
