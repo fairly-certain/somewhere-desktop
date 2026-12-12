@@ -209,13 +209,15 @@ const fn pointer_button_code(button: PointerButton) -> u16 {
 }
 
 fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &mut Tx) -> bool {
-    let sv = &state.devices.screen_viewer;
+    let sv = &mut state.devices.screen_viewer;
     match ev {
         PhysicalInput::FocusLost => {
             // Safety invariant: always send an ungated ReleaseAll on FocusLost (even if
             // `input_paused` was just toggled) so held keys/buttons never stick on the host.
             sv.release_all_ungated();
-            tx.live_only();
+            if !sv.finish_prediction() {
+                tx.live_only();
+            }
             sv.active && sv.allow_input
         }
         PhysicalInput::Key { key, pressed, .. } => {
@@ -253,11 +255,7 @@ fn handle_canvas_pointer_move(s: &mut AppState, pe: PointerEvent, tx: &mut Tx) {
         sv.width,
         sv.height,
     ) {
-        sv.cursor_x = nx;
-        sv.cursor_y = ny;
-        if sv.cursor_owner.picr_renders_overlay() {
-            sv.cursor_visible = true;
-        }
+        sv.predict_pointer(nx, ny, plugged_in_media::now_monotonic_us());
         let _sent = sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
     } else {
         tx.live_only();
@@ -284,11 +282,7 @@ fn handle_canvas_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
                 sv.width,
                 sv.height,
             ) {
-                sv.cursor_x = nx;
-                sv.cursor_y = ny;
-                if sv.cursor_owner.picr_renders_overlay() {
-                    sv.cursor_visible = true;
-                }
+                sv.predict_pointer(nx, ny, plugged_in_media::now_monotonic_us());
                 let _abs = sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
                 let _btn = sv.send_input(InputKind::MouseButton, btn_code, 1, 0);
             }

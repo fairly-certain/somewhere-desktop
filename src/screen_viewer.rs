@@ -7,6 +7,7 @@
 //! `RuneVideoBridge` into Rune's [`NativeSurface`].
 
 pub(crate) mod attempt;
+mod cursor;
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
 pub(crate) mod receiver;
@@ -74,6 +75,7 @@ pub(crate) struct ScreenViewerState {
     pub(crate) rtt_ms: Option<f64>,
     pub(crate) zero_copy: bool,
     pub(crate) frames_rendered: u64,
+    pub(crate) prediction: cursor::CursorPrediction,
     pub(crate) cursor_visible: bool,
     pub(crate) cursor_x: f32,
     pub(crate) cursor_y: f32,
@@ -113,6 +115,7 @@ impl Default for ScreenViewerState {
             rtt_ms: None,
             zero_copy: false,
             frames_rendered: 0,
+            prediction: cursor::CursorPrediction::default(),
             cursor_visible: false,
             cursor_x: 0.5,
             cursor_y: 0.5,
@@ -171,6 +174,9 @@ impl ScreenViewerState {
     pub(crate) fn set_input_paused(&mut self, paused: bool) {
         let was_paused = self.input_paused;
         self.input_paused = paused;
+        if paused {
+            self.finish_prediction();
+        }
         if !was_paused && paused && self.active && self.allow_input {
             self.input_sink.release_all_now();
         }
@@ -227,6 +233,7 @@ impl ScreenViewerState {
         self.zero_copy = false;
         self.frames_rendered = 0;
         self.cursor_visible = false;
+        self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
         self.waiting_hint = None;
         self.error = None;
@@ -254,6 +261,7 @@ impl ScreenViewerState {
         self.input_paused = false;
         self.input_sink = input_sink;
         self.status_label = "Connecting".into();
+        self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
         self.waiting_hint = None;
         self.error = None;
