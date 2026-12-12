@@ -12,9 +12,9 @@ use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_input::fit_rect;
 use crate::screen_viewer::{ScreenViewerState, source_mode_label};
+use crate::seat_custody::{ScreenDecision, SourceMode};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::devices_custody::resolved_source;
 use crate::ui::devices_screen_hud::{
     carrier_badge, relayed_pill, waterfall_panel, waterfall_toggle,
 };
@@ -469,10 +469,6 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
 #[must_use]
 pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
     let viewing_this = state.devices.screen_viewer.is_viewing_peer(&peer.daemon);
-    let can_view = !state.devices.screen_busy
-        && ((peer.reachable && peer.agent_running) || state.devices.scene_preview);
-    let request_interactive = should_request_interactive(state, peer);
-
     if viewing_this {
         let stop_peer = Some(peer.daemon.clone());
         let stop_sid = state.devices.screen_viewer.session_id.clone();
@@ -500,49 +496,78 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
         );
     }
 
-    let p_view = peer.daemon.clone();
-    let n_view = peer.display_name.clone();
-    let view_source = resolved_source(state, peer);
-    let view_btn = Button::new("View Screen")
-        .variant(ButtonVariant::Neutral)
-        .disabled(!can_view || view_source.is_none())
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            if let Some(source) = view_source {
-                dispatch_screen_start(s, &p_view, &n_view, source, request_interactive);
-                tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
-            }
-        })
-        .build(p.k)
-        .key(format!("devices-peer-view-screen-{}", peer.daemon))
-        .label(format!("View Screen on {}", peer.display_name));
-
-    let p_sidecar = peer.daemon.clone();
-    let n_sidecar = peer.display_name.clone();
-    let sidecar_btn = Button::new("Sidecar Display")
-        .variant(ButtonVariant::Neutral)
-        .disabled(!can_view || view_source.is_none())
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            dispatch_screen_start(s, &p_sidecar, &n_sidecar, "virtual", request_interactive);
-            tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
-        })
-        .build(p.k)
-        .key(format!("devices-peer-sidecar-{}", peer.daemon))
-        .label(format!("Open Sidecar Display on {}", peer.display_name));
-
-    let mut actions = row()
-        .gap(METRICS.gap_xs)
-        .items_center()
-        .flex_wrap()
-        .child(view_btn)
-        .child(sidecar_btn);
-
-    if peer.reachable && peer.agent_running && !peer.supports_screen_source() {
-        actions = actions.child(
-            text("Peer needs Screen Recording permission")
-                .font(p.k.ty.small)
-                .color(p.warning_colors().fg),
+    let action = |mode, title: &'static str, key: &str, label: &str| {
+        let decision = ScreenDecision::for_peer(
+            peer,
+            mode,
+            &state.devices.custody,
+            state.devices.screen_busy,
+            should_request_interactive(state, peer),
         );
-    }
+        let peer_id = peer.daemon.clone();
+        let name = peer.display_name.clone();
+        let blocked = decision.wire_source().is_none();
+        let button = Button::new(title)
+            .variant(ButtonVariant::Neutral)
+            .disabled(blocked)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if let Some(source) = decision.wire_source() {
+                    dispatch_screen_start(s, &peer_id, &name, source, decision.request_input);
+                    tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
+                }
+            })
+            .build(p.k)
+            .key(format!("devices-peer-{key}-{}", peer.daemon))
+            .label(format!("{label} on {}", peer.display_name));
 
-    actions
+        let reason = decision.outcome.reason();
+        let detail = match mode {
+            SourceMode::PhysicalDisplay => format!("Monitor · {reason}"),
+            SourceMode::VirtualDisplay => format!("Sidecar · {reason}"),
+            SourceMode::Auto => match decision.observed.map(|row| row.mode) {
+                Some(plugged_in_protocol::SourceMode::Virtual) => {
+                    format!("Auto (Sidecar) · {reason}")
+                }
+                Some(plugged_in_protocol::SourceMode::Display) => {
+                    format!("Auto (Monitor) · {reason}")
+                }
+                _ => format!("Auto · {reason}"),
+            },
+        };
+        col()
+            .gap(METRICS.gap_xs)
+            .min_w(160.0)
+            .max_w(230.0)
+            .child(button)
+            .child(
+                text(detail.clone())
+                    .key(format!("devices-peer-{key}-reason-{}", peer.daemon))
+                    .role("status")
+                    .live_region(LiveRegion::Polite)
+                    .label(format!("{title} on {}. {detail}", peer.display_name))
+                    .font(p.k.ty.small)
+                    .color(if blocked {
+                        p.warning_colors().fg
+                    } else {
+                        p.muted()
+                    })
+                    .wrap()
+                    .w_full(),
+            )
+    };
+    row()
+        .gap(METRICS.gap_sm)
+        .flex_wrap()
+        .child(action(
+            state.devices.custody.source_mode,
+            "View Screen",
+            "view-screen",
+            "View Screen",
+        ))
+        .child(action(
+            SourceMode::VirtualDisplay,
+            "Sidecar Display",
+            "sidecar",
+            "Open Sidecar Display",
+        ))
 }

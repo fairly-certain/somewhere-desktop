@@ -10,7 +10,8 @@ use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
     ActiveScreenSession, ActiveSeatSession, CursorOwner, Edge, PermissionEntry, PermissionKind,
-    PermissionReport, PermissionStatus, ReceiverTelemetry,
+    PermissionReport, PermissionStatus, ReceiverTelemetry, SeatSourceStatus, SourceMode,
+    SourceReadiness,
 };
 use rune::NativeSurface;
 
@@ -163,7 +164,14 @@ impl AppState {
                 draining: false,
                 network_path: PeerNetworkPath::DirectLan,
                 remediation_hints: Vec::new(),
-                sources: Vec::new(),
+                sources: [SourceMode::Display, SourceMode::Virtual]
+                    .into_iter()
+                    .map(|mode| SeatSourceStatus {
+                        mode,
+                        readiness: SourceReadiness::Ready,
+                        token_persisted: false,
+                    })
+                    .collect(),
             }],
             selected_edges,
             permissions: PermissionReport {
@@ -196,6 +204,19 @@ impl AppState {
             expanded_hint_peers: BTreeSet::new(),
             scene_preview: true,
         };
+        s
+    }
+
+    /// Relayed peer with a blocked monitor and an independently available Sidecar.
+    #[must_use]
+    pub(crate) fn scene_devices_mixed() -> Self {
+        let mut s = Self::scene_devices();
+        s.devices.custody.source_mode = crate::seat_custody::SourceMode::PhysicalDisplay;
+        let peer = &mut s.devices.federated_peers[0];
+        peer.network_path = PeerNetworkPath::TailscaleDerp {
+            region: "fra".into(),
+        };
+        peer.sources[0].readiness = SourceReadiness::NeedsConsent;
         s
     }
 

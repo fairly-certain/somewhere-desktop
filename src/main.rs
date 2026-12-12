@@ -110,6 +110,7 @@ fn main() {
         ("vpn-code-entry", |s| *s = AppState::scene_vpn_code_entry()),
         ("operations", |s| *s = AppState::scene_operations()),
         ("devices", |s| *s = AppState::scene_devices()),
+        ("devices-mixed", |s| *s = AppState::scene_devices_mixed()),
         ("devices-remote", |s| *s = AppState::scene_devices_remote()),
         ("devices-screen", |s| *s = AppState::scene_devices_screen()),
         ("devices-relayed", |s| {

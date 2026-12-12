@@ -95,82 +95,117 @@ impl SourceMode {
     }
 }
 
-/// Readiness of a peer's screen source for the selected [`SourceMode`].
+/// A diagnostic prediction only. The host authorises both viewing and input at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SourceReadiness {
-    Ready,
-    /// `Auto` will capture a virtual display because the physical one is not ready.
-    DisplayAsleepAutoVirtual,
-    DisplayAsleep,
+pub(crate) struct ScreenDecision {
+    pub(crate) requested: SourceMode,
+    pub(crate) observed: Option<plugged_in_protocol::SeatSourceStatus>,
+    pub(crate) request_input: bool,
+    pub(crate) outcome: ScreenOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenOutcome {
+    ReportedReady,
+    Unknown,
+    SavedToken,
+    Lockdown,
+    Busy,
+    Unreachable,
+    AgentStopped,
+    NoScreenRole,
     NeedsConsent,
+    DisplayAsleep,
     Locked,
     NoGuiSession,
     Unsupported,
 }
 
-impl SourceReadiness {
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
+impl ScreenOutcome {
+    pub(crate) const fn reason(self) -> &'static str {
         match self {
-            Self::Ready => "Ready",
-            Self::DisplayAsleepAutoVirtual => "Display Asleep → Auto Virtual",
-            Self::DisplayAsleep => "Display Asleep",
-            Self::NeedsConsent => "Needs Consent",
-            Self::Locked => "Locked",
-            Self::NoGuiSession => "No GUI Session",
-            Self::Unsupported => "Unsupported",
+            Self::ReportedReady => "Host reports ready",
+            Self::Unknown => "Capture unknown. Check on start.",
+            Self::SavedToken => "Saved permission unverified. Check on start.",
+            Self::Lockdown => "Clear Emergency Seat Lockdown locally.",
+            Self::Busy => "Screen request in progress. Wait and retry.",
+            Self::Unreachable => "Peer unreachable. Check its connection.",
+            Self::AgentStopped => "Agent offline. Start Plugged-In on the peer.",
+            Self::NoScreenRole => "Enable screen sharing on the peer.",
+            Self::NeedsConsent => "Consent needed. Approve capture on the peer.",
+            Self::DisplayAsleep => "Display asleep. Wake the peer’s display.",
+            Self::Locked => "Screen locked. Unlock the peer.",
+            Self::NoGuiSession => "No desktop session. Sign in on the peer.",
+            Self::Unsupported => "Source unsupported. Choose another source.",
         }
     }
+}
 
-    const fn from_wire(readiness: WireReadiness) -> Self {
-        match readiness {
-            WireReadiness::Ready => Self::Ready,
-            WireReadiness::NeedsConsent => Self::NeedsConsent,
-            WireReadiness::DisplayAsleep => Self::DisplayAsleep,
-            WireReadiness::Locked => Self::Locked,
-            WireReadiness::NoGuiSession => Self::NoGuiSession,
-            WireReadiness::Unsupported => Self::Unsupported,
-        }
-    }
-
-    /// Derive readiness from the peer row, the selected mode and the custody state. A peer
-    /// that reports `sources` is resolved exactly as its host will; an older one falls back
-    /// to its seat readiness and drain flag.
+impl ScreenDecision {
     #[must_use]
     pub(crate) fn for_peer(
         peer: &FederatedDevicePeer,
-        mode: SourceMode,
+        requested: SourceMode,
         custody: &SeatCustodyState,
+        busy: bool,
+        request_input: bool,
     ) -> Self {
-        // The peer host authorises requests to view its screen.
-        if custody.lockdown.locked {
-            return Self::Locked;
-        }
-        if !peer.sources.is_empty() {
-            return match resolve_source_mode(mode.to_wire(), &peer.sources, false) {
-                SourceResolution::Use(WireSourceMode::Virtual) if mode == SourceMode::Auto => {
-                    Self::DisplayAsleepAutoVirtual
+        // Only Auto may select another source. Keep the actual observation even when
+        // the protocol resolver considers a saved token sufficient to try a start.
+        let find = |mode| peer.sources.iter().find(|row| row.mode == mode).copied();
+        let observed = match requested {
+            SourceMode::Auto => {
+                match resolve_source_mode(requested.to_wire(), &peer.sources, false) {
+                    SourceResolution::Use(mode) => find(mode),
+                    SourceResolution::Refuse(reason) => {
+                        [WireSourceMode::Display, WireSourceMode::Virtual]
+                            .into_iter()
+                            .filter_map(find)
+                            .find(|row| row.readiness == reason)
+                    }
                 }
-                SourceResolution::Use(_) => Self::Ready,
-                SourceResolution::Refuse(readiness) => Self::from_wire(readiness),
-            };
+            }
+            _ => find(requested.to_wire()),
+        };
+        let outcome = if custody.lockdown.locked || custody.lockdown.busy {
+            ScreenOutcome::Lockdown
+        } else if busy {
+            ScreenOutcome::Busy
+        } else if !peer.reachable {
+            ScreenOutcome::Unreachable
+        } else if !peer.agent_running {
+            ScreenOutcome::AgentStopped
+        } else if !peer.roles.is_empty() && !peer.supports_screen_source() {
+            ScreenOutcome::NoScreenRole
+        } else {
+            match observed.map(|row| row.readiness) {
+                None => ScreenOutcome::Unknown,
+                Some(WireReadiness::Ready) if observed.is_some_and(|row| row.token_persisted) => {
+                    ScreenOutcome::SavedToken
+                }
+                Some(WireReadiness::Ready) => ScreenOutcome::ReportedReady,
+                Some(WireReadiness::NeedsConsent) => ScreenOutcome::NeedsConsent,
+                Some(WireReadiness::DisplayAsleep) => ScreenOutcome::DisplayAsleep,
+                Some(WireReadiness::Locked) => ScreenOutcome::Locked,
+                Some(WireReadiness::NoGuiSession) => ScreenOutcome::NoGuiSession,
+                Some(WireReadiness::Unsupported) => ScreenOutcome::Unsupported,
+            }
+        };
+        Self {
+            requested,
+            observed,
+            request_input: request_input && peer.supports_input_sink(),
+            outcome,
         }
-        if peer.readiness == "needs_consent" || !peer.supports_screen_source() {
-            return Self::NeedsConsent;
-        }
-        if peer.draining && mode == SourceMode::Auto {
-            return Self::DisplayAsleepAutoVirtual;
-        }
-        Self::Ready
     }
 
-    /// Wire `source_mode` for `POST /v1/devices/screen/start`, or `None` when locked. `Auto`
-    /// stays `auto`: the host resolves it against its own live sources.
-    #[must_use]
-    pub(crate) const fn wire_source(self, mode: SourceMode) -> Option<&'static str> {
-        match self {
-            Self::Locked => None,
-            _ => Some(mode.wire()),
+    /// Keep Auto on the wire so the host can resolve it against live diagnostics.
+    pub(crate) const fn wire_source(self) -> Option<&'static str> {
+        match self.outcome {
+            ScreenOutcome::ReportedReady | ScreenOutcome::Unknown | ScreenOutcome::SavedToken => {
+                Some(self.requested.wire())
+            }
+            _ => None,
         }
     }
 }
@@ -560,85 +595,85 @@ mod tests {
         assert_eq!(SourceMode::default().wire(), "auto");
         assert_eq!(SourceMode::PhysicalDisplay.wire(), "display");
         assert_eq!(SourceMode::VirtualDisplay.wire(), "virtual");
-        let custody = SeatCustodyState::default();
-        let ready =
-            SourceReadiness::for_peer(&peer("ready", false, true), SourceMode::Auto, &custody);
-        assert_eq!(ready.wire_source(SourceMode::Auto), Some("auto"));
-        assert_eq!(
-            ready.wire_source(SourceMode::VirtualDisplay),
-            Some("virtual")
-        );
+    }
+
+    fn decide(p: &FederatedDevicePeer, mode: SourceMode) -> ScreenDecision {
+        ScreenDecision::for_peer(p, mode, &SeatCustodyState::default(), false, true)
     }
 
     #[test]
-    fn legacy_peers_fall_back_to_drain_and_consent() {
-        let custody = SeatCustodyState::default();
-        let asleep =
-            SourceReadiness::for_peer(&peer("ready", true, true), SourceMode::Auto, &custody);
-        assert_eq!(asleep, SourceReadiness::DisplayAsleepAutoVirtual);
-        assert_eq!(asleep.label(), "Display Asleep → Auto Virtual");
+    fn missing_diagnostics_defer_to_host_without_claiming_capture() {
+        let mut p = peer("ready", true, true);
+        p.network_path = PeerNetworkPath::TailscaleDerp {
+            region: "fra".into(),
+        };
+        for mode in SourceMode::ALL {
+            let d = decide(&p, mode);
+            assert_eq!(d.outcome, ScreenOutcome::Unknown);
+            assert_eq!(d.wire_source(), Some(mode.wire()));
+            assert!(!d.request_input);
+        }
+        p.sources = vec![source(WireSourceMode::Display, WireReadiness::Ready, true)];
         assert_eq!(
-            SourceReadiness::for_peer(
-                &peer("ready", true, true),
-                SourceMode::PhysicalDisplay,
-                &custody
-            ),
-            SourceReadiness::Ready
+            decide(&p, SourceMode::VirtualDisplay).outcome,
+            ScreenOutcome::Unknown
         );
-        assert_eq!(
-            SourceReadiness::for_peer(
-                &peer("needs_consent", false, true),
-                SourceMode::Auto,
-                &custody
-            ),
-            SourceReadiness::NeedsConsent
-        );
-        assert_eq!(
-            SourceReadiness::for_peer(&peer("ready", false, false), SourceMode::Auto, &custody),
-            SourceReadiness::NeedsConsent
-        );
+        let d = decide(&p, SourceMode::Auto);
+        assert_eq!(d.outcome, ScreenOutcome::SavedToken);
+        assert_eq!(d.wire_source(), Some("auto"));
     }
 
     #[test]
-    fn reported_sources_resolve_like_the_host() {
-        let custody = SeatCustodyState::default();
+    fn explicit_sources_are_independent_and_tokens_do_not_override_blockers() {
         let mut p = peer("ready", false, true);
+        for (fact, expected) in [
+            (WireReadiness::Locked, ScreenOutcome::Locked),
+            (WireReadiness::NeedsConsent, ScreenOutcome::NeedsConsent),
+            (WireReadiness::DisplayAsleep, ScreenOutcome::DisplayAsleep),
+            (WireReadiness::Unsupported, ScreenOutcome::Unsupported),
+            (WireReadiness::NoGuiSession, ScreenOutcome::NoGuiSession),
+        ] {
+            p.sources = vec![
+                source(WireSourceMode::Display, fact, true),
+                source(WireSourceMode::Virtual, WireReadiness::Ready, false),
+            ];
+            let display = decide(&p, SourceMode::PhysicalDisplay);
+            assert_eq!(display.outcome, expected);
+            assert_eq!(display.wire_source(), None);
+            assert_eq!(
+                decide(&p, SourceMode::VirtualDisplay).wire_source(),
+                Some("virtual")
+            );
+            let auto = decide(&p, SourceMode::Auto);
+            assert_eq!(auto.observed, Some(p.sources[1]));
+            assert_eq!(auto.wire_source(), Some("auto"));
+        }
         p.sources = vec![
-            source(WireSourceMode::Display, WireReadiness::DisplayAsleep, false),
-            source(WireSourceMode::Virtual, WireReadiness::Ready, false),
+            source(WireSourceMode::Display, WireReadiness::Ready, false),
+            source(WireSourceMode::Virtual, WireReadiness::NeedsConsent, false),
         ];
-        let at = |mode| SourceReadiness::for_peer(&p, mode, &custody);
         assert_eq!(
-            at(SourceMode::Auto),
-            SourceReadiness::DisplayAsleepAutoVirtual
+            decide(&p, SourceMode::PhysicalDisplay).wire_source(),
+            Some("display")
         );
-        assert_eq!(
-            at(SourceMode::PhysicalDisplay),
-            SourceReadiness::DisplayAsleep
-        );
-        assert_eq!(at(SourceMode::VirtualDisplay), SourceReadiness::Ready);
+        assert_eq!(decide(&p, SourceMode::VirtualDisplay).wire_source(), None);
+    }
 
-        p.sources = vec![
-            source(WireSourceMode::Display, WireReadiness::Locked, false),
-            source(WireSourceMode::Virtual, WireReadiness::NeedsConsent, true),
-        ];
-        let at = |mode| SourceReadiness::for_peer(&p, mode, &custody);
-        // A persisted portal token makes the virtual source usable unattended.
-        assert_eq!(
-            at(SourceMode::Auto),
-            SourceReadiness::DisplayAsleepAutoVirtual
-        );
-        assert_eq!(at(SourceMode::PhysicalDisplay), SourceReadiness::Locked);
-
-        p.sources = vec![source(
-            WireSourceMode::Display,
-            WireReadiness::NeedsConsent,
-            false,
-        )];
-        assert_eq!(
-            SourceReadiness::for_peer(&p, SourceMode::Auto, &custody),
-            SourceReadiness::NeedsConsent
-        );
+    #[test]
+    fn common_blockers_apply_to_every_action() {
+        let mut p = peer("ready", false, false);
+        for mode in SourceMode::ALL {
+            assert_eq!(decide(&p, mode).outcome, ScreenOutcome::NoScreenRole);
+            p.agent_running = false;
+            assert_eq!(decide(&p, mode).outcome, ScreenOutcome::AgentStopped);
+            p.reachable = false;
+            assert_eq!(decide(&p, mode).outcome, ScreenOutcome::Unreachable);
+            let d = ScreenDecision::for_peer(&p, mode, &SeatCustodyState::default(), true, false);
+            assert_eq!(d.outcome, ScreenOutcome::Busy);
+            assert_eq!(d.wire_source(), None);
+            p.reachable = true;
+            p.agent_running = true;
+        }
     }
 
     #[test]
@@ -651,15 +686,14 @@ mod tests {
             .expect("decodes");
         let host = peer("ready", false, true);
         assert_eq!(
-            SourceReadiness::for_peer(&host, SourceMode::Auto, &custody)
-                .wire_source(SourceMode::Auto),
+            ScreenDecision::for_peer(&host, SourceMode::Auto, &custody, false, false).wire_source(),
             Some("auto")
         );
 
         custody.finish_lockdown(String::new());
-        let locked = SourceReadiness::for_peer(&host, SourceMode::Auto, &custody);
-        assert_eq!(locked, SourceReadiness::Locked);
-        assert_eq!(locked.wire_source(SourceMode::Auto), None);
+        let locked = ScreenDecision::for_peer(&host, SourceMode::Auto, &custody, false, false);
+        assert_eq!(locked.outcome, ScreenOutcome::Lockdown);
+        assert_eq!(locked.wire_source(), None);
     }
 
     #[test]

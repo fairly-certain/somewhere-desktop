@@ -148,7 +148,7 @@ fn decode_remediation_hints(row: &Value, path: &PeerNetworkPath) -> Vec<PeerReme
 
 /// Decodes `SeatDescriptor.sources` from a peer row (`sources`, or `descriptor.sources`),
 /// skipping entries this build cannot read.
-fn decode_seat_sources(row: &Value) -> Vec<SeatSourceStatus> {
+fn decode_seat_sources(row: &Value) -> Option<Vec<SeatSourceStatus>> {
     row.get("sources")
         .or_else(|| row.get("descriptor").and_then(|d| d.get("sources")))
         .and_then(Value::as_array)
@@ -157,7 +157,6 @@ fn decode_seat_sources(row: &Value) -> Vec<SeatSourceStatus> {
                 .filter_map(|v| serde_json::from_value(v.clone()).ok())
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// One enrolled remote Tailscale peer discovered through `swd` (`GET /v1/devices/seats`).
@@ -199,6 +198,26 @@ impl FederatedDevicePeer {
 
     /// Folds the diagnostics fields of a `GET /v1/devices/status` (or seats) peer row.
     fn apply_status_row(&mut self, row: &Value) {
+        // Partial status updates may omit sources. An explicit empty list clears them.
+        if let Some(sources) = decode_seat_sources(row) {
+            self.sources = sources;
+        }
+        if let Some(reachable) = row.get("reachable").and_then(Value::as_bool) {
+            self.reachable = reachable;
+        }
+        if let Some(running) = row.get("agent_running").and_then(Value::as_bool) {
+            self.agent_running = running;
+        }
+        if let Some(roles) = row.get("roles").and_then(Value::as_array) {
+            self.roles = roles
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(readiness) = row.get("readiness").and_then(Value::as_str) {
+            self.readiness = readiness.to_owned();
+        }
         if let Some(draining) = row.get("draining").and_then(Value::as_bool) {
             self.draining = draining;
         }
@@ -487,16 +506,6 @@ impl DevicesState {
                         .and_then(Value::as_str)
                         .unwrap_or("left"),
                 );
-                let roles = row
-                    .get("roles")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 // Status-only fields survive a seats refresh until the next status merge.
                 let (draining, network_path, remediation_hints) = previous
                     .iter()
@@ -507,19 +516,9 @@ impl DevicesState {
                 let mut peer = FederatedDevicePeer {
                     daemon: daemon.to_owned(),
                     display_name,
-                    reachable: row
-                        .get("reachable")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    agent_running: row
-                        .get("agent_running")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    readiness: row
-                        .get("readiness")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unavailable")
-                        .to_owned(),
+                    reachable: false,
+                    agent_running: false,
+                    readiness: "unavailable".into(),
                     os: row
                         .get("os")
                         .and_then(Value::as_str)
@@ -530,13 +529,13 @@ impl DevicesState {
                         .and_then(Value::as_str)
                         .unwrap_or("desktop")
                         .to_owned(),
-                    roles,
+                    roles: Vec::new(),
                     remembered_edge,
                     error: row.get("error").and_then(Value::as_str).map(str::to_owned),
                     draining,
                     network_path,
                     remediation_hints,
-                    sources: decode_seat_sources(row),
+                    sources: Vec::new(),
                 };
                 peer.apply_status_row(row);
                 self.selected_edges
@@ -821,6 +820,23 @@ mod tests {
                 .to_string(),
         );
         assert!(peer(&st, "idle").remediation_hints.is_empty());
+    }
+
+    #[test]
+    fn status_refresh_replaces_source_diagnostics_for_the_matching_peer() {
+        let mut st = DevicesState::default();
+        st.apply_daemon_seats_json(r#"{"peers":[{"daemon":"a","descriptor":{"sources":[{"mode":"display","readiness":"locked"}]}},{"daemon":"b"}]}"#);
+        assert_eq!(peer(&st, "a").sources[0].readiness.as_str(), "locked");
+        st.apply_daemon_status_json(r#"{"peers":[{"daemon":"a","reachable":true,"agent_running":true,"roles":["screen_source"],"sources":[{"mode":"virtual","readiness":"ready","token_persisted":true},{"mode":"future"}]}]}"#);
+        st.apply_daemon_status_json(r#"{"peers":[{"daemon":"a","draining":true}]}"#);
+        let a = peer(&st, "a");
+        assert!(a.reachable && a.agent_running && !a.supports_input_sink());
+        assert_eq!(a.sources.len(), 1);
+        assert_eq!(a.sources[0].mode.as_str(), "virtual");
+        assert!(a.sources[0].token_persisted);
+        assert!(peer(&st, "b").sources.is_empty());
+        st.apply_daemon_status_json(r#"{"peers":[{"daemon":"a","sources":[]}]}"#);
+        assert!(peer(&st, "a").sources.is_empty());
     }
 
     #[test]

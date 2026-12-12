@@ -1,5 +1,5 @@
 //! Zero-trust seat custody controls for the Devices pane (ADR-006): Source Mode selector,
-//! per-device readiness and grant badges, grants on this host with revoke, the
+//! per-device grant badges, grants on this host with revoke, the
 //! `sw://pair?...` pairing dialog (mint and redeem), and one-click Emergency Seat Lockdown.
 
 use rune::{El, LiveRegion, col, row, text};
@@ -9,22 +9,11 @@ use crate::backend::{BackendCommand, SeatCommand};
 use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::seat_custody::{
-    DeviceGrant, GrantStatus, LOCKDOWN_ENDPOINT, LockdownOutcome, SourceMode, SourceReadiness,
-    ssh_pair_command,
+    DeviceGrant, GrantStatus, LOCKDOWN_ENDPOINT, LockdownOutcome, SourceMode, ssh_pair_command,
 };
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, neutral_badge, status_pill};
-
-/// Wire `source_mode` for a View Screen press on `peer`, or `None` when the seat is locked.
-#[must_use]
-pub(crate) fn resolved_source(
-    state: &AppState,
-    peer: &FederatedDevicePeer,
-) -> Option<&'static str> {
-    let custody = &state.devices.custody;
-    SourceReadiness::for_peer(peer, custody.source_mode, custody).wire_source(custody.source_mode)
-}
 
 fn source_mode_selector(state: &AppState, p: Paint) -> El {
     let current = state.devices.custody.source_mode;
@@ -57,18 +46,6 @@ fn source_mode_selector(state: &AppState, p: Paint) -> El {
     selector
 }
 
-fn readiness_pill(readiness: SourceReadiness, p: Paint) -> El {
-    let colors = match readiness {
-        SourceReadiness::Ready => p.success_colors(),
-        SourceReadiness::DisplayAsleepAutoVirtual => p.info_colors(),
-        SourceReadiness::NeedsConsent
-        | SourceReadiness::DisplayAsleep
-        | SourceReadiness::NoGuiSession => p.warning_colors(),
-        SourceReadiness::Locked | SourceReadiness::Unsupported => p.danger_colors(),
-    };
-    status_pill(readiness.label(), colors, p)
-}
-
 fn grant_pill(grant: Option<&DeviceGrant>, p: Paint) -> El {
     match grant.map(|g| g.status) {
         None => neutral_badge("No Grant", p),
@@ -83,7 +60,6 @@ fn grant_pill(grant: Option<&DeviceGrant>, p: Paint) -> El {
 
 fn device_custody_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
     let custody = &state.devices.custody;
-    let readiness = SourceReadiness::for_peer(peer, custody.source_mode, custody);
     let grant = custody.grant_for(&peer.daemon);
     let mut line = row()
         .key(format!("devices-custody-{}", peer.daemon))
@@ -98,8 +74,7 @@ fn device_custody_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) ->
                 .color(p.text())
                 .grow(1.0),
         )
-        .child(grant_pill(grant, p))
-        .child(readiness_pill(readiness, p));
+        .child(grant_pill(grant, p));
     if let Some(label) =
         LinkRoute::from_peer_path(&peer.network_path).and_then(LinkRoute::recovery_pill)
     {
@@ -218,7 +193,7 @@ fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
     line
 }
 
-/// Seat custody card: source mode, per-device grants and readiness, pairing and lockdown.
+/// Seat custody card: source mode, per-device grants, pairing and lockdown.
 #[must_use]
 pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
     let custody = &state.devices.custody;
@@ -587,6 +562,38 @@ mod tests {
             rt.state.devices.custody.source_mode,
             SourceMode::PhysicalDisplay
         );
+    }
+
+    #[test]
+    fn mixed_readiness_explains_monitor_and_allows_keyed_sidecar_control() {
+        let mut rt = runtime(AppState::scene_devices_mixed());
+        let tree = rt.a11y_json();
+        assert!(tree.contains("Approve capture on the peer."));
+        assert!(tree.contains("Sidecar · Host reports ready"));
+        click(
+            &mut rt,
+            "devices-peer-view-screen-01MAYBEPEER0000000000000000",
+        );
+        assert!(!rt.state.devices.screen_viewer.active);
+        click(&mut rt, "devices-peer-sidecar-01MAYBEPEER0000000000000000");
+        assert_eq!(rt.state.devices.screen_viewer.source_mode, "virtual");
+        assert!(rt.state.devices.screen_viewer.can_send_input());
+        click(&mut rt, "devices-screen-toggle-control");
+        assert!(rt.state.devices.screen_viewer.input_paused);
+        click(&mut rt, "devices-screen-stop-viewing");
+        assert!(!rt.state.devices.screen_viewer.active);
+    }
+
+    #[test]
+    fn permission_to_view_does_not_imply_an_input_sink() {
+        let mut state = AppState::scene_devices();
+        state.devices.federated_peers[0]
+            .roles
+            .retain(|role| role != "input_sink");
+        let mut rt = runtime(state);
+        click(&mut rt, "devices-peer-sidecar-01MAYBEPEER0000000000000000");
+        assert!(rt.state.devices.screen_viewer.active);
+        assert!(!rt.state.devices.screen_viewer.allow_input);
     }
 
     #[test]
