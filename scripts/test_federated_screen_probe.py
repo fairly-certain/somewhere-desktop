@@ -4,7 +4,7 @@ import io
 import json
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import federated_screen_probe as probe
 
@@ -41,6 +41,7 @@ class ProbeTests(unittest.TestCase):
 
         current = {
             "role": "host",
+            "peer_daemon_id": "viewer",
             "session_id": "private-session",
             "source_mode": "synthetic",
             "allow_input": False,
@@ -76,15 +77,24 @@ class ProbeTests(unittest.TestCase):
             peer = {"daemon": "peer", "reachable": True, "agent_running": True}
             report = {}
             with (
-                patch.object(probe, "idle", return_value={"peers": [peer]}),
-                patch.object(probe, "rpc", side_effect=[reply, {}]) as rpc,
+                patch.object(
+                    probe,
+                    "idle",
+                    return_value={"peers": [peer], "local": {"daemon": "viewer"}},
+                ),
+                patch.object(
+                    probe,
+                    "rpc",
+                    side_effect=[reply, {"message": "Screen sharing stopped cleanly"}],
+                ) as rpc,
                 patch("subprocess.Popen") as popen,
-                patch("select.select", return_value=([1], [], [])),
+                patch.object(
+                    probe,
+                    "read_ready",
+                    return_value={"control_node_id": "v", "media_node_id": "w"},
+                ),
             ):
                 proc = popen.return_value.__enter__.return_value
-                proc.stdout = io.BytesIO(
-                    b'PINNED_READY {"control_node_id":"v","media_node_id":"w"}\n'
-                )
                 proc.communicate.side_effect = subprocess.TimeoutExpired("bench", 25)
                 with self.assertRaises(
                     probe.Failure if bad_grant else subprocess.TimeoutExpired
@@ -127,7 +137,7 @@ class ProbeTests(unittest.TestCase):
                 rpc.assert_called_once_with("seats")
 
     def test_requires_matching_frame_metadata_and_barcode(self):
-        def trace(seq=0, frame=3, barcode="true"):
+        def trace(seq=0, frame=3, barcode="true", **tags):
             return map(
                 json.dumps,
                 [
@@ -145,8 +155,18 @@ class ProbeTests(unittest.TestCase):
                     },
                     {
                         "role": "viewer",
-                        "event": {"type": "session_meta"},
-                        "tags": {"visual_barcode_ok": barcode},
+                        "event": {
+                            "type": "session_meta",
+                            "source": "Synthetic Test Card",
+                        },
+                        "tags": dict(
+                            {
+                                "visual_barcode_ok": barcode,
+                                "visual_psnr_db": "38",
+                                "visual_ssim": "0.97",
+                            },
+                            **tags,
+                        ),
                     },
                 ],
             )
@@ -154,7 +174,23 @@ class ProbeTests(unittest.TestCase):
         report = {}
         probe.analyse(trace(), report)
         self.assertEqual(report["headless_presented"], 1)
+        self.assertEqual((report["psnr_db"], report["ssim"]), (38, 0.97))
         for incomplete in [
+            trace(seq=False),
+            trace(visual_ssim="NaN"),
+            trace(visual_ssim="0.969"),
+            trace(visual_ssim=1.1),
+            trace(visual_psnr_db="inf"),
+            trace(visual_psnr_db=True),
+            trace(visual_psnr_db=None),
+            trace(visual_psnr_db="37.999"),
+            trace(readback_error="private"),
+            [*trace(), *trace(barcode="false")],
+            [*trace(barcode="false"), *trace()],
+            [
+                *trace(),
+                json.dumps({"role": "viewer", "event": {"type": "input_trace"}}),
+            ],
             trace(seq=None),
             trace(seq=1),
             trace(frame=4),
@@ -163,6 +199,46 @@ class ProbeTests(unittest.TestCase):
         ]:
             with self.assertRaises(probe.Failure):
                 probe.analyse(incomplete, {})
+
+    def test_partial_readiness_times_out(self):
+        with (
+            patch("select.select", side_effect=[([1], [], []), ([], [], [])]),
+            patch("os.read", return_value=b"PINNED_READY "),
+            patch("time.monotonic", side_effect=[0, 1, 7]),
+        ):
+            with self.assertRaisesRegex(probe.Failure, "ready_timeout"):
+                probe.read_ready(Mock())
+
+    def test_lost_start_never_stops_and_no_match_is_not_acknowledged(self):
+        peer = {"daemon": "peer", "reachable": True, "agent_running": True}
+        for replies in (
+            [TimeoutError("private")],
+            [
+                response(),
+                {"message": "No matching active screen-sharing session for peer"},
+            ],
+        ):
+            report = {}
+            with (
+                patch.object(
+                    probe,
+                    "idle",
+                    return_value={"local": {"daemon": "viewer"}, "peers": [peer]},
+                ),
+                patch.object(probe, "rpc", side_effect=replies) as rpc,
+                patch.object(
+                    probe,
+                    "read_ready",
+                    return_value={"control_node_id": "v", "media_node_id": "w"},
+                ),
+                patch("subprocess.Popen") as popen,
+            ):
+                popen.return_value.__enter__.return_value.returncode = 1
+                with self.assertRaises((TimeoutError, probe.Failure)):
+                    probe.viewer(probe.digest("peer"), report)
+                self.assertEqual(rpc.call_count, len(replies))
+                self.assertFalse(report.get("stop_acknowledged"))
+                self.assertNotIn("private", json.dumps(report))
 
 
 if __name__ == "__main__":

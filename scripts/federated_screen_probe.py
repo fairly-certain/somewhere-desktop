@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
+import os
 import re
 import select
 import socket
@@ -11,6 +13,15 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+
+CARRIERS = (
+    "direct_lan",
+    "tailscale_direct",
+    "tailscale_relay",
+    "iroh_direct",
+    "iroh_relay",
+)
 
 
 class Failure(Exception):
@@ -23,6 +34,7 @@ def require(condition, reason):
 
 
 def digest(value):
+    require(isinstance(value, str) and value.strip(), "missing_identity")
     return hashlib.sha256(value.encode()).hexdigest()
 
 
@@ -33,8 +45,8 @@ class Daemon(http.client.HTTPConnection):
         self.sock.connect(str(Path.home() / ".local/state/somewhere/sw-api.sock"))
 
 
-def rpc(path, body=None):
-    conn = Daemon("localhost", timeout=15)
+def rpc(path, body=None, *, timeout=10):
+    conn = Daemon("localhost", timeout=timeout)
     try:
         conn.request(
             "GET" if body is None else "POST",
@@ -71,6 +83,8 @@ def validate(reply, peer, sid):
     require(answer["source_mode"] == "synthetic", "wrong_source")
     require(answer["allow_input"] is False, "input_enabled")
     for item in (answer, grant):
+        require(item.get("allow_input", False) is False, "input_enabled")
+        require(item.get("source_mode", "synthetic") == "synthetic", "wrong_source")
         require(item["session_id"] == sid, "wrong_session")
         require(item["permissions"] == "view_only", "wrong_permission")
         require(item["pin_scheme"] == "spki_der_sha256_v2", "wrong_scheme")
@@ -84,29 +98,101 @@ def validate(reply, peer, sid):
     return grant
 
 
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate_field")
+    return result
+
+
+def finite(value):
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def metric(value):
+    if isinstance(value, str):
+        require(
+            re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value),
+            "invalid_metric",
+        )
+        value = float(value)
+    require(finite(value), "invalid_metric")
+    return value
+
+
+def check_image(report):
+    require(report.get("readback_error") is False, "readback_error_or_unknown")
+    require(report.get("barcode") is True, "barcode_failed_or_unavailable")
+    psnr, ssim = report.get("psnr_db"), report.get("ssim")
+    require(finite(psnr) and psnr >= 38, "psnr_failed_or_unavailable")
+    require(finite(ssim) and 0.97 <= ssim <= 1, "ssim_failed_or_unavailable")
+
+
 def analyse(trace, report):
     frames, presented = set(), set()
     for line in trace:
-        row = json.loads(line)
+        row = json.loads(line, object_pairs_hook=unique_object)
         if row.get("role") != "viewer":
             continue
-        event = row["event"]
+        event, tags = row["event"], row.get("tags", {})
+        if "readback_error" in tags:
+            report["readback_error"] = True
+            raise Failure("readback_error")
+        require(event["type"] != "input_trace", "input_trace")
         if event["type"] == "session_meta":
-            report["handshake_ms"] = event.get("handshake_ms")
-            report["first_frame_ms"] = event.get("time_to_first_frame_ms")
-            report["barcode"] = {"true": True, "false": False}.get(
-                row.get("tags", {}).get("visual_barcode_ok")
-            )
-        elif event["type"] == "frame_viewer" and event["frame_id"]:
+            require("barcode" not in report, "duplicate_session_meta")
             require(
-                event.get("last_injected_input_seq") == 0, "input_or_missing_metadata"
+                event.get("source") in ("Synthetic Test Card", "synthetic"),
+                "wrong_source",
             )
-            frames.add(event["frame_id"])
-        elif event["type"] == "frame_present":
-            presented.add(event["frame_id"])
+            require(tags.get("visual_required", "true") == "true", "visual_disabled")
+            require(
+                tags.get("readback_mode", "final_frame_only") == "final_frame_only",
+                "wrong_readback",
+            )
+            for key, field in (
+                ("handshake_ms", "handshake_ms"),
+                ("time_to_first_frame_ms", "first_frame_ms"),
+            ):
+                value = event.get(key)
+                report[field] = value if finite(value) and value >= 0 else None
+            report.update(
+                barcode=tags.get("visual_barcode_ok") == "true",
+                psnr_db=metric(tags.get("visual_psnr_db")),
+                ssim=metric(tags.get("visual_ssim")),
+                readback_error=False,
+            )
+        elif any(
+            k in tags for k in ("visual_barcode_ok", "visual_psnr_db", "visual_ssim")
+        ):
+            raise Failure("unexpected_visual_evidence")
+        elif event["type"] in ("frame_viewer", "frame_present"):
+            frame = event["frame_id"]
+            require(type(frame) is int and frame >= 0, "invalid_frame")
+            if event["type"] == "frame_viewer":
+                seq = event.get("last_injected_input_seq")
+                require(type(seq) is int and seq == 0, "input_or_missing_metadata")
+                if frame:
+                    frames.add(frame)
+            elif frame:
+                presented.add(frame)
     report.update(decoded=len(frames), headless_presented=len(frames & presented))
     require(frames & presented, "no_presented_frame")
-    require(report.get("barcode") is True, "barcode_failed_or_unavailable")
+    report["last_injected_input_seq"] = 0
+    check_image(report)
+
+
+def read_ready(stream):
+    # A partial line must not turn a readable pipe into an unbounded readline.
+    deadline = time.monotonic() + 8
+    raw = b""
+    while b"\n" not in raw:
+        left = deadline - time.monotonic()
+        require(left > 0 and select.select([stream], [], [], left)[0], "ready_timeout")
+        chunk = os.read(stream.fileno(), 4096 - len(raw))
+        require(chunk, "viewer_not_ready")
+        raw += chunk
+    require(raw.startswith(b"PINNED_READY "), "viewer_not_ready")
+    return json.loads(raw.splitlines()[0].split(b" ", 1)[1])
 
 
 def viewer(target, report):
@@ -117,6 +203,10 @@ def viewer(target, report):
         "peer_unavailable",
     )
     peer = peers[0]["daemon"]
+    report.update(
+        peer_sha256=digest(peer), viewer_sha256=digest(seats["local"]["daemon"])
+    )
+    require(report["viewer_sha256"] != target, "self_target")
     path = peers[0].get("network_path_kind")
     report["diagnostic_route"] = (
         path
@@ -152,10 +242,7 @@ def viewer(target, report):
             stderr=subprocess.DEVNULL,
         ) as proc:
             try:
-                require(select.select([proc.stdout], [], [], 12)[0], "ready_timeout")
-                raw = proc.stdout.readline(4096)
-                require(raw.startswith(b"PINNED_READY "), "viewer_not_ready")
-                ready = json.loads(raw.split(b" ", 1)[1])
+                ready = read_ready(proc.stdout)
                 report["stage"] = "start"
                 start = time.monotonic()
                 reply = rpc(
@@ -180,15 +267,27 @@ def viewer(target, report):
                         start_ms=round((time.monotonic() - start) * 1000),
                     )
                     grant = validate(reply, peer, sid)
-                    report["stage"] = "viewer"
-                    proc.communicate(json.dumps(grant).encode() + b"\n", timeout=25)
+                    report.update(
+                        stage="viewer",
+                        source_mode="synthetic",
+                        permissions="view_only",
+                        allow_input=False,
+                    )
+                    proc.communicate(json.dumps(grant).encode() + b"\n", timeout=18)
                     require(proc.returncode == 0, "viewer_failed")
                     report["stage"] = "trace"
                     with trace.open() as stream:
                         analyse(stream, report)
                 finally:
                     report["stop_acknowledged"] = False
-                    rpc("screen/stop", {"peer": peer, "session_id": sid})
+                    report["stop_session_sha256"] = digest(sid)
+                    stop = rpc("screen/stop", {"peer": peer, "session_id": sid})
+                    require(
+                        stop.get("message") == "Screen sharing stopped cleanly"
+                        and stop.get("stopped_session_id", sid) == sid
+                        and "error" not in stop,
+                        "stop_unconfirmed",
+                    )
                     report["stop_acknowledged"] = True
             finally:
                 if proc.poll() is None:
@@ -200,10 +299,14 @@ def witness(report):
     host = idle()["local"]["daemon"]
     print(json.dumps({"ready": True, "peer_sha256": digest(host)}), flush=True)
     start = time.monotonic()
-    report.update(stage="waiting", carriers=[], released=False)
+    report.update(
+        stage="waiting", peer_sha256=digest(host), carriers=[], released=False
+    )
     while time.monotonic() - start < 45:
         time.sleep(0.35)
-        seats = rpc("seats")
+        remaining = 45 - (time.monotonic() - start)
+        require(remaining > 0, "host_timeout")
+        seats = rpc("seats", timeout=min(remaining, 3))
         local = seats["local"]
         require(
             local["daemon"] == host and local["agent_running"] is True, "host_changed"
@@ -224,23 +327,18 @@ def witness(report):
         )
         sid = digest(current["session_id"])
         require(report.setdefault("session_sha256", sid) == sid, "session_changed")
+        viewer_id = digest(current.get("peer_daemon_id"))
+        require(
+            report.setdefault("viewer_sha256", viewer_id) == viewer_id, "viewer_changed"
+        )
+        report.update(source_mode="synthetic", allow_input=False)
         report.setdefault("observed_ms", elapsed)
         report["stage"] = "observing"
         count = current.get("frames_sent")
         if current.get("connected") is True and type(count) is int and count > 0:
             report["frames_sent"] = count
             kind = current.get("carrier_tier", {}).get("kind")
-            if (
-                kind
-                in (
-                    "direct_lan",
-                    "tailscale_direct",
-                    "tailscale_relay",
-                    "iroh_direct",
-                    "iroh_relay",
-                )
-                and kind not in report["carriers"]
-            ):
+            if kind in CARRIERS and kind not in report["carriers"]:
                 report["carriers"].append(kind)
     raise Failure("host_timeout")
 
@@ -267,6 +365,8 @@ def main():
         report["error"] = str(err)
     except (
         OSError,
+        OverflowError,
+        RecursionError,
         ValueError,
         TypeError,
         KeyError,
