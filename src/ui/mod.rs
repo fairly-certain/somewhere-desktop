@@ -1851,6 +1851,11 @@ mod tests {
 
     #[test]
     fn cancel_busy_screen_start_then_retry_on_the_same_peer() {
+        check_screen_cancel_and_retry(false);
+        check_screen_cancel_and_retry(true);
+    }
+
+    fn check_screen_cancel_and_retry(submitted: bool) {
         let mut rt = Runtime::new(
             AppState::scene_devices_starting(),
             view,
@@ -1868,8 +1873,19 @@ mod tests {
             .expect("pending start");
         assert!(rt.state.devices.screen_busy);
         assert!(!rt.state.devices.screen_viewer.can_send_input());
+        if submitted {
+            assert!(old.submitted(plugged_in_media::now_monotonic_us()));
+            rt.invalidate();
+            rt.frame(0.0);
+            let a11y = rt.a11y_json();
+            assert!(a11y.contains("Waiting for this device to display the first frame"));
+            assert!(!a11y.contains("approve the one-time ScreenCast dialog"));
+            assert!(rt.find("devices-screen-waiting-overlay").is_some());
+            assert!(!rt.state.devices.screen_viewer.can_send_input());
+        }
         click(&mut rt, "devices-screen-cancel");
         assert!(old.cancelled());
+        assert!(!old.present(1, u64::MAX));
         assert!(!rt.state.devices.screen_busy);
         assert!(!rt.state.devices.screen_viewer.active);
         assert!(rt.find("devices-screen-viewer-card").is_none());

@@ -112,8 +112,16 @@ impl Attempt {
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
-    pub(crate) fn submitted(&self) -> bool {
-        self.submitted.get().is_none() && self.submitted.set(self.elapsed()).is_ok()
+    pub(crate) fn submitted(&self, at_us: u64) -> bool {
+        !self.cancelled()
+            && self
+                .submitted
+                .set(at_us.saturating_sub(self.start_us))
+                .is_ok()
+    }
+
+    pub(crate) fn has_submitted(&self) -> bool {
+        self.submitted.get().is_some()
     }
 
     /// Frame zero is the decoder warm-up. Never let it authorise input.
@@ -144,7 +152,7 @@ impl Attempt {
     }
 
     pub(crate) fn waiting_message(&self) -> &'static str {
-        if self.submitted.get().is_some() {
+        if self.has_submitted() {
             "Video reached the viewer but the GPU did not confirm presentation."
         } else if self.decoded.get().is_some() {
             "The viewer decoded video but could not submit it to the GPU."
@@ -197,7 +205,7 @@ mod tests {
         a.granted("late-session", "display", false);
         a.check_grant("peer", "late-session", |_, _| panic!("still active"))
             .expect("active");
-        assert!(a.submitted());
+        assert!(a.submitted(now_monotonic_us()));
         a.cancel();
         let result = a.check_grant("peer", "late-session", |peer, sid| {
             assert_eq!((peer, sid), ("peer", "late-session"));
@@ -219,11 +227,13 @@ mod tests {
         a.decoded();
         assert!(!a.present(1, t + 10));
         assert!(a.waiting_message().contains("submit"));
-        a.submitted();
-        let completed = t + a.elapsed() + 100;
+        assert!(a.submitted(t + 20));
+        assert_eq!(a.snapshot()["first_submitted_us"], 20);
+        assert!(a.snapshot()["first_gpu_complete_us"].is_null());
+        let completed = t + 120;
         assert!(a.waiting_message().contains("presentation"));
         assert!(!a.present(9, t - 1));
-        assert!(!a.present(0, t));
+        assert!(!a.present(0, completed));
         assert!(!a.has_presented());
         assert!(a.present(9, completed));
         assert!(!a.present(10, completed + 20));

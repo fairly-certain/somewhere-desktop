@@ -136,7 +136,11 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
 fn viewer_status_colors(sv: &ScreenViewerState, p: Paint) -> rune_kit::StateColors {
     match sv.status_label.as_str() {
         "Live" => p.success_colors(),
-        "Connecting" | "Waiting for video" | "Degraded" | "Disconnected" => p.warning_colors(),
+        "Connecting"
+        | "Waiting for video"
+        | "Waiting for display"
+        | "Degraded"
+        | "Disconnected" => p.warning_colors(),
         _ => p.info_colors(),
     }
 }
@@ -453,9 +457,19 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .max_h(available_height)
         .child(canvas);
     if sv.frames_rendered == 0 {
-        let hint = sv.waiting_hint.clone().unwrap_or_else(|| {
-            format!("If prompted on {peer_title}, approve the one-time ScreenCast dialog.")
-        });
+        let (title, hint) = if sv.attempt.as_ref().is_some_and(|a| a.has_submitted()) {
+            (
+                format!("Video received from {peer_title}"),
+                "Waiting for this device to display the first frame.".to_owned(),
+            )
+        } else {
+            (
+                format!("Waiting for video stream from {peer_title}…"),
+                sv.waiting_hint.clone().unwrap_or_else(|| {
+                    format!("If prompted on {peer_title}, approve the one-time ScreenCast dialog.")
+                }),
+            )
+        };
         stage = stage.child(
             col()
                 .key("devices-screen-waiting-overlay")
@@ -469,7 +483,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
                 .fill(p.bg_shell())
                 .radius(p.k.radius.sm)
                 .child(
-                    text(format!("Waiting for video stream from {peer_title}…"))
+                    text(title)
                         .role("status")
                         .live_region(LiveRegion::Polite)
                         .font(p.detail_title())

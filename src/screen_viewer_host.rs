@@ -3,9 +3,10 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use plugged_in_desktop_surface::RuneVideoBridge;
-use plugged_in_media::VideoFrame;
+use plugged_in_media::{VideoFrame, now_monotonic_us};
 use plugged_in_protocol::CarrierTier;
 use plugged_in_session::{
     CursorUpdate, FramePresentation, PinnedViewerHandle, ScreenShareHost, SessionFlightRecorder,
@@ -14,6 +15,7 @@ use plugged_in_session::{
 use rune::{AppHandle, NativeSurface};
 
 use crate::link_hud::{LinkRoute, WaterfallSample, wall_clock_ms};
+use crate::screen_viewer::presentation::Presentations;
 use crate::state::AppState;
 
 pub(super) enum VideoBridgeSlot {
@@ -69,6 +71,7 @@ pub(super) struct SomewhereScreenHost {
     pub(super) viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
     pub(super) surface: NativeSurface,
     pub(super) bridge: Mutex<VideoBridgeSlot>,
+    pub(super) presentations: Mutex<Presentations>,
     pub(super) app: AppHandle<AppState>,
     pub(super) session_id: String,
     /// Set synchronously before local `PinnedViewerHandle::shutdown` so intentional teardown never
@@ -83,10 +86,36 @@ pub(super) struct SomewhereScreenHost {
 }
 
 impl SomewhereScreenHost {
-    pub(super) fn confirm_presented(&self, frame_id: u32, at_us: u64) {
+    fn frames(&self) -> std::sync::MutexGuard<'_, Presentations> {
+        self.presentations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn confirm_presented(&self, frame_id: u32, drawn: Instant, completed: Instant) {
         if self.intentional_shutdown.load(Ordering::Acquire)
-            || !self.attempt.present(frame_id, at_us)
+            || self.attempt.cancelled()
+            || !self.frames().complete(frame_id, drawn)
         {
+            return;
+        }
+        // Match the bridge's monotonic clock conversion, including delayed GPU readback.
+        let lag = u64::try_from(completed.elapsed().as_micros()).unwrap_or(0);
+        let at_us = now_monotonic_us().saturating_sub(lag);
+        // A draw can complete before push_frame returns. It proves submission too.
+        if !self.attempt.has_submitted() {
+            self.attempt.submitted(at_us);
+        }
+        let first = self.attempt.present(frame_id, at_us);
+        if let Some(viewer) = self
+            .viewer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            viewer.frame_presented(frame_id, at_us);
+        }
+        if !first {
             return;
         }
         let owner = Arc::clone(&self.attempt);
@@ -104,9 +133,6 @@ impl SomewhereScreenHost {
 
 impl ScreenShareHost for SomewhereScreenHost {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
-        if !is_warmup {
-            self.attempt.decoded();
-        }
         let mut bridge_slot = self
             .bridge
             .lock()
@@ -114,23 +140,47 @@ impl ScreenShareHost for SomewhereScreenHost {
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return FramePresentation::default();
         }
-        let push_res = bridge_slot
-            .resolve()
-            .and_then(|bridge| bridge.push_frame(&self.surface, frame));
+        let video = !is_warmup && frame.frame_id != 0;
+        if video {
+            self.attempt.decoded();
+        }
+        let mut first_push = None;
+        let push_res = bridge_slot.resolve().and_then(|bridge| {
+            if video {
+                if !self.attempt.has_submitted() {
+                    first_push = Some(now_monotonic_us());
+                }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "compare with Rune FrameTiming::submitted_at"
+                )]
+                self.frames().begin(frame.frame_id, Instant::now());
+            }
+            bridge.push_frame(&self.surface, frame)
+        });
         match push_res {
             Ok(res) => {
-                if !is_warmup && self.attempt.submitted() {
+                if let Some(start_us) = first_push {
+                    self.attempt.submitted(start_us);
                     let owner = Arc::clone(&self.attempt);
                     let w = frame.width;
                     let h = frame.height;
                     self.app.update(move |s, _tx| {
                         let sv = &mut s.devices.screen_viewer;
-                        if sv.owns(&owner) && w > 0 && h > 0 {
-                            sv.width = w;
-                            sv.height = h;
+                        if sv.owns(&owner) {
+                            if w > 0 && h > 0 {
+                                sv.width = w;
+                                sv.height = h;
+                            }
+                            if sv.frames_rendered == 0 {
+                                sv.connecting = true;
+                                sv.status_label = "Waiting for display".into();
+                            }
                         }
                     });
                 }
+                // The decoder treats false as a dropped push. Only the Rune callback
+                // counts towards the viewer's displayed frames and input gate.
                 FramePresentation {
                     presented: true,
                     zero_copy: res.used_zero_copy,
@@ -141,6 +191,9 @@ impl ScreenShareHost for SomewhereScreenHost {
                 }
             }
             Err(e) => {
+                if video {
+                    self.frames().failed(frame.frame_id);
+                }
                 if !self
                     .presentation_error_reported
                     .swap(true, Ordering::AcqRel)
@@ -161,7 +214,7 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn presented_frame_count(&self) -> Option<u64> {
-        Some(self.surface.counts().1)
+        Some(self.frames().completed)
     }
 
     fn on_transport_discovered(&self, kind: SessionTransportKind, _label: String) {
@@ -186,7 +239,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             let sv = &mut s.devices.screen_viewer;
             if sv.owns(&owner) {
                 sv.active = true;
-                if sv.frames_rendered == 0 {
+                if sv.frames_rendered == 0 && !owner.has_submitted() {
                     sv.connecting = true;
                     sv.status_label = "Waiting for video".into();
                 }
@@ -244,6 +297,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             live_route.map(|r| r.tier),
             self.recorder.stress().masked_tier(),
         );
+        let completed = self.frames().completed;
         let recorder = Arc::clone(&self.recorder);
         let status_label = match stats.status {
             SessionLinkStatus::Waiting => "Waiting for video",
@@ -259,9 +313,11 @@ impl ScreenShareHost for SomewhereScreenHost {
             }
             // A decoder submission or a warm-up count cannot open the input gate.
             if sv.frames_rendered > 0 {
-                sv.connecting = stats.status == SessionLinkStatus::Waiting;
-                sv.status_label = status_label.to_owned();
-                sv.frames_rendered = sv.frames_rendered.max(stats.frames_rendered);
+                // An older waiting tick can arrive after the only frame of a static screen.
+                if stats.status != SessionLinkStatus::Waiting {
+                    sv.status_label = status_label.to_owned();
+                }
+                sv.frames_rendered = sv.frames_rendered.max(completed);
             }
             if stats.width > 0 && stats.height > 0 {
                 sv.width = stats.width;

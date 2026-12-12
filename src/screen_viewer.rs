@@ -7,6 +7,8 @@
 //! `RuneVideoBridge` into Rune's [`NativeSurface`].
 
 pub(crate) mod attempt;
+#[cfg(any(test, feature = "plugged-in-live"))]
+pub(crate) mod presentation;
 use attempt::Attempt;
 use std::sync::Arc;
 
@@ -20,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "plugged-in-live")]
-use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
+use plugged_in_desktop_surface::RuneVideoBridge;
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::ScreenDialDirection;
 use plugged_in_protocol::StressDirective;
@@ -486,6 +488,7 @@ impl ActivePinnedViewer {
             viewer: Arc::clone(&viewer_slot),
             surface,
             bridge: Mutex::new(bridge_slot),
+            presentations: Mutex::default(),
             app: app.clone(),
             session_id: parsed.session_id.clone(),
             intentional_shutdown: Arc::clone(&intentional_shutdown),
@@ -497,21 +500,16 @@ impl ActivePinnedViewer {
 
         let host_ref = Arc::downgrade(&host);
         let presenter = host_ref.clone();
-        install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
-            if let Some(host) = presenter.upgrade()
-                && !host.attempt.cancelled()
+        // The bridge helper discards submitted_at and deduplicates by ID before
+        // we can reject a delayed draw from a previous user of this surface.
+        surface_for_observer.set_observer(Arc::new(move |timing| {
+            if let Some(completed) = timing.completed_at
+                && let Ok(id) = u32::try_from(timing.frame_id)
+                && let Some(host) = presenter.upgrade()
             {
-                if let Some(viewer) = host
-                    .viewer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                {
-                    viewer.frame_presented(frame_id, present_ts_us);
-                }
-                host.confirm_presented(frame_id, present_ts_us);
+                host.confirm_presented(id, timing.submitted_at, completed);
             }
-        });
+        }));
         check_grant()?;
         let handle = spawn_pinned_viewer(cfg, host);
         *viewer_slot
