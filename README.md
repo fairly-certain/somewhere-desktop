@@ -93,6 +93,9 @@ themes, and OS capability states headlessly:
 # List registered fixture scenes
 cargo run --manifest-path Cargo.toml -- --list-scenes
 
+# While Studio Mac views us, inspect the separate view-only action for that peer
+cargo run -- --scene devices-host --tree /tmp/somewhere-host.json
+
 # Render one scene to PNG
 make snap SCENE=overview THEME=dark
 make snap SCENE=windows-settings THEME=light

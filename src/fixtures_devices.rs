@@ -345,7 +345,7 @@ impl AppState {
     }
 
     /// Studio Mac views us while mouse sharing points at a different peer.
-    #[cfg(test)]
+    #[must_use]
     pub(crate) fn scene_devices_host_only() -> Self {
         let mut s = Self::scene_devices_screen();
         s.devices.screen_viewer = ScreenViewerState::default();

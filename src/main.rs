@@ -98,6 +98,7 @@ fn main() {
         ("devices-starting", |s| {
             *s = AppState::scene_devices_starting()
         }),
+        ("devices-host", |s| *s = AppState::scene_devices_host_only()),
         ("devices-screen", |s| *s = AppState::scene_devices_screen()),
         ("devices-relayed", |s| {
             *s = AppState::scene_devices_relayed()
