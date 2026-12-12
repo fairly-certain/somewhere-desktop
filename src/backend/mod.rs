@@ -380,12 +380,9 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
     let cancel_requested = record.cancel_requested;
     app.update(move |s, tx| {
         let mut launch_url: Option<(String, u16, String)> = None;
-        let was_terminal = s
-            .operations
-            .iter()
-            .find(|o| o.id == op_id)
-            .is_some_and(|o| o.terminal);
+        let mut was_terminal = false;
         if let Some(op) = s.operations.iter_mut().find(|o| o.id == op_id) {
+            was_terminal = op.terminal;
             op.state = state.clone();
             op.terminal = terminal;
             op.cancel_requested = cancel_requested;

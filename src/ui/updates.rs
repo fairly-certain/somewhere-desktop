@@ -464,6 +464,21 @@ mod tests {
     }
 
     #[test]
+    fn restart_notices_are_opt_in_from_updates() {
+        let mut state = AppState::scene_updates();
+        state.updates.presence = Presence::Unregistered;
+        let before = state.operations.len();
+        let mut rt = rt(state);
+        assert_eq!(rt.state.operations.len(), before);
+        click(&mut rt, "updates-register");
+        assert_eq!(
+            last_capability(&rt),
+            Some(sw_names::UPDATES_CLIENT_REGISTER_V1)
+        );
+        assert!(rt.find("updates-register").is_none());
+    }
+
+    #[test]
     fn shortcut_nine_opens_updates_and_settings_links_here() {
         let mut rt = rt(AppState::scene_overview());
         // Focus a control inside the shell so `on_key_preview` receives the chord.
