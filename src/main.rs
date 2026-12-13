@@ -164,6 +164,8 @@ fn main() {
     // or an inherited Rune inspector socket into the live desktop.
     #[cfg(not(debug_assertions))]
     let app = app.args([]);
+    #[cfg(feature = "screen-benchmark")]
+    let app = app.on_window_focus(screen_benchmark::window_focus);
     let handle = app.handle();
     #[cfg(feature = "screen-benchmark")]
     screen_benchmark::launch(handle.clone());

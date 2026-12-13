@@ -8,8 +8,17 @@ use plugged_in_session::{TelemetryHub, telemetry::TraceEventKind};
 use rune::AppHandle;
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
+
+// One primary window per benchmark process. A refocus must not hide an interruption.
+static FOCUS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn window_focus(event: &rune::WindowFocusEvent) {
+    let next = (FOCUS.load(Ordering::Relaxed) | 1) + 1;
+    FOCUS.store(next | u64::from(event.focused()), Ordering::Release);
+}
 
 #[derive(Default, Debug)]
 pub(crate) struct Measurements {
@@ -142,7 +151,11 @@ fn observe(
     if !owner.has_presented() {
         return Err("no_gpu_frame");
     }
+    let generation = FOCUS.load(Ordering::Acquire);
     let check = |owner: &Arc<Attempt>| {
+        if generation & 1 == 0 || FOCUS.load(Ordering::Acquire) != generation {
+            return Err("viewer_not_foreground");
+        }
         let (send, recv) = mpsc::sync_channel(1);
         let target = Arc::clone(owner);
         app.update_if(move |s, _| {
