@@ -27,7 +27,6 @@ pub(super) struct SomewhereScreenHost {
     pub(super) surface: NativeSurface,
     pub(super) bridge: Mutex<RuneVideoBridge>,
     pub(super) app: AppHandle<AppState>,
-    pub(super) session_id: String,
     /// Set synchronously before local `PinnedViewerHandle::shutdown` so intentional teardown never
     /// fires a trailing duplicate `DeviceScreenStop` from `on_peer_disconnected`.
     pub(super) intentional_shutdown: Arc<AtomicBool>,
@@ -109,7 +108,7 @@ impl ScreenShareHost for SomewhereScreenHost {
         }
         let push_start = video.then(|| {
             let start_us = now_monotonic_us();
-            #[allow(
+            #[expect(
                 clippy::disallowed_methods,
                 reason = "compare with Rune FrameTiming::submitted_at"
             )]
@@ -121,6 +120,9 @@ impl ScreenShareHost for SomewhereScreenHost {
         });
         let push_result = bridge.push_frame(&self.surface, frame);
         drop(bridge);
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            return FramePresentation::default();
+        }
         match push_result {
             Ok(res) => {
                 if let Some(start_us) = push_start {
@@ -220,11 +222,9 @@ impl ScreenShareHost for SomewhereScreenHost {
             return;
         }
         let owner = Arc::clone(&self.attempt);
-        let sid = self.session_id.clone();
         let waiting = self.attempt.waiting_message();
         self.app.update(move |s, tx| {
             if s.devices.screen_viewer.owns(&owner) {
-                let peer = s.devices.screen_viewer.peer_daemon.clone();
                 let reason = s.devices.screen_viewer.error.clone().unwrap_or_else(|| {
                     if s.devices.screen_viewer.frames_rendered == 0 {
                         format!(
@@ -235,15 +235,15 @@ impl ScreenShareHost for SomewhereScreenHost {
                         "Disconnected from remote screen host".into()
                     }
                 });
-                s.devices.screen_busy = s.backend.is_some();
+                let _flushed = s.flush_screen_viewer_input();
+                s.devices.screen_busy = false;
                 s.devices.screen_viewer.reset(Some(reason.clone()));
                 s.sync_screen_window_transparency(tx);
                 s.set_error(reason);
                 if let Some(worker) = &s.backend {
-                    worker.send(crate::backend::BackendCommand::DeviceScreenStop {
-                        peer,
-                        session_id: Some(sid),
-                    });
+                    // Both the button and this callback claim the same active
+                    // attempt. A stale disconnect must never fall back to a peer stop.
+                    worker.send(crate::backend::BackendCommand::DeviceScreenCancel(owner));
                 }
             }
         });
@@ -519,8 +519,11 @@ mod tests {
         let slot = Arc::new(SingleUseBindSlot::new("screen-live-v2", &token).expect("bind slot"));
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
-        #[allow(clippy::disallowed_methods)]
-        let host_task = host_rt.spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "loopback host joined by this test"
+        )]
+        let host_task = host_rt.handle().spawn(async move {
             let accepted = tokio::try_join!(
                 accept_pinned_leg(
                     &host_ctrl,
@@ -578,7 +581,10 @@ mod tests {
                 connected = true;
                 break;
             }
-            #[allow(clippy::disallowed_methods)]
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "bounded wait for the real loopback handshake"
+            )]
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(

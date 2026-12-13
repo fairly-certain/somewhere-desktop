@@ -155,6 +155,7 @@ pub(crate) struct BackendHandle {
 }
 
 struct WorkerOwner {
+    urgent: Arc<devices::Urgent>,
     tx: mpsc::Sender<BackendCommand>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     done_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -162,8 +163,11 @@ struct WorkerOwner {
 
 impl Drop for WorkerOwner {
     fn drop(&mut self) {
+        self.urgent.stop(None, None);
         drop(self.tx.send(BackendCommand::Shutdown));
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && handle.is_finished()
+        {
             drop(handle.join());
         }
     }
@@ -178,12 +182,49 @@ impl fmt::Debug for BackendHandle {
 impl BackendHandle {
     /// Sends `cmd` to the worker; `false` when the worker has stopped.
     pub(crate) fn send(&self, cmd: BackendCommand) -> bool {
-        self.tx.send(cmd).is_ok()
+        let urgent = &self._owner.urgent;
+        match cmd {
+            BackendCommand::DeviceScreenCancel(attempt) => urgent.cancel(&attempt, "cancelled"),
+            BackendCommand::DeviceScreenStop { peer, session_id } => urgent.stop(peer, session_id),
+            BackendCommand::DeviceSeat(SeatCommand::Lockdown { locked }) => urgent.lockdown(locked),
+            cmd => {
+                if let BackendCommand::DeviceScreenStart { peer, attempt, .. } = &cmd {
+                    urgent.register(peer.clone(), attempt);
+                }
+                if let Err(mpsc::SendError(failed)) = self.tx.send(cmd) {
+                    match failed {
+                        BackendCommand::DeviceScreenStart { attempt, .. } => {
+                            worker::start_unavailable(&urgent.app, attempt)
+                        }
+                        BackendCommand::DeviceShare { .. } | BackendCommand::DeviceStop { .. } => {
+                            urgent.app.update(|s, _| s.devices.sharing_busy = false)
+                        }
+                        BackendCommand::DeviceSeat(
+                            SeatCommand::Pair { .. } | SeatCommand::Redeem { .. },
+                        ) => urgent.app.update(|s, _| {
+                            s.devices.custody.pairing.busy = false;
+                            s.devices.custody.pairing.error =
+                                Some("Backend worker unavailable".into());
+                        }),
+                        BackendCommand::DeviceSeat(SeatCommand::Stress(_)) => {
+                            urgent.app.update(|s, _| {
+                                let _directive = s.devices.screen_viewer.waterfall.stop_stress();
+                            })
+                        }
+                        _ => {}
+                    }
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Signals shutdown and waits up to 800 ms for the worker & active screen viewer to flush
     /// `ReleaseAll` + `CONNECTION_CLOSE` cleanly before process exit.
     pub(crate) fn shutdown_bounded(&self) {
+        let deadline = worker::now_monotonic() + std::time::Duration::from_millis(800);
+        self._owner.urgent.stop(None, None);
         drop(self.tx.send(BackendCommand::Shutdown));
         if let Some(done_rx) = self
             ._owner
@@ -193,9 +234,10 @@ impl BackendHandle {
             .take()
         {
             let _ok = done_rx
-                .recv_timeout(std::time::Duration::from_millis(800))
+                .recv_timeout(deadline.saturating_duration_since(worker::now_monotonic()))
                 .is_ok();
         }
+        self._owner.urgent.drain_until(deadline);
     }
 }
 
@@ -221,22 +263,25 @@ pub(crate) fn spawn(
 ) -> BackendHandle {
     let (tx, rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
+    let urgent = Arc::new(devices::Urgent::new(app.clone()));
+    let control = urgent.clone();
     let worker_tx = tx.clone();
     let owner_tx = tx.clone();
     #[expect(
         clippy::disallowed_methods,
-        reason = "owned by WorkerOwner inside BackendHandle; joined on shutdown"
+        reason = "WorkerOwner waits for bounded shutdown and detaches a stalled worker"
     )]
     let handle = std::thread::Builder::new()
         .name("somewhere-core-worker".into())
         .spawn(move || {
-            worker::run_worker(config, app, rx, worker_tx, screen_surface);
+            worker::run_worker(config, app, rx, worker_tx, screen_surface, control);
             let _ok = done_tx.send(()).is_ok();
         })
         .ok();
     BackendHandle {
         tx,
         _owner: Arc::new(WorkerOwner {
+            urgent,
             tx: owner_tx,
             thread: Mutex::new(handle),
             done_rx: Mutex::new(Some(done_rx)),
@@ -260,6 +305,20 @@ pub(crate) fn push_error_detailed(app: &AppHandle<AppState>, (human, raw): (Stri
     });
 }
 
+fn daemon_offline(s: &mut AppState) {
+    s.daemon_status = DaemonStatus::Offline;
+    s.devices
+        .clear_on_daemon_offline("Local daemon is offline".into());
+}
+
+fn daemon_connected(s: &mut AppState) {
+    let reconnect = !s.is_live();
+    s.daemon_status = DaemonStatus::Connected;
+    if reconnect && let Some(worker) = &s.backend {
+        worker.send(BackendCommand::RefreshDeviceSeats);
+    }
+}
+
 pub(crate) fn apply_view_page(
     app: &AppHandle<AppState>,
     view_name: &str,
@@ -281,7 +340,7 @@ pub(crate) fn apply_view_page_scoped(
     let inst = instance.map(str::to_owned);
     app.update(move |s, _tx| {
         if !page.cached {
-            s.daemon_status = DaemonStatus::Connected;
+            daemon_connected(s);
             s.initial_load_pending = false;
         }
         match view.as_str() {
@@ -594,7 +653,7 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
             let epoch = info.epoch.unwrap_or(0);
             let api_max = info.api_max.unwrap_or(8);
             app.update(move |s, _tx| {
-                s.daemon_status = DaemonStatus::Connected;
+                daemon_connected(s);
                 s.initial_load_pending = false;
                 s.last_error = None;
                 if s.daemon_info.is_none() {
@@ -613,7 +672,7 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
         Err(err) => {
             let msg = err.to_string();
             app.update(move |s, _tx| {
-                s.daemon_status = DaemonStatus::Offline;
+                daemon_offline(s);
                 s.initial_load_pending = false;
                 s.set_error(msg);
             });
