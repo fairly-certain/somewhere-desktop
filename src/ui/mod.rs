@@ -8,6 +8,7 @@ mod devices_permissions;
 mod devices_screen;
 mod devices_screen_hud;
 mod devices_screen_input;
+mod emulator_canvas;
 mod icons;
 mod machine_controls;
 mod machine_emulators;

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod emulator_stream;
 mod emulator_viewer;
 mod errors;
 mod fixtures;
@@ -76,6 +77,9 @@ fn main() {
     spec.scenes = &[
         ("overview", |s| *s = AppState::scene_overview()),
         ("machines", |s| *s = AppState::scene_machines()),
+        ("machines-mobile-embedded", |s| {
+            *s = AppState::scene_machines_mobile_embedded()
+        }),
         ("machines-mobile", |s| {
             *s = AppState::scene_machines_mobile()
         }),
@@ -168,11 +172,13 @@ fn main() {
 
     app.init(move || AppState::live(socket_path, prefs_path, worker, Some(screen_surface)))
         .on_close(|s, _tx| {
+            s.close_emulator();
             if let Some(worker) = s.backend.take() {
                 worker.shutdown_bounded();
             }
         })
         .on_quit(|s, _tx| {
+            s.close_emulator();
             if let Some(worker) = s.backend.take() {
                 worker.shutdown_bounded();
             }

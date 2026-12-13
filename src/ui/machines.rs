@@ -100,6 +100,7 @@ fn machine_list_row(
         .border(1.0, border)
         .on_press(move |s: &mut AppState| {
             s.selected_machine = Some(target.clone());
+            s.check_emulator();
             s.interactive_emulator = None;
             if s.current_machine().is_some_and(|m| !m.emulators.is_empty()) {
                 s.machine_tab = MachineDetailTab::Access;
@@ -378,6 +379,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .as_tabs()
         .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
             s.machine_tab = MachineDetailTab::from_index(idx);
+            s.check_emulator();
         })
         .build(p.k)
         .key("machine-detail-tabs");

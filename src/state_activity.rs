@@ -262,6 +262,7 @@ impl AppState {
             None => 0,
         };
         self.selected_machine = Some(targets[next_idx].clone());
+        self.check_emulator();
         self.confirm_action = None;
     }
 

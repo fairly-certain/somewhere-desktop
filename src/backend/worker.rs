@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 
-use crate::backend::custody;
 use crate::backend::listeners::RawLogListener;
-use crate::backend::repair;
 use crate::backend::worker_submit::{clear_pending_submit, handle_submit_intent};
 use crate::backend::{
-    BackendCommand, apply_view_page, apply_view_page_scoped, probe_and_refresh, push_notice, views,
+    BackendCommand, apply_view_page, apply_view_page_scoped, custody, probe_and_refresh,
+    push_notice, repair, views,
 };
 use crate::model::DaemonStatus;
 use crate::state::AppState;
@@ -80,6 +79,7 @@ pub(crate) fn run_worker(
     let _ = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
 
     let mut op_subs: Vec<Arc<Subscription>> = Vec::new();
+    let mut emulator_stream = super::emulator_stream::Worker::default();
     let mut active_logs: Option<Arc<RawOutput>> = None;
     let mut toast_expiry: Option<(u64, Instant)> = None;
     let mut copied_expiry: Option<(u64, Instant)> = None;
@@ -110,6 +110,7 @@ pub(crate) fn run_worker(
                 let core_c = Arc::clone(core);
                 let dw = Arc::downgrade(&device_worker);
                 app.update(move |s, _tx| {
+                    s.check_emulator();
                     let should_poll = s.section == crate::nav::Section::Devices
                         || s.devices.active_session.is_some()
                         || s.devices.active_screen_session.is_some()
@@ -276,6 +277,10 @@ pub(crate) fn run_worker(
                     plan,
                     summary,
                 );
+            }
+            BackendCommand::StreamEmulator(request) => {
+                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                emulator_stream.start(core, &app, &worker_tx, &mut op_subs, *request);
             }
             BackendCommand::ViewEmulator(request) => {
                 let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);

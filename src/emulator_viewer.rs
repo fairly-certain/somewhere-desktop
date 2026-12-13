@@ -17,13 +17,19 @@ pub(crate) struct Target {
     generation: u64,
     id: String,
     serial: String,
-    boot: String,
+    pub(crate) boot: String,
+    pub(crate) stream: bool,
     pub(crate) port: NonZeroU16,
 }
 
 impl Target {
     pub(crate) fn new(m: &MachineInfo, device: &MachineEmulatorInfo) -> Option<Self> {
         if device.platform != "android" || device.state == "stopped" {
+            return None;
+        }
+        if let Some(port) = device.stream_port
+            && (device.boot_id.is_empty() || m.emulators.iter().any(|e| e.adb_port == Some(port)))
+        {
             return None;
         }
         Some(Self {
@@ -35,7 +41,8 @@ impl Target {
             id: device.id.clone(),
             serial: device.serial.clone(),
             boot: device.boot_id.clone(),
-            port: device.adb_port?,
+            port: device.stream_port.or(device.adb_port)?,
+            stream: device.stream_port.is_some(),
         })
     }
 
@@ -70,6 +77,10 @@ pub(crate) struct Request {
 
 impl AppState {
     pub(crate) fn view_emulator(&mut self, target: Target) {
+        if target.stream {
+            self.open_emulator(target, crate::emulator_stream::Mode::ViewOnly);
+            return;
+        }
         if !target.available(self) || self.viewing_emulators.contains(&target) {
             self.set_error("Refresh the machine and check that this emulator is available.");
             return;
@@ -173,6 +184,9 @@ fn command(name: &str) -> Command {
 }
 
 pub(crate) fn run(request: &Request, host: &str, port: u16) -> Result<(), String> {
+    if request.target.stream {
+        return Err("Cannot attach ADB to a video stream.".into());
+    }
     let (adb, scrcpy) = arguments(&request.target, host, port, request.interactive)?;
     let output = command("adb")
         .args(&adb)

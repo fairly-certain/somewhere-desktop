@@ -3,6 +3,16 @@ use crate::model::MachineEmulatorInfo;
 use crate::state::AppState;
 
 impl AppState {
+    pub(crate) fn scene_machines_mobile_embedded() -> Self {
+        let mut scene = Self::scene_machines_mobile();
+        let machine = &mut scene.machines[0];
+        machine.emulators[0].stream_port = std::num::NonZeroU16::new(7001);
+        if let Some(target) = crate::emulator_viewer::Target::new(machine, &machine.emulators[0]) {
+            scene.view_emulator(target);
+        }
+        scene
+    }
+
     pub(crate) fn scene_machines_mobile() -> Self {
         let mut scene = Self::scene_machines();
         let base = scene.machines[2].clone();

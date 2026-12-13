@@ -72,6 +72,7 @@ pub(crate) struct AppState {
     /// Open state for the header workspace dropdown when too many workspaces exist for segments.
     pub(crate) workspace_select_open: bool,
     pub(crate) show_advanced_forward: bool,
+    pub(crate) embedded_emulator: Option<crate::emulator_stream::Viewer>,
     pub(crate) interactive_emulator: Option<crate::emulator_viewer::Target>,
     pub(crate) viewing_emulators: BTreeSet<crate::emulator_viewer::Target>,
 
@@ -175,6 +176,7 @@ impl Default for AppState {
             workspace_filter: None,
             workspace_select_open: false,
             show_advanced_forward: false,
+            embedded_emulator: None,
             interactive_emulator: None,
             viewing_emulators: BTreeSet::new(),
             vpn_age_ms: 0,
@@ -300,6 +302,17 @@ impl AppState {
     #[must_use]
     pub(crate) fn is_live(&self) -> bool {
         self.daemon_status.is_live()
+    }
+
+    pub(crate) fn replace_machines(&mut self, machines: Vec<MachineInfo>) {
+        self.machines = machines;
+        if !self
+            .selected_machine
+            .as_ref()
+            .is_some_and(|key| self.machines.iter().any(|m| m.unique_key() == *key))
+        {
+            self.selected_machine = self.machines.first().map(MachineInfo::unique_key);
+        }
     }
 
     #[must_use]

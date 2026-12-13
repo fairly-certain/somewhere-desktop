@@ -27,6 +27,7 @@ fn release_and_debug_list_screen_scenes_without_a_window() {
     assert!(result.status.success(), "{result:?}");
     let listing = String::from_utf8(result.stdout).expect("scene list");
     for scene in [
+        "machines-mobile-embedded",
         "devices-screen",
         "devices-starting",
         "devices-mixed",

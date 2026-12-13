@@ -1,4 +1,4 @@
-//! Attached devices and trusted-operator ADB access.
+//! Attached devices, embedded streams and the trusted-operator ADB fallback.
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, SegmentedControl};
 
@@ -42,7 +42,10 @@ pub(super) fn section(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .label("Emulators")
         .key("machine-emulators")
         .child(text("Emulators").font(p.card_title()).color(p.text()));
-    if m.emulators.iter().any(|e| Target::new(m, e).is_some()) {
+    if m.emulators
+        .iter()
+        .any(|e| e.stream_port.is_none() && Target::new(m, e).is_some())
+    {
         group = group.child(warning_banner("emulator-trust", NOTICE, p).label(NOTICE));
     }
     for (index, device) in m.emulators.iter().enumerate() {
@@ -56,16 +59,23 @@ pub(super) fn section(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         } else {
             short(&device.boot_id)
         };
-        let details = format!(
-            "Boot {} · {} · Controller {}",
+        let target = Target::new(m, device);
+        let active = state
+            .embedded_emulator
+            .as_ref()
+            .is_some_and(|v| Some(&v.request.target) == target.as_ref());
+        let mut details = format!(
+            "Boot {} · {}",
             boot_label,
             if device.headless {
                 "Headless"
             } else {
                 "Windowed"
             },
-            device.controller
         );
+        if !active {
+            details.push_str(&format!(" · Controller {}", device.controller));
+        }
         let mut row_group = col()
             .w_full()
             .min_w(0.0)
@@ -121,7 +131,9 @@ pub(super) fn section(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             }
         }
         row_group = row_group.child(build);
-        if let Some(target) = Target::new(m, device) {
+        if device.stream_port.is_some() {
+            row_group = row_group.child(super::emulator_canvas::section(state, target, index, p));
+        } else if let Some(target) = target {
             let busy = state.viewing_emulators.contains(&target);
             let disabled = busy || !target.available(state);
             let interactive = state.interactive_emulator.as_ref() == Some(&target);

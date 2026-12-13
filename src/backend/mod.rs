@@ -8,6 +8,7 @@ pub(crate) mod decode;
 pub(crate) mod decode_ingress;
 mod devices;
 mod emulator;
+mod emulator_stream;
 mod listeners;
 mod network;
 pub(crate) mod repair;
@@ -65,6 +66,7 @@ pub(crate) enum BackendCommand {
     EnableLocalRuntime {
         kind: String,
     },
+    StreamEmulator(Box<crate::emulator_stream::Request>),
     ViewEmulator(Box<crate::emulator_viewer::Request>),
     SubmitIntent {
         capability: String,
@@ -293,15 +295,7 @@ pub(crate) fn apply_view_page_scoped(
                 s.initial_load_pending = false;
                 let machines = decode::decode_machines(&page);
                 let warnings = decode::decode_machines_coverage(&page);
-                let keep_selected = s
-                    .selected_machine
-                    .as_deref()
-                    .is_some_and(|sel| machines.iter().any(|m| m.unique_key() == sel));
-                if !keep_selected {
-                    s.selected_machine =
-                        machines.first().map(crate::model::MachineInfo::unique_key);
-                }
-                s.machines = machines;
+                s.replace_machines(machines);
                 s.machines_coverage_warnings = warnings;
                 s.machines_cached = page.cached;
                 s.machines_age_ms = page.age_ms;
@@ -361,6 +355,7 @@ pub(crate) fn apply_view_page_scoped(
             }
             _ => {}
         }
+        s.check_emulator();
     });
 }
 

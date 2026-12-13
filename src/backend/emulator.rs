@@ -111,14 +111,14 @@ fn binding<'a>(
         || args["instance"] != target.instance
         || args["guest_port"] != target.port.get()
     {
-        return Err("The ADB forward targets another machine, instance or port.".into());
+        return Err("The forward targets another machine, instance or port.".into());
     }
     let result = &body["result"];
     if result.get("listen_port").is_none() {
         return Ok(None);
     }
     if result["raw_tcp"] != true {
-        return Err("ADB requires a raw TCP forward. HTTP preview ports cannot carry ADB.".into());
+        return Err("This viewer requires a raw TCP forward.".into());
     }
     let host = result["listen_host"]
         .as_str()
@@ -127,6 +127,9 @@ fn binding<'a>(
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
         .ok_or("Invalid forward port.")?;
+    if host != "127.0.0.1" || port == 0 {
+        return Err("Expected a loopback listener on 127.0.0.1 with a non-zero port.".into());
+    }
     Ok(Some((host, port)))
 }
 
@@ -136,31 +139,44 @@ fn launch(
     id: &str,
     request: &Request,
 ) -> Result<(), String> {
+    let port = wait_for_forward(core, app, id, &request.target, || false)?;
+    let target = request.target.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    app.update(move |state, _| {
+        let _sent = tx.send(target.available(state) && state.viewing_emulators.contains(&target));
+    });
+    if rx.recv_timeout(Duration::from_secs(3)) != Ok(true) {
+        return Err("The machine or emulator changed. Refresh before viewing.".into());
+    }
+    emulator_viewer::run(request, "127.0.0.1", port)
+}
+
+pub(super) fn wait_for_forward(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    id: &str,
+    target: &Target,
+    cancelled: impl Fn() -> bool,
+) -> Result<u16, String> {
     for _ in 0..100 {
+        if cancelled() {
+            return Err("Viewer closed.".into());
+        }
         let op = core
             .operation_raw(id.into())
-            .map_err(|e| format!("Cannot check the ADB forward: {e}"))?;
+            .map_err(|e| format!("Cannot check the forward: {e}"))?;
         if op.id != id
             || op.capability.as_deref() != Some(sw_names::MACHINE_FORWARD_V1)
             || op.terminal
             || op.cancel_requested
         {
-            return Err("The ADB forward is no longer active. Check Operations.".into());
+            return Err("The forward is no longer active. Check Operations.".into());
         }
         let body: serde_json::Value =
             serde_json::from_str(&op.body).map_err(|_| "Invalid forward record.")?;
-        if let Some((host, port)) = binding(&body, &request.target)? {
+        if let Some((_, port)) = binding(&body, target)? {
             update_operation_record(app, &op);
-            let target = request.target.clone();
-            let (tx, rx) = mpsc::sync_channel(1);
-            app.update(move |state, _| {
-                let _sent =
-                    tx.send(target.available(state) && state.viewing_emulators.contains(&target));
-            });
-            if rx.recv_timeout(Duration::from_secs(3)) != Ok(true) {
-                return Err("The machine or emulator changed. Refresh before viewing.".into());
-            }
-            return emulator_viewer::run(request, host, port);
+            return Ok(port);
         }
         // Binding is ephemeral and emits no journal event. Poll only during startup.
         #[expect(
@@ -169,10 +185,7 @@ fn launch(
         )]
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err(
-        "ADB forward timed out. Check pending approvals and update swd for live port reporting."
-            .into(),
-    )
+    Err("Forward timed out. Check pending approvals and update swd for live port reporting.".into())
 }
 
 #[cfg(test)]
@@ -195,6 +208,14 @@ mod tests {
             other["arguments"][field] = json!("wrong");
             assert!(binding(&other, &target).is_err());
         }
+        for host in ["localhost", "0.0.0.0", "127.0.0.2", "::1"] {
+            body["result"]["listen_host"] = json!(host);
+            assert!(binding(&body, &target).is_err());
+        }
+        body["result"]["listen_host"] = json!("127.0.0.1");
+        body["result"]["listen_port"] = json!(0);
+        assert!(binding(&body, &target).is_err());
+        body["result"]["listen_port"] = json!(45678);
         body["result"]["raw_tcp"] = json!(false);
         assert!(binding(&body, &target).is_err());
     }
