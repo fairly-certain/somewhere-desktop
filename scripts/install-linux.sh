@@ -266,6 +266,16 @@ if [[ "$desktop_integration" == 1 ]]; then
         LD_LIBRARY_PATH="$system_lib" GST_REGISTRY="$probe_dir/system.bin" timeout 6 gst-inspect-1.0 vah265dec >/dev/null 2>&1; then
       registry="$HOME/.cache/somewhere-desktop/va-ubuntu-registry.bin"
       mkdir -p "$(dirname "$registry")"
+      # Reuse the successful scan on first launch. Stage on the cache filesystem
+      # so even a concurrent viewer sees a complete registry or creates its own.
+      # A missing cache is recoverable. Never replace a running viewer's file.
+      if [[ -s "$probe_dir/system.bin" && ! -e "$registry" && ! -L "$registry" ]] &&
+          seed="$(mktemp "$registry.XXXXXXXX")"; then
+        tmp_links+=("$seed")
+        if cat "$probe_dir/system.bin" >"$seed"; then
+          ln -T -- "$seed" "$registry" 2>/dev/null || true
+        fi
+      fi
       launcher="/usr/bin/env LD_LIBRARY_PATH=$system_lib \"GST_REGISTRY=$registry\" \"$launcher\""
       echo "Using system Mesa for Somewhere Desktop (VA-API H.265 decoder verified)."
     fi
