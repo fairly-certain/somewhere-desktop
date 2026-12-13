@@ -257,7 +257,7 @@ if [[ "$desktop_integration" == 1 ]]; then
 
   # A vendor libdrm can shadow the version used by Mesa. Probe fresh
   # registries so a cached negative result can't decide which stack wins.
-  launcher="$BIN_DIR/$EXE_NAME"
+  launcher="\"$BIN_DIR/$EXE_NAME\""
   system_lib=/usr/lib/x86_64-linux-gnu
   if [[ -d /opt/amdgpu && -f "$system_lib/libdrm_amdgpu.so.1" ]] &&
       command -v gst-inspect-1.0 >/dev/null && command -v timeout >/dev/null; then
@@ -276,18 +276,41 @@ if [[ "$desktop_integration" == 1 ]]; then
           ln -T -- "$seed" "$registry" 2>/dev/null || true
         fi
       fi
-      launcher="/usr/bin/env LD_LIBRARY_PATH=$system_lib \"GST_REGISTRY=$registry\" \"$launcher\""
+      launcher="/usr/bin/env LD_LIBRARY_PATH=$system_lib \"GST_REGISTRY=$registry\" $launcher"
       echo "Using system Mesa for Somewhere Desktop (VA-API H.265 decoder verified)."
     fi
     rm -rf -- "$probe_dir"
   fi
 
+  # A second live window cannot open the single-writer client store. Keep
+  # headless commands and the updater's managed executable link unchanged.
+  write_private "$ROOT/launch.sh" <<'LAUNCH'
+#!/bin/bash
+set -eu
+store=${SOMEWHERE_DESKTOP_STORE:-${XDG_STATE_HOME:-$HOME/.local/state}/somewhere/desktop-core.db}
+already_open() {
+  echo "Somewhere is already open. Switch to its existing window." >&2
+  notify-send --app-name=Somewhere "Somewhere is already open" "Switch to the existing window to use Devices." 2>/dev/null || true
+  exit 0
+}
+# Serialise clicks before the app opens its store. Close the extra lock
+# in the child so a helper launched by the desktop cannot keep it alive.
+mkdir -p -- "$(dirname -- "$store")"
+exec 9>>"$store.launch.lock"
+flock -n -E 73 9 || { rc=$?; if [[ $rc == 73 ]]; then already_open; fi; exit "$rc"; }
+# A directly started desktop may already own the store. Only probe its
+# lock, never delete it or hold it across the real application's open.
+if [[ -f "$store.lock" ]]; then
+  flock -n -E 73 "$store.lock" true || { rc=$?; if [[ $rc == 73 ]]; then already_open; fi; exit "$rc"; }
+fi
+"$@" 9>&-
+LAUNCH
   cat >"$APP_DIR/somewhere-desktop.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Somewhere
 Comment=Manage isolated development machines, unified ingress, and multi-VPN tunnels
-Exec=$launcher
+Exec=/bin/bash "$ROOT/launch.sh" $launcher
 Icon=somewhere-desktop
 Terminal=false
 Categories=Development;System;Network;
