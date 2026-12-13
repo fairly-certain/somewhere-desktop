@@ -1,4 +1,4 @@
-//! Trusted operators only. ADB stays on loopback but exposes more than video.
+//! Embedded viewer targets and the trusted-operator Android ADB fallback.
 use std::io;
 use std::num::NonZeroU16;
 use std::process::{Command, Stdio};
@@ -15,6 +15,7 @@ pub(crate) struct Target {
     pub(crate) instance: String,
     pub(crate) context: String,
     generation: u64,
+    platform: String,
     id: String,
     serial: String,
     pub(crate) boot: String,
@@ -24,24 +25,28 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(m: &MachineInfo, device: &MachineEmulatorInfo) -> Option<Self> {
-        if device.platform != "android" || device.state == "stopped" {
+        if device.state == "stopped" {
             return None;
         }
-        if let Some(port) = device.stream_port
-            && (device.boot_id.is_empty() || m.emulators.iter().any(|e| e.adb_port == Some(port)))
-        {
-            return None;
-        }
+        let port = match (device.platform.as_str(), device.stream_port) {
+            ("android", None) => device.adb_port?,
+            ("android", Some(port)) if m.emulators.iter().any(|e| e.adb_port == Some(port)) => {
+                return None;
+            }
+            ("android" | "ios", Some(port)) if !device.boot_id.is_empty() => port,
+            _ => return None,
+        };
         Some(Self {
             key: m.unique_key(),
             machine: m.machine.clone(),
             instance: m.provider_instance.clone(),
             context: m.context_label().into(),
             generation: m.generation,
+            platform: device.platform.clone(),
             id: device.id.clone(),
             serial: device.serial.clone(),
             boot: device.boot_id.clone(),
-            port: device.stream_port.or(device.adb_port)?,
+            port,
             stream: device.stream_port.is_some(),
         })
     }
@@ -184,8 +189,8 @@ fn command(name: &str) -> Command {
 }
 
 pub(crate) fn run(request: &Request, host: &str, port: u16) -> Result<(), String> {
-    if request.target.stream {
-        return Err("Cannot attach ADB to a video stream.".into());
+    if request.target.stream || request.target.platform != "android" {
+        return Err("ADB requires an Android emulator without a video stream.".into());
     }
     let (adb, scrcpy) = arguments(&request.target, host, port, request.interactive)?;
     let output = command("adb")

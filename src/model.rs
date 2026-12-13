@@ -134,6 +134,7 @@ pub(crate) struct MachineEmulatorInfo {
     pub(crate) id: String,
     pub(crate) platform: String,
     pub(crate) serial: String,
+    #[serde(default)]
     pub(crate) boot_id: String,
     pub(crate) state: String,
     pub(crate) headless: bool,

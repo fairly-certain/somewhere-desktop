@@ -11,11 +11,11 @@ use crate::screen_input::local_to_stream_norm;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 
-pub(super) fn section(state: &AppState, target: Option<Target>, index: usize, p: Paint) -> El {
+pub(super) fn section(state: &AppState, target: Target, index: usize, p: Paint) -> El {
     let viewer = state
         .embedded_emulator
         .as_ref()
-        .filter(|v| Some(&v.request.target) == target.as_ref());
+        .filter(|v| v.request.target == target);
     let interactive = viewer.is_some_and(Viewer::interactive);
     let badge = if interactive {
         "Embedded stream · Interactive"
@@ -29,15 +29,6 @@ pub(super) fn section(state: &AppState, target: Option<Target>, index: usize, p:
                 .label(badge),
         ),
     );
-    let Some(target) = target else {
-        return group.child(
-            text("Stream unavailable. Check the emulator boot ID and video port.")
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .w_full()
-                .wrap(),
-        );
-    };
     let disabled = !target.available(state);
     let Some(v) = viewer else {
         return group.child(
@@ -257,6 +248,69 @@ mod tests {
         );
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn federated_ios_emulator_opens_takes_and_releases_control_then_closes() {
+        let mut rt = runtime(AppState::scene_machines_mobile_embedded());
+        assert!(has(
+            &mut rt,
+            "Select machine ios-sim-01 on mac-lab, iOS · ready"
+        ));
+        click(&mut rt, "machine-row-dmn_02mac:apple/ios-sim-01");
+        assert!(rt.state.embedded_emulator.is_none());
+        assert!(has(&mut rt, "Emulators"));
+        assert!(has(&mut rt, "Embedded stream · Host-enforced view-only"));
+        assert!(!has(&mut rt, "Trusted-operator preview"));
+        assert!(rt.find("emulator-mode-0").is_none());
+        assert!(has(&mut rt, "View Screen"));
+
+        click(&mut rt, "emulator-view-0");
+        let viewer = rt.state.embedded_emulator.as_ref().unwrap();
+        assert_eq!(viewer.request.target.key, "dmn_02mac:apple/ios-sim-01");
+        assert!(!viewer.interactive());
+        assert!(has(&mut rt, "Embedded emulator screen"));
+        assert!(has(&mut rt, "Take Control"));
+        click(&mut rt, "emulator-control");
+        assert!(has(&mut rt, "Embedded stream · Interactive"));
+        assert!(has(&mut rt, "Release Control"));
+        click(&mut rt, "emulator-control");
+        assert!(has(&mut rt, "Embedded stream · Host-enforced view-only"));
+        assert!(has(&mut rt, "Close Viewer"));
+        click(&mut rt, "emulator-close");
+        assert!(rt.state.embedded_emulator.is_none());
+        assert!(has(&mut rt, "View Screen"));
+        assert!(rt.state.operations.is_empty());
+    }
+
+    #[test]
+    fn unavailable_ios_emulator_never_offers_adb_or_claims_view_only() {
+        for state in ["ready", "booting", "stopped"] {
+            let mut scene = AppState::scene_machines_mobile_embedded();
+            let mac = scene
+                .machines
+                .iter_mut()
+                .find(|m| m.provider == "apple")
+                .unwrap();
+            let device = &mut mac.emulators[0];
+            device.state = state.into();
+            device.adb_port = std::num::NonZeroU16::new(5555);
+            match state {
+                "ready" => device.stream_port = None,
+                "booting" => device.boot_id.clear(),
+                _ => {}
+            }
+            let mut rt = runtime(scene);
+            click(&mut rt, "machine-row-dmn_02mac:apple/ios-sim-01");
+            assert!(has(&mut rt, &format!("iOS · {state}")));
+            assert!(has(
+                &mut rt,
+                "Screen unavailable · requires a booted iOS Simulator with an active stream port."
+            ));
+            assert!(!has(&mut rt, "Trusted-operator preview"));
+            assert!(!has(&mut rt, "Host-enforced view-only"));
+            assert!(rt.find("emulator-view-0").is_none());
+        }
     }
 
     #[test]
