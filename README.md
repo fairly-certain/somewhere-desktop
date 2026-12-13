@@ -152,6 +152,10 @@ Check that each core package in the lockfile points to the official GitHub URL
 and the approved commit. Run the locked Clippy, test and build checks before
 committing the manifest and lockfile together.
 
+### Measure the visible screen viewer
+
+See the [visible screen benchmark](docs/visible-screen-plan.md) for a view-only Linux-to-Mac run, required consent, and limits of GPU timing.
+
 ### Diagnose a screen attempt
 
 To see an existing Linux monitor from the Mac, open **Devices**, select
