@@ -439,6 +439,47 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
                     .color(p.text())
                     .grow(1.0),
             )
+            .children({
+                #[cfg(all(target_os = "linux", feature = "plugged-in-live"))]
+                {
+                    Some(
+                        Button::new("Share sound")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut AppState| {
+                                // The installed seat client owns the one-use consent
+                                // window, even if this app closes during a share.
+                                let Some(home) = std::env::var_os("HOME") else {
+                                    s.set_toast("Home directory unavailable");
+                                    return;
+                                };
+                                let exe = std::path::PathBuf::from(home)
+                                    .join(".local/bin/plugged-in-desktop");
+                                if !exe.is_absolute() || !exe.is_file() {
+                                    s.set_toast(
+                                        "Install Plugged-In Desktop to share computer sound",
+                                    );
+                                    return;
+                                }
+                                match std::process::Command::new(exe).arg("--share-sound").spawn() {
+                                    Ok(mut child) => {
+                                        std::thread::spawn(move || {
+                                            let _ = child.wait();
+                                        });
+                                    }
+                                    Err(_) => {
+                                        s.set_toast("Could not open the Plugged-In sound window")
+                                    }
+                                }
+                            })
+                            .build(p.k)
+                            .key("devices-share-sound"),
+                    )
+                }
+                #[cfg(not(all(target_os = "linux", feature = "plugged-in-live")))]
+                {
+                    None::<El>
+                }
+            })
             .child(screen_mode_request_toggle(state, p))
             .child(neutral_badge(
                 &format!("{} peer(s)", state.devices.federated_peers.len()),

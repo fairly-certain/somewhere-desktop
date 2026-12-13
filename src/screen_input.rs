@@ -193,6 +193,11 @@ impl ScreenInputSink {
         self.inner.live.store(Some(Arc::new(handle)));
     }
 
+    #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+    pub(crate) fn sound_handle(&self) -> Option<Arc<PinnedViewerHandle>> {
+        self.inner.live.load_full()
+    }
+
     /// Detaches any live [`PinnedViewerHandle`] so the viewer thread is joined on `DeviceWorker`,
     /// never on the GUI thread.
     #[cfg(feature = "plugged-in-live")]

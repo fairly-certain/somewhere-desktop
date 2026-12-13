@@ -59,6 +59,23 @@ screen separately. If a network rule is missing, **Copy access request** copies 
 for an administrator to review. It does not change policy. An older daemon can still show existing
 peers, but needs an update to offer this setup flow.
 
+### Try computer sound from Linux to Mac
+
+Use the live desktop builds and a direct Quinn connection. Install the
+matching Linux agent and Plugged-In Desktop in `~/.local/bin`. Install
+Homebrew Opus before building the Mac app to bundle the decoder.
+
+1. Disconnect any existing screen session. In Linux **Devices**, choose
+   **Share sound**. Check the named output and choose **Allow once**.
+   The next approved session can hear all apps and notifications on
+   that output. The microphone stays off.
+2. Within 90 seconds, open **Devices** on the Mac. Select **Physical
+   Display**, choose **View Screen** on the Linux peer and click **Play
+   sound** in the viewer. View-only mode works. Sidecar has no audio.
+3. Use **Mute** for local silence. On Linux, **Stop sound** ends sharing
+   without stopping video. To restart sound, disconnect and repeat from
+   step 1. Permission expires on disconnect.
+
 ### Install & update on macOS (`/Applications/Somewhere.app`)
 
 Build, bundle, ad-hoc sign, and install `Somewhere.app` into `/Applications` (and open or relaunch

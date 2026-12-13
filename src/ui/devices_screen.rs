@@ -30,6 +30,28 @@ const VIEWER_CHROME_KEY: &str = "devices-screen-chrome";
 mod host;
 pub(crate) use host::host_screen_banner;
 
+#[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+fn sound_button(state: &AppState, p: Paint) -> Option<El> {
+    use plugged_in_session::audio::SoundState;
+    let handle = state.devices.screen_viewer.input_sink.sound_handle()?;
+    let sound = handle.sound_state()?;
+    let (label, mute) = match sound {
+        SoundState::Off => ("Play sound", false),
+        SoundState::Waiting => ("Waiting for sound", true),
+        SoundState::Receiving => ("Mute", true),
+        SoundState::Muted => ("Unmute", false),
+        SoundState::Stopped => ("Sound stopped", true),
+    };
+    Some(
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .disabled(sound == SoundState::Stopped)
+            .on_press(move |_: &mut AppState| handle.set_audio_muted(mute))
+            .build(p.k)
+            .key("screen-computer-sound"),
+    )
+}
+
 fn viewer_status_colors(sv: &ScreenViewerState, p: Paint) -> rune_kit::StateColors {
     match sv.status_label.as_str() {
         "Live" => p.success_colors(),
@@ -239,6 +261,16 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         )
         .child(carrier_badge(sv, p))
         .children(relayed_pill(sv.route, p))
+        .children({
+            #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+            {
+                sound_button(state, p)
+            }
+            #[cfg(not(all(target_os = "macos", feature = "plugged-in-live")))]
+            {
+                None::<El>
+            }
+        })
         .child(waterfall_toggle(sv, p))
         .child(screen_control_header_button(state, p))
         .child(

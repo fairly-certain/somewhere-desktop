@@ -539,6 +539,19 @@ impl ActivePinnedViewer {
             attempt.benchmark.hub.get_or_init(|| Arc::clone(&hub));
             cfg.with_telemetry(hub)
         };
+        #[cfg(all(target_os = "macos", not(feature = "screen-benchmark")))]
+        let handle = {
+            let track = plugged_in_session::audio::desktop_track(&cfg.session_binding_token);
+            match plugged_in_session::mac_audio::playback(track) {
+                Ok(audio) => plugged_in_session::spawn_pinned_viewer_with_audio(
+                    cfg,
+                    host,
+                    audio.wait_for_user(),
+                ),
+                Err(_) => spawn_pinned_viewer(cfg, host),
+            }
+        };
+        #[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
         let handle = spawn_pinned_viewer(cfg, host);
         viewer_slot.store(Some(Arc::new(handle.clone())));
         input_sink.attach_live(handle.clone());
