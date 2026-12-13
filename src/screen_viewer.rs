@@ -104,6 +104,12 @@ pub(crate) struct ScreenViewerState {
     /// an opaque native window (`Tx::set_window_transparent(false)`) to bypass alpha-blended
     /// compositing during live screen viewing.
     pub(crate) focus_view: bool,
+    /// Physical key swallowed by a local canvas shortcut (e.g. `Cmd/Ctrl+Shift+F`), retained
+    /// until its matching `KeyUp` or focus loss so repeats/release never leak to the host.
+    pub(crate) swallowed_shortcut_key: Option<rune::PhysicalKeyCode>,
+    /// Set after an intercepted local shortcut flushes `ReleaseAll` to the host; swallows
+    /// non-shortcut key events while stale modifiers remain held locally until modifiers clear.
+    pub(crate) shortcut_modifier_quarantine: bool,
 }
 
 impl Default for ScreenViewerState {
@@ -147,6 +153,8 @@ impl Default for ScreenViewerState {
             error: None,
             viewport_size: [0.0, 0.0],
             focus_view: false,
+            swallowed_shortcut_key: None,
+            shortcut_modifier_quarantine: false,
         }
     }
 }
@@ -263,6 +271,8 @@ impl ScreenViewerState {
         self.waiting_hint = None;
         self.error = None;
         self.focus_view = false;
+        self.swallowed_shortcut_key = None;
+        self.shortcut_modifier_quarantine = false;
         attempt
     }
 

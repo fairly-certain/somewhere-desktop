@@ -187,8 +187,8 @@ impl NetworkSetup {
 }
 
 impl AppState {
-    pub(crate) fn open_device_setup(&mut self) {
-        self.section = Section::Devices;
+    pub(crate) fn open_device_setup(&mut self, tx: &mut rune::Tx) {
+        self.set_section(Section::Devices, tx);
         self.network_setup.expanded = true;
         if let Some(worker) = &self.backend {
             worker.send(BackendCommand::RefreshDeviceSeats);

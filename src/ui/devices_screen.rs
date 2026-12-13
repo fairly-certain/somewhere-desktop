@@ -166,35 +166,41 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
         .variant(ButtonVariant::Contrast)
         .disabled(!cancelling && state.devices.screen_busy)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            let sv = &mut s.devices.screen_viewer;
-            if owner.as_ref().is_some_and(|a| !sv.owns(a)) {
+            if owner
+                .as_ref()
+                .is_some_and(|a| !s.devices.screen_viewer.owns(a))
+            {
                 return;
             }
             if cancelling && let Some(attempt) = &owner {
                 attempt.cancel();
-                sv.release_all_ungated();
-                sv.reset(None);
+                let _flushed = s.flush_screen_viewer_input();
+                s.devices.screen_viewer.reset(None);
                 s.sync_screen_window_transparency(tx);
                 s.devices.screen_busy = false;
                 if let Some(worker) = &s.backend {
                     worker.send(BackendCommand::DeviceScreenCancel(attempt.clone()));
                 }
                 s.set_toast("Screen start cancelled");
-            } else if let Some(worker) = &s.backend {
-                if session_id.is_none() || sv.session_id != session_id {
+            } else if s.backend.is_some() {
+                if session_id.is_none() || s.devices.screen_viewer.session_id != session_id {
                     return;
                 }
-                sv.set_input_paused(true);
-                sv.focus_view = false;
+                let _flushed = s.flush_screen_viewer_input();
+                s.devices.screen_viewer.input_paused = true;
+                s.devices.screen_viewer.focus_view = false;
                 s.devices.screen_busy = true;
-                worker.send(BackendCommand::DeviceScreenStop {
-                    peer: peer_id.clone(),
-                    session_id: session_id.clone(),
-                });
+                if let Some(worker) = &s.backend {
+                    worker.send(BackendCommand::DeviceScreenStop {
+                        peer: peer_id.clone(),
+                        session_id: session_id.clone(),
+                    });
+                }
                 s.sync_screen_window_transparency(tx);
                 s.set_toast("Stopping screen viewer...");
             } else if s.devices.scene_preview {
-                sv.reset(None);
+                let _flushed = s.flush_screen_viewer_input();
+                s.devices.screen_viewer.reset(None);
                 s.sync_screen_window_transparency(tx);
                 s.set_toast("Stopped viewing screen (preview)");
             }

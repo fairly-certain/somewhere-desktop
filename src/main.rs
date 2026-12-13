@@ -172,12 +172,14 @@ fn main() {
 
     app.init(move || AppState::live(socket_path, prefs_path, worker, Some(screen_surface)))
         .on_close(|s, _tx| {
+            let _flushed = s.flush_screen_viewer_input();
             s.close_emulator();
             if let Some(worker) = s.backend.take() {
                 worker.shutdown_bounded();
             }
         })
         .on_quit(|s, _tx| {
+            let _flushed = s.flush_screen_viewer_input();
             s.close_emulator();
             if let Some(worker) = s.backend.take() {
                 worker.shutdown_bounded();

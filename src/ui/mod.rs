@@ -91,6 +91,7 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         return true;
     }
     if ev.is_command('8') {
+        let _flushed = state.flush_screen_viewer_input();
         state.set_section(Section::Devices, tx);
         if let Some(worker) = &state.backend {
             worker.send(crate::backend::BackendCommand::RefreshDeviceSeats);
@@ -106,6 +107,7 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         return true;
     }
     if ev.is_command('r') {
+        let _flushed = state.flush_screen_viewer_input();
         state.refresh_all();
         return true;
     }
@@ -121,42 +123,52 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
     }
     if ev.key == Key::Escape {
         if state.workspace_select_open {
+            let _flushed = state.flush_screen_viewer_input();
             state.workspace_select_open = false;
             return true;
         }
         if state.confirm_action.is_some() {
+            let _flushed = state.flush_screen_viewer_input();
             state.confirm_action = None;
             return true;
         }
         if state.show_create_machine {
+            let _flushed = state.flush_screen_viewer_input();
             state.show_create_machine = false;
             return true;
         }
         if state.secrets.discovery.open {
+            let _flushed = state.flush_screen_viewer_input();
             state.secrets.discovery.open = false;
             return true;
         }
         if state.vpn_profile_form.open {
+            let _flushed = state.flush_screen_viewer_input();
             state.close_vpn_profile_form();
             return true;
         }
         if state.vpn_discover.open {
+            let _flushed = state.flush_screen_viewer_input();
             state.close_vpn_discover_panel();
             return true;
         }
         if state.secrets.provider_form.open {
+            let _flushed = state.flush_screen_viewer_input();
             state.secrets.provider_form.open = false;
             return true;
         }
         if state.secrets.binding_form.open {
+            let _flushed = state.flush_screen_viewer_input();
             state.secrets.binding_form.open = false;
             return true;
         }
         if state.last_error.is_some() {
+            let _flushed = state.flush_screen_viewer_input();
             state.last_error = None;
             return true;
         }
         if state.toast.is_some() {
+            let _flushed = state.flush_screen_viewer_input();
             state.toast = None;
             return true;
         }
@@ -204,7 +216,13 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     let shell = shell.child(content_shell);
 
-    rune_kit::root(shell, layer)
+    rune_kit::root(shell, layer).on_window_focus(|s: &mut AppState, focused, tx| {
+        if !focused {
+            s.handle_window_focus_lost(tx);
+        } else {
+            tx.live_only();
+        }
+    })
 }
 
 #[cfg(test)]
@@ -769,8 +787,10 @@ mod tests {
 
     #[test]
     fn offline_state_disables_mutating_actions() {
-        let mut state = AppState::scene_offline();
-        state.section = Section::Vpn;
+        let state = AppState {
+            section: Section::Vpn,
+            ..AppState::scene_offline()
+        };
         let before = state.operations.len();
         let mut rt = Runtime::new(
             state,
@@ -1016,8 +1036,10 @@ mod tests {
 
     #[test]
     fn settings_secret_providers_discovery_and_bindings_submit_typed_intents() {
-        let mut state = AppState::scene_linux_settings();
-        state.section = Section::Secrets;
+        let state = AppState {
+            section: Section::Secrets,
+            ..AppState::scene_linux_settings()
+        };
         let mut rt = Runtime::new(state, view, (METRICS.window_w, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(rt.find("settings-secrets-providers-card").is_some());
@@ -1248,8 +1270,10 @@ mod tests {
 
     #[test]
     fn guided_ux_quick_connect_per_kind_fields_and_toast_suppression_over_modals() {
-        let mut state = AppState::scene_linux_settings();
-        state.section = Section::Secrets;
+        let mut state = AppState {
+            section: Section::Secrets,
+            ..AppState::scene_linux_settings()
+        };
         state.secrets.providers.clear();
         let mut rt = Runtime::new(state, view, (METRICS.window_w, 1200.0), Env::new(true, 2.0));
         rt.frame(0.0);
@@ -1310,8 +1334,10 @@ mod tests {
         assert!(rt.find("toast-banner").is_none());
 
         // When Split-Tunnel Gateway is Off in Routing & DNS, manual IP override is hidden.
-        let mut vpn_state = AppState::scene_vpn();
-        vpn_state.section = Section::Routing;
+        let mut vpn_state = AppState {
+            section: Section::Routing,
+            ..AppState::scene_vpn()
+        };
         vpn_state.vpn_gateway.placement = "off".into();
         let mut vpn_rt = Runtime::new(
             vpn_state,
@@ -1323,8 +1349,10 @@ mod tests {
         assert!(vpn_rt.find("vpn-gateway-target-ip").is_none());
 
         // Dedicated Sharing page renders cleanly.
-        let mut share_state = AppState::scene_machines();
-        share_state.section = Section::Sharing;
+        let share_state = AppState {
+            section: Section::Sharing,
+            ..AppState::scene_machines()
+        };
         let mut share_rt = Runtime::new(
             share_state,
             view,
@@ -1381,8 +1409,8 @@ mod tests {
         );
 
         // Settings -> Compute renders all 4 federated providers with unique keys.
-        rt.update(|s, _tx| {
-            s.section = Section::Settings;
+        rt.update(|s, tx| {
+            s.set_section(Section::Settings, tx);
             s.settings_pane = crate::state::SettingsPane::Compute;
         });
         rt.frame(0.0);
@@ -2427,8 +2455,8 @@ mod tests {
         assert!(rt.find("machine-selection-filtered-banner").is_none());
 
         // Operations pane scopes by workspace while keeping context-less operations visible.
-        rt.update(|s, _tx| {
-            s.section = Section::Operations;
+        rt.update(|s, tx| {
+            s.set_section(Section::Operations, tx);
             s.operations = vec![
                 crate::model::OperationItem {
                     id: "op_1".into(),
@@ -3262,6 +3290,432 @@ mod tests {
         assert!(!rt_cancel.state.is_screen_focus_view_active());
         assert!(rt_cancel.state.window_transparent);
         assert!(rt_cancel.find("sidebar").is_some());
+    }
+
+    #[test]
+    fn set_section_leaving_devices_flushes_input_prediction_and_transparency() {
+        use plugged_in_protocol::{InputKind, hid};
+        use rune::{PhysicalInput, PhysicalKeyCode};
+
+        let default_prediction = format!(
+            "{:?}",
+            crate::screen_viewer::ScreenViewerState::default().prediction
+        );
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Enter opaque Focus View and focus the interactive canvas.
+        click(&mut rt, "devices-screen-focus-toggle");
+        assert!(rt.state.is_screen_focus_view_active());
+        assert!(!rt.state.window_transparent);
+        assert!(rt.find("sidebar").is_none());
+
+        click(&mut rt, "devices-screen-canvas");
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::ControlLeft,
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .last_event()
+                .map(|ev| (ev.kind, ev.code)),
+            Some((InputKind::KeyDown, u16::from(hid::KEY_LEFT_CTRL)))
+        );
+
+        // Activate local cursor prediction before leaving Devices.
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.9, 0.8, 100);
+        assert_ne!(
+            format!("{:?}", rt.state.devices.screen_viewer.prediction),
+            default_prediction,
+            "predict_pointer must arm local cursor prediction hold"
+        );
+
+        let rel_before = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .release_all_count();
+        rt.update(|s, tx| s.set_section(Section::Machines, tx));
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.section, Section::Machines);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            rel_before + 1,
+            "leaving Devices via set_section must immediately dispatch ReleaseAll"
+        );
+        let last = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .last_event()
+            .expect("ReleaseAll event");
+        assert_eq!(last.kind, InputKind::ReleaseAll);
+        assert_ne!(last.seq, 0);
+        assert_eq!(
+            format!("{:?}", rt.state.devices.screen_viewer.prediction),
+            default_prediction,
+            "leaving Devices via set_section must call finish_prediction()"
+        );
+        assert!(!rt.state.is_screen_focus_view_active());
+        assert!(!rt.state.devices.screen_viewer.focus_view);
+        assert!(
+            rt.state.window_transparent,
+            "leaving Focus View via set_section must restore window transparency"
+        );
+        assert!(rt.find("sidebar").is_some());
+    }
+
+    #[cfg(feature = "plugged-in-live")]
+    #[test]
+    fn set_section_leaving_devices_reconciles_deferred_host_cursor_prediction() {
+        use plugged_in_protocol::{CursorOwner, InputKind};
+        use plugged_in_session::CursorUpdate;
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        rt.update(|s, _tx| {
+            let sv = &mut s.devices.screen_viewer;
+            sv.predict_pointer(0.9, 0.8, 100);
+            let _rebuild = sv.apply_host_cursor(
+                CursorUpdate {
+                    visible: true,
+                    owner: CursorOwner::PicrOverlay,
+                    norm_x: 0.2,
+                    norm_y: 0.3,
+                    ..CursorUpdate::default()
+                },
+                150,
+            );
+        });
+        assert!((rt.state.devices.screen_viewer.cursor_x - 0.9).abs() < 0.001);
+        assert!((rt.state.devices.screen_viewer.cursor_y - 0.8).abs() < 0.001);
+
+        rt.update(|s, tx| s.set_section(Section::Overview, tx));
+        rt.frame(0.0);
+
+        let sv = &mut rt.state.devices.screen_viewer;
+        assert!((sv.cursor_x - 0.2).abs() < 0.001);
+        assert!((sv.cursor_y - 0.3).abs() < 0.001);
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+        assert!(!sv.finish_prediction());
+        assert_eq!(
+            sv.input_sink.last_event().map(|ev| ev.kind),
+            Some(InputKind::ReleaseAll)
+        );
+    }
+
+    #[test]
+    fn intercepted_hotkeys_and_window_focus_loss_dispatch_release_all() {
+        use plugged_in_protocol::{InputKind, hid};
+        use rune::{PhysicalInput, PhysicalKeyCode};
+
+        let default_prediction = format!(
+            "{:?}",
+            crate::screen_viewer::ScreenViewerState::default().prediction
+        );
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(handle_global_shortcut);
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // 1. Intercepted Cmd/Ctrl+Shift+F while interactive canvas is focused flushes ReleaseAll
+        //    (clearing held modifiers & prediction) before toggling Focus View, without leaking F.
+        click(&mut rt, "devices-screen-canvas");
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        let primary_key = if cfg!(target_os = "macos") {
+            PhysicalKeyCode::SuperLeft
+        } else {
+            PhysicalKeyCode::ControlLeft
+        };
+        let primary_mods = Mods {
+            cmd: true,
+            ctrl: !cfg!(target_os = "macos"),
+            logo: cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        rt.physical_input(PhysicalInput::Key {
+            key: primary_key,
+            mods: primary_mods,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        let shift_mods = Mods {
+            shift: true,
+            ..primary_mods
+        };
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::ShiftLeft,
+            mods: shift_mods,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.85, 0.75, 1_000);
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyF,
+            mods: shift_mods,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        assert!(rt.state.is_screen_focus_view_active());
+        assert!(!rt.state.window_transparent);
+        let rel_after_intercept = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .release_all_count();
+
+        // 1b. Releasing primary modifier first while F repeats, then releasing F, must NEVER
+        //     leak KeyDown(F)/KeyUp(F) or spam ReleaseAll.
+        rt.physical_input(PhysicalInput::Key {
+            key: primary_key,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            pressed: false,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyF,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: true,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyF,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            pressed: false,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        // 1c. Pressing KeyC while modifiers are still quarantined after ReleaseAll must NOT
+        //     forward a plain KeyC to the host.
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyC,
+            mods: primary_mods,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        let events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert!(
+            !events.iter().any(|ev| ev.code == u16::from(hid::KEY_F)),
+            "intercepted Focus View chord (including repeats and release) must never forward KEY_F"
+        );
+        assert!(
+            !events.iter().any(|ev| ev.code == u16::from(hid::KEY_C)),
+            "quarantined post-shortcut chord must not forward plain KEY_C"
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            rel_after_intercept,
+            "chord repeats must not spam redundant ReleaseAll bursts"
+        );
+        let last = events.last().expect("ReleaseAll after intercepted hotkey");
+        assert_eq!(last.kind, InputKind::ReleaseAll);
+        assert_ne!(last.seq, 0);
+        assert_eq!(
+            format!("{:?}", rt.state.devices.screen_viewer.prediction),
+            default_prediction
+        );
+
+        // Once modifiers clear, ordinary keys resume forwarding cleanly.
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyC,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .recorded_events()
+                .iter()
+                .any(|ev| ev.kind == InputKind::KeyDown && ev.code == u16::from(hid::KEY_C)),
+            "ordinary key forwarding must resume after modifiers clear"
+        );
+
+        // 2. Intercepted global shortcut (Cmd/Ctrl+R) while on Devices flushes ReleaseAll.
+        let rel_before_cmd_r = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .release_all_count();
+        rt.key(KeyEvent {
+            key: Key::Command('r'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            rel_before_cmd_r + 1,
+            "intercepted Cmd/Ctrl+R must flush ReleaseAll"
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .last_event()
+                .map(|ev| ev.kind),
+            Some(InputKind::ReleaseAll)
+        );
+
+        // 3. Native window blur/unfocus dispatches ReleaseAll and clears prediction even when a
+        //    non-canvas button holds in-window focus.
+        rt.update(|_s, tx| tx.focus("devices-screen-focus-toggle", false));
+        rt.frame(0.0);
+        rt.window_focus(true);
+        rt.frame(0.0);
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.25, 0.35, 2_000);
+        assert_ne!(
+            format!("{:?}", rt.state.devices.screen_viewer.prediction),
+            default_prediction
+        );
+        let rel_before_blur = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .release_all_count();
+        rt.window_focus(false);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            rel_before_blur + 1,
+            "window focus loss must unconditionally dispatch ReleaseAll"
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .last_event()
+                .map(|ev| ev.kind),
+            Some(InputKind::ReleaseAll)
+        );
+        assert_eq!(
+            format!("{:?}", rt.state.devices.screen_viewer.prediction),
+            default_prediction
+        );
+
+        // 4. View-only sessions never emit ReleaseAll on blur, Focus View, or section switch.
+        let mut vo_state = AppState::scene_devices_screen();
+        vo_state.devices.screen_viewer.allow_input = false;
+        let mut vo = Runtime::new(
+            vo_state,
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        vo.frame(0.0);
+        vo.window_focus(true);
+        vo.frame(0.0);
+        vo.window_focus(false);
+        vo.frame(0.0);
+        vo.update(|s, tx| s.set_screen_focus_view(true, tx));
+        vo.frame(0.0);
+        vo.update(|s, tx| s.set_section(Section::Overview, tx));
+        vo.frame(0.0);
+        assert_eq!(
+            vo.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            0
+        );
     }
 }
 

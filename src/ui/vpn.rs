@@ -1,6 +1,6 @@
 //! VPN pane: multi-VPN profiles, inline MFA code entry, BP2 VPN packs, and managed domains & routes.
 
-use rune::{El, col, row, text};
+use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, TextInput};
 
 use crate::state::{AppState, Section};
@@ -190,8 +190,8 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
         .child(
             Button::new("Edit Profiles →")
                 .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| {
-                    s.section = Section::Vpn;
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.set_section(Section::Vpn, tx);
                 })
                 .build(p.k)
                 .key("vpn-rules-edit-profiles"),
@@ -351,8 +351,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .child(
                 Button::new("Tailscale Split-Tunnel & Managed Routes →")
                     .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| {
-                        s.section = Section::Routing;
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.set_section(Section::Routing, tx);
                     })
                     .build(p.k)
                     .key("vpn-open-routing"),

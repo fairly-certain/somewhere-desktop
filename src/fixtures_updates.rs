@@ -61,8 +61,10 @@ impl AppState {
     /// Updates with a desktop release to stage, a host release, and a privileged step.
     #[must_use]
     pub(crate) fn scene_updates() -> Self {
-        let mut s = Self::scene_overview();
-        s.section = Section::Updates;
+        let mut s = Self {
+            section: Section::Updates,
+            ..Self::scene_overview()
+        };
         s.updates = UpdatesState::fixture();
         s.updates.reload = None;
         s.updates.self_update.install = InstallMethod::Direct {

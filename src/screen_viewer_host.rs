@@ -428,21 +428,12 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_notice(&self, message: String) {
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let owner = Arc::clone(&self.attempt);
-        let lower = message.to_ascii_lowercase();
-        let is_err =
-            lower.starts_with("error") || lower.contains("failed") || lower.contains("timed out");
         self.app.update(move |s, _tx| {
-            if !s.devices.screen_viewer.owns(&owner) {
-                return;
-            }
-            if is_err {
-                s.devices.screen_viewer.error = Some(message.clone());
-                s.devices.screen_viewer.connecting = false;
-                s.set_error(message);
-            } else {
-                s.set_toast(message);
-            }
+            s.apply_screen_viewer_notice(&owner, message);
         });
     }
 }
@@ -599,5 +590,45 @@ mod tests {
         drop(stop_tx);
         drop(host_rt.block_on(host_task));
         drop(host_rt);
+    }
+
+    #[test]
+    fn on_notice_keeps_connecting_true_while_zero_frames_received() {
+        let mut state = AppState::scene_devices();
+        let attempt = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        assert!(state.devices.screen_viewer.connecting);
+        assert_eq!(state.devices.screen_viewer.frames_rendered, 0);
+
+        state.apply_screen_viewer_notice(
+            &attempt,
+            "Direct LAN probe timed out; falling back to relay".into(),
+        );
+        assert!(
+            state.devices.screen_viewer.connecting,
+            "0-frame session must stay connecting after diagnostic notice"
+        );
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Direct LAN probe timed out; falling back to relay")
+        );
+
+        state.apply_screen_viewer_notice(&attempt, "Rebinding media socket".into());
+        assert!(
+            state.devices.screen_viewer.connecting,
+            "0-frame session must stay connecting after informational notice"
+        );
+
+        // Terminal disconnect resets the viewer cleanly.
+        state
+            .devices
+            .screen_viewer
+            .reset(Some("Disconnected from remote screen host".into()));
+        assert!(!state.devices.screen_viewer.connecting);
+        assert!(!state.devices.screen_viewer.active);
     }
 }

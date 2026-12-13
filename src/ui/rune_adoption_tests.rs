@@ -225,7 +225,7 @@ mod regions {
             rt.update(move |s, _tx| s.appearance = scheme);
             rt.frame(0.0);
             for section in SECTIONS {
-                rt.update(move |s, _tx| s.section = section);
+                rt.update(move |s, tx| s.set_section(section, tx));
                 rt.frame(0.0);
                 // An unrelated update reuses both regions; debug builds rebuild and compare them.
                 rt.update(|s, _tx| s.set_toast("Views refreshed"));

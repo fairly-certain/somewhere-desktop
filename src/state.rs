@@ -346,15 +346,76 @@ impl AppState {
         }
     }
 
-    /// Enters or exits opaque Focus View for the embedded screen viewer.
+    /// Flushes any in-flight remote screen input (`ReleaseAll` + cursor prediction reconciliation)
+    /// so held keys, buttons, modifiers, and local cursor prediction can never leak across section
+    /// switches, focus loss, Focus View transitions, or intercepted shortcuts.
+    ///
+    /// Returns `true` when an active interactive viewer was present and received `ReleaseAll`.
+    pub(crate) fn flush_screen_viewer_input(&mut self) -> bool {
+        let sv = &mut self.devices.screen_viewer;
+        let interactive = sv.active && sv.allow_input;
+        sv.release_all_ungated();
+        let _reconciled = sv.finish_prediction();
+        interactive
+    }
+
+    /// Handles native window deactivation/blur by unconditionally flushing any active remote
+    /// screen input without triggering a full UI rebuild.
+    pub(crate) fn handle_window_focus_lost(&mut self, tx: &mut rune::Tx) {
+        let _flushed = self.flush_screen_viewer_input();
+        tx.live_only();
+    }
+
+    /// Applies a `ScreenShareHost::on_notice` message for the owning viewer attempt.
+    ///
+    /// While a session has rendered zero video frames (`frames_rendered == 0`), notices (including
+    /// non-fatal diagnostic/probe errors containing `"failed"` or `"timed out"`) must never
+    /// prematurely clear `connecting`: a 0-frame session remains in `connecting` until an actual
+    /// video frame is confirmed rendered (`record_render`) or teardown/disconnect resets the
+    /// viewer (`on_peer_disconnected`).
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn apply_screen_viewer_notice(
+        &mut self,
+        owner: &std::sync::Arc<crate::screen_viewer::attempt::Attempt>,
+        message: String,
+    ) {
+        if !self.devices.screen_viewer.owns(owner) {
+            return;
+        }
+        let lower = message.to_ascii_lowercase();
+        let is_err =
+            lower.starts_with("error") || lower.contains("failed") || lower.contains("timed out");
+        if is_err {
+            self.devices.screen_viewer.error = Some(message.clone());
+            if self.devices.screen_viewer.frames_rendered > 0 {
+                self.devices.screen_viewer.connecting = false;
+            }
+            self.set_error(message);
+        } else {
+            self.set_toast(message);
+        }
+    }
+
+    /// Enters or exits opaque Focus View for the embedded screen viewer, flushing any held remote
+    /// input before changing window transparency or chrome layout.
     pub(crate) fn set_screen_focus_view(&mut self, enabled: bool, tx: &mut rune::Tx) {
-        self.devices.screen_viewer.focus_view = enabled && self.can_screen_focus_view();
+        let next = enabled && self.can_screen_focus_view();
+        if self.devices.screen_viewer.focus_view != next {
+            let _flushed = self.flush_screen_viewer_input();
+        }
+        self.devices.screen_viewer.focus_view = next;
         self.sync_screen_window_transparency(tx);
     }
 
-    /// Navigates to `section` and guarantees native window transparency is restored if leaving
-    /// Focus View.
+    /// Navigates to `section`, flushing any held remote screen input (`ReleaseAll` +
+    /// `finish_prediction`) when leaving `Section::Devices` and guaranteeing native window
+    /// transparency is restored if leaving Focus View.
     pub(crate) fn set_section(&mut self, section: Section, tx: &mut rune::Tx) {
+        let leaving_screen = section != Section::Devices
+            && (self.section == Section::Devices || self.devices.screen_viewer.focus_view);
+        if leaving_screen {
+            let _flushed = self.flush_screen_viewer_input();
+        }
         self.section = section;
         self.check_emulator();
         self.sync_screen_window_transparency(tx);
@@ -630,5 +691,75 @@ impl AppState {
             });
         }
         self.set_toast("Undo requested");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::screen_viewer::attempt::Attempt;
+
+    use super::*;
+
+    #[test]
+    fn on_notice_on_zero_frame_session_keeps_connecting_true() {
+        let mut state = AppState::scene_devices();
+        let attempt = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        assert!(state.devices.screen_viewer.connecting);
+        assert_eq!(state.devices.screen_viewer.frames_rendered, 0);
+        assert!(!state.devices.screen_viewer.can_send_input());
+
+        // Informational notice must keep connecting == true on a 0-frame session.
+        state.apply_screen_viewer_notice(&attempt, "Waiting for remote video stream".into());
+        assert!(
+            state.devices.screen_viewer.connecting,
+            "informational notice must not clear connecting while frames_rendered == 0"
+        );
+        assert_eq!(state.devices.screen_viewer.error, None);
+        assert_eq!(
+            state.toast.as_deref(),
+            Some("Waiting for remote video stream")
+        );
+
+        // Diagnostic/non-fatal notices matching error/failed/timed out must STILL keep
+        // connecting == true while zero video frames have arrived.
+        for msg in [
+            "Direct LAN probe timed out; retrying Tailscale",
+            "telemetry trace open failed (/tmp/trace): permission denied",
+            "error: transient candidate check failed",
+        ] {
+            state.apply_screen_viewer_notice(&attempt, msg.into());
+            assert!(
+                state.devices.screen_viewer.connecting,
+                "notice {msg:?} must not prematurely clear connecting on a 0-frame session"
+            );
+            assert_eq!(state.devices.screen_viewer.error.as_deref(), Some(msg));
+            assert!(!state.devices.screen_viewer.can_send_input());
+        }
+
+        // Unowned/stale attempt notices are ignored.
+        let stale = Arc::new(Attempt::new("display".into(), true));
+        state.apply_screen_viewer_notice(&stale, "error: stale attempt".into());
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("error: transient candidate check failed")
+        );
+
+        // Once an actual video frame has rendered, an error notice records the error and keeps
+        // connecting == false.
+        state.devices.screen_viewer.frames_rendered = 1;
+        state.devices.screen_viewer.connecting = false;
+        state.apply_screen_viewer_notice(&attempt, "error: encoder stalled".into());
+        assert!(!state.devices.screen_viewer.connecting);
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("error: encoder stalled")
+        );
     }
 }

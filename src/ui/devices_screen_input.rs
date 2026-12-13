@@ -3,7 +3,8 @@
 
 use plugged_in_protocol::{InputKind, ScrollPhase};
 use rune::{
-    Drag, El, GesturePhase, Phase, PhysicalInput, PointerButton, PointerEvent, Tx, WheelEvent,
+    Drag, El, GesturePhase, Mods, Phase, PhysicalInput, PhysicalKeyCode, PointerButton,
+    PointerEvent, Tx, WheelEvent,
 };
 use rune_kit::{Button, ButtonVariant};
 
@@ -210,20 +211,69 @@ const fn pointer_button_code(button: PointerButton) -> u16 {
     }
 }
 
+fn is_local_focus_view_shortcut(key: PhysicalKeyCode, mods: Mods) -> bool {
+    let local_cmd = if cfg!(target_os = "macos") {
+        mods.cmd && !mods.ctrl
+    } else {
+        (mods.cmd || mods.ctrl) && !mods.logo
+    };
+    local_cmd && mods.shift && !mods.alt && key == PhysicalKeyCode::KeyF
+}
+
+fn has_any_mods(mods: Mods) -> bool {
+    mods.cmd || mods.ctrl || mods.shift || mods.alt || mods.logo
+}
+
 fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &mut Tx) -> bool {
-    let sv = &mut state.devices.screen_viewer;
     match ev {
         PhysicalInput::FocusLost => {
             // Safety invariant: always send an ungated ReleaseAll on FocusLost (even if
             // `input_paused` was just toggled) so held keys/buttons never stick on the host.
-            sv.release_all_ungated();
-            let _reconciled = sv.finish_prediction();
+            state.devices.screen_viewer.swallowed_shortcut_key = None;
+            state.devices.screen_viewer.shortcut_modifier_quarantine = false;
+            let consumed = state.flush_screen_viewer_input();
             tx.live_only();
-            sv.active && sv.allow_input
+            consumed
         }
-        PhysicalInput::Key { key, pressed, .. } => {
-            if !sv.can_send_input() {
+        PhysicalInput::Key {
+            key,
+            pressed,
+            repeat,
+            mods,
+            ..
+        } => {
+            if !state.devices.screen_viewer.can_send_input() {
                 return false;
+            }
+            if *pressed
+                && is_local_focus_view_shortcut(*key, *mods)
+                && state.can_screen_focus_view()
+            {
+                let is_repeat = *repeat
+                    || tx.key_repeat()
+                    || state.devices.screen_viewer.swallowed_shortcut_key == Some(*key);
+                if !is_repeat {
+                    state.devices.screen_viewer.swallowed_shortcut_key = Some(*key);
+                    state.devices.screen_viewer.shortcut_modifier_quarantine = true;
+                    let next = !state.is_screen_focus_view_active();
+                    state.set_screen_focus_view(next, tx);
+                }
+                return true;
+            }
+            if state.devices.screen_viewer.swallowed_shortcut_key == Some(*key) {
+                if !*pressed {
+                    state.devices.screen_viewer.swallowed_shortcut_key = None;
+                }
+                tx.live_only();
+                return true;
+            }
+            if state.devices.screen_viewer.shortcut_modifier_quarantine {
+                if !has_any_mods(*mods) {
+                    state.devices.screen_viewer.shortcut_modifier_quarantine = false;
+                } else {
+                    tx.live_only();
+                    return true;
+                }
             }
             if let Some(hid_code) = keycode_to_hid(*key) {
                 let kind = if *pressed {
@@ -232,13 +282,22 @@ fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &m
                     InputKind::KeyUp
                 };
                 let val_a = i32::from(*pressed);
-                let _sent = sv.send_input(kind, u16::from(hid_code), val_a, 0);
+                let _sent =
+                    state
+                        .devices
+                        .screen_viewer
+                        .send_input(kind, u16::from(hid_code), val_a, 0);
                 tx.live_only();
                 return true;
             }
             false
         }
-        PhysicalInput::Modifiers(_) => false,
+        PhysicalInput::Modifiers(mods) => {
+            if !has_any_mods(*mods) {
+                state.devices.screen_viewer.shortcut_modifier_quarantine = false;
+            }
+            false
+        }
     }
 }
 

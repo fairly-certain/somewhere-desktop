@@ -89,7 +89,7 @@ fn press(state: &mut AppState, tx: &mut Tx, cta: &UpdateCta) {
     match cta {
         UpdateCta::RestartToUpdate(_) => state.restart_to_update(),
         UpdateCta::RestartToReload if state.backend.is_some() => tx.relaunch(),
-        _ => state.section = Section::Updates,
+        _ => state.set_section(Section::Updates, tx),
     }
 }
 

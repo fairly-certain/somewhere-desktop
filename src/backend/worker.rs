@@ -552,7 +552,7 @@ pub(crate) fn run_worker(
                         },
                         None,
                     );
-                    app.update(move |s, _tx| {
+                    app.update(move |s, tx| {
                         if !s.devices.screen_viewer.owns(&attempt) {
                             return;
                         }
@@ -560,6 +560,7 @@ pub(crate) fn run_worker(
                         s.devices
                             .screen_viewer
                             .reset(Some("Local daemon is offline".into()));
+                        s.sync_screen_window_transparency(tx);
                     });
                 }
             }

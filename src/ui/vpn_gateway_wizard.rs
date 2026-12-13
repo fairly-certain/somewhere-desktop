@@ -642,8 +642,10 @@ mod tests {
         use crate::vpn_gateway_setup::decode_gateway_verify_result;
         use rune::{Env, Runtime};
 
-        let mut state = AppState::scene_vpn();
-        state.section = Section::Routing;
+        let mut state = AppState {
+            section: Section::Routing,
+            ..AppState::scene_vpn()
+        };
         let gw = &mut state.vpn_gateway;
         gw.placement = "local-macos".into();
         gw.loaded = true;
