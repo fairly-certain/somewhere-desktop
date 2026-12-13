@@ -87,3 +87,37 @@ Offline checks run without opening either display.
 cd scripts
 uv run --no-project --python 3.14 python -B -m unittest test_window_benchmark test_federated_screen_probe
 ```
+
+## Diagnose a pause
+
+Build the feature-gated viewer with drop export and follow the same idle,
+consent and Stop checks above. Add `--diagnose --seconds 3` to the Linux
+command. This runs only scroll and drawn pointer movement. Use separate
+private files for normal, Focus, Focus and normal. Check actual changes,
+route, release and binary hashes before comparing sessions. Keep these
+runs separate from the five-activity benchmark.
+
+The diagnostic pass reads the recorder after Stop. It retains frame IDs,
+timing fields, recovery flags and drop stages without error messages.
+`diagnostics.frames` includes sent frames with no viewer observation and
+submissions with no GPU confirmation. A missing stage does not mean zero.
+Source times are relative to the first nonzero host timestamp. Viewer
+times are relative to the first scoring window. Negative viewer values
+are valid. Never subtract host timestamps from viewer timestamps directly.
+
+For each pair of consecutive GPU completions at least 50 ms apart in the
+same scoring window, `diagnostics.phases.<name>.gaps` compares the spacing
+of those two IDs at each stage. The intervals are not additive. A gap
+already present at reassembly cannot be explained by subsequent decoding
+alone. Compare intervening frames and their drop records as well. A
+callback during a gap is a timing coincidence until matched by ID.
+Unassigned errors keep a null ID. If `drop_count_matches_callbacks` is
+false, treat the drop history as incomplete. A session with no callbacks
+does not exercise recovery. The standard longest gap includes window
+edges, while diagnostic pairs require two actual completions.
+
+```sh
+jq '.diagnostics | {drop_count_matches_callbacks, drops, phases}' diagnostic.json
+cd scripts
+uv run --no-project --python 3.14 python -B -m unittest test_window_stalls test_window_benchmark test_federated_screen_probe
+```

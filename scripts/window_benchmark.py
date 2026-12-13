@@ -20,6 +20,7 @@ from pathlib import Path
 from federated_screen_probe import CARRIERS, Failure, digest, idle, require, rpc
 
 PHASES = ("scroll", "typing", "cursor", "move_resize", "video")
+DIAGNOSTIC_PHASES = ("scroll", "cursor")
 
 
 def check_idle_input():
@@ -263,7 +264,7 @@ def trial(args, report):
                 receive(inbox, workspace, 3, check=False)
                 raise Failure("viewer_closed")
 
-        for name in PHASES:
+        for name in DIAGNOSTIC_PHASES if args.diagnose else PHASES:
             report["workload"][name] = workspace.phase(
                 name, args.rate, args.seconds, lambda: send(proc, "mark"), watch_viewer
             )
@@ -292,7 +293,7 @@ def trial(args, report):
             host = host_trace(args.host_client, session)
         except Failure:
             host = None
-        score(report, host, result)
+        score(report, host, result, diagnose=args.diagnose)
         report.update(stage="complete", passed=True)
     finally:
         try:
@@ -385,7 +386,8 @@ def index(events, kind):
     return frames
 
 
-def score(report, host, result):
+def score(report, host, result, *, diagnose=False):
+    phases = DIAGNOSTIC_PHASES if diagnose else PHASES
     attempts = result["attempt"]
     require(
         report["terminal"] == ["stop", True]
@@ -413,7 +415,7 @@ def score(report, host, result):
     )
     marks = result["markers"] or []
     require(
-        len(marks) == 2 * len(PHASES)
+        len(marks) == 2 * len(phases)
         and all(a < b for a, b in itertools.pairwise(marks)),
         "bad_markers",
     )
@@ -449,9 +451,11 @@ def score(report, host, result):
         report["min_rtt_ms"] = rtt / 1000
         report["asymmetry_bound_ms"] = rtt / 2000
     report["phases"] = {}
-    for i, name in enumerate(PHASES):
+    windows = {}
+    for i, name in enumerate(phases):
         # Exclude the transition and delayed frames from the preceding activity.
         start, end = marks[2 * i] + 250_000, marks[2 * i + 1]
+        windows[name] = (start, end)
         ids = sorted(
             (f for f in rendered if start <= gpu[f]["event"]["present_ts_us"] < end),
             key=lambda f: gpu[f]["event"]["present_ts_us"],
@@ -509,6 +513,17 @@ def score(report, host, result):
             "insufficient_motion",
         )
         require("encode" in p["stages"] and "decode" in p["stages"], "missing_stages")
+    if diagnose:
+        from window_stalls import diagnose_stalls
+
+        report["diagnostics"] = diagnose_stalls(
+            windows,
+            sent,
+            decoded,
+            gpu,
+            result.get("drops"),
+            attempts["receiver"]["drops"]["total"],
+        )
 
 
 def main():
@@ -525,6 +540,11 @@ def main():
     parser.add_argument("--view", choices=["normal", "focus"], default="normal")
     parser.add_argument("--rate", type=int, choices=[60, 120], default=60)
     parser.add_argument("--seconds", type=int, choices=range(2, 7), default=3)
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Trace frame timing and drops for scrolling and drawn pointer movement only",
+    )
     parser.add_argument("--preflight", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.preflight:

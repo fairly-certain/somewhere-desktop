@@ -98,6 +98,24 @@ class WindowBenchmark(unittest.TestCase):
         self.result["frames"].pop(0)
         self.assertNotIn("estimated_source_to_gpu", self.evaluate()["stages"])
 
+    def test_diagnostics_use_only_the_two_target_windows(self):
+        self.result["markers"] = self.result["markers"][:4]
+        self.result["drops"] = []
+        self.result["attempt"]["receiver"] = {"drops": {"total": 0}}
+        for row in self.result["frames"]:
+            if row["event"]["type"] == "frame_viewer":
+                row["event"]["fec_recovered"] = False
+                row["stages_us"].update(
+                    wire_first_to_last_slice=1000, reasm_to_dec_in=25
+                )
+        score(self.report, self.host, self.result, diagnose=True)
+        trace = self.report["diagnostics"]
+        self.assertEqual(list(trace["phases"]), ["scroll", "cursor"])
+        self.assertTrue(trace["drop_count_matches_callbacks"])
+        self.assertEqual(trace["frames"][0]["first_us"], 242000)
+        self.assertEqual(trace["frames"][0]["source_us"], 0)
+        self.assertEqual(self.report["phases"]["cursor"]["viewer_gpu_frames"], 2)
+
     def test_impossible_clock_sample_is_flagged(self):
         self.host[0]["event"]["source_pts_us"] += 50000
         scroll = self.evaluate()
