@@ -3,7 +3,7 @@
 Controller apps for iPadOS / iOS and Android. They pair with a host through a single-use
 `sw://pair?...` link, hold a hardware-bound `P-256` controller key, sign every 60 s seat request,
 open screen sessions on enrolled hosts and running workspaces (for example `int-9709`), and can
-trigger Emergency Seat Lockdown. See ADR-006 in `plugged-in-internal/docs/proposals/`.
+trigger Emergency Seat Lockdown. See [ADR-006](https://github.com/fairly-certain/fairly-certain-internal/blob/main/decisions/plugged-in/ADR-006-zero-trust-custody-sovereign-iroh-and-capped-recovery.md) in the private suite repository.
 
 Both apps drive the host's `swd` through `RemoteSomewhereController` from **`somewhere-app-ffi`**
 (`ffi/`), one native library per platform that folds together:
