@@ -1688,10 +1688,14 @@ mod tests {
         };
 
         type SceneFactory = (&'static str, fn() -> AppState);
-        let scenes: [SceneFactory; 20] = [
+        let scenes: [SceneFactory; 21] = [
             ("overview", AppState::scene_overview),
             ("machines", AppState::scene_machines),
             ("machines-mobile", AppState::scene_machines_mobile),
+            (
+                "machines-mobile-embedded",
+                AppState::scene_machines_mobile_embedded,
+            ),
             ("machines-controls", AppState::scene_machines_controls),
             ("federated-mesh", AppState::scene_federated_mesh),
             ("vpn", AppState::scene_vpn),

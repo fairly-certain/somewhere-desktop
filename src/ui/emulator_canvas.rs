@@ -23,9 +23,11 @@ pub(super) fn section(state: &AppState, target: Option<Target>, index: usize, p:
         "Embedded stream · Host-enforced view-only"
     };
     let mut group = col().w_full().min_w(0.0).gap(METRICS.gap_sm).child(
-        status_pill(badge, p.info_colors(), p)
-            .role("group")
-            .label(badge),
+        row().w_full().child(
+            status_pill(badge, p.info_colors(), p)
+                .role("group")
+                .label(badge),
+        ),
     );
     let Some(target) = target else {
         return group.child(
