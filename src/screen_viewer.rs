@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr};
 #[cfg(feature = "plugged-in-live")]
 use std::sync::Mutex;
 #[cfg(feature = "plugged-in-live")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_desktop_surface::RuneVideoBridge;
@@ -34,7 +34,7 @@ use plugged_in_session::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, SessionFlightRecorder,
     StressController, spawn_pinned_viewer,
 };
-use rune::{AppHandle, NativeSurface};
+use rune::{AppHandle, Live, NativeSurface};
 use sw_client_core::Core;
 
 use crate::link_hud::{LinkRoute, WaterfallHud};
@@ -44,6 +44,43 @@ use crate::screen_viewer_grant::parse_screen_start_response;
 #[cfg(feature = "plugged-in-live")]
 use crate::screen_viewer_host::{SomewhereScreenHost, VideoBridgeSlot};
 use crate::state::AppState;
+
+#[cfg(any(test, feature = "plugged-in-live"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaterfallReceiverDigest {
+    session_submitted: Option<u64>,
+    fec_recovered: Option<u64>,
+    decode_thousandths: Option<i64>,
+    gpu_thousandths: Option<i64>,
+    drops_detail: [u64; 8],
+}
+
+/// Displayed telemetry snapshot used by `on_stats` to skip full UI rebuilds when no visible
+/// header, telemetry-strip, or open waterfall metric changed.
+#[cfg(any(test, feature = "plugged-in-live"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TelemetryDigest {
+    status_label: String,
+    transport_label: String,
+    route: LinkRoute,
+    width: u32,
+    height: u32,
+    sampled: bool,
+    fps_rounded: Option<i64>,
+    bitrate_tenths: Option<i64>,
+    rtt_thousandths: Option<i64>,
+    gpu_confirmed: u64,
+    drops_total: Option<u64>,
+    needs_keyframe: Option<bool>,
+    renderer_pending: bool,
+    zero_copy: bool,
+    frames_nonzero: bool,
+    waiting_hint: Option<String>,
+    error: Option<String>,
+    waterfall_visible: bool,
+    waterfall_samples: usize,
+    waterfall_receiver: Option<WaterfallReceiverDigest>,
+}
 
 /// Pure UI-facing state for an active (or connecting) zero-copy GPU screen-viewing session.
 ///
@@ -84,6 +121,12 @@ pub(crate) struct ScreenViewerState {
     pub(crate) cursor_hotspot_y: f32,
     pub(crate) cursor_scale: f32,
     pub(crate) cursor_owner: CursorOwner,
+    /// Top-left of the cursor overlay inside `devices-screen-canvas`, in logical points. Bound
+    /// with `El::live_offset` so pointer moves and 120 Hz `PICR` updates redraw without running
+    /// the view.
+    pub(crate) cursor_offset: Live<[f32; 2]>,
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) telemetry_digest: Option<TelemetryDigest>,
     pub(crate) waiting_hint: Option<String>,
     pub(crate) error: Option<String>,
     /// Last measured logical canvas dimensions (`[width, height]`) for cursor overlay mapping.
@@ -124,6 +167,9 @@ impl Default for ScreenViewerState {
             cursor_hotspot_y: 0.0,
             cursor_scale: 1.0,
             cursor_owner: CursorOwner::EmbeddedInVideo,
+            cursor_offset: Live::new([0.0, 0.0]),
+            #[cfg(any(test, feature = "plugged-in-live"))]
+            telemetry_digest: None,
             waiting_hint: None,
             error: None,
             viewport_size: [0.0, 0.0],
@@ -235,6 +281,11 @@ impl ScreenViewerState {
         self.cursor_visible = false;
         self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
+        self.sync_cursor_offset();
+        #[cfg(any(test, feature = "plugged-in-live"))]
+        {
+            self.telemetry_digest = None;
+        }
         self.waiting_hint = None;
         self.error = None;
         attempt
@@ -263,6 +314,11 @@ impl ScreenViewerState {
         self.status_label = "Connecting".into();
         self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
+        self.sync_cursor_offset();
+        #[cfg(any(test, feature = "plugged-in-live"))]
+        {
+            self.telemetry_digest = None;
+        }
         self.waiting_hint = None;
         self.error = None;
     }
@@ -281,6 +337,100 @@ impl ScreenViewerState {
             ..Self::default()
         };
         self.waterfall.visible = waterfall_visible;
+    }
+
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    fn compute_telemetry_digest(
+        &self,
+        receiver: Option<receiver::ReceiverHealth>,
+    ) -> TelemetryDigest {
+        let sampled = self.waterfall.samples().next().is_some();
+        let quantise = |v: f64, scale: f64| v.is_finite().then(|| (v * scale).round() as i64);
+        let fps_rounded = (sampled || self.fps > 0.0)
+            .then(|| quantise(self.fps, 1.0))
+            .flatten();
+        let bitrate_tenths = (sampled || self.bitrate_mbps > 0.0)
+            .then(|| quantise(self.bitrate_mbps, 10.0))
+            .flatten();
+        let rtt_thousandths = receiver
+            .and_then(|h| h.control_rtt_ms)
+            .or(self.rtt_ms)
+            .and_then(|v| quantise(v, 1000.0));
+        let gpu_confirmed = receiver
+            .map(|h| h.gpu_confirmed)
+            .unwrap_or(self.frames_rendered);
+        let renderer_pending = self.attempt.is_some()
+            && receiver.is_none_or(|h| h.session_submitted.unwrap_or_default() == 0);
+        let waterfall_receiver = self
+            .waterfall
+            .visible
+            .then(|| {
+                receiver.map(|h| {
+                    let d = h.drops;
+                    WaterfallReceiverDigest {
+                        session_submitted: h.session_submitted,
+                        fec_recovered: h.fec_recovered,
+                        decode_thousandths: h
+                            .reassembly_to_decode_ms
+                            .and_then(|v| quantise(v, 1000.0)),
+                        gpu_thousandths: h.bridge_gpu_ms.and_then(|v| quantise(v, 1000.0)),
+                        drops_detail: [
+                            d.total,
+                            d.incomplete,
+                            d.lost,
+                            d.suppressed,
+                            d.queue_full,
+                            d.decode_error,
+                            d.surface,
+                            d.other,
+                        ],
+                    }
+                })
+            })
+            .flatten();
+        TelemetryDigest {
+            status_label: self.status_label.clone(),
+            transport_label: self.transport_label.clone(),
+            route: self.route,
+            width: self.width,
+            height: self.height,
+            sampled,
+            fps_rounded,
+            bitrate_tenths,
+            rtt_thousandths,
+            gpu_confirmed,
+            drops_total: receiver.map(|h| h.drops.total),
+            needs_keyframe: receiver.and_then(|h| h.needs_keyframe),
+            renderer_pending,
+            zero_copy: self.zero_copy,
+            frames_nonzero: self.frames_rendered > 0,
+            waiting_hint: self.waiting_hint.clone(),
+            error: self.error.clone(),
+            waterfall_visible: self.waterfall.visible,
+            waterfall_samples: if self.waterfall.visible {
+                self.waterfall.samples().count()
+            } else {
+                0
+            },
+            waterfall_receiver,
+        }
+    }
+
+    /// Returns `true` when any telemetry metric displayed in the viewer header, telemetry strip,
+    /// or (when open) waterfall HUD changed since the last rebuilt stats tick.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn should_rebuild_telemetry(
+        &mut self,
+        receiver: Option<receiver::ReceiverHealth>,
+        waterfall_stored: bool,
+    ) -> bool {
+        let next = self.compute_telemetry_digest(receiver);
+        let changed = self.telemetry_digest.as_ref() != Some(&next)
+            || (self.waterfall.visible && waterfall_stored);
+        if changed {
+            self.telemetry_digest = Some(next);
+        }
+        changed
     }
 }
 
@@ -503,6 +653,7 @@ impl ActivePinnedViewer {
             pending_cursor: Arc::new(Mutex::new(None)),
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
             attempt: Arc::clone(&attempt),
+            latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
             presentation_error_reported: AtomicBool::new(false),
         });
 
@@ -679,6 +830,73 @@ mod tests {
         assert!(
             sv.can_send_input(),
             "interactive session with rendered frames and valid dimensions forwards input"
+        );
+    }
+
+    #[test]
+    fn telemetry_digest_skips_unchanged_ticks_and_rebuilds_on_visible_metric_or_open_waterfall() {
+        let mut sv = ScreenViewerState {
+            active: true,
+            frames_rendered: 120,
+            status_label: "Live".into(),
+            transport_label: "Direct LAN".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            bitrate_mbps: 14.8,
+            rtt_ms: Some(1.400),
+            zero_copy: true,
+            ..ScreenViewerState::default()
+        };
+        let mut health = receiver::ReceiverHealth {
+            gpu_confirmed: 120,
+            session_submitted: Some(120),
+            control_rtt_ms: Some(1.400),
+            ..receiver::ReceiverHealth::default()
+        };
+
+        assert!(
+            sv.should_rebuild_telemetry(Some(health), false),
+            "first stats tick establishes baseline and rebuilds"
+        );
+        assert!(
+            !sv.should_rebuild_telemetry(Some(health), true),
+            "identical tick with waterfall hidden must not rebuild even if a waterfall sample was binned"
+        );
+
+        // Sub-display jitter (rounds to same 60 fps, 14.8 Mbps, 1.400 ms) skips rebuild.
+        sv.fps = 60.2;
+        sv.bitrate_mbps = 14.82;
+        sv.rtt_ms = Some(1.4002);
+        health.control_rtt_ms = Some(1.4002);
+        assert!(
+            !sv.should_rebuild_telemetry(Some(health), true),
+            "sub-display metric jitter must not trigger a full UI rebuild"
+        );
+
+        // Coalesced RTT change visible at 3 decimals triggers a rebuild on the stats tick.
+        sv.rtt_ms = Some(2.250);
+        health.control_rtt_ms = Some(2.250);
+        assert!(
+            sv.should_rebuild_telemetry(Some(health), false),
+            "visible RTT change must rebuild on the coalesced stats tick"
+        );
+        assert!(!sv.should_rebuild_telemetry(Some(health), false));
+
+        // Drop event recorded between stats ticks triggers a rebuild on the next stats tick.
+        health.drops.total = 1;
+        assert!(
+            sv.should_rebuild_telemetry(Some(health), false),
+            "new drop event must rebuild on the next stats tick"
+        );
+
+        // When the waterfall HUD is open, newly stored bins trigger a rebuild even if strip text matches.
+        sv.waterfall.visible = true;
+        assert!(sv.should_rebuild_telemetry(Some(health), false));
+        assert!(!sv.should_rebuild_telemetry(Some(health), false));
+        assert!(
+            sv.should_rebuild_telemetry(Some(health), true),
+            "open waterfall HUD must rebuild when a new waterfall bin is recorded"
         );
     }
 }

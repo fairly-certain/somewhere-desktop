@@ -298,6 +298,7 @@ impl AppState {
             viewport_size: [840.0, 460.0],
             ..ScreenViewerState::default()
         };
+        s.devices.screen_viewer.sync_cursor_offset();
 
         s.devices.federated_peers.push(FederatedDevicePeer {
             daemon: "01STUDIOMAC0000000000000000".into(),

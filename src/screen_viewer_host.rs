@@ -1,7 +1,7 @@
 //! `ScreenShareHost` Rune UI + zero-copy `RuneVideoBridge` adapter for `Somewhere.app`.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -79,11 +79,19 @@ pub(super) struct SomewhereScreenHost {
     pub(super) pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
     pub(super) cursor_update_scheduled: Arc<AtomicBool>,
     pub(super) attempt: Arc<crate::screen_viewer::attempt::Attempt>,
+    /// Latest control RTT (ms) as `f64::to_bits` (`f64::NAN` before first sample), coalesced into
+    /// `on_stats` ticks instead of triggering unsynchronized UI rebuilds.
+    pub(super) latest_rtt_bits: AtomicU64,
     /// Ensures GPU presentation or decode errors surface once without flooding UI updates.
     pub(super) presentation_error_reported: AtomicBool,
 }
 
 impl SomewhereScreenHost {
+    fn latest_rtt_ms(&self) -> Option<f64> {
+        let rtt = f64::from_bits(self.latest_rtt_bits.load(Ordering::Acquire));
+        rtt.is_finite().then_some(rtt)
+    }
+
     pub(super) fn confirm_presented(&self, frame_id: u32, drawn: Instant, completed: Instant) {
         self.record_render(frame_id, |frames| {
             frames.complete(frame_id, drawn, completed)
@@ -179,6 +187,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                                 if w > 0 && h > 0 {
                                     sv.width = w;
                                     sv.height = h;
+                                    let _moved = sv.sync_cursor_offset();
                                 }
                                 if sv.frames_rendered == 0 {
                                     sv.connecting = true;
@@ -309,7 +318,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             live_route.map(|r| r.tier),
             self.recorder.stress().masked_tier(),
         );
-        let completed = {
+        let (completed, receiver_snapshot) = {
             let mut receiver = self.attempt.receiver();
             if let Some(health) = receiver.health.as_mut() {
                 health.stats(
@@ -320,8 +329,11 @@ impl ScreenShareHost for SomewhereScreenHost {
                     stats.gpu_ms,
                 );
             }
-            receiver.frames.completed
+            (receiver.frames.completed, receiver.snapshot())
         };
+        let latest_rtt = receiver_snapshot
+            .and_then(|h| h.control_rtt_ms)
+            .or_else(|| self.latest_rtt_ms());
         let recorder = Arc::clone(&self.recorder);
         let status_label = match stats.status {
             SessionLinkStatus::Waiting => "Waiting for video",
@@ -330,10 +342,10 @@ impl ScreenShareHost for SomewhereScreenHost {
             SessionLinkStatus::Degraded => "Degraded",
         };
         let owner = Arc::clone(&self.attempt);
-        self.app.update(move |s, _tx| {
+        self.app.update_if(move |s, _tx| {
             let sv = &mut s.devices.screen_viewer;
             if !sv.owns(&owner) {
-                return;
+                return false;
             }
             sv.reconcile_idle_pointer(now_monotonic_us());
             // A decoder submission or a warm-up count cannot open the input gate.
@@ -344,12 +356,19 @@ impl ScreenShareHost for SomewhereScreenHost {
                 }
                 sv.frames_rendered = sv.frames_rendered.max(completed);
             }
-            if stats.width > 0 && stats.height > 0 {
+            if stats.width > 0
+                && stats.height > 0
+                && (sv.width != stats.width || sv.height != stats.height)
+            {
                 sv.width = stats.width;
                 sv.height = stats.height;
+                let _moved = sv.sync_cursor_offset();
             }
             sv.fps = stats.fps;
             sv.bitrate_mbps = stats.bitrate_mbps;
+            if let Some(rtt) = latest_rtt {
+                sv.rtt_ms = Some(rtt);
+            }
             if let Some(route) = live_route {
                 sv.route = route;
                 sv.transport_label = route.label().to_owned();
@@ -361,7 +380,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                 rtt_ms: sv.rtt_ms,
                 capped: sv.route.capped_recovery(),
             };
-            let _stored = sv.waterfall.record(sample);
+            let stored = sv.waterfall.record(sample);
             let _recorded = recorder.record_waterfall(sample.snapshot(sv.route));
             sv.zero_copy = stats.zero_copy;
             if sv.frames_rendered > 0 {
@@ -378,6 +397,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                     sv.waiting_hint = Some(note);
                 }
             }
+            sv.should_rebuild_telemetry(receiver_snapshot, stored)
         });
     }
 
@@ -452,12 +472,10 @@ impl ScreenShareHost for SomewhereScreenHost {
         if let Some(health) = self.attempt.receiver().health.as_mut() {
             health.control_rtt_ms = Some(rtt_ms);
         }
-        let owner = Arc::clone(&self.attempt);
-        self.app.update(move |s, _tx| {
-            if s.devices.screen_viewer.owns(&owner) {
-                s.devices.screen_viewer.rtt_ms = Some(rtt_ms);
-            }
-        });
+        if rtt_ms.is_finite() {
+            self.latest_rtt_bits
+                .store(rtt_ms.to_bits(), Ordering::Release);
+        }
     }
 
     fn on_notice(&self, message: String) {
@@ -494,7 +512,6 @@ mod tests {
     };
     use plugged_in_transport::{PathKind, QuicPeer};
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
     #[test]

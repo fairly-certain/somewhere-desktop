@@ -3,13 +3,12 @@
 //! - Embedded zero-copy GPU `NativeSurface` live viewer card with telemetry & cursor overlay
 //! - 1-click **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
 
-use plugged_in_protocol::{CursorShape, cursor_overlay_top_left_px};
+use plugged_in_protocol::CursorShape;
 use rune::{Cx, El, LiveRegion, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
 use crate::plugged_in::FederatedDevicePeer;
-use crate::screen_input::fit_rect;
 use crate::screen_viewer::ScreenViewerState;
 use crate::screen_viewer::attempt::FirstFrame;
 use crate::seat_custody::{ScreenDecision, ScreenOutcome, SourceMode};
@@ -69,54 +68,26 @@ fn telemetry_item(label: &str, value: String, p: Paint) -> El {
 }
 
 fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
-    if !sv.cursor_visible
-        || !sv.cursor_owner.picr_renders_overlay()
-        || sv.cursor_shape == CursorShape::Hidden
-        || sv.connecting
-    {
+    if !sv.cursor_overlay_mounted() {
         return None;
     }
-    let fitted = fit_rect(
-        sv.viewport_size[0],
-        sv.viewport_size[1],
-        sv.width,
-        sv.height,
-    );
-    if fitted.w <= 0.0 || fitted.h <= 0.0 {
-        return None;
-    }
-    let (w, h, radius, accent, fallback_hx, fallback_hy) = match sv.cursor_shape {
-        CursorShape::IBeam => (4.0, 16.0, 2.0, p.info_colors().fg, 2.0, 8.0),
-        CursorShape::ResizeLeftRight => (16.0, 6.0, 3.0, p.info_colors().fg, 8.0, 3.0),
-        CursorShape::ResizeUpDown => (6.0, 16.0, 3.0, p.info_colors().fg, 3.0, 8.0),
-        CursorShape::Crosshair => (14.0, 14.0, 3.0, p.success_colors().fg, 7.0, 7.0),
-        CursorShape::NotAllowed => (12.0, 12.0, 6.0, p.danger_colors().fg, 6.0, 6.0),
-        CursorShape::Wait => (12.0, 12.0, 6.0, p.warning_colors().fg, 6.0, 6.0),
+    let (w, h, radius, accent) = match sv.cursor_shape {
+        CursorShape::IBeam => (4.0, 16.0, 2.0, p.info_colors().fg),
+        CursorShape::ResizeLeftRight => (16.0, 6.0, 3.0, p.info_colors().fg),
+        CursorShape::ResizeUpDown => (6.0, 16.0, 3.0, p.info_colors().fg),
+        CursorShape::Crosshair => (14.0, 14.0, 3.0, p.success_colors().fg),
+        CursorShape::NotAllowed => (12.0, 12.0, 6.0, p.danger_colors().fg),
+        CursorShape::Wait => (12.0, 12.0, 6.0, p.warning_colors().fg),
         CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
-            (12.0, 12.0, 5.0, p.info_colors().fg, 5.0, 2.0)
+            (12.0, 12.0, 5.0, p.info_colors().fg)
         }
-        _ => (12.0, 12.0, 6.0, p.success_colors().fg, 6.0, 6.0),
+        _ => (12.0, 12.0, 6.0, p.success_colors().fg),
     };
-    let (hx, hy) = if sv.cursor_hotspot_x.abs() > 0.01 || sv.cursor_hotspot_y.abs() > 0.01 {
-        (sv.cursor_hotspot_x, sv.cursor_hotspot_y)
-    } else {
-        (fallback_hx, fallback_hy)
-    };
-    let (rel_x, rel_y) = cursor_overlay_top_left_px(
-        sv.cursor_x,
-        sv.cursor_y,
-        hx,
-        hy,
-        sv.cursor_scale,
-        sv.width as f32,
-        sv.height as f32,
-        fitted.w,
-        fitted.h,
-    );
     Some(
         el().key("devices-screen-cursor")
             .inert()
-            .absolute((fitted.x + rel_x).max(0.0), (fitted.y + rel_y).max(0.0))
+            .absolute(0.0, 0.0)
+            .live_offset(&sv.cursor_offset)
             .size(w, h)
             .radius(radius)
             .fill(accent)
@@ -319,12 +290,13 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .absolute(0.0, 0.0)
         .fill(p.bg_shell())
         .radius(p.k.radius.sm)
-        .on_layout(|s: &mut AppState, rect: [f32; 4]| {
-            let next = [rect[2], rect[3]];
-            if (s.devices.screen_viewer.viewport_size[0] - next[0]).abs() > 0.5
-                || (s.devices.screen_viewer.viewport_size[1] - next[1]).abs() > 0.5
+        .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+            if !s
+                .devices
+                .screen_viewer
+                .set_viewport_size([rect[2], rect[3]])
             {
-                s.devices.screen_viewer.viewport_size = next;
+                tx.live_only();
             }
         });
     let mut canvas = attach_canvas_input_handlers(canvas, sv, p);

@@ -2827,6 +2827,218 @@ mod tests {
         assert!(rt.find("devices-screen-waiting-overlay").is_none());
         assert!(rt.state.devices.screen_viewer.can_send_input());
     }
+
+    #[test]
+    fn pointer_move_and_drag_move_avoid_full_ui_rebuilds_while_preserving_focus_and_a11y() {
+        use plugged_in_protocol::{CursorOwner, InputKind};
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.check_live_only(false);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        // All keyed screen-viewer fixtures and A11y elements remain mounted.
+        for key in [
+            "devices-screen-viewer-card",
+            "devices-screen-telemetry",
+            "devices-screen-canvas",
+            "devices-screen-cursor",
+            "devices-screen-control-status",
+            "devices-screen-toggle-control",
+            "devices-screen-force-keyframe",
+            "devices-screen-stop-viewing",
+            "devices-screen-carrier-tier",
+            "devices-screen-waterfall-toggle",
+        ] {
+            assert!(rt.find(key).is_some(), "expected keyed fixture {key:?}");
+        }
+        let a11y = rt.a11y_json();
+        assert!(a11y.contains("Remote screen from maybe"));
+        assert!(a11y.contains("Screen viewer status: Live"));
+
+        let (cx, cy) = rt.find("devices-screen-canvas").expect("canvas center");
+        let cursor_before = rt.find("devices-screen-cursor").expect("cursor overlay");
+        let rebuilds_before_move = rt.stats.rebuilds;
+
+        // Pointer moves in PicrOverlay mode update Live cursor_offset without rebuilding the view.
+        rt.pointer_move(cx - 80.0, cy - 40.0);
+        rt.frame(2.0 / 60.0);
+        rt.pointer_move(cx + 90.0, cy + 50.0);
+        rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds_before_move,
+            "pointer moves in PicrOverlay mode must not trigger a full UI rebuild"
+        );
+        let cursor_after = rt.find("devices-screen-cursor").expect("cursor overlay");
+        assert_ne!(
+            cursor_after, cursor_before,
+            "live_offset must visibly move devices-screen-cursor without a view rebuild"
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .last_event()
+                .map(|ev| ev.kind),
+            Some(InputKind::MouseAbs)
+        );
+
+        // Drag start (Phase::Down) focuses the canvas normally (may commit); subsequent drag
+        // moves (Phase::Move) and release (Phase::Up) trigger zero view rebuilds.
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.pointer_down(cx, cy);
+        rt.frame(4.0 / 60.0);
+        let rebuilds_after_down = rt.stats.rebuilds;
+        rt.pointer_move(cx + 40.0, cy + 20.0);
+        rt.frame(5.0 / 60.0);
+        rt.pointer_move(cx + 75.0, cy + 35.0);
+        rt.frame(6.0 / 60.0);
+        rt.pointer_up(cx + 75.0, cy + 35.0);
+        rt.frame(7.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds_after_down,
+            "drag move and drag release must not trigger a full UI rebuild"
+        );
+        let drag_kinds: Vec<InputKind> = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .recorded_events()
+            .into_iter()
+            .map(|ev| ev.kind)
+            .collect();
+        assert!(drag_kinds.contains(&InputKind::MouseButton));
+        assert!(drag_kinds.contains(&InputKind::MouseAbs));
+
+        // Verify Rune's debug stale-view check finds zero stale-view warnings on live_only moves
+        // in PicrOverlay mode (with devices-screen-cursor mounted via live_offset).
+        rt.check_live_only(true);
+        rt.pointer_move(cx - 25.0, cy + 15.0);
+        rt.frame(0.5);
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "expected no Rune live_only stale-view warnings in PicrOverlay mode, got: {:?}",
+            rt.live_only_warnings()
+        );
+        rt.check_live_only(false);
+
+        // EmbeddedInVideo mode also triggers zero rebuilds on pointer move and drag move/up.
+        rt.update(|s, _| {
+            s.devices.screen_viewer.cursor_owner = CursorOwner::EmbeddedInVideo;
+            s.devices.screen_viewer.cursor_visible = false;
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("devices-screen-cursor").is_none(),
+            "EmbeddedInVideo hides the local cursor overlay"
+        );
+        let rebuilds_embedded = rt.stats.rebuilds;
+        rt.pointer_move(cx - 30.0, cy - 20.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds_embedded,
+            "pointer move in EmbeddedInVideo mode must not trigger a full UI rebuild"
+        );
+
+        // Verify zero live_only stale-view warnings in EmbeddedInVideo mode as well.
+        rt.check_live_only(true);
+        rt.pointer_move(cx + 20.0, cy + 10.0);
+        rt.frame(0.5);
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "expected no Rune live_only stale-view warnings in EmbeddedInVideo mode, got: {:?}",
+            rt.live_only_warnings()
+        );
+    }
+
+    #[cfg(feature = "plugged-in-live")]
+    #[test]
+    fn host_picr_move_uses_live_offset_without_rebuild_while_glyph_visibility_owner_rebuild() {
+        use plugged_in_protocol::{CursorOwner, CursorShape};
+        use plugged_in_session::CursorUpdate;
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.check_live_only(false);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let before_pos = rt.find("devices-screen-cursor").expect("cursor mounted");
+        let rebuilds = rt.stats.rebuilds;
+
+        // Position-only host PICR update: 0 view rebuilds, cursor visibly moves via Live offset.
+        rt.update_if(|s, _| {
+            s.devices.screen_viewer.apply_host_cursor(
+                CursorUpdate {
+                    visible: true,
+                    owner: CursorOwner::PicrOverlay,
+                    shape: CursorShape::Arrow,
+                    norm_x: 0.20,
+                    norm_y: 0.80,
+                    ..CursorUpdate::default()
+                },
+                1_000,
+            )
+        });
+        rt.frame(2.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "position-only host PICR update must not trigger a full UI rebuild"
+        );
+        let moved_pos = rt.find("devices-screen-cursor").expect("cursor mounted");
+        assert_ne!(
+            moved_pos, before_pos,
+            "Live cursor_offset must move devices-screen-cursor without rebuilding the view"
+        );
+
+        // Glyph shape change triggers a UI rebuild.
+        rt.update_if(|s, _| {
+            s.devices.screen_viewer.apply_host_cursor(
+                CursorUpdate {
+                    visible: true,
+                    owner: CursorOwner::PicrOverlay,
+                    shape: CursorShape::IBeam,
+                    norm_x: 0.20,
+                    norm_y: 0.80,
+                    ..CursorUpdate::default()
+                },
+                2_000,
+            )
+        });
+        rt.frame(3.0 / 60.0);
+        assert!(
+            rt.stats.rebuilds > rebuilds,
+            "host cursor glyph change must trigger a full UI rebuild"
+        );
+        let rebuilds_after_glyph = rt.stats.rebuilds;
+
+        // Owner switch to EmbeddedInVideo triggers a UI rebuild and unmounts cursor overlay.
+        rt.update_if(|s, _| {
+            s.devices
+                .screen_viewer
+                .apply_host_cursor(CursorUpdate::embedded_in_video(0), 3_000)
+        });
+        rt.frame(4.0 / 60.0);
+        assert!(
+            rt.stats.rebuilds > rebuilds_after_glyph,
+            "host cursor owner change must trigger a full UI rebuild"
+        );
+        assert!(
+            rt.find("devices-screen-cursor").is_none(),
+            "EmbeddedInVideo must unmount devices-screen-cursor"
+        );
+    }
 }
 
 #[cfg(test)]

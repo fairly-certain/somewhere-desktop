@@ -70,6 +70,7 @@ pub(crate) fn dispatch_screen_start(
         sv.transport_label = "Direct LAN".into();
         sv.width = 1920;
         sv.height = 1080;
+        sv.sync_cursor_offset();
         sv.fps = 60.0;
         sv.bitrate_mbps = 14.8;
         sv.rtt_ms = Some(1.4);
@@ -215,9 +216,8 @@ fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &m
             // Safety invariant: always send an ungated ReleaseAll on FocusLost (even if
             // `input_paused` was just toggled) so held keys/buttons never stick on the host.
             sv.release_all_ungated();
-            if !sv.finish_prediction() {
-                tx.live_only();
-            }
+            let _reconciled = sv.finish_prediction();
+            tx.live_only();
             sv.active && sv.allow_input
         }
         PhysicalInput::Key { key, pressed, .. } => {
@@ -257,22 +257,27 @@ fn handle_canvas_pointer_move(s: &mut AppState, pe: PointerEvent, tx: &mut Tx) {
     ) {
         sv.predict_pointer(nx, ny, plugged_in_media::now_monotonic_us());
         let _sent = sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
-    } else {
-        tx.live_only();
     }
+    // Cursor position updates land through `cursor_offset` (`Live<[f32; 2]>`) in `PicrOverlay`
+    // mode and are a no-op on the UI tree in `EmbeddedInVideo` mode; glyph, visibility, owner,
+    // focus, and control state are untouched here.
+    tx.live_only();
 }
 
 fn handle_canvas_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
     let sv = &mut s.devices.screen_viewer;
-    if d.w > 1.0 && d.h > 1.0 {
-        sv.viewport_size = [d.w, d.h];
-    }
+    let mount_changed = d.w > 1.0 && d.h > 1.0 && sv.set_viewport_size([d.w, d.h]);
     if !sv.can_send_input() {
+        if !mount_changed {
+            tx.live_only();
+        }
         return;
     }
     let btn_code = pointer_button_code(tx.button());
     match d.phase {
         Phase::Down => {
+            // Focus changes must commit normally (never `live_only`) so keyboard routing and the
+            // accessibility tree stay accurate.
             tx.focus("devices-screen-canvas", false);
             if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
                 d.x,
@@ -289,8 +294,15 @@ fn handle_canvas_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
         }
         Phase::Up => {
             let _btn = sv.send_input(InputKind::MouseButton, btn_code, 0, 0);
+            if !mount_changed {
+                tx.live_only();
+            }
         }
-        Phase::Move => {}
+        Phase::Move => {
+            if !mount_changed {
+                tx.live_only();
+            }
+        }
     }
 }
 
@@ -362,11 +374,15 @@ pub(crate) fn attach_canvas_input_handlers(canvas: El, sv: &ScreenViewerState, p
         .on_pointer_move_local(move |s: &mut AppState, pe, tx| {
             if current(s) {
                 handle_canvas_pointer_move(s, pe, tx);
+            } else {
+                tx.live_only();
             }
         })
         .on_drag(move |s: &mut AppState, d, tx| {
             if current(s) {
                 handle_canvas_drag(s, d, tx);
+            } else {
+                tx.live_only();
             }
         })
         .on_wheel(move |s: &mut AppState, w, tx| current(s) && handle_canvas_wheel(s, w, tx))

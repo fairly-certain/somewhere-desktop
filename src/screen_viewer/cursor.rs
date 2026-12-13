@@ -1,8 +1,22 @@
 //! Reconcile the viewer's immediate pointer feedback with delayed host samples.
+use plugged_in_protocol::{CursorShape, cursor_overlay_top_left_px};
+
 use super::ScreenViewerState;
+use crate::screen_input::fit_rect;
 
 // Match Plugged In Desktop until cursor packets acknowledge individual inputs.
 const LOCAL_HOLD_US: u64 = 150_000;
+
+const fn fallback_hotspot(shape: CursorShape) -> (f32, f32) {
+    match shape {
+        CursorShape::IBeam => (2.0, 8.0),
+        CursorShape::ResizeLeftRight => (8.0, 3.0),
+        CursorShape::ResizeUpDown => (3.0, 8.0),
+        CursorShape::Crosshair => (7.0, 7.0),
+        CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => (5.0, 2.0),
+        _ => (6.0, 6.0),
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CursorPrediction {
@@ -11,6 +25,75 @@ pub(crate) struct CursorPrediction {
 }
 
 impl ScreenViewerState {
+    /// Returns `true` when `devices-screen-cursor` should be mounted in the view tree.
+    #[must_use]
+    pub(crate) fn cursor_overlay_mounted(&self) -> bool {
+        if !self.cursor_visible
+            || !self.cursor_owner.picr_renders_overlay()
+            || self.cursor_shape == CursorShape::Hidden
+            || self.connecting
+        {
+            return false;
+        }
+        let fitted = fit_rect(
+            self.viewport_size[0],
+            self.viewport_size[1],
+            self.width,
+            self.height,
+        );
+        fitted.w > 0.0 && fitted.h > 0.0
+    }
+
+    /// Top-left of the cursor overlay inside `devices-screen-canvas`, in logical points.
+    #[must_use]
+    pub(crate) fn cursor_overlay_origin(&self) -> [f32; 2] {
+        let fitted = fit_rect(
+            self.viewport_size[0],
+            self.viewport_size[1],
+            self.width,
+            self.height,
+        );
+        if fitted.w <= 0.0 || fitted.h <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let (hx, hy) = if self.cursor_hotspot_x.abs() > 0.01 || self.cursor_hotspot_y.abs() > 0.01 {
+            (self.cursor_hotspot_x, self.cursor_hotspot_y)
+        } else {
+            fallback_hotspot(self.cursor_shape)
+        };
+        let (rel_x, rel_y) = cursor_overlay_top_left_px(
+            self.cursor_x,
+            self.cursor_y,
+            hx,
+            hy,
+            self.cursor_scale,
+            self.width as f32,
+            self.height as f32,
+            fitted.w,
+            fitted.h,
+        );
+        [(fitted.x + rel_x).max(0.0), (fitted.y + rel_y).max(0.0)]
+    }
+
+    /// Publishes [`Self::cursor_overlay_origin`] to the `Live` offset binding without rebuilding
+    /// the view. Returns `true` when the published offset changed.
+    pub(crate) fn sync_cursor_offset(&self) -> bool {
+        self.cursor_offset.set(self.cursor_overlay_origin())
+    }
+
+    /// Updates `viewport_size` when it moved by more than 0.5 pt, keeps `cursor_offset` in sync,
+    /// and returns `true` only when `devices-screen-cursor` must mount or unmount in the view.
+    pub(crate) fn set_viewport_size(&mut self, next: [f32; 2]) -> bool {
+        let mounted_before = self.cursor_overlay_mounted();
+        if (self.viewport_size[0] - next[0]).abs() > 0.5
+            || (self.viewport_size[1] - next[1]).abs() > 0.5
+        {
+            self.viewport_size = next;
+            let _moved = self.sync_cursor_offset();
+        }
+        self.cursor_overlay_mounted() != mounted_before
+    }
+
     pub(crate) fn predict_pointer(&mut self, x: f32, y: f32, now_us: u64) {
         if !self.can_send_input()
             || !self.cursor_owner.picr_renders_overlay()
@@ -29,6 +112,7 @@ impl ScreenViewerState {
             until_us: now_us.saturating_add(LOCAL_HOLD_US),
             deferred: None,
         };
+        let _moved = self.sync_cursor_offset();
     }
 
     /// The host only sends changes. The final correction may arrive during the hold.
@@ -37,6 +121,7 @@ impl ScreenViewerState {
         if let Some([x, y]) = prediction.deferred {
             self.cursor_x = x;
             self.cursor_y = y;
+            let _moved = self.sync_cursor_offset();
             return true;
         }
         false
@@ -49,6 +134,9 @@ impl ScreenViewerState {
     }
 
     // The pinned receiver already filters out-of-order datagrams before coalescing.
+    /// Applies a host `PICR` cursor update, publishing position/offset changes through
+    /// `cursor_offset` (`Live<[f32; 2]>`) and returning `true` only when glyph shape, visibility,
+    /// or cursor owner changed (requiring a full UI rebuild).
     #[cfg(feature = "plugged-in-live")]
     pub(crate) fn apply_host_cursor(
         &mut self,
@@ -65,20 +153,24 @@ impl ScreenViewerState {
         };
         let x = c.norm_x.clamp(0.0, 1.0);
         let y = c.norm_y.clamp(0.0, 1.0);
-        let mut changed = self.cursor_visible != visible
-            || self.cursor_shape != c.shape
-            || (self.cursor_hotspot_x - c.hotspot_x).abs() > 0.05
+        let glyph_changed = self.cursor_visible != visible
+            || self.cursor_owner != c.owner
+            || (visible && self.cursor_shape != c.shape);
+        let offset_params_changed = (self.cursor_hotspot_x - c.hotspot_x).abs() > 0.05
             || (self.cursor_hotspot_y - c.hotspot_y).abs() > 0.05
             || (self.cursor_scale - scale).abs() > 0.003
-            || self.cursor_owner != c.owner;
+            || self.cursor_shape != c.shape;
 
+        let mut pos_changed = false;
         if visible && self.can_send_input() && now_us < self.prediction.until_us {
             self.prediction.deferred = Some([x, y]);
         } else {
             self.prediction = CursorPrediction::default();
-            changed |= (self.cursor_x - x).abs() > 0.0005 || (self.cursor_y - y).abs() > 0.0005;
-            self.cursor_x = x;
-            self.cursor_y = y;
+            pos_changed = (self.cursor_x - x).abs() > 0.0005 || (self.cursor_y - y).abs() > 0.0005;
+            if pos_changed {
+                self.cursor_x = x;
+                self.cursor_y = y;
+            }
         }
         self.cursor_visible = visible;
         self.cursor_shape = c.shape;
@@ -86,7 +178,59 @@ impl ScreenViewerState {
         self.cursor_hotspot_y = c.hotspot_y;
         self.cursor_scale = scale;
         self.cursor_owner = c.owner;
-        changed
+        if visible && (glyph_changed || offset_params_changed || pos_changed) {
+            let _moved = self.sync_cursor_offset();
+        }
+        glyph_changed
+    }
+}
+
+#[cfg(test)]
+mod live_offset_tests {
+    use super::*;
+    use plugged_in_protocol::{CursorOwner, CursorShape};
+
+    #[test]
+    fn predict_pointer_and_viewport_resize_sync_live_cursor_offset() {
+        let mut sv = ScreenViewerState {
+            active: true,
+            allow_input: true,
+            frames_rendered: 1,
+            width: 1920,
+            height: 1080,
+            cursor_visible: true,
+            cursor_owner: CursorOwner::PicrOverlay,
+            cursor_shape: CursorShape::Arrow,
+            cursor_x: 0.5,
+            cursor_y: 0.5,
+            ..ScreenViewerState::default()
+        };
+        assert!(!sv.cursor_overlay_mounted());
+        assert!(
+            sv.set_viewport_size([800.0, 450.0]),
+            "transitioning from zero viewport to measured viewport mounts the cursor overlay"
+        );
+        assert!(sv.cursor_overlay_mounted());
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+
+        let before = sv.cursor_offset.get();
+        sv.predict_pointer(0.25, 0.75, 1_000);
+        assert_ne!(sv.cursor_offset.get(), before);
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+
+        assert!(
+            !sv.set_viewport_size([1200.0, 675.0]),
+            "resizing an already-mounted viewport updates live offset without remounting"
+        );
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+
+        // EmbeddedInVideo does not mount an overlay or move cursor_offset on local prediction.
+        sv.cursor_owner = CursorOwner::EmbeddedInVideo;
+        sv.cursor_visible = false;
+        let frozen = sv.cursor_offset.get();
+        sv.predict_pointer(0.9, 0.1, 2_000);
+        assert!(!sv.cursor_overlay_mounted());
+        assert_eq!(sv.cursor_offset.get(), frozen);
     }
 }
 
@@ -196,5 +340,91 @@ mod tests {
         sv.predict_pointer(0.8, 0.9, 140);
         sv.apply_host_cursor(sample(0.5), 160);
         assert_eq!(sv.cursor_x, 0.5);
+    }
+
+    #[test]
+    fn host_picr_position_only_updates_live_offset_without_rebuild_and_glyph_changes_rebuild() {
+        let mut sv = viewer();
+        let _mounted = sv.set_viewport_size([800.0, 600.0]);
+        let start = sv.cursor_offset.get();
+
+        // Position-only update mutates Live offset and returns false (no full UI rebuild).
+        assert!(
+            !sv.apply_host_cursor(
+                CursorUpdate {
+                    norm_x: 0.75,
+                    norm_y: 0.60,
+                    ..sample(0.75)
+                },
+                1_000,
+            ),
+            "position-only host PICR update must not trigger a full UI rebuild"
+        );
+        assert_ne!(sv.cursor_offset.get(), start);
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+
+        // Sub-pixel jitter within 0.0005 does not publish a new Live offset or rebuild.
+        let anchored = sv.cursor_offset.get();
+        assert!(!sv.apply_host_cursor(
+            CursorUpdate {
+                norm_x: 0.7501,
+                norm_y: 0.6001,
+                ..sample(0.7501)
+            },
+            1_500,
+        ));
+        assert_eq!(sv.cursor_offset.get(), anchored);
+
+        // Glyph shape change triggers a rebuild and updates fallback-hotspot offset.
+        assert!(
+            sv.apply_host_cursor(
+                CursorUpdate {
+                    shape: CursorShape::IBeam,
+                    norm_x: 0.75,
+                    norm_y: 0.60,
+                    ..sample(0.75)
+                },
+                2_000,
+            ),
+            "cursor glyph shape change must trigger a UI rebuild"
+        );
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+
+        // Hiding triggers a rebuild; shape changes while hidden do not.
+        assert!(
+            sv.apply_host_cursor(
+                CursorUpdate {
+                    visible: false,
+                    shape: CursorShape::IBeam,
+                    ..sample(0.75)
+                },
+                3_000,
+            ),
+            "cursor visibility change must trigger a UI rebuild"
+        );
+        assert!(
+            !sv.apply_host_cursor(
+                CursorUpdate {
+                    visible: false,
+                    shape: CursorShape::Crosshair,
+                    ..sample(0.75)
+                },
+                3_500,
+            ),
+            "shape change while hidden must not trigger a UI rebuild"
+        );
+
+        // Owner change triggers a rebuild.
+        assert!(
+            sv.apply_host_cursor(CursorUpdate::embedded_in_video(0), 4_000),
+            "cursor owner transition must trigger a UI rebuild"
+        );
+        assert_eq!(sv.cursor_owner, CursorOwner::EmbeddedInVideo);
+        assert!(
+            sv.apply_host_cursor(sample(0.5), 4_500),
+            "returning to PicrOverlay must trigger a UI rebuild"
+        );
+        assert_eq!(sv.cursor_owner, CursorOwner::PicrOverlay);
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
     }
 }

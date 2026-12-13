@@ -50,7 +50,7 @@ mod vpn_gateway;
 mod vpn_gateway_setup;
 mod vpn_profiles;
 
-use rune::{App, AppSpec};
+use rune::{App, AppSpec, KeyboardDispatch, PointerDispatch};
 
 use crate::state::AppState;
 use crate::theme::METRICS;
@@ -145,7 +145,10 @@ fn main() {
         std::process::exit(2);
     }
 
-    let app = App::new(spec).transparent(true);
+    let app = App::new(spec)
+        .transparent(true)
+        .keyboard_dispatch(KeyboardDispatch::Immediate)
+        .pointer_dispatch(PointerDispatch::Immediate);
     // Release tooling is for offscreen fixtures. Do not pass automation flags
     // or an inherited Rune inspector socket into the live desktop.
     #[cfg(not(debug_assertions))]
