@@ -28,6 +28,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "plugged-in-live")]
+use arc_swap::ArcSwapOption;
+#[cfg(feature = "plugged-in-live")]
 use plugged_in_desktop_surface::RuneVideoBridge;
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::ScreenDialDirection;
@@ -98,6 +100,10 @@ pub(crate) struct ScreenViewerState {
     pub(crate) error: Option<String>,
     /// Last measured logical canvas dimensions (`[width, height]`) for cursor overlay mapping.
     pub(crate) viewport_size: [f32; 2],
+    /// When true (and viewing in `Section::Devices`), hides the translucent sidebar and requests
+    /// an opaque native window (`Tx::set_window_transparent(false)`) to bypass alpha-blended
+    /// compositing during live screen viewing.
+    pub(crate) focus_view: bool,
 }
 
 impl Default for ScreenViewerState {
@@ -140,6 +146,7 @@ impl Default for ScreenViewerState {
             waiting_hint: None,
             error: None,
             viewport_size: [0.0, 0.0],
+            focus_view: false,
         }
     }
 }
@@ -255,6 +262,7 @@ impl ScreenViewerState {
         }
         self.waiting_hint = None;
         self.error = None;
+        self.focus_view = false;
         attempt
     }
 
@@ -369,7 +377,7 @@ pub(crate) struct ActivePinnedViewer {
     /// 10 Hz waterfall ring + stress state for the flight-recorder bundle.
     recorder: Arc<SessionFlightRecorder>,
     /// The host adapter's handle slot, cleared on shutdown so no handle outlives the session.
-    viewer_slot: Arc<Mutex<Option<PinnedViewerHandle>>>,
+    viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>>,
     input_sink: ScreenInputSink,
     session_id: String,
     peer_daemon: String,
@@ -495,7 +503,7 @@ impl ActivePinnedViewer {
             "viewer",
             Arc::clone(StressController::global()),
         ));
-        let viewer_slot: Arc<Mutex<Option<PinnedViewerHandle>>> = Arc::new(Mutex::new(None));
+        let viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>> = Arc::new(ArcSwapOption::empty());
         let host = Arc::new(SomewhereScreenHost {
             recorder: Arc::clone(&recorder),
             viewer: Arc::clone(&viewer_slot),
@@ -526,9 +534,7 @@ impl ActivePinnedViewer {
         check_grant()?;
         attempt.receiver().health = Some(receiver::ReceiverHealth::default());
         let handle = spawn_pinned_viewer(cfg, host);
-        *viewer_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.clone());
+        viewer_slot.store(Some(Arc::new(handle.clone())));
         input_sink.attach_live(handle.clone());
 
         Ok(Self {
@@ -612,12 +618,7 @@ impl ActivePinnedViewer {
     }
 
     fn clear_viewer_slot(&self) {
-        drop(
-            self.viewer_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
-        );
+        self.viewer_slot.store(None);
     }
 }
 

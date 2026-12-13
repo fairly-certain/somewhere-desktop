@@ -63,46 +63,46 @@ fn is_dark(state: &AppState, cx: &Cx<AppState>) -> bool {
 /// Global keyboard shortcuts (Cmd on macOS, Ctrl elsewhere) and Escape dismissal.
 pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('1') {
-        state.section = Section::Overview;
+        state.set_section(Section::Overview, tx);
         return true;
     }
     if ev.is_command('2') {
-        state.section = Section::Machines;
+        state.set_section(Section::Machines, tx);
         return true;
     }
     if ev.is_command('3') {
-        state.section = Section::Sharing;
+        state.set_section(Section::Sharing, tx);
         return true;
     }
     if ev.is_command('4') {
-        state.section = Section::Vpn;
+        state.set_section(Section::Vpn, tx);
         return true;
     }
     if ev.is_command('5') {
-        state.section = Section::Routing;
+        state.set_section(Section::Routing, tx);
         return true;
     }
     if ev.is_command('6') {
-        state.section = Section::Operations;
+        state.set_section(Section::Operations, tx);
         return true;
     }
     if ev.is_command('7') {
-        state.section = Section::Secrets;
+        state.set_section(Section::Secrets, tx);
         return true;
     }
     if ev.is_command('8') {
-        state.section = Section::Devices;
+        state.set_section(Section::Devices, tx);
         if let Some(worker) = &state.backend {
             worker.send(crate::backend::BackendCommand::RefreshDeviceSeats);
         }
         return true;
     }
     if ev.is_command('9') {
-        state.section = Section::Updates;
+        state.set_section(Section::Updates, tx);
         return true;
     }
     if ev.is_command(',') {
-        state.section = Section::Settings;
+        state.set_section(Section::Settings, tx);
         return true;
     }
     if ev.is_command('r') {
@@ -110,8 +110,13 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         return true;
     }
     if ev.is_command('k') {
-        state.section = Section::Machines;
+        state.set_section(Section::Machines, tx);
         tx.focus("machines-search-input", true);
+        return true;
+    }
+    if ev.is_command('f') && ev.mods.shift && !tx.key_repeat() && state.can_screen_focus_view() {
+        let next = !state.is_screen_focus_view_active();
+        state.set_screen_focus_view(next, tx);
         return true;
     }
     if ev.key == Key::Escape {
@@ -155,6 +160,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
             state.toast = None;
             return true;
         }
+        if state.is_screen_focus_view_active() {
+            state.set_screen_focus_view(false, tx);
+            return true;
+        }
     }
     false
 }
@@ -164,8 +173,9 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = Paint::new(is_dark(state, cx));
     let mut layer = Vec::new();
     let hover_anim = Anim::new(Curve::tween(0.10, Easing::EASE));
+    let focus_view = state.is_screen_focus_view_active();
 
-    let content_shell = col()
+    let mut content_shell = col()
         .key("content-shell")
         .grow(1.0)
         .h_full()
@@ -175,15 +185,24 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .py(METRICS.gap_sm)
         .pr(METRICS.gap_sm)
         .child(panes::view(state, cx, p, &mut layer));
+    if focus_view {
+        content_shell = content_shell.pl(METRICS.gap_sm);
+    }
 
-    let shell = row()
+    let mut shell = row()
         .key("shell")
         .w_full()
         .h_full()
         .hover_motion_within(hover_anim, hover_anim)
-        .on_key_preview(handle_global_shortcut)
-        .child(sidebar::view(state, p))
-        .child(content_shell);
+        .on_key_preview(handle_global_shortcut);
+    if focus_view {
+        // Fill the root shell opaquely so no translucent surface remains when Focus View
+        // switches the native window to opaque (`Tx::set_window_transparent(false)`).
+        shell = shell.fill(p.bg_shell());
+    } else {
+        shell = shell.child(sidebar::view(state, p));
+    }
+    let shell = shell.child(content_shell);
 
     rune_kit::root(shell, layer)
 }
@@ -3082,6 +3101,163 @@ mod tests {
             rt.find("devices-screen-cursor").is_none(),
             "EmbeddedInVideo must unmount devices-screen-cursor"
         );
+    }
+
+    #[test]
+    fn screen_focus_view_shortcuts_stop_disconnect_and_navigation_restore_transparency() {
+        use plugged_in_protocol::{InputKind, hid};
+        use rune::{PhysicalInput, PhysicalKeyCode};
+
+        let cmd_shift_f = KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt.on_key = Some(handle_global_shortcut);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.find("devices-screen-focus-toggle").is_some());
+        assert!(rt.state.window_transparent);
+        assert!(!rt.state.is_screen_focus_view_active());
+
+        // 1. Cmd/Ctrl+Shift+F enters Focus View when canvas is not capturing remote keys.
+        rt.key(cmd_shift_f.clone());
+        rt.frame(0.0);
+        assert!(rt.state.is_screen_focus_view_active());
+        assert!(!rt.state.window_transparent);
+        assert!(rt.find("sidebar").is_none());
+
+        // 2. While the interactive canvas is focused, physical Escape goes to the remote host
+        //    rather than exiting Focus View.
+        click(&mut rt, "devices-screen-canvas");
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::Escape,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.state.is_screen_focus_view_active(),
+            "physical Escape while interactive canvas has focus must forward remotely, not exit Focus View"
+        );
+        let esc_ev = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .last_event()
+            .expect("Escape forwarded to host");
+        assert_eq!(esc_ev.kind, InputKind::KeyDown);
+        assert_eq!(esc_ev.code, u16::from(hid::KEY_ESCAPE));
+
+        // 3. When remote input is paused, first Escape dismisses the pause toast and second
+        //    Escape exits Focus View and restores transparency.
+        click(&mut rt, "devices-screen-toggle-control");
+        assert!(rt.state.devices.screen_viewer.input_paused);
+        rt.key(esc.clone());
+        rt.frame(0.0);
+        assert_eq!(rt.state.toast, None);
+        assert!(rt.state.is_screen_focus_view_active());
+        rt.key(esc);
+        rt.frame(0.0);
+        assert!(!rt.state.is_screen_focus_view_active());
+        assert!(rt.state.window_transparent);
+        assert!(rt.find("sidebar").is_some());
+
+        // 4. Navigating away from Devices via global shortcut restores transparency & clears focus_view.
+        click(&mut rt, "devices-screen-focus-toggle");
+        assert!(rt.state.is_screen_focus_view_active());
+        assert!(!rt.state.window_transparent);
+        rt.key(KeyEvent {
+            key: Key::Command('2'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.section, Section::Machines);
+        assert!(!rt.state.devices.screen_viewer.focus_view);
+        assert!(rt.state.window_transparent);
+        assert!(rt.find("sidebar").is_some());
+
+        // Entering Focus View on a non-Devices section is a safe no-op.
+        rt.key(cmd_shift_f);
+        rt.frame(0.0);
+        assert!(!rt.state.is_screen_focus_view_active());
+        assert!(rt.state.window_transparent);
+
+        // 5. Return to Devices, enter Focus View, and stop viewing: restores transparency & sidebar.
+        click(&mut rt, "nav-devices");
+        click(&mut rt, "devices-screen-focus-toggle");
+        assert!(rt.state.is_screen_focus_view_active());
+        assert!(!rt.state.window_transparent);
+        click(&mut rt, "devices-screen-stop-viewing");
+        assert!(!rt.state.devices.screen_viewer.active);
+        assert!(!rt.state.devices.screen_viewer.focus_view);
+        assert!(rt.state.window_transparent);
+        assert!(rt.find("sidebar").is_some());
+
+        // Entering Focus View with no active viewer is a safe no-op.
+        rt.update(|s, tx| s.set_screen_focus_view(true, tx));
+        rt.frame(0.0);
+        assert!(!rt.state.devices.screen_viewer.focus_view);
+        assert!(rt.state.window_transparent);
+
+        // 6. Peer disconnect while in Focus View restores transparency & sidebar.
+        let mut rt_disc = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt_disc.frame(0.0);
+        click(&mut rt_disc, "devices-screen-focus-toggle");
+        assert!(!rt_disc.state.window_transparent);
+        rt_disc.update(|s, tx| {
+            s.devices
+                .screen_viewer
+                .reset(Some("Disconnected from remote screen host".into()));
+            s.sync_screen_window_transparency(tx);
+        });
+        rt_disc.frame(0.0);
+        assert!(!rt_disc.state.is_screen_focus_view_active());
+        assert!(rt_disc.state.window_transparent);
+        assert!(rt_disc.find("sidebar").is_some());
+
+        // 7. Cancelling a connecting session while in Focus View restores transparency & sidebar.
+        let mut rt_cancel = Runtime::new(
+            AppState::scene_devices_starting(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt_cancel.frame(0.0);
+        click(&mut rt_cancel, "devices-screen-focus-toggle");
+        assert!(rt_cancel.state.is_screen_focus_view_active());
+        assert!(!rt_cancel.state.window_transparent);
+        click(&mut rt_cancel, "devices-screen-cancel");
+        assert!(!rt_cancel.state.is_screen_focus_view_active());
+        assert!(rt_cancel.state.window_transparent);
+        assert!(rt_cancel.find("sidebar").is_some());
     }
 }
 

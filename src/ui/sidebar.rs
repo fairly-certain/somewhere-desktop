@@ -214,8 +214,8 @@ fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint
         .border(1.0, border)
         // Selection fill, border and ink ease on a short spring (instant under Reduce Motion).
         .motion(NAV_SPRING)
-        .on_press(move |s: &mut AppState| {
-            s.section = section;
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            s.set_section(section, tx);
             if section == Section::Devices
                 && let Some(worker) = &s.backend
             {
@@ -376,8 +376,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .fill(colors.bg)
                 .border(1.0, colors.border)
                 .help("Open approval settings")
-                .on_press(|s: &mut AppState| {
-                    s.section = Section::Settings;
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.set_section(Section::Settings, tx);
                     s.settings_pane = SettingsPane::Approvals;
                 })
                 .child(

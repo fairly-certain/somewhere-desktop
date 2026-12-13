@@ -95,6 +95,45 @@ fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
     )
 }
 
+/// Header button toggling opaque Focus View (hides the translucent sidebar and switches the
+/// native window to opaque compositing via `Tx::set_window_transparent(false)`).
+#[must_use]
+fn focus_view_toggle(state: &AppState, p: Paint) -> El {
+    let focused = state.is_screen_focus_view_active();
+    let shortcut = if cfg!(target_os = "macos") {
+        "Cmd+Shift+F"
+    } else {
+        "Ctrl+Shift+F"
+    };
+    let (title, a11y, help) = if focused {
+        (
+            "Exit Focus View",
+            "Exit focus view and restore sidebar",
+            format!("Restore sidebar and window vibrancy ({shortcut} or Esc)"),
+        )
+    } else {
+        (
+            "Focus View",
+            "Enter opaque focus view and hide sidebar",
+            format!("Hide sidebar for opaque low-latency compositing ({shortcut})"),
+        )
+    };
+    Button::new(title)
+        .variant(if focused {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.set_screen_focus_view(!focused, tx);
+        })
+        .build(p.k)
+        .key("devices-screen-focus-toggle")
+        .label(a11y)
+        .shortcut_hint(shortcut)
+        .help(help)
+}
+
 fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDevicePeer>) -> El {
     let viewer = &state.devices.screen_viewer;
     let owner = viewer.attempt.clone();
@@ -126,7 +165,7 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
     Button::new(title)
         .variant(ButtonVariant::Contrast)
         .disabled(!cancelling && state.devices.screen_busy)
-        .on_press(move |s: &mut AppState| {
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
             let sv = &mut s.devices.screen_viewer;
             if owner.as_ref().is_some_and(|a| !sv.owns(a)) {
                 return;
@@ -135,6 +174,7 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
                 attempt.cancel();
                 sv.release_all_ungated();
                 sv.reset(None);
+                s.sync_screen_window_transparency(tx);
                 s.devices.screen_busy = false;
                 if let Some(worker) = &s.backend {
                     worker.send(BackendCommand::DeviceScreenCancel(attempt.clone()));
@@ -145,14 +185,17 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
                     return;
                 }
                 sv.set_input_paused(true);
+                sv.focus_view = false;
                 s.devices.screen_busy = true;
                 worker.send(BackendCommand::DeviceScreenStop {
                     peer: peer_id.clone(),
                     session_id: session_id.clone(),
                 });
+                s.sync_screen_window_transparency(tx);
                 s.set_toast("Stopping screen viewer...");
             } else if s.devices.scene_preview {
                 sv.reset(None);
+                s.sync_screen_window_transparency(tx);
                 s.set_toast("Stopped viewing screen (preview)");
             }
         })
@@ -215,6 +258,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
                 .key("devices-screen-force-keyframe")
                 .label("Refresh video keyframe"),
         )
+        .child(focus_view_toggle(state, p))
         .child(viewer_stop_button(state, p, None));
 
     let res_value = if sv.width > 0 && sv.height > 0 {

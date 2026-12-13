@@ -254,7 +254,10 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
             Button::new("Emergency Seat Lockdown")
                 .variant(ButtonVariant::Danger)
                 .disabled(custody.lockdown.busy)
-                .on_press(dispatch_lockdown)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    dispatch_lockdown(s);
+                    s.sync_screen_window_transparency(tx);
+                })
                 .build(p.k)
                 .key("devices-seat-lockdown")
                 .label(format!(

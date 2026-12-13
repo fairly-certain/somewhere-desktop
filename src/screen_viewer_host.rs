@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use arc_swap::ArcSwapOption;
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::{VideoFrame, now_monotonic_us};
 use plugged_in_protocol::CarrierTier;
@@ -20,8 +21,9 @@ use crate::state::AppState;
 pub(super) struct SomewhereScreenHost {
     /// Session flight recorder fed one 10 Hz waterfall snapshot per stats tick.
     pub(super) recorder: Arc<SessionFlightRecorder>,
-    /// The viewer handle, set right after spawn, for its live carrier tier and network path.
-    pub(super) viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
+    /// The viewer handle, set right after spawn, read lock-free on 120 Hz GPU presentation
+    /// confirmations and stats ticks.
+    pub(super) viewer: Arc<ArcSwapOption<PinnedViewerHandle>>,
     pub(super) surface: NativeSurface,
     pub(super) bridge: Mutex<RuneVideoBridge>,
     pub(super) app: AppHandle<AppState>,
@@ -67,12 +69,7 @@ impl SomewhereScreenHost {
             };
             (at_us, self.attempt.present(frame_id, at_us))
         };
-        if let Some(viewer) = self
-            .viewer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
+        if let Some(viewer) = self.viewer.load().as_deref() {
             viewer.frame_presented(frame_id, at_us);
         }
         if !first {
@@ -122,7 +119,9 @@ impl ScreenShareHost for SomewhereScreenHost {
                 .begin(frame.frame_id, Instant::now(), start_us);
             start_us
         });
-        match bridge.push_frame(&self.surface, frame) {
+        let push_result = bridge.push_frame(&self.surface, frame);
+        drop(bridge);
+        match push_result {
             Ok(res) => {
                 if let Some(start_us) = push_start {
                     let first = self.attempt.submitted(start_us);
@@ -223,7 +222,7 @@ impl ScreenShareHost for SomewhereScreenHost {
         let owner = Arc::clone(&self.attempt);
         let sid = self.session_id.clone();
         let waiting = self.attempt.waiting_message();
-        self.app.update(move |s, _tx| {
+        self.app.update(move |s, tx| {
             if s.devices.screen_viewer.owns(&owner) {
                 let peer = s.devices.screen_viewer.peer_daemon.clone();
                 let reason = s.devices.screen_viewer.error.clone().unwrap_or_else(|| {
@@ -238,6 +237,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                 });
                 s.devices.screen_busy = s.backend.is_some();
                 s.devices.screen_viewer.reset(Some(reason.clone()));
+                s.sync_screen_window_transparency(tx);
                 s.set_error(reason);
                 if let Some(worker) = &s.backend {
                     worker.send(crate::backend::BackendCommand::DeviceScreenStop {
@@ -257,9 +257,8 @@ impl ScreenShareHost for SomewhereScreenHost {
         // the media leg reports one.
         let live_route = self
             .viewer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
+            .load()
+            .as_deref()
             .and_then(|h| match h.carrier_tier() {
                 CarrierTier::Idle | CarrierTier::Unavailable => None,
                 tier => Some(LinkRoute::from_carrier(tier, &h.network_path())),

@@ -256,12 +256,13 @@ fn run_device_loop(
                     {
                         let owner = Arc::clone(&view.attempt);
                         let waiting = view.attempt.waiting_message();
-                        app.update(move |state, _tx| {
+                        app.update(move |state, tx| {
                             let viewer = &mut state.devices.screen_viewer;
                             if viewer.owns(&owner) {
                                 let message =
                                     format!("Timed out viewing {}. {waiting}", viewer.peer_label);
                                 viewer.reset(Some(message.clone()));
+                                state.sync_screen_window_transparency(tx);
                                 state.devices.screen_busy = false;
                                 state.set_error(message);
                             }
@@ -403,10 +404,11 @@ fn run_device_loop(
                             },
                             None,
                         );
-                        app.update(move |s, _tx| {
+                        app.update(move |s, tx| {
                             if s.devices.screen_viewer.owns(&attempt) {
                                 s.devices.screen_busy = false;
                                 s.devices.screen_viewer.reset(Some(err.clone()));
+                                s.sync_screen_window_transparency(tx);
                                 s.set_error(format!("Screen sharing failed: {err}"));
                             }
                         });
@@ -456,12 +458,13 @@ fn run_device_loop(
                     if let Some(ref surf) = surface {
                         surf.clear();
                     }
-                    app.update(move |s, _tx| {
+                    app.update(move |s, tx| {
                         if !s.devices.screen_viewer.owns(&owner) {
                             return;
                         }
                         let prev_err = s.devices.screen_viewer.error.clone();
                         s.devices.screen_viewer.reset(prev_err);
+                        s.sync_screen_window_transparency(tx);
                     });
                 }
 

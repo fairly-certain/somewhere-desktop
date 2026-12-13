@@ -543,4 +543,91 @@ mod kit_components {
             );
         }
     }
+
+    #[test]
+    fn screen_focus_view_hides_sidebar_material_switches_to_opaque_and_restores_vibrancy() {
+        let by_key = |rt: &Runtime<AppState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+        };
+        for dark in [true, false] {
+            let mut rt = Runtime::new(
+                AppState::scene_devices_screen(),
+                view,
+                (METRICS.window_w, 1200.0),
+                Env::new(dark, 2.0),
+            );
+            rt.set_transparent(true);
+            rt.frame(0.0);
+            rt.frame(0.0);
+
+            assert!(rt.state.window_transparent);
+            assert!(!rt.state.is_screen_focus_view_active());
+            assert!(
+                rt.system_materials()
+                    .iter()
+                    .any(|m| m.material == rune::SystemMaterial::Sidebar),
+                "normal Devices screen view preserves native sidebar vibrancy (dark={dark})"
+            );
+            assert_eq!(by_key(&rt, "shell").fill.a, 0.0);
+            let ([_, _, normal_canvas_w, _], _) = rt
+                .presented("devices-screen-canvas")
+                .expect("normal canvas rect");
+
+            // Enter opaque Focus View: hides sidebar, drops SystemMaterial::Sidebar, fills shell
+            // opaquely, requests `set_window_transparent(false)`, and expands the video canvas.
+            rt.click("devices-screen-focus-toggle");
+            rt.frame(1.0);
+            rt.frame(0.0);
+            assert!(rt.state.is_screen_focus_view_active());
+            assert!(
+                !rt.state.window_transparent,
+                "Focus View must request an opaque native window (dark={dark})"
+            );
+            assert!(
+                rt.find("sidebar").is_none(),
+                "Focus View must unmount the sidebar (dark={dark})"
+            );
+            assert!(
+                rt.system_materials().is_empty(),
+                "Focus View must emit zero SystemMaterial views so macOS Metal presents plainly (dark={dark})"
+            );
+            assert_eq!(
+                by_key(&rt, "shell").fill.a,
+                1.0,
+                "root shell must be opaque in Focus View (dark={dark})"
+            );
+            assert_eq!(by_key(&rt, "content-shell").fill.a, 1.0);
+            assert!(rt.find("devices-screen-viewer-card").is_some());
+            assert!(rt.find("devices-host-screen-banner").is_some());
+            assert!(rt.find("devices-federated-peers").is_none());
+            let ([_, _, focused_canvas_w, _], _) = rt
+                .presented("devices-screen-canvas")
+                .expect("focused canvas rect");
+            assert!(
+                focused_canvas_w > normal_canvas_w + 100.0,
+                "hiding the sidebar must expand devices-screen-canvas width ({normal_canvas_w} -> {focused_canvas_w})"
+            );
+
+            // Exit Focus View: restores sidebar vibrancy and `set_window_transparent(true)`.
+            rt.click("devices-screen-focus-toggle");
+            rt.frame(1.0);
+            rt.frame(0.0);
+            assert!(!rt.state.is_screen_focus_view_active());
+            assert!(
+                rt.state.window_transparent,
+                "exiting Focus View must restore window transparency (dark={dark})"
+            );
+            assert!(rt.find("sidebar").is_some());
+            assert!(
+                rt.system_materials()
+                    .iter()
+                    .any(|m| m.material == rune::SystemMaterial::Sidebar),
+                "exiting Focus View must restore SystemMaterial::Sidebar (dark={dark})"
+            );
+            assert_eq!(by_key(&rt, "shell").fill.a, 0.0);
+        }
+    }
 }

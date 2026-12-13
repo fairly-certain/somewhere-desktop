@@ -81,7 +81,7 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
         actions = actions.child(
             Button::new("Enter code")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut AppState| s.section = Section::Vpn)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.set_section(Section::Vpn, tx))
                 .build(p.k)
                 .key("global-approval-enter-code"),
         );
@@ -140,7 +140,9 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
         actions = actions.child(
             Button::new("Review in Activity")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut AppState| s.section = Section::Operations)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.set_section(Section::Operations, tx);
+                })
                 .build(p.k)
                 .key("global-approval-review"),
         );
@@ -149,7 +151,9 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
         actions = actions.child(
             Button::new(format!("All ({count})"))
                 .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| s.section = Section::Operations)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.set_section(Section::Operations, tx);
+                })
                 .build(p.k)
                 .key("global-approval-all"),
         );
@@ -235,7 +239,7 @@ pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
             .child(
                 Button::new(jump_label)
                     .variant(ButtonVariant::Contrast)
-                    .on_press(move |s: &mut AppState| {
+                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                         if is_machine {
                             let suffix = format!("/{subject_for_jump}");
                             if let Some(found) = s.machines.iter().find(|m| {
@@ -249,7 +253,7 @@ pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
                             }
                             s.machine_tab = MachineDetailTab::Controls;
                         }
-                        s.section = target;
+                        s.set_section(target, tx);
                     })
                     .build(p.k)
                     .key("decision-banner-open"),

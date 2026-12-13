@@ -88,6 +88,7 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
         scroll_pane("content-scroll-area", CONTENT_SCROLL_KEY, pane, p)
     };
 
+    let focus_view = state.is_screen_focus_view_active();
     let mut panel = col()
         .key("content-panel")
         .role("main")
@@ -100,8 +101,10 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
         .gap(METRICS.gap_md)
         .radius(p.k.radius.lg)
         .fill(p.bg_panel())
-        .border(1.0, p.border())
-        .child(header);
+        .border(1.0, p.border());
+    if !focus_view {
+        panel = panel.child(header);
+    }
 
     // Offline is a persistent state — render it cleanly in-flow rather than floating over content.
     if !state.is_live() {

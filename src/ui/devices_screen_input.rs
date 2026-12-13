@@ -162,7 +162,7 @@ pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
         Button::new("Enable Control")
             .variant(ButtonVariant::Neutral)
             .disabled(disabled)
-            .on_press(move |s: &mut AppState| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 if s.devices.screen_viewer.attempt_id() != owner {
                     return;
                 }
@@ -171,6 +171,7 @@ pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
                 };
                 s.devices.screen_interactive_requested = true;
                 dispatch_screen_start(s, peer, &peer_name, &source_mode, true);
+                s.sync_screen_window_transparency(tx);
             })
             .build(p.k)
             .key("devices-screen-toggle-control")

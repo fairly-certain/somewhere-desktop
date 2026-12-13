@@ -127,6 +127,9 @@ pub(crate) struct AppState {
     pub(crate) log_follow_input: bool,
     pub(crate) confirm_action: Option<ConfirmAction>,
     pub(crate) devices: DevicesState,
+    /// Last native window transparency requested via `Tx::set_window_transparent` (starts `true`
+    /// to match `App::new(spec).transparent(true)` for `SystemMaterial::Sidebar`).
+    pub(crate) window_transparent: bool,
     pub(crate) network_setup: crate::network_setup::NetworkSetup,
     /// Release, presence and reload state folded from the `updates` View.
     pub(crate) updates: crate::updates::UpdatesState,
@@ -222,6 +225,7 @@ impl Default for AppState {
             log_follow_input: true,
             confirm_action: None,
             devices: DevicesState::default(),
+            window_transparent: true,
             network_setup: Default::default(),
             updates: crate::updates::UpdatesState::default(),
             fleet: crate::fleet::FleetState::default(),
@@ -315,6 +319,46 @@ impl AppState {
         }
     }
 
+    /// True when the user is on the Devices pane with an active or connecting screen viewer.
+    #[must_use]
+    pub(crate) fn can_screen_focus_view(&self) -> bool {
+        self.section == Section::Devices
+            && (self.devices.screen_viewer.active || self.devices.screen_viewer.connecting)
+    }
+
+    /// True when opaque Focus View is currently active (sidebar hidden, window opaque).
+    #[must_use]
+    pub(crate) fn is_screen_focus_view_active(&self) -> bool {
+        self.can_screen_focus_view() && self.devices.screen_viewer.focus_view
+    }
+
+    /// Reconciles `focus_view` and native window transparency via `Tx::set_window_transparent`.
+    /// Always restores `transparent(true)` (and sidebar vibrancy) when leaving `Section::Devices`,
+    /// stopping/disconnecting the viewer, or exiting Focus View.
+    pub(crate) fn sync_screen_window_transparency(&mut self, tx: &mut rune::Tx) {
+        if !self.is_screen_focus_view_active() {
+            self.devices.screen_viewer.focus_view = false;
+        }
+        let want_transparent = !self.is_screen_focus_view_active();
+        if self.window_transparent != want_transparent {
+            self.window_transparent = want_transparent;
+            tx.set_window_transparent(want_transparent);
+        }
+    }
+
+    /// Enters or exits opaque Focus View for the embedded screen viewer.
+    pub(crate) fn set_screen_focus_view(&mut self, enabled: bool, tx: &mut rune::Tx) {
+        self.devices.screen_viewer.focus_view = enabled && self.can_screen_focus_view();
+        self.sync_screen_window_transparency(tx);
+    }
+
+    /// Navigates to `section` and guarantees native window transparency is restored if leaving
+    /// Focus View.
+    pub(crate) fn set_section(&mut self, section: Section, tx: &mut rune::Tx) {
+        self.section = section;
+        self.check_emulator();
+        self.sync_screen_window_transparency(tx);
+    }
     #[must_use]
     pub(crate) fn current_machine(&self) -> Option<&MachineInfo> {
         let sel = self.selected_machine.as_deref()?;
