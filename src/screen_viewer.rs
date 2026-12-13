@@ -9,6 +9,8 @@
 pub(crate) mod attempt;
 mod cursor;
 #[cfg(any(test, feature = "plugged-in-live"))]
+mod notices;
+#[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
 pub(crate) mod receiver;
 #[cfg(any(test, feature = "plugged-in-live"))]
@@ -183,9 +185,16 @@ impl ScreenViewerState {
         source_mode_label(&self.source_mode)
     }
 
+    /// True once a real visible frame has presented on the compositor (or, in attempt-less
+    /// headless preview scenes, when fixture `frames_rendered > 0`).
+    #[must_use]
+    pub(crate) fn first_visible_frame_presented(&self) -> bool {
+        self.frames_rendered > 0 && self.attempt.as_ref().is_none_or(|a| a.has_presented())
+    }
+
     /// True when live in-window mouse/keyboard/scroll events should be forwarded to the host.
-    /// Requires at least one rendered video frame with valid dimensions so users never blindly
-    /// inject input onto a black `0`-frame waiting canvas.
+    /// Requires at least one visibly presented video frame with valid dimensions so users never
+    /// blindly inject input onto a black `0`-frame or occluded unrendered canvas.
     #[must_use]
     pub(crate) fn can_send_input(&self) -> bool {
         self.active
@@ -193,9 +202,21 @@ impl ScreenViewerState {
             && !self.connecting
             && self.allow_input
             && !self.input_paused
-            && self.frames_rendered > 0
+            && self.first_visible_frame_presented()
             && self.width > 0
             && self.height > 0
+    }
+
+    /// Transitions the viewer cleanly to live visible presentation, clearing any stale startup
+    /// waiting hints or error notices once a real compositor frame has rendered. Returns any
+    /// previously recorded viewer error so the caller can clear a matching app-level error banner.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn mark_visible_frame_presented(&mut self) -> Option<String> {
+        self.connecting = false;
+        self.status_label = "Live".into();
+        self.frames_rendered = self.frames_rendered.max(1);
+        self.waiting_hint = None;
+        self.error.take()
     }
 
     /// Pauses or resumes live remote input forwarding; pausing immediately sends `ReleaseAll`.
@@ -236,6 +257,9 @@ impl ScreenViewerState {
         allow_input: bool,
     ) -> Arc<Attempt> {
         self.release_all_ungated();
+        if let Some(prev) = &self.attempt {
+            prev.clear_cursor_reconcile();
+        }
         #[cfg(feature = "plugged-in-live")]
         self.input_sink.detach_live();
         self.waterfall.clear();
@@ -314,6 +338,9 @@ impl ScreenViewerState {
 
     /// Resets live viewer telemetry while retiring the previous GPU [`NativeSurface`].
     pub(crate) fn reset(&mut self, error: Option<String>) {
+        if let Some(prev) = &self.attempt {
+            prev.clear_cursor_reconcile();
+        }
         #[cfg(feature = "plugged-in-live")]
         self.input_sink.detach_live();
         let surface = self.surface.as_ref().map(|_| NativeSurface::new());
@@ -380,9 +407,6 @@ impl ActivePinnedViewer {
     }
     pub(crate) fn shutdown(&self) {}
     pub(crate) fn handle_idle(&self) -> bool {
-        match self.0 {}
-    }
-    pub(crate) fn has_first_frame(&self) -> bool {
         match self.0 {}
     }
 }
@@ -592,10 +616,6 @@ impl ActivePinnedViewer {
         })
     }
 
-    pub(crate) fn has_first_frame(&self) -> bool {
-        self.attempt.has_presented()
-    }
-
     #[must_use]
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
@@ -752,7 +772,14 @@ mod tests {
         viewer.frames_rendered = 1;
         viewer.width = 640;
         viewer.height = 480;
+        // Media/UI flags alone cannot open interactive input without compositor presentation.
+        assert!(!viewer.first_visible_frame_presented());
+        assert!(!viewer.can_send_input());
+        let now_us = plugged_in_media::now_monotonic_us();
+        assert!(old.submitted(now_us));
+        assert!(old.present(1, now_us + 10));
         let retained = viewer.clone();
+        assert!(retained.first_visible_frame_presented());
         assert!(retained.can_send_input());
         old.cancel();
         assert!(!retained.send_input(InputKind::MouseButton, 0, 1, 0));
@@ -762,6 +789,45 @@ mod tests {
         assert!(!viewer.owns(&old));
         assert!(viewer.owns(&retry));
         assert!(!viewer.can_send_input());
+    }
+
+    #[test]
+    fn c08_media_received_while_occluded_keeps_input_disabled_until_visible_presentation() {
+        let mut sv = ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        sv.width = 1920;
+        sv.height = 1080;
+        sv.error = Some("Direct LAN probe timed out; retrying Tailscale".into());
+
+        // Decoded/submitted frames arrive while occluded, with zero compositor presentation acks.
+        assert!(!attempt.set_occluded(true));
+        let now_us = plugged_in_media::now_monotonic_us();
+        assert!(attempt.decoded());
+        assert!(attempt.submitted(now_us));
+        assert!(!attempt.record_media_progress(now_us + 45_000_000));
+        assert!(attempt.has_media_progress());
+        assert!(!attempt.has_presented());
+        assert!(!sv.first_visible_frame_presented());
+        assert!(!sv.can_send_input());
+        assert!(!sv.send_input(InputKind::MouseButton, 0, 1, 0));
+
+        // Even if UI fields were toggled prematurely, input stays strictly disabled until real
+        // visible presentation completes on the compositor.
+        sv.connecting = false;
+        sv.frames_rendered = 100;
+        assert!(!sv.first_visible_frame_presented());
+        assert!(!sv.can_send_input());
+
+        // Restoring the window and completing visible presentation unlocks input and clears stale
+        // startup error notices.
+        assert!(attempt.present(2_701, now_us + 45_016_000));
+        sv.mark_visible_frame_presented();
+        assert!(!attempt.is_occluded());
+        assert!(sv.first_visible_frame_presented());
+        assert!(sv.can_send_input());
+        assert_eq!(sv.status_label, "Live");
+        assert_eq!(sv.error, None);
+        assert_eq!(sv.waiting_hint, None);
     }
 
     #[test]

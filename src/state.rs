@@ -366,36 +366,6 @@ impl AppState {
         tx.live_only();
     }
 
-    /// Applies a `ScreenShareHost::on_notice` message for the owning viewer attempt.
-    ///
-    /// While a session has rendered zero video frames (`frames_rendered == 0`), notices (including
-    /// non-fatal diagnostic/probe errors containing `"failed"` or `"timed out"`) must never
-    /// prematurely clear `connecting`: a 0-frame session remains in `connecting` until an actual
-    /// video frame is confirmed rendered (`record_render`) or teardown/disconnect resets the
-    /// viewer (`on_peer_disconnected`).
-    #[cfg(any(test, feature = "plugged-in-live"))]
-    pub(crate) fn apply_screen_viewer_notice(
-        &mut self,
-        owner: &std::sync::Arc<crate::screen_viewer::attempt::Attempt>,
-        message: String,
-    ) {
-        if !self.devices.screen_viewer.owns(owner) {
-            return;
-        }
-        let lower = message.to_ascii_lowercase();
-        let is_err =
-            lower.starts_with("error") || lower.contains("failed") || lower.contains("timed out");
-        if is_err {
-            self.devices.screen_viewer.error = Some(message.clone());
-            if self.devices.screen_viewer.frames_rendered > 0 {
-                self.devices.screen_viewer.connecting = false;
-            }
-            self.set_error(message);
-        } else {
-            self.set_toast(message);
-        }
-    }
-
     /// Enters or exits opaque Focus View for the embedded screen viewer, flushing any held remote
     /// input before changing window transparency or chrome layout.
     pub(crate) fn set_screen_focus_view(&mut self, enabled: bool, tx: &mut rune::Tx) {

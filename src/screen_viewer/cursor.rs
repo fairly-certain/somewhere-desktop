@@ -103,21 +103,31 @@ impl ScreenViewerState {
         }
         // Duplicate pointer events must not extend an existing hold indefinitely.
         if self.cursor_x == x && self.cursor_y == y {
-            self.reconcile_idle_pointer(now_us);
+            let _rebuilt = self.reconcile_idle_pointer(now_us);
             return;
         }
+        // Preserve the last host-authoritative anchor (or latest deferred host sample) so an
+        // unacknowledged move or hold renewal still reconciles cleanly when the pointer goes idle.
+        let deferred = self
+            .prediction
+            .deferred
+            .or(Some([self.cursor_x, self.cursor_y]));
         self.cursor_x = x;
         self.cursor_y = y;
-        self.prediction = CursorPrediction {
-            until_us: now_us.saturating_add(LOCAL_HOLD_US),
-            deferred: None,
-        };
+        let until_us = now_us.saturating_add(LOCAL_HOLD_US).max(1);
+        self.prediction = CursorPrediction { until_us, deferred };
+        if let Some(attempt) = &self.attempt {
+            attempt.arm_cursor_reconcile(until_us);
+        }
         let _moved = self.sync_cursor_offset();
     }
 
     /// The host only sends changes. The final correction may arrive during the hold.
     pub(crate) fn finish_prediction(&mut self) -> bool {
         let prediction = std::mem::take(&mut self.prediction);
+        if let Some(attempt) = &self.attempt {
+            attempt.clear_cursor_reconcile();
+        }
         if let Some([x, y]) = prediction.deferred {
             self.cursor_x = x;
             self.cursor_y = y;
@@ -127,10 +137,20 @@ impl ScreenViewerState {
         false
     }
 
-    pub(crate) fn reconcile_idle_pointer(&mut self, now_us: u64) {
-        if now_us >= self.prediction.until_us {
-            self.finish_prediction();
+    /// Reconciles expired (or no-longer-interactive) local cursor prediction back to the
+    /// host-authoritative cursor state outside `on_stats`. Returns `true` only if the overlay
+    /// mount state changed and needs a full UI rebuild; position-only updates publish through
+    /// `cursor_offset` (`Live<[f32; 2]>`).
+    pub(crate) fn reconcile_idle_pointer(&mut self, now_us: u64) -> bool {
+        if self.prediction.until_us == 0 {
+            return false;
         }
+        if now_us >= self.prediction.until_us || !self.can_send_input() {
+            let mounted_before = self.cursor_overlay_mounted();
+            let _snapped = self.finish_prediction();
+            return self.cursor_overlay_mounted() != mounted_before;
+        }
+        false
     }
 
     // The pinned receiver already filters out-of-order datagrams before coalescing.
@@ -164,8 +184,14 @@ impl ScreenViewerState {
         let mut pos_changed = false;
         if visible && self.can_send_input() && now_us < self.prediction.until_us {
             self.prediction.deferred = Some([x, y]);
+            if let Some(attempt) = &self.attempt {
+                attempt.arm_cursor_reconcile(self.prediction.until_us);
+            }
         } else {
             self.prediction = CursorPrediction::default();
+            if let Some(attempt) = &self.attempt {
+                attempt.clear_cursor_reconcile();
+            }
             pos_changed = (self.cursor_x - x).abs() > 0.0005 || (self.cursor_y - y).abs() > 0.0005;
             if pos_changed {
                 self.cursor_x = x;
@@ -231,6 +257,61 @@ mod live_offset_tests {
         sv.predict_pointer(0.9, 0.1, 2_000);
         assert!(!sv.cursor_overlay_mounted());
         assert_eq!(sv.cursor_offset.get(), frozen);
+    }
+
+    #[test]
+    fn c08_idle_prediction_arms_attempt_reconcile_once_and_snaps_back_without_on_stats() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut sv = ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        let now_us = plugged_in_media::now_monotonic_us();
+        assert!(attempt.submitted(now_us));
+        assert!(attempt.present(1, now_us + 5));
+        sv.mark_visible_frame_presented();
+        sv.width = 1920;
+        sv.height = 1080;
+        sv.cursor_visible = true;
+        sv.cursor_owner = CursorOwner::PicrOverlay;
+        sv.cursor_x = 0.2;
+        sv.cursor_y = 0.3;
+        let _mounted = sv.set_viewport_size([800.0, 450.0]);
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_c = Arc::clone(&wakes);
+        attempt.set_reconcile_wake(Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // First move arms the attempt deadline and wakes the reconciler once; subsequent moves
+        // during the active hold extend the atomic deadline with zero extra wakeups.
+        sv.predict_pointer(0.8, 0.7, 1_000);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            attempt.cursor_reconcile_deadline_us(),
+            Some(1_000 + LOCAL_HOLD_US)
+        );
+        sv.predict_pointer(0.85, 0.75, 2_000);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            attempt.cursor_reconcile_deadline_us(),
+            Some(2_000 + LOCAL_HOLD_US)
+        );
+
+        // Before expiry, claim returns false and predicted position stays held.
+        assert!(!attempt.claim_due_cursor_reconcile(2_000 + LOCAL_HOLD_US - 1));
+        assert!(!sv.reconcile_idle_pointer(2_000 + LOCAL_HOLD_US - 1));
+        assert_eq!((sv.cursor_x, sv.cursor_y), (0.85, 0.75));
+
+        // After expiry (with zero on_stats ticks), exactly one caller claims the deadline and
+        // reconciles the idle pointer back to the pre-prediction host anchor without a UI rebuild.
+        assert!(attempt.claim_due_cursor_reconcile(2_000 + LOCAL_HOLD_US));
+        assert!(!attempt.claim_due_cursor_reconcile(2_000 + LOCAL_HOLD_US));
+        assert!(!sv.reconcile_idle_pointer(2_000 + LOCAL_HOLD_US));
+        assert_eq!((sv.cursor_x, sv.cursor_y), (0.2, 0.3));
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+        assert_eq!(attempt.cursor_reconcile_deadline_us(), None);
     }
 }
 
@@ -426,5 +507,56 @@ mod tests {
         );
         assert_eq!(sv.cursor_owner, CursorOwner::PicrOverlay);
         assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+    }
+
+    #[test]
+    fn c08_idle_cursor_reconciles_host_position_and_visibility_without_on_stats() {
+        let mut sv = ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        let t0 = plugged_in_media::now_monotonic_us();
+        assert!(attempt.submitted(t0));
+        assert!(attempt.present(1, t0 + 5));
+        sv.mark_visible_frame_presented();
+        sv.width = 800;
+        sv.height = 600;
+        let _mounted = sv.set_viewport_size([800.0, 600.0]);
+        assert!(sv.apply_host_cursor(sample(0.1), 0));
+
+        // Predict locally, then host sends a deferred correction and goes silent (no on_stats).
+        sv.predict_pointer(0.9, 0.8, 1_000);
+        assert!(!sv.apply_host_cursor(sample(0.65), 1_200));
+        assert_eq!((sv.cursor_x, sv.cursor_y), (0.9, 0.8));
+        assert_eq!(
+            attempt.cursor_reconcile_deadline_us(),
+            Some(1_000 + LOCAL_HOLD_US)
+        );
+
+        // Once the hold expires, the frame/worker reconciliation hook claims it and snaps to
+        // (0.65, 0.25) via cursor_offset without triggering a full UI rebuild.
+        assert!(attempt.claim_due_cursor_reconcile(1_000 + LOCAL_HOLD_US));
+        assert!(
+            !sv.reconcile_idle_pointer(1_000 + LOCAL_HOLD_US),
+            "position-only idle reconciliation must not trigger a full UI rebuild"
+        );
+        assert_eq!((sv.cursor_x, sv.cursor_y), (0.65, 0.25));
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
+
+        // Host hiding the cursor during an active hold reconciles visibility immediately and
+        // clears the pending reconciliation deadline.
+        sv.predict_pointer(0.4, 0.4, 200_000);
+        assert_eq!(
+            attempt.cursor_reconcile_deadline_us(),
+            Some(200_000 + LOCAL_HOLD_US)
+        );
+        assert!(sv.apply_host_cursor(
+            CursorUpdate {
+                visible: false,
+                ..sample(0.65)
+            },
+            200_500,
+        ));
+        assert!(!sv.cursor_visible);
+        assert!(!sv.cursor_overlay_mounted());
+        assert_eq!(attempt.cursor_reconcile_deadline_us(), None);
     }
 }

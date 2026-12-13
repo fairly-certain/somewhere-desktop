@@ -487,6 +487,14 @@ fn apply_vpn_view_snapshot(s: &mut AppState, page: &ViewPage) {
     s.vpn_packs = crate::vpn_gateway::decode_vpn_packs(page);
 }
 
+#[cfg(all(test, feature = "plugged-in-live"))]
+pub(crate) use devices::{FIRST_MEDIA_TIMEOUT, StartupWatchdog, WatchdogAction};
+
+#[cfg(all(test, feature = "plugged-in-live"))]
+pub(crate) fn test_now_monotonic() -> std::time::Instant {
+    worker::now_monotonic()
+}
+
 #[cfg(test)]
 mod tests {
     use sw_client_core::OperationRecord;

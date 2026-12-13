@@ -19,7 +19,48 @@ use crate::screen_viewer::attempt::Attempt;
 use crate::state::AppState;
 
 // The Linux ScreenCast portal gives the host 30 seconds to approve capture.
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(35);
+// This watchdog bounds time until the first accepted video submission or positive frame stats
+// arrive; once media flows, visible compositor presentation stays suspended while occluded.
+pub(crate) const FIRST_MEDIA_TIMEOUT: Duration = Duration::from_secs(35);
+
+#[derive(Debug)]
+pub(crate) enum WatchdogAction {
+    Idle,
+    WaitUntil(Instant),
+    Suspended,
+    TimedOut(Arc<Attempt>),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StartupWatchdog {
+    pending: Option<(Instant, Arc<Attempt>)>,
+}
+
+impl StartupWatchdog {
+    pub(crate) fn arm(&mut self, attempt: Arc<Attempt>, now: Instant) {
+        self.pending = Some((now + FIRST_MEDIA_TIMEOUT, attempt));
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant, viewer_alive: bool) -> WatchdogAction {
+        let Some((deadline, owner)) = self.pending.as_ref() else {
+            return WatchdogAction::Idle;
+        };
+        if !viewer_alive || owner.cancelled() || owner.has_presented() {
+            self.pending = None;
+            return WatchdogAction::Idle;
+        }
+        if owner.has_media_progress() {
+            return WatchdogAction::Suspended;
+        }
+        if now >= *deadline {
+            let Some((_, timed_out)) = self.pending.take() else {
+                return WatchdogAction::Idle;
+            };
+            return WatchdogAction::TimedOut(timed_out);
+        }
+        WatchdogAction::WaitUntil(*deadline)
+    }
+}
 
 enum DeviceTask {
     Refresh(Arc<Core>),
@@ -50,6 +91,7 @@ enum DeviceTask {
     ScreenForceKeyframe,
     ScreenStress(plugged_in_protocol::StressDirective),
     ScreenExportFlightBundle,
+    ReconcileCursor,
     Presleep {
         core: Arc<Core>,
         action: String,
@@ -61,7 +103,7 @@ enum DeviceTask {
 pub(super) struct DeviceWorker {
     pub(super) urgent: Arc<Urgent>,
     pub(super) network: super::network::Observer,
-    tx: mpsc::Sender<DeviceTask>,
+    tx: Arc<mpsc::Sender<DeviceTask>>,
     refresh_queued: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -74,6 +116,8 @@ impl DeviceWorker {
     ) -> Self {
         let network = super::network::Observer::start(app.clone());
         let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let wake_tx = Arc::downgrade(&tx);
         let refresh_queued = Arc::new(AtomicBool::new(false));
         let control = urgent.clone();
         let rq_thread = Arc::clone(&refresh_queued);
@@ -83,7 +127,7 @@ impl DeviceWorker {
         )]
         let handle = std::thread::Builder::new()
             .name("somewhere-devices-worker".into())
-            .spawn(move || run_device_loop(app, surface, rx, rq_thread, control))
+            .spawn(move || run_device_loop(app, surface, rx, wake_tx, rq_thread, control))
             .ok();
         Self {
             urgent,
@@ -214,51 +258,120 @@ impl Drop for DeviceWorker {
     }
 }
 
+fn handle_first_media_timeout(app: &AppHandle<AppState>, urgent: &Urgent, owner: Arc<Attempt>) {
+    let waiting = owner.waiting_message();
+    urgent.cancel(&owner, "first_media_timeout");
+    app.update(move |state, tx| {
+        let viewer = &mut state.devices.screen_viewer;
+        if viewer
+            .attempt
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, &owner))
+        {
+            let message = format!("Timed out viewing {}. {waiting}", viewer.peer_label);
+            viewer.reset(Some(message.clone()));
+            state.sync_screen_window_transparency(tx);
+            state.devices.screen_busy = false;
+            state.set_error(message);
+        }
+    });
+}
+
+type AppUpdateFn = Box<dyn FnOnce(&mut AppState, &mut rune::Tx) -> bool + Send>;
+
+fn poll_cursor_reconcile(
+    app: &AppHandle<AppState>,
+    active_attempt: &mut Option<Arc<Attempt>>,
+    viewer_alive: bool,
+    now: Instant,
+    now_us: u64,
+) -> Option<Instant> {
+    poll_cursor_reconcile_with(
+        active_attempt,
+        viewer_alive,
+        now,
+        now_us,
+        |_| {},
+        |update| app.update_if(update),
+    )
+}
+
+fn poll_cursor_reconcile_with(
+    active_attempt: &mut Option<Arc<Attempt>>,
+    viewer_alive: bool,
+    now: Instant,
+    now_us: u64,
+    mut before_claim: impl FnMut(u64),
+    mut post_update: impl FnMut(AppUpdateFn),
+) -> Option<Instant> {
+    loop {
+        if active_attempt
+            .as_ref()
+            .is_none_or(|owner| !viewer_alive || owner.cancelled())
+        {
+            *active_attempt = None;
+            return None;
+        }
+        let owner = active_attempt.as_ref()?;
+        let deadline_us = owner.cursor_reconcile_deadline_us()?;
+        if now_us < deadline_us {
+            let wait = Duration::from_micros(deadline_us - now_us).max(Duration::from_millis(1));
+            return Some(now + wait);
+        }
+        before_claim(deadline_us);
+        if owner.claim_cursor_reconcile_deadline(deadline_us) {
+            let owner = Arc::clone(owner);
+            post_update(Box::new(move |s, _tx| {
+                let sv = &mut s.devices.screen_viewer;
+                sv.owns(&owner)
+                    && sv.reconcile_idle_pointer(plugged_in_media::now_monotonic_us().max(now_us))
+            }));
+            return None;
+        }
+        // Deadline changed between read and CAS (extended to a future D2, cleared, or cancelled);
+        // loop and re-read so D2 is scheduled instead of stranding the worker in `rx.recv()`.
+    }
+}
+
 fn run_device_loop(
     app: AppHandle<AppState>,
     surface: Option<NativeSurface>,
     rx: mpsc::Receiver<DeviceTask>,
+    wake_tx: Weak<mpsc::Sender<DeviceTask>>,
     refresh_queued: Arc<AtomicBool>,
     urgent: Arc<Urgent>,
 ) {
     let mut active_viewer = Weak::<ActivePinnedViewer>::new();
-    let mut first_frame = None::<(Instant, Arc<Attempt>)>;
+    let mut active_attempt = None::<Arc<Attempt>>;
+    let mut watchdog = StartupWatchdog::default();
     loop {
-        if active_viewer.upgrade().is_none_or(|v| v.has_first_frame()) {
-            first_frame = None;
-        }
-        let deadline = first_frame.as_ref().map(|(at, _)| *at);
-        let task = if let Some(deadline) = deadline {
+        let now = now_monotonic();
+        let viewer_alive = active_viewer.upgrade().is_some();
+        let media_deadline = match watchdog.poll(now, viewer_alive) {
+            WatchdogAction::Idle | WatchdogAction::Suspended => None,
+            WatchdogAction::WaitUntil(at) => Some(at),
+            WatchdogAction::TimedOut(owner) => {
+                handle_first_media_timeout(&app, &urgent, owner);
+                active_attempt = None;
+                continue;
+            }
+        };
+        let cursor_deadline = poll_cursor_reconcile(
+            &app,
+            &mut active_attempt,
+            viewer_alive,
+            now,
+            plugged_in_media::now_monotonic_us(),
+        );
+        let next_deadline = [media_deadline, cursor_deadline]
+            .into_iter()
+            .flatten()
+            .min();
+        let task = if let Some(deadline) = next_deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(now_monotonic())) {
                 Ok(task) => task,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some((_, owner)) = first_frame.take()
-                        && active_viewer
-                            .upgrade()
-                            .is_some_and(|v| !v.has_first_frame())
-                        && !owner.cancelled()
-                    {
-                        let waiting = owner.waiting_message();
-                        urgent.cancel(&owner, "first_frame_timeout");
-                        app.update(move |state, tx| {
-                            let viewer = &mut state.devices.screen_viewer;
-                            if viewer
-                                .attempt
-                                .as_ref()
-                                .is_some_and(|a| Arc::ptr_eq(a, &owner))
-                            {
-                                let message =
-                                    format!("Timed out viewing {}. {waiting}", viewer.peer_label);
-                                viewer.reset(Some(message.clone()));
-                                state.sync_screen_window_transparency(tx);
-                                state.devices.screen_busy = false;
-                                state.set_error(message);
-                            }
-                        });
-                    }
-                    continue;
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         } else {
             let Ok(task) = rx.recv() else { break };
@@ -364,10 +477,16 @@ fn run_device_loop(
                 };
                 match result {
                     Ok(viewer) => {
+                        let wake = wake_tx.clone();
+                        attempt.set_reconcile_wake(Arc::new(move || {
+                            if let Some(tx) = wake.upgrade() {
+                                drop(tx.send(DeviceTask::ReconcileCursor));
+                            }
+                        }));
                         let viewer = Arc::new(viewer);
                         active_viewer = Arc::downgrade(&viewer);
-                        first_frame =
-                            Some((now_monotonic() + FIRST_FRAME_TIMEOUT, attempt.clone()));
+                        active_attempt = Some(attempt.clone());
+                        watchdog.arm(attempt.clone(), now_monotonic());
                         urgent.install(ActiveView::new(attempt.clone(), viewer));
                         app.update(move |s, _tx| {
                             if s.devices.screen_viewer.owns(&attempt) {
@@ -421,6 +540,7 @@ fn run_device_loop(
             DeviceTask::ScreenExportFlightBundle => {
                 export_flight_bundle(&app, active_viewer.upgrade().as_deref());
             }
+            DeviceTask::ReconcileCursor => {}
             DeviceTask::Presleep {
                 core,
                 action,
@@ -1050,5 +1170,443 @@ mod tests {
             "invalid action refused client-side"
         );
         drop(fake);
+    }
+
+    #[test]
+    fn c08_occluded_stream_receiving_media_for_45s_suspends_timeout_blocks_input_and_restores_live()
+    {
+        let mut sv = crate::screen_viewer::ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        sv.width = 1920;
+        sv.height = 1080;
+        sv.error = Some("Direct LAN probe timed out; retrying Tailscale".into());
+
+        let t0 = now_monotonic();
+        let mut watchdog = StartupWatchdog::default();
+        watchdog.arm(Arc::clone(&attempt), t0);
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(1), true),
+            WatchdogAction::WaitUntil(at) if at == t0 + FIRST_MEDIA_TIMEOUT
+        ));
+
+        // Window is occluded while media frames arrive and decode for 45 s with zero compositor
+        // presentation callbacks.
+        assert!(!attempt.set_occluded(true));
+        let media_t0 = plugged_in_media::now_monotonic_us();
+        assert!(attempt.decoded());
+        assert!(attempt.submitted(media_t0));
+        assert!(!attempt.record_media_progress(media_t0 + 45_000_000));
+
+        assert!(matches!(
+            watchdog.poll(t0 + FIRST_MEDIA_TIMEOUT, true),
+            WatchdogAction::Suspended
+        ));
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(45), true),
+            WatchdogAction::Suspended
+        ));
+        assert!(!attempt.cancelled());
+        assert!(!attempt.has_presented());
+        assert!(!sv.first_visible_frame_presented());
+        assert!(
+            !sv.can_send_input(),
+            "remote interactive input must stay disabled while occluded with zero visible frames"
+        );
+
+        // Restoring the window presents a visible frame, transitions cleanly to live with zero
+        // stale error notices, unlocks interactive input, and disarms the startup watchdog.
+        assert!(attempt.present(2_701, media_t0 + 45_016_000));
+        sv.mark_visible_frame_presented();
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(46), true),
+            WatchdogAction::Idle
+        ));
+        assert!(!attempt.is_occluded());
+        assert!(sv.first_visible_frame_presented());
+        assert!(!sv.connecting);
+        assert_eq!(sv.status_label, "Live");
+        assert_eq!(sv.error, None);
+        assert_eq!(sv.waiting_hint, None);
+        assert!(sv.can_send_input());
+    }
+
+    #[test]
+    fn c08_dead_stream_with_zero_media_triggers_35s_first_media_watchdog() {
+        for occluded in [false, true] {
+            let attempt = Arc::new(Attempt::new("display".into(), true));
+            if occluded {
+                let _prev = attempt.set_occluded(true);
+            }
+            let t0 = now_monotonic();
+            let mut watchdog = StartupWatchdog::default();
+            watchdog.arm(Arc::clone(&attempt), t0);
+
+            assert!(matches!(
+                watchdog.poll(t0 + Duration::from_secs(34), true),
+                WatchdogAction::WaitUntil(at) if at == t0 + FIRST_MEDIA_TIMEOUT
+            ));
+            let action = watchdog.poll(t0 + FIRST_MEDIA_TIMEOUT, true);
+            match action {
+                WatchdogAction::TimedOut(timed_out) => {
+                    assert!(Arc::ptr_eq(&timed_out, &attempt));
+                }
+                other => panic!("expected TimedOut for dead 0-media stream, got {other:?}"),
+            }
+            assert!(matches!(
+                watchdog.poll(t0 + Duration::from_secs(36), true),
+                WatchdogAction::Idle
+            ));
+        }
+    }
+
+    #[test]
+    fn c08_visible_stream_occluded_for_45s_and_restored_continues_without_timeout() {
+        let mut sv = crate::screen_viewer::ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        sv.width = 1920;
+        sv.height = 1080;
+
+        let t0 = now_monotonic();
+        let mut watchdog = StartupWatchdog::default();
+        watchdog.arm(Arc::clone(&attempt), t0);
+
+        // Starts visible and presents frame 1.
+        let media_t0 = plugged_in_media::now_monotonic_us();
+        assert!(attempt.decoded());
+        assert!(attempt.submitted(media_t0));
+        assert!(attempt.present(1, media_t0 + 8_000));
+        sv.mark_visible_frame_presented();
+        assert!(sv.can_send_input());
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(1), true),
+            WatchdogAction::Idle
+        ));
+
+        // Window becomes occluded for 45 s while media keeps arriving.
+        assert!(!attempt.set_occluded(true));
+        assert!(!attempt.record_media_progress(media_t0 + 46_000_000));
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(47), true),
+            WatchdogAction::Idle
+        ));
+        assert!(!attempt.cancelled());
+        assert!(attempt.has_presented());
+
+        // Restoring clears occlusion cleanly with zero disconnect or error.
+        assert!(attempt.set_occluded(false));
+        sv.mark_visible_frame_presented();
+        assert!(!attempt.is_occluded());
+        assert!(sv.can_send_input());
+        assert_eq!(sv.error, None);
+    }
+
+    #[test]
+    fn c08_decoded_without_accepted_submission_still_times_out_at_35s() {
+        let attempt = Arc::new(Attempt::new("display".into(), true));
+        let t0 = now_monotonic();
+        let mut watchdog = StartupWatchdog::default();
+        watchdog.arm(Arc::clone(&attempt), t0);
+
+        // Decoded frames whose `bridge.push_frame` fails never call `submitted` or
+        // `record_media_progress`, so startup must stay bounded at 35 s.
+        assert!(attempt.decoded());
+        assert!(!attempt.has_submitted());
+        assert!(!attempt.has_media_progress());
+        assert!(attempt.waiting_message().contains("submit"));
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(34), true),
+            WatchdogAction::WaitUntil(at) if at == t0 + FIRST_MEDIA_TIMEOUT
+        ));
+        assert!(matches!(
+            watchdog.poll(t0 + FIRST_MEDIA_TIMEOUT, true),
+            WatchdogAction::TimedOut(timed_out) if Arc::ptr_eq(&timed_out, &attempt)
+        ));
+    }
+
+    #[test]
+    fn c08_worker_cursor_reconciler_wakes_and_reconciles_idle_pointer_without_on_stats() {
+        use plugged_in_protocol::CursorOwner;
+
+        let setup_visible_viewer =
+            |sv: &mut crate::screen_viewer::ScreenViewerState, peer: &str, host_pos: (f32, f32)| {
+                let attempt = sv.begin_connecting(peer.into(), peer.into(), "display".into(), true);
+                let t_present = plugged_in_media::now_monotonic_us();
+                assert!(attempt.submitted(t_present));
+                assert!(attempt.present(1, t_present + 5));
+                let _cleared = sv.mark_visible_frame_presented();
+                sv.width = 1920;
+                sv.height = 1080;
+                sv.cursor_visible = true;
+                sv.cursor_owner = CursorOwner::PicrOverlay;
+                sv.cursor_x = host_pos.0;
+                sv.cursor_y = host_pos.1;
+                let _mounted = sv.set_viewport_size([800.0, 450.0]);
+                let _synced = sv.sync_cursor_offset();
+                attempt
+            };
+
+        let real_app = rune::App::new(rune::AppSpec::new(
+            "c08-cursor-test",
+            (800.0, 600.0),
+            AppState::scene_devices,
+            crate::ui::view,
+        ));
+        let real_handle = real_app.handle();
+
+        let mut rt = rune::Runtime::new(
+            AppState::scene_devices(),
+            crate::ui::view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        let attempt =
+            setup_visible_viewer(&mut rt.state.devices.screen_viewer, "maybe", (0.2, 0.3));
+        let host_origin = rt.state.devices.screen_viewer.cursor_overlay_origin();
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            host_origin
+        );
+
+        let (tx, rx) = mpsc::channel::<DeviceTask>();
+        let tx = Arc::new(tx);
+        let wake_tx = Arc::downgrade(&tx);
+        attempt.set_reconcile_wake(Arc::new(move || {
+            if let Some(sender) = wake_tx.upgrade() {
+                drop(sender.send(DeviceTask::ReconcileCursor));
+            }
+        }));
+
+        // First move arms the deadline and wakes the worker once; extending sends zero extra wakes.
+        let base_us = plugged_in_media::now_monotonic_us() + 1_000_000;
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.8, 0.7, base_us);
+        let d1 = attempt.cursor_reconcile_deadline_us().unwrap();
+        assert_eq!(d1, base_us + 150_000);
+        assert!(matches!(rx.try_recv(), Ok(DeviceTask::ReconcileCursor)));
+        assert!(rx.try_recv().is_err());
+        assert_ne!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            host_origin
+        );
+
+        let t0 = now_monotonic();
+        let mut active = Some(Arc::clone(&attempt));
+        let mut posted: Vec<AppUpdateFn> = Vec::new();
+        let before = poll_cursor_reconcile_with(
+            &mut active,
+            true,
+            t0,
+            d1 - 10_000,
+            |_| panic!("unexpired deadline must not attempt claim"),
+            |u| posted.push(u),
+        );
+        assert_eq!(before, Some(t0 + Duration::from_micros(10_000)));
+        assert!(posted.is_empty());
+
+        // Deterministic Blocker 1 race: between reading expired D1 and CAS claim, a new pointer
+        // move extends the deadline to future D2 (with zero new wakeups since prev == D1 != 0).
+        // `poll_cursor_reconcile_with` must re-read D2 and schedule it instead of returning None.
+        let mut extended = false;
+        let rescheduled = poll_cursor_reconcile_with(
+            &mut active,
+            true,
+            t0,
+            d1,
+            |seen| {
+                assert_eq!(seen, d1);
+                if !extended {
+                    extended = true;
+                    rt.state
+                        .devices
+                        .screen_viewer
+                        .predict_pointer(0.85, 0.75, d1 + 10_000);
+                }
+            },
+            |u| posted.push(u),
+        );
+        let d2 = attempt.cursor_reconcile_deadline_us().unwrap();
+        assert_eq!(d2, d1 + 160_000);
+        assert_eq!(rescheduled, Some(t0 + Duration::from_micros(d2 - d1)));
+        assert!(posted.is_empty());
+        assert!(
+            rx.try_recv().is_err(),
+            "extending an already-armed deadline must not require an extra wake message"
+        );
+
+        let drain_updates = |rt: &mut rune::Runtime<AppState>, posted: &mut Vec<AppUpdateFn>| {
+            let mut any_rebuilt = false;
+            for update in posted.drain(..) {
+                let mut rebuilt = false;
+                let _stale = rt.update_if(|s, tx| {
+                    rebuilt = update(s, tx);
+                    rebuilt
+                });
+                any_rebuilt |= rebuilt;
+            }
+            any_rebuilt
+        };
+
+        // Once D2 elapses (zero on_stats, zero video callbacks, zero extra messages), the worker
+        // claims D2 and drains into the real Rune Runtime to reconcile cursor position & Live offset.
+        let after =
+            poll_cursor_reconcile_with(&mut active, true, t0, d2, |_| {}, |u| posted.push(u));
+        assert_eq!(after, None);
+        assert_eq!(attempt.cursor_reconcile_deadline_us(), None);
+        assert_eq!(posted.len(), 1);
+        assert!(
+            !drain_updates(&mut rt, &mut posted),
+            "position-only idle reconciliation must update Live offset without rebuilding view"
+        );
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.2, 0.3)
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            host_origin
+        );
+
+        // Cancellation before callback delivery: queued closure must be a no-op once cancelled.
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.9, 0.8, d2 + 10_000);
+        let d3 = attempt.cursor_reconcile_deadline_us().unwrap();
+        let predicted_origin = rt.state.devices.screen_viewer.cursor_offset.get();
+        let after_d3 =
+            poll_cursor_reconcile_with(&mut active, true, t0, d3, |_| {}, |u| posted.push(u));
+        assert_eq!(after_d3, None);
+        assert_eq!(posted.len(), 1);
+        attempt.cancel();
+        assert!(!drain_updates(&mut rt, &mut posted));
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.9, 0.8),
+            "cancelled attempt callback must not mutate viewer state after cancellation"
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            predicted_origin
+        );
+        assert_eq!(
+            poll_cursor_reconcile(&real_handle, &mut active, true, t0, d3 + 1_000),
+            None
+        );
+        assert!(active.is_none());
+
+        // Replacement attempt ownership: a stale queued closure from `first` must not touch
+        // `second`'s cursor state, while `second` reconciles cleanly on its own deadline.
+        let first =
+            setup_visible_viewer(&mut rt.state.devices.screen_viewer, "peer1", (0.15, 0.25));
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.75, 0.65, d3 + 20_000);
+        let d4 = first.cursor_reconcile_deadline_us().unwrap();
+        let mut active_first = Some(Arc::clone(&first));
+        assert_eq!(
+            poll_cursor_reconcile_with(
+                &mut active_first,
+                true,
+                t0,
+                d4,
+                |_| {},
+                |u| {
+                    posted.push(u);
+                }
+            ),
+            None
+        );
+        assert_eq!(posted.len(), 1);
+
+        let second = setup_visible_viewer(&mut rt.state.devices.screen_viewer, "peer2", (0.4, 0.4));
+        let second_host_origin = rt.state.devices.screen_viewer.cursor_overlay_origin();
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.6, 0.6, d4 + 10_000);
+        let second_pred_origin = rt.state.devices.screen_viewer.cursor_offset.get();
+        let d5 = second.cursor_reconcile_deadline_us().unwrap();
+
+        // Drain the stale `first` closure while `second` owns the UI: must be ignored.
+        assert!(!drain_updates(&mut rt, &mut posted));
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.6, 0.6)
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            second_pred_origin
+        );
+
+        // Now `second`'s own deadline reconciles cleanly.
+        let mut active_second = Some(Arc::clone(&second));
+        assert_eq!(
+            poll_cursor_reconcile_with(
+                &mut active_second,
+                true,
+                t0,
+                d5,
+                |_| {},
+                |u| {
+                    posted.push(u);
+                }
+            ),
+            None
+        );
+        assert_eq!(posted.len(), 1);
+        assert!(!drain_updates(&mut rt, &mut posted));
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.4, 0.4)
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            second_host_origin
+        );
+
+        // Real `poll_cursor_reconcile(&real_handle, ...)` smoke check and Weak sender disconnect.
+        second.arm_cursor_reconcile(d5 + 50_000);
+        assert_eq!(
+            poll_cursor_reconcile(&real_handle, &mut active_second, true, t0, d5 + 50_000),
+            None
+        );
+        assert_eq!(second.cursor_reconcile_deadline_us(), None);
+
+        // Weak wake sender never retains the channel once the strong sender is dropped.
+        let (weak_tx, weak_rx) = mpsc::channel::<DeviceTask>();
+        let weak_tx = Arc::new(weak_tx);
+        let weak_handle = Arc::downgrade(&weak_tx);
+        second.set_reconcile_wake(Arc::new(move || {
+            if let Some(sender) = weak_handle.upgrade() {
+                drop(sender.send(DeviceTask::ReconcileCursor));
+            }
+        }));
+        drop(weak_tx);
+        second.arm_cursor_reconcile(d5 + 90_000);
+        assert!(matches!(
+            weak_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        drop(tx);
+        while rx.try_recv().is_ok() {}
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

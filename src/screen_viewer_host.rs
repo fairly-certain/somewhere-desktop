@@ -47,6 +47,20 @@ impl SomewhereScreenHost {
         rtt.is_finite().then_some(rtt)
     }
 
+    fn reconcile_idle_cursor_if_due(&self, now_us: u64) {
+        if self.intentional_shutdown.load(Ordering::Acquire)
+            || self.attempt.cancelled()
+            || !self.attempt.claim_due_cursor_reconcile(now_us)
+        {
+            return;
+        }
+        let owner = Arc::clone(&self.attempt);
+        self.app.update_if(move |s, _tx| {
+            let sv = &mut s.devices.screen_viewer;
+            sv.owns(&owner) && sv.reconcile_idle_pointer(now_monotonic_us())
+        });
+    }
+
     pub(super) fn confirm_presented(&self, frame_id: u32, drawn: Instant, completed: Instant) {
         self.record_render(frame_id, |frames| {
             frames.complete(frame_id, drawn, completed)
@@ -58,7 +72,7 @@ impl SomewhereScreenHost {
         frame_id: u32,
         update: impl FnOnce(&mut crate::screen_viewer::presentation::Presentations) -> Option<u64>,
     ) {
-        let (at_us, first) = {
+        let (at_us, notify_visible) = {
             let mut receiver = self.attempt.receiver();
             if self.intentional_shutdown.load(Ordering::Acquire) || self.attempt.cancelled() {
                 return;
@@ -66,25 +80,28 @@ impl SomewhereScreenHost {
             let Some(at_us) = update(&mut receiver.frames) else {
                 return;
             };
-            (at_us, self.attempt.present(frame_id, at_us))
+            let was_occluded = self.attempt.set_occluded(false);
+            let first = self.attempt.present(frame_id, at_us);
+            (at_us, first || was_occluded)
         };
+        self.presentation_error_reported
+            .store(false, Ordering::Release);
         if let Some(viewer) = self.viewer.load().as_deref() {
             viewer.frame_presented(frame_id, at_us);
         }
-        if !first {
+        self.reconcile_idle_cursor_if_due(at_us);
+        if !notify_visible {
             return;
         }
         let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
-            let sv = &mut s.devices.screen_viewer;
-            if sv.owns(&owner) {
-                sv.connecting = false;
-                sv.status_label = "Live".into();
-                sv.frames_rendered = sv.frames_rendered.max(1);
-                sv.waiting_hint = None;
-            }
+            s.mark_screen_viewer_visible_frame_presented(&owner);
         });
     }
+}
+
+fn stats_indicate_media_progress(stats: &SessionStats) -> bool {
+    stats.frames_rendered > 0
 }
 
 impl ScreenShareHost for SomewhereScreenHost {
@@ -122,6 +139,9 @@ impl ScreenShareHost for SomewhereScreenHost {
         drop(bridge);
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return FramePresentation::default();
+        }
+        if let Some(start_us) = push_start {
+            self.reconcile_idle_cursor_if_due(start_us);
         }
         match push_result {
             Ok(res) => {
@@ -169,10 +189,14 @@ impl ScreenShareHost for SomewhereScreenHost {
                 {
                     let msg = format!("Video presentation failed: {e}");
                     eprintln!("[somewhere-desktop] {msg}");
+                    let emitted_before_present = !self.attempt.has_presented();
                     let owner = Arc::clone(&self.attempt);
                     self.app.update(move |s, _tx| {
                         let sv = &mut s.devices.screen_viewer;
-                        if sv.owns(&owner) {
+                        if sv.owns(&owner)
+                            && !(emitted_before_present
+                                && (owner.has_presented() || sv.first_visible_frame_presented()))
+                        {
                             sv.error = Some(msg);
                         }
                     });
@@ -205,14 +229,21 @@ impl ScreenShareHost for SomewhereScreenHost {
         self.attempt.connected();
         let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
-            let sv = &mut s.devices.screen_viewer;
-            if sv.owns(&owner) {
-                sv.active = true;
-                if sv.frames_rendered == 0 && owner.first_frame().decoded_us.is_none() {
-                    sv.connecting = true;
-                    sv.status_label = "Waiting for video".into();
+            let owned = {
+                let sv = &mut s.devices.screen_viewer;
+                if sv.owns(&owner) {
+                    sv.active = true;
+                    if sv.frames_rendered == 0 && owner.first_frame().decoded_us.is_none() {
+                        sv.connecting = true;
+                        sv.status_label = "Waiting for video".into();
+                    }
+                    true
+                } else {
+                    false
                 }
-                sv.error = None;
+            };
+            if owned {
+                s.clear_screen_viewer_error(&owner);
             }
         });
     }
@@ -253,6 +284,9 @@ impl ScreenShareHost for SomewhereScreenHost {
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return;
         }
+        if stats_indicate_media_progress(&stats) {
+            let _first_media = self.attempt.record_media_progress(now_monotonic_us());
+        }
         // The live carrier (`IrohRelay`, DERP …) wins over the transport-discovery label once
         // the media leg reports one.
         let live_route = self
@@ -290,13 +324,14 @@ impl ScreenShareHost for SomewhereScreenHost {
             SessionLinkStatus::IdleSkipping => "Idle",
             SessionLinkStatus::Degraded => "Degraded",
         };
+        let emitted_before_present = !self.attempt.has_presented();
         let owner = Arc::clone(&self.attempt);
         self.app.update_if(move |s, _tx| {
             let sv = &mut s.devices.screen_viewer;
             if !sv.owns(&owner) {
                 return false;
             }
-            sv.reconcile_idle_pointer(now_monotonic_us());
+            let cursor_rebuilt = sv.reconcile_idle_pointer(now_monotonic_us());
             // A decoder submission or a warm-up count cannot open the input gate.
             if sv.frames_rendered > 0 {
                 // An older waiting tick can arrive after the only frame of a static screen.
@@ -341,12 +376,16 @@ impl ScreenShareHost for SomewhereScreenHost {
                     || lower.contains("failed")
                     || lower.contains("timed out")
                 {
-                    sv.error = Some(note);
+                    if !(emitted_before_present
+                        && (owner.has_presented() || sv.first_visible_frame_presented()))
+                    {
+                        sv.error = Some(note);
+                    }
                 } else if sv.frames_rendered == 0 {
                     sv.waiting_hint = Some(note);
                 }
             }
-            sv.should_rebuild_telemetry(receiver_snapshot, stored)
+            cursor_rebuilt || sv.should_rebuild_telemetry(receiver_snapshot, stored)
         });
     }
 
@@ -431,9 +470,10 @@ impl ScreenShareHost for SomewhereScreenHost {
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return;
         }
+        let emitted_before_present = !self.attempt.has_presented();
         let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
-            s.apply_screen_viewer_notice(&owner, message);
+            s.apply_screen_viewer_notice_for_phase(&owner, message, emitted_before_present);
         });
     }
 }
@@ -636,5 +676,170 @@ mod tests {
             .reset(Some("Disconnected from remote screen host".into()));
         assert!(!state.devices.screen_viewer.connecting);
         assert!(!state.devices.screen_viewer.active);
+    }
+
+    fn test_screen_host(
+        attempt: Arc<crate::screen_viewer::attempt::Attempt>,
+    ) -> SomewhereScreenHost {
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-host",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        SomewhereScreenHost {
+            recorder: Arc::new(SessionFlightRecorder::new(
+                "viewer",
+                Arc::clone(plugged_in_session::StressController::global()),
+            )),
+            viewer: Arc::new(ArcSwapOption::empty()),
+            surface: NativeSurface::new(),
+            bridge: Mutex::new(RuneVideoBridge::without_wgpu()),
+            app: app.handle(),
+            intentional_shutdown: Arc::new(AtomicBool::new(false)),
+            pending_cursor: Arc::new(Mutex::new(None)),
+            cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
+            attempt,
+            latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
+            presentation_error_reported: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn c08_zero_frame_stats_never_suspend_first_media_watchdog() {
+        let attempt = Arc::new(crate::screen_viewer::attempt::Attempt::new(
+            "display".into(),
+            true,
+        ));
+        let host = test_screen_host(Arc::clone(&attempt));
+        let t0 = crate::backend::test_now_monotonic();
+        let mut watchdog = crate::backend::StartupWatchdog::default();
+        watchdog.arm(Arc::clone(&attempt), t0);
+
+        for status in [
+            SessionLinkStatus::Waiting,
+            SessionLinkStatus::Live,
+            SessionLinkStatus::IdleSkipping,
+            SessionLinkStatus::Degraded,
+        ] {
+            let stats = SessionStats {
+                status,
+                frames_rendered: 0,
+                ..SessionStats::default()
+            };
+            assert!(
+                !stats_indicate_media_progress(&stats),
+                "zero-frame {status:?} stats must not indicate media progress"
+            );
+            host.on_stats(stats);
+        }
+        assert!(!attempt.has_media_progress());
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(34), true),
+            crate::backend::WatchdogAction::WaitUntil(at)
+                if at == t0 + crate::backend::FIRST_MEDIA_TIMEOUT
+        ));
+        assert!(matches!(
+            watchdog.poll(t0 + crate::backend::FIRST_MEDIA_TIMEOUT, true),
+            crate::backend::WatchdogAction::TimedOut(timed_out) if Arc::ptr_eq(&timed_out, &attempt)
+        ));
+
+        // Positive frame counts do indicate active media progress and suspend the watchdog.
+        for status in [
+            SessionLinkStatus::Degraded,
+            SessionLinkStatus::IdleSkipping,
+            SessionLinkStatus::Live,
+        ] {
+            let active = SessionStats {
+                status,
+                frames_rendered: 1,
+                ..SessionStats::default()
+            };
+            assert!(stats_indicate_media_progress(&active));
+        }
+    }
+
+    #[test]
+    fn c08_failed_push_frame_times_out_at_35s_while_accepted_push_survives_45s_occluded() {
+        use plugged_in_media::{ColorMatrix, FrameBacking, Nv12Buffer, PixelFormat};
+
+        // Persistent `bridge.push_frame` failure before first presentation must NOT suspend the
+        // startup watchdog: it still times out cleanly at 35 s.
+        let failing_attempt = Arc::new(crate::screen_viewer::attempt::Attempt::new(
+            "display".into(),
+            true,
+        ));
+        let failing_host = test_screen_host(Arc::clone(&failing_attempt));
+        let t0 = crate::backend::test_now_monotonic();
+        let mut failing_watchdog = crate::backend::StartupWatchdog::default();
+        failing_watchdog.arm(Arc::clone(&failing_attempt), t0);
+
+        for frame_id in 1..=5_u32 {
+            // Mismatched dimensions (4x4 frame with 2x2 NV12 planes) deterministically force
+            // `RuneVideoBridge::push_frame` -> `NativeSurface::push_bytes` to return `Err`.
+            let bad_frame = VideoFrame {
+                frame_id,
+                width: 4,
+                height: 4,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: frame_id == 1,
+                capture_ts_us: 100,
+                decode_done_us: 200,
+                backing: FrameBacking::CpuNv12(Nv12Buffer::new(2, 2, ColorMatrix::Bt709Full)),
+            };
+            let pres = failing_host.on_video_frame(&bad_frame, false);
+            assert!(!pres.presented);
+        }
+        assert!(failing_attempt.first_frame().decoded_us.is_some());
+        assert!(!failing_attempt.has_submitted());
+        assert!(!failing_attempt.has_media_progress());
+        assert!(failing_attempt.waiting_message().contains("submit"));
+        assert!(matches!(
+            failing_watchdog.poll(t0 + Duration::from_secs(34), true),
+            crate::backend::WatchdogAction::WaitUntil(at)
+                if at == t0 + crate::backend::FIRST_MEDIA_TIMEOUT
+        ));
+        assert!(matches!(
+            failing_watchdog.poll(t0 + crate::backend::FIRST_MEDIA_TIMEOUT, true),
+            crate::backend::WatchdogAction::TimedOut(timed_out)
+                if Arc::ptr_eq(&timed_out, &failing_attempt)
+        ));
+
+        // Healthy occluded stream where `bridge.push_frame` succeeds without compositor
+        // `confirm_presented` suspends the startup watchdog past 45 s.
+        let occluded_attempt = Arc::new(crate::screen_viewer::attempt::Attempt::new(
+            "display".into(),
+            true,
+        ));
+        assert!(!occluded_attempt.set_occluded(true));
+        let occluded_host = test_screen_host(Arc::clone(&occluded_attempt));
+        let mut occluded_watchdog = crate::backend::StartupWatchdog::default();
+        occluded_watchdog.arm(Arc::clone(&occluded_attempt), t0);
+
+        let good_frame = VideoFrame {
+            frame_id: 1,
+            width: 4,
+            height: 4,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 100,
+            decode_done_us: 200,
+            backing: FrameBacking::CpuNv12(Nv12Buffer::new(4, 4, ColorMatrix::Bt709Full)),
+        };
+        let pres = occluded_host.on_video_frame(&good_frame, false);
+        assert!(pres.presented);
+        assert!(occluded_attempt.has_submitted());
+        assert!(occluded_attempt.has_media_progress());
+        assert!(!occluded_attempt.has_presented());
+        assert!(matches!(
+            occluded_watchdog.poll(t0 + crate::backend::FIRST_MEDIA_TIMEOUT, true),
+            crate::backend::WatchdogAction::Suspended
+        ));
+        assert!(matches!(
+            occluded_watchdog.poll(t0 + Duration::from_secs(45), true),
+            crate::backend::WatchdogAction::Suspended
+        ));
     }
 }
