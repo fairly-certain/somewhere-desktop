@@ -128,6 +128,24 @@ pub(crate) struct MachineEndpointInfo {
     pub(crate) access: String,
 }
 
+/// An attached device as observed by the machine owner.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct MachineEmulatorInfo {
+    pub(crate) id: String,
+    pub(crate) platform: String,
+    pub(crate) serial: String,
+    pub(crate) boot_id: String,
+    pub(crate) state: String,
+    pub(crate) headless: bool,
+    pub(crate) controller: String,
+    pub(crate) adb_port: Option<std::num::NonZeroU16>,
+    pub(crate) stream_port: Option<std::num::NonZeroU16>,
+    pub(crate) app_package: Option<String>,
+    pub(crate) apk_sha256: Option<String>,
+    pub(crate) js_revision: Option<String>,
+    pub(crate) updated_at: Option<String>,
+}
+
 /// One machine row folded from the `machines` View.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MachineInfo {
@@ -156,6 +174,7 @@ pub(crate) struct MachineInfo {
     pub(crate) frontend_url: Option<String>,
     pub(crate) mis_url: Option<String>,
     pub(crate) endpoints: Vec<MachineEndpointInfo>,
+    pub(crate) emulators: Vec<MachineEmulatorInfo>,
     pub(crate) preview_capable: bool,
 }
 

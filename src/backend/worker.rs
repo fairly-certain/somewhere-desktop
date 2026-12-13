@@ -11,8 +11,7 @@ use crate::backend::listeners::RawLogListener;
 use crate::backend::repair;
 use crate::backend::worker_submit::{clear_pending_submit, handle_submit_intent};
 use crate::backend::{
-    BackendCommand, apply_view_page, apply_view_page_scoped, probe_and_refresh, push_notice,
-    update_operation_record, views,
+    BackendCommand, apply_view_page, apply_view_page_scoped, probe_and_refresh, push_notice, views,
 };
 use crate::model::DaemonStatus;
 use crate::state::AppState;
@@ -278,6 +277,10 @@ pub(crate) fn run_worker(
                     summary,
                 );
             }
+            BackendCommand::ViewEmulator(request) => {
+                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                super::emulator::start(core, &app, &worker_tx, &mut op_subs, *request);
+            }
             BackendCommand::SubmitIntent {
                 capability,
                 arguments_json,
@@ -371,15 +374,7 @@ pub(crate) fn run_worker(
                 if let Some(core) =
                     ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    match core.cancel(operation.clone()) {
-                        Ok(status) => {
-                            if let Some(op) = status.operation {
-                                update_operation_record(&app, &op);
-                            }
-                            push_notice(&app, "Cancel requested".into(), false);
-                        }
-                        Err(err) => push_notice(&app, format!("Cancel failed: {err}"), true),
-                    }
+                    super::worker_submit::cancel(&core, &app, operation);
                 }
             }
             BackendCommand::UndoOperation { operation } => {

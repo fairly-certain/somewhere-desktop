@@ -69,10 +69,23 @@ fn machine_list_row(
         meta.push_str(&act.pill);
     }
 
+    let mut info = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(&m.name).font(p.k.ty.mono).color(p.text()).truncate())
+        .child(text(meta).font(p.k.ty.small).color(p.muted()).truncate());
+    let mut label = format!("Select machine {} on {}", m.name, host_label);
+    if let Some(badge) = super::machine_emulators::badge(m) {
+        label.push_str(&format!(", {badge}"));
+        info = info.child(
+            row().child(neutral_badge(&badge, p).key(format!("emulator-badge-{unique_key}"))),
+        );
+    }
     row()
         .key(format!("machine-row-{unique_key}"))
         .role("button")
-        .label(format!("Select machine {} on {}", m.name, host_label))
+        .label(label)
         .focusable(true)
         .focus_selected(selected)
         .focus_ring(2.0, 1.0, p.focus_ring())
@@ -87,6 +100,10 @@ fn machine_list_row(
         .border(1.0, border)
         .on_press(move |s: &mut AppState| {
             s.selected_machine = Some(target.clone());
+            s.interactive_emulator = None;
+            if s.current_machine().is_some_and(|m| !m.emulators.is_empty()) {
+                s.machine_tab = MachineDetailTab::Access;
+            }
             s.confirm_action = None;
         })
         .on_key(
@@ -103,14 +120,7 @@ fn machine_list_row(
             },
         )
         .child(selection_bar(selected, p))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(&m.name).font(p.k.ty.mono).color(p.text()).truncate())
-                .child(text(meta).font(p.k.ty.small).color(p.muted()).truncate()),
-        )
+        .child(info)
         .child(state_pill)
 }
 

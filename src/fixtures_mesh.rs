@@ -120,6 +120,7 @@ impl AppState {
                 frontend_url: None,
                 mis_url: None,
                 endpoints: Vec::new(),
+                emulators: Vec::new(),
                 preview_capable: false,
             },
             MachineInfo {
@@ -149,6 +150,7 @@ impl AppState {
                     url: "http://ios-runner.michels-macbook-pro.sw.localhost:3000/".into(),
                     access: "tailnet_ingress".into(),
                 }],
+                emulators: Vec::new(),
                 preview_capable: false,
             },
             MachineInfo {
@@ -178,6 +180,7 @@ impl AppState {
                     url: "https://web-us-3000.boat.dev".into(),
                     access: "resolve".into(),
                 }],
+                emulators: Vec::new(),
                 preview_capable: true,
             },
             MachineInfo {
@@ -207,6 +210,7 @@ impl AppState {
                     url: "http://eu-sandbox.sw.localhost:5173/".into(),
                     access: "local_cloud_ingress".into(),
                 }],
+                emulators: Vec::new(),
                 preview_capable: true,
             },
         ];

@@ -44,6 +44,7 @@ impl AppState {
                 frontend_url: Some("http://int-9313.localhost:30000/".into()),
                 mis_url: Some("http://int-9313.localhost:8080/mis/".into()),
                 endpoints: Vec::new(),
+                emulators: Vec::new(),
                 preview_capable: false,
             },
             MachineInfo {
@@ -68,6 +69,7 @@ impl AppState {
                 frontend_url: None,
                 mis_url: None,
                 endpoints: Vec::new(),
+                emulators: Vec::new(),
                 preview_capable: false,
             },
             MachineInfo {
@@ -97,6 +99,7 @@ impl AppState {
                     url: "https://sbx04-3000.boat.dev".into(),
                     access: "resolve".into(),
                 }],
+                emulators: Vec::new(),
                 preview_capable: true,
             },
         ];

@@ -10,6 +10,7 @@ mod devices_screen_hud;
 mod devices_screen_input;
 mod icons;
 mod machine_controls;
+mod machine_emulators;
 mod machine_ingress;
 mod machine_logs;
 mod machine_tabs;
@@ -193,6 +194,47 @@ mod tests {
     use crate::prefs::AutoApproveMode;
     use crate::state::{ConfirmAction, MachineDetailTab, Section};
     use rune::{Env, Mods, Runtime};
+
+    #[test]
+    fn mobile_fleet_exposes_trusted_viewer_and_forwards_the_selected_device() {
+        let mut rt = Runtime::new(
+            AppState::scene_machines_mobile(),
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let tree = rt.accessibility_tree();
+        for label in [
+            "Android · ready",
+            "Android · booting",
+            "Emulators",
+            "Trusted-operator preview",
+            "View Screen",
+            "View-only",
+            "Interactive control",
+        ] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label().is_some_and(|l| l.contains(label))),
+                "missing AccessKit label {label}"
+            );
+        }
+        assert!(
+            rt.find("emulator-badge-dmn_01mac:boat/android-01")
+                .is_some()
+        );
+        assert!(rt.find("machine-emulators").is_some());
+        assert!(rt.state.interactive_emulator.is_none());
+        click(&mut rt, "emulator-view-0");
+        let op = rt.state.operations.first().expect("viewer forward");
+        assert_eq!(op.capability, sw_names::MACHINE_FORWARD_V1);
+        assert_eq!(op.machine.as_deref(), Some("dmn_01mac:boat/android-01"));
+        assert_eq!(op.forward_port, Some(5555));
+        click(&mut rt, "emulator-view-0");
+        assert_eq!(rt.state.operations.len(), 1, "reuse the existing forward");
+    }
 
     fn click(rt: &mut Runtime<AppState>, key: &str) {
         let (x, y) = rt
@@ -1626,9 +1668,10 @@ mod tests {
         };
 
         type SceneFactory = (&'static str, fn() -> AppState);
-        let scenes: [SceneFactory; 19] = [
+        let scenes: [SceneFactory; 20] = [
             ("overview", AppState::scene_overview),
             ("machines", AppState::scene_machines),
+            ("machines-mobile", AppState::scene_machines_mobile),
             ("machines-controls", AppState::scene_machines_controls),
             ("federated-mesh", AppState::scene_federated_mesh),
             ("vpn", AppState::scene_vpn),

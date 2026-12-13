@@ -7,6 +7,7 @@ mod custody;
 pub(crate) mod decode;
 pub(crate) mod decode_ingress;
 mod devices;
+mod emulator;
 mod listeners;
 mod network;
 pub(crate) mod repair;
@@ -64,6 +65,7 @@ pub(crate) enum BackendCommand {
     EnableLocalRuntime {
         kind: String,
     },
+    ViewEmulator(Box<crate::emulator_viewer::Request>),
     SubmitIntent {
         capability: String,
         arguments_json: String,

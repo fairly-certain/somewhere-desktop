@@ -775,6 +775,7 @@ mod tests {
                 url: "https://app-3000.boat.dev".into(),
                 access: "resolve".into(),
             }],
+            emulators: Vec::new(),
             preview_capable: true,
         };
         let mac_local = MachineInfo {
@@ -799,6 +800,7 @@ mod tests {
             frontend_url: None,
             mis_url: None,
             endpoints: Vec::new(),
+            emulators: Vec::new(),
             preview_capable: false,
         };
 

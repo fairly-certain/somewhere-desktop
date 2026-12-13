@@ -72,6 +72,8 @@ pub(crate) struct AppState {
     /// Open state for the header workspace dropdown when too many workspaces exist for segments.
     pub(crate) workspace_select_open: bool,
     pub(crate) show_advanced_forward: bool,
+    pub(crate) interactive_emulator: Option<crate::emulator_viewer::Target>,
+    pub(crate) viewing_emulators: BTreeSet<crate::emulator_viewer::Target>,
 
     pub(crate) vpn_age_ms: u64,
     pub(crate) vpn_profiles: Vec<VpnProfileItem>,
@@ -173,6 +175,8 @@ impl Default for AppState {
             workspace_filter: None,
             workspace_select_open: false,
             show_advanced_forward: false,
+            interactive_emulator: None,
+            viewing_emulators: BTreeSet::new(),
             vpn_age_ms: 0,
             vpn_profiles: Vec::new(),
             vpn_profile_form: VpnProfileForm::default(),

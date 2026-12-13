@@ -10,10 +10,12 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod emulator_viewer;
 mod errors;
 mod fixtures;
 mod fixtures_devices;
 mod fixtures_mesh;
+mod fixtures_mobile;
 mod fixtures_updates;
 mod fleet;
 mod format;
@@ -74,6 +76,9 @@ fn main() {
     spec.scenes = &[
         ("overview", |s| *s = AppState::scene_overview()),
         ("machines", |s| *s = AppState::scene_machines()),
+        ("machines-mobile", |s| {
+            *s = AppState::scene_machines_mobile()
+        }),
         ("machines-controls", |s| {
             *s = AppState::scene_machines_controls()
         }),

@@ -70,7 +70,7 @@ pub(super) fn handle_submit_intent(
     forward_port: Option<u16>,
     open_when_ready: bool,
     enrollment_keys: Option<(String, String)>,
-) {
+) -> Option<(String, bool)> {
     let clear_machine = machine.clone();
     let is_vpn = capability.starts_with("vpn.");
     match core.submit_in_context(
@@ -205,6 +205,7 @@ pub(super) fn handle_submit_intent(
                         apply_ingress_operation_update(s, ingress_update);
                     });
                     if !op.terminal {
+                        let accepted = (op.id.clone(), sub.new_operation);
                         let listener = Arc::new(OpListener::new(
                             op.id.clone(),
                             app.clone(),
@@ -214,6 +215,7 @@ pub(super) fn handle_submit_intent(
                         if let Ok(page) = views::read_full_view(core, "decisions", None) {
                             apply_view_page(app, "decisions", None, page);
                         }
+                        return Some(accepted);
                     } else {
                         probe_and_refresh(core, app);
                     }
@@ -247,6 +249,7 @@ pub(super) fn handle_submit_intent(
             );
         }
     }
+    None
 }
 
 pub(super) fn clear_pending_submit(
@@ -281,4 +284,16 @@ pub(super) fn clear_pending_submit(
             s.vpn_discover.scanning = false;
         }
     });
+}
+
+pub(super) fn cancel(core: &Core, app: &AppHandle<AppState>, operation: String) {
+    match core.cancel(operation) {
+        Ok(status) => {
+            if let Some(op) = status.operation {
+                super::update_operation_record(app, &op);
+            }
+            push_notice(app, "Cancel requested".into(), false);
+        }
+        Err(err) => push_notice(app, format!("Cancel failed: {err}"), true),
+    }
 }

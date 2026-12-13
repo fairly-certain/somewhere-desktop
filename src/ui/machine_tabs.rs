@@ -448,10 +448,11 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         }
     }
 
-    let mut stack = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(METRICS.gap_md)
+    let mut stack = col().w_full().min_w(0.0).gap(METRICS.gap_md);
+    if !m.emulators.is_empty() {
+        stack = stack.child(super::machine_emulators::section(state, m, p));
+    }
+    stack = stack
         .child(url_card)
         .child(machine_ingress::shares_card(state, m, p));
     if is_local || state.active_persona_for(m).is_some() {

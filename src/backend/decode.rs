@@ -3,13 +3,14 @@
 //! Decoders read contract fields defensively so forward-compatible fields added by newer
 //! daemon builds never break decoding and unknown interaction kinds stay safely read-only.
 
+use serde::Deserialize as _;
 use serde_json::Value;
 use sw_client_core::{OperationRecord, ViewPage};
 
 use crate::model::{
     DaemonInfoView, DecisionInteraction, DecisionItem, InteractionKindView, IssueItem, LogLine,
-    MachineCoverageWarning, MachineEndpointInfo, MachineInfo, ProviderItem, ReadinessFix,
-    ReadinessStep,
+    MachineCoverageWarning, MachineEmulatorInfo, MachineEndpointInfo, MachineInfo, ProviderItem,
+    ReadinessFix, ReadinessStep,
 };
 
 fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -63,6 +64,48 @@ pub(crate) fn decode_daemon(page: &ViewPage) -> Option<DaemonInfoView> {
         cached: page.cached,
         age_ms: page.age_ms,
     })
+}
+
+fn decode_emulator(value: &Value) -> Option<MachineEmulatorInfo> {
+    let mut device = MachineEmulatorInfo::deserialize(value).ok()?;
+    let valid_id = |s: &str| {
+        s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    };
+    for opt in [
+        &mut device.app_package,
+        &mut device.apk_sha256,
+        &mut device.js_revision,
+        &mut device.updated_at,
+    ] {
+        if opt.as_deref().is_some_and(str::is_empty) {
+            *opt = None;
+        }
+    }
+    let labels = [
+        &device.app_package,
+        &device.apk_sha256,
+        &device.js_revision,
+        &device.updated_at,
+    ];
+    (!device.id.is_empty()
+        && valid_id(&device.id)
+        && !device.serial.is_empty()
+        && valid_id(&device.serial)
+        && (device.state != "ready" || !device.boot_id.is_empty())
+        && valid_id(&device.boot_id)
+        && labels
+            .into_iter()
+            .flatten()
+            .all(|s| s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
+        && matches!(device.platform.as_str(), "android" | "ios")
+        && matches!(device.controller.as_str(), "agent" | "human" | "idle")
+        && matches!(
+            device.state.as_str(),
+            "booting" | "adb_ready" | "ready" | "degraded" | "stopped"
+        ))
+    .then_some(device)
 }
 
 /// Decodes a `machines` View page into sorted `MachineInfo` rows.
@@ -168,6 +211,14 @@ pub(crate) fn decode_machines(page: &ViewPage) -> Vec<MachineInfo> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            emulators: current
+                .get("emulators")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(32)
+                .filter_map(decode_emulator)
+                .collect(),
             preview_capable: bool_at(current, &["preview_capable"]).unwrap_or(false),
         });
     }
@@ -553,6 +604,9 @@ pub(crate) fn decode_operation_details(op: &OperationRecord) -> OperationDetails
         str_at(&val, &["result", "listen_host"]),
         u64_at(&val, &["result", "listen_port"]),
     ) {
+        (Some(host), Some(port)) if val["result"]["raw_tcp"] == true => {
+            Some(format!("{host}:{port}"))
+        }
         (Some(host), Some(port)) => Some(format!("http://{host}:{port}/")),
         _ => None,
     };
@@ -576,6 +630,55 @@ pub(crate) fn decode_operation_details(op: &OperationRecord) -> OperationDetails
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emulator_decode_is_per_entry_and_optional() {
+        use serde_json::json;
+        let mut page = sample_page("machines", "kernel-view-machines.json");
+        assert!(
+            decode_machines(&page)
+                .iter()
+                .all(|m| m.emulators.is_empty())
+        );
+        let valid = json!({"id":"emu-1","platform":"android","serial":"emulator-5554",
+            "boot_id":"abc","state":"ready","headless":true,"controller":"agent","adb_port":5555,
+            "app_package":"com.example.app","future":42,"stream_port":null});
+        for (field, bad) in [
+            ("serial", json!("bad\nserial")),
+            ("adb_port", json!(0)),
+            ("adb_port", json!(65536)),
+            ("state", json!("maybe")),
+            ("controller", json!("root")),
+            ("platform", json!("other")),
+            ("boot_id", json!("")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = bad;
+            page.body = json!({"rows":[{"current":{"machine":"boat/a", "emulators":[invalid, null, {}, valid]}},
+                {"current":{"machine":"boat/b", "emulators":"bad"}}]}).to_string();
+            let machines = decode_machines(&page);
+            assert_eq!(machines.len(), 2);
+            assert_eq!(machines[0].emulators.len(), 1);
+            let device = &machines[0].emulators[0];
+            assert_eq!(device.adb_port.map(u16::from), Some(5555));
+            assert_eq!(device.app_package.as_deref(), Some("com.example.app"));
+            assert!(machines[1].emulators.is_empty());
+        }
+        let booting = json!({"id":"emu-5554","platform":"android","serial":"emulator-5554",
+            "boot_id":"","state":"booting","headless":true,"controller":"idle","adb_port":5555,
+            "stream_port":null,"app_package":"","apk_sha256":"","js_revision":"",
+            "updated_at":"2026-12-13T02:00:00Z"});
+        page.body =
+            json!({"rows":[{"current":{"machine":"boat/c","emulators":[booting]}}]}).to_string();
+        let machines = decode_machines(&page);
+        assert_eq!(machines[0].emulators.len(), 1);
+        let device = &machines[0].emulators[0];
+        assert_eq!(device.state, "booting");
+        assert!(device.boot_id.is_empty());
+        assert_eq!(device.app_package, None);
+        assert_eq!(device.apk_sha256, None);
+        assert_eq!(device.js_revision, None);
+    }
 
     fn sample_page(name: &str, file: &str) -> ViewPage {
         let path = format!(
