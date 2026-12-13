@@ -110,22 +110,30 @@ fn run(app: &AppHandle<AppState>, focus: bool) -> Result<(), &'static str> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Project the existing recorder only after Stop. Omit free-form error details.
+    // Some decoder failures have no frame ID. Keep those unassigned.
+    let mut drops = Vec::new();
     let frames = owner.benchmark.hub.get().map(|hub| {
         hub.flight_recorder()
             .to_trace_events("")
             .into_iter()
-            .filter(|e| {
-                matches!(
-                    e.event,
-                    TraceEventKind::FrameViewer { .. }
-                        | TraceEventKind::FramePresent { .. }
-                        | TraceEventKind::ClockSync { .. }
-                )
+            .filter(|e| match &e.event {
+                TraceEventKind::FrameViewer { .. }
+                | TraceEventKind::FramePresent { .. }
+                | TraceEventKind::ClockSync { .. } => true,
+                TraceEventKind::DropEvent {
+                    frame_id, stage, ..
+                } => {
+                    drops.push(json!({"ts_us":e.ts_us,"frame_id":frame_id,"stage":stage}));
+                    false
+                }
+                _ => false,
             })
             .collect::<Vec<_>>()
     });
     emit(
-        json!({"attempt":owner.snapshot(),"terminal":owner.benchmark.finished.get(),"frames":frames,"markers":result.as_ref().ok()}),
+        json!({"attempt":owner.snapshot(),"terminal":owner.benchmark.finished.get(),
+               "frames":frames,"drops":drops,"markers":result.as_ref().ok()}),
     );
     result.map(|_| ())
 }
