@@ -1,6 +1,6 @@
 //! A stream owns its forward, socket and decoder. Only this worker writes to the socket.
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -13,10 +13,11 @@ use plugged_in_media::now_monotonic_us;
 use rune::AppHandle;
 use sw_client_core::{Core, Outcome, Subscription};
 
-use super::{BackendCommand, emulator::wait_for_forward, worker_submit::handle_submit_intent};
+use super::{BackendCommand, emulator::live_forward, worker_submit::handle_submit_intent};
 use crate::emulator_stream::{
     Control, Mode, Request,
     wire::{self, Frame},
+    ws,
 };
 use crate::state::AppState;
 
@@ -138,7 +139,7 @@ fn finish(app: &AppHandle<AppState>, request: &Request, message: String) {
 }
 
 fn launch(forward: &Forward, app: &AppHandle<AppState>, request: &Request) -> Result<(), String> {
-    let port = wait_for_forward(&forward.core, app, &forward.id, &request.target, || {
+    let endpoint = live_forward(&forward.core, app, &forward.id, &request.target, || {
         request.stopped()
     })?;
     let owner = request.stop.clone();
@@ -164,12 +165,9 @@ fn launch(forward: &Forward, app: &AppHandle<AppState>, request: &Request) -> Re
     if !available || request.stopped() {
         return Err("Emulator changed. Refresh before viewing.".into());
     }
-    let socket = TcpStream::connect_timeout(
-        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        Duration::from_millis(500),
-    )
-    .map_err(|e| format!("Cannot connect to the emulator stream: {e}"))?;
-    run(socket, app, request).map_err(|e| format!("Emulator stream: {e}"))
+    let socket = TcpStream::connect_timeout(&endpoint.addr, Duration::from_millis(500))
+        .map_err(|e| format!("Cannot connect to the emulator stream: {e}"))?;
+    run(socket, endpoint.raw_tcp, app, request).map_err(|e| format!("Emulator stream: {e}"))
 }
 
 // Preserve partial reads across socket timeouts. Input and asynchronous decoder output
@@ -214,7 +212,8 @@ impl<F> Write for Pump<'_, F> {
 
 struct Connection {
     socket: TcpStream,
-    writer: TcpStream,
+    writer: Box<dyn Write>,
+    websocket: Option<ws::State>,
     grant: wire::Grant,
     controls: mpsc::Receiver<Control>,
 }
@@ -230,26 +229,39 @@ fn check_open(request: &Request) -> io::Result<()> {
 impl Connection {
     fn open(
         mut socket: TcpStream,
+        raw_tcp: bool,
         request: &Request,
     ) -> io::Result<(Self, mpsc::SyncSender<Control>)> {
         check_open(request)?;
         socket.set_nodelay(true)?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         socket.set_read_timeout(Some(Duration::from_millis(12)))?;
-        let grant = wire::handshake(
-            &mut Pump {
-                reader: &mut socket,
-                tick: || check_open(request),
-                started: now_monotonic_us(),
-                timeout_us: 5_000_000,
-            },
-            request.mode,
-            &request.target.boot,
-        )?;
+        let mut websocket = (!raw_tcp).then(ws::State::default);
+        let writer = socket.try_clone()?;
+        let mut pump = Pump {
+            reader: &mut socket,
+            tick: || check_open(request),
+            started: now_monotonic_us(),
+            timeout_us: 15_000_000,
+        };
+        let (grant, writer): (_, Box<dyn Write>) = if let Some(state) = &mut websocket {
+            let port = pump.reader.peer_addr()?.port();
+            ws::upgrade(&mut pump, port)?;
+            let grant = wire::handshake(
+                &mut ws::Stream(pump, state),
+                request.mode,
+                &request.target.boot,
+            )?;
+            (grant, Box::new(ws::Writer(writer)))
+        } else {
+            let grant = wire::handshake(&mut pump, request.mode, &request.target.boot)?;
+            (grant, Box::new(writer))
+        };
         let (tx, controls) = mpsc::sync_channel(128);
         Ok((
             Self {
-                writer: socket.try_clone()?,
+                writer,
+                websocket,
                 socket,
                 grant,
                 controls,
@@ -263,7 +275,7 @@ impl Connection {
         request: &Request,
         mut poll: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Frame> {
-        let frame = wire::read_frame(&mut Pump {
+        let mut pump = Pump {
             reader: &mut self.socket,
             started: now_monotonic_us(),
             timeout_us: 30_000_000,
@@ -274,7 +286,11 @@ impl Connection {
                 }
                 poll()
             },
-        })?;
+        };
+        let frame = match &mut self.websocket {
+            Some(state) => wire::read_frame(&mut ws::Stream(pump, state)),
+            None => wire::read_frame(&mut pump),
+        }?;
         if let Frame::State(state) = &frame
             && state.controller != "human"
         {
@@ -284,8 +300,13 @@ impl Connection {
     }
 }
 
-fn run(socket: TcpStream, app: &AppHandle<AppState>, request: &Request) -> io::Result<()> {
-    let (mut client, tx) = Connection::open(socket, request)?;
+fn run(
+    socket: TcpStream,
+    raw_tcp: bool,
+    app: &AppHandle<AppState>,
+    request: &Request,
+) -> io::Result<()> {
+    let (mut client, tx) = Connection::open(socket, raw_tcp, request)?;
     let owner = request.stop.clone();
     let grant = client.grant;
     app.update(move |s, _| {

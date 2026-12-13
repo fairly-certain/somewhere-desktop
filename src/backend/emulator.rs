@@ -1,9 +1,10 @@
 //! Follow a specific live forward without blocking the backend event loop.
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use rune::AppHandle;
-use sw_client_core::{Core, Outcome, Subscription};
+use sw_client_core::{Core, OperationRecord, Outcome, Subscription};
 
 use super::worker_submit::handle_submit_intent;
 use super::{BackendCommand, update_operation_record};
@@ -102,24 +103,37 @@ fn finish(app: &AppHandle<AppState>, target: Target, error: Option<String>) {
     });
 }
 
-fn binding<'a>(
-    body: &'a serde_json::Value,
-    target: &Target,
-) -> Result<Option<(&'a str, u16)>, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ForwardEndpoint {
+    pub(super) addr: SocketAddr,
+    pub(super) raw_tcp: bool,
+}
+
+impl ForwardEndpoint {
+    fn adb_port(&self) -> Result<u16, String> {
+        if !self.raw_tcp {
+            return Err("This viewer requires a raw TCP forward.".into());
+        }
+        Ok(self.addr.port())
+    }
+}
+
+fn binding(body: &serde_json::Value, target: &Target) -> Result<Option<ForwardEndpoint>, String> {
     let args = &body["arguments"];
     if args["machine"] != target.machine
         || args["instance"] != target.instance
         || args["guest_port"] != target.port.get()
+        || args["owner"] != serde_json::json!(target.owner)
     {
-        return Err("The forward targets another machine, instance or port.".into());
+        return Err("The forward targets another owner, machine, instance or port.".into());
     }
     let result = &body["result"];
     if result.get("listen_port").is_none() {
         return Ok(None);
     }
-    if result["raw_tcp"] != true {
-        return Err("This viewer requires a raw TCP forward.".into());
-    }
+    let raw_tcp = result["raw_tcp"]
+        .as_bool()
+        .ok_or("Missing or invalid forward transport.")?;
     let host = result["listen_host"]
         .as_str()
         .ok_or("Missing loopback address.")?;
@@ -130,7 +144,10 @@ fn binding<'a>(
     if host != "127.0.0.1" || port == 0 {
         return Err("Expected a loopback listener on 127.0.0.1 with a non-zero port.".into());
     }
-    Ok(Some((host, port)))
+    Ok(Some(ForwardEndpoint {
+        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        raw_tcp,
+    }))
 }
 
 fn launch(
@@ -139,7 +156,7 @@ fn launch(
     id: &str,
     request: &Request,
 ) -> Result<(), String> {
-    let port = wait_for_forward(core, app, id, &request.target, || false)?;
+    let port = live_forward(core, app, id, &request.target, || false)?.adb_port()?;
     let target = request.target.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     app.update(move |state, _| {
@@ -151,20 +168,32 @@ fn launch(
     emulator_viewer::run(request, "127.0.0.1", port)
 }
 
-pub(super) fn wait_for_forward(
+pub(super) fn live_forward(
     core: &Core,
     app: &AppHandle<AppState>,
     id: &str,
     target: &Target,
     cancelled: impl Fn() -> bool,
-) -> Result<u16, String> {
+) -> Result<ForwardEndpoint, String> {
+    let (endpoint, op) = wait_for_forward(id, target, cancelled, || {
+        core.operation_raw(id.into())
+            .map_err(|e| format!("Cannot check the forward: {e}"))
+    })?;
+    update_operation_record(app, &op);
+    Ok(endpoint)
+}
+
+fn wait_for_forward(
+    id: &str,
+    target: &Target,
+    cancelled: impl Fn() -> bool,
+    fetch: impl Fn() -> Result<OperationRecord, String>,
+) -> Result<(ForwardEndpoint, OperationRecord), String> {
     for _ in 0..100 {
         if cancelled() {
             return Err("Viewer closed.".into());
         }
-        let op = core
-            .operation_raw(id.into())
-            .map_err(|e| format!("Cannot check the forward: {e}"))?;
+        let op = fetch()?;
         if op.id != id
             || op.capability.as_deref() != Some(sw_names::MACHINE_FORWARD_V1)
             || op.terminal
@@ -174,9 +203,8 @@ pub(super) fn wait_for_forward(
         }
         let body: serde_json::Value =
             serde_json::from_str(&op.body).map_err(|_| "Invalid forward record.")?;
-        if let Some((_, port)) = binding(&body, target)? {
-            update_operation_record(app, &op);
-            return Ok(port);
+        if let Some(endpoint) = binding(&body, target)? {
+            return Ok((endpoint, op));
         }
         // Binding is ephemeral and emits no journal event. Poll only during startup.
         #[expect(
@@ -202,8 +230,9 @@ mod tests {
         let mut body = json!({"arguments":args});
         assert_eq!(binding(&body, &target), Ok(None));
         body["result"] = json!({"listen_host":"127.0.0.1","listen_port":45678,"raw_tcp":true});
-        assert_eq!(binding(&body, &target), Ok(Some(("127.0.0.1", 45678))));
-        for field in ["machine", "instance", "guest_port"] {
+        let endpoint = binding(&body, &target).unwrap().unwrap();
+        assert_eq!(endpoint.adb_port(), Ok(45678));
+        for field in ["owner", "machine", "instance", "guest_port"] {
             let mut other = body.clone();
             other["arguments"][field] = json!("wrong");
             assert!(binding(&other, &target).is_err());
@@ -216,7 +245,50 @@ mod tests {
         body["result"]["listen_port"] = json!(0);
         assert!(binding(&body, &target).is_err());
         body["result"]["listen_port"] = json!(45678);
-        body["result"]["raw_tcp"] = json!(false);
+        body["result"]["raw_tcp"] = json!(null);
         assert!(binding(&body, &target).is_err());
+    }
+
+    #[test]
+    fn preview_forward_is_available_for_streams_but_refused_for_adb() {
+        let scene = AppState::scene_machines_mobile_embedded();
+        let stream = &scene.embedded_emulator.as_ref().unwrap().request.target;
+        let fallback = AppState::scene_machines_mobile();
+        let m = &fallback.machines[0];
+        let adb = Target::new(m, &m.emulators[0]).unwrap();
+        for target in [stream, &adb] {
+            let args: serde_json::Value = serde_json::from_str(&target.arguments()).unwrap();
+            let (endpoint, _) = wait_for_forward(
+                "op",
+                target,
+                || false,
+                || {
+                    Ok(OperationRecord {
+                        id: "op".into(),
+                        state: "running".into(),
+                        cursor: None,
+                        authority: None,
+                        epoch: None,
+                        capability: Some(sw_names::MACHINE_FORWARD_V1.into()),
+                        cancel_requested: false,
+                        terminal: false,
+                        body: json!({"arguments":args,"result":{
+                            "listen_host":"127.0.0.1","listen_port":45678,"raw_tcp":false
+                        }})
+                        .to_string(),
+                    })
+                },
+            )
+            .unwrap();
+            assert!(!endpoint.raw_tcp);
+            assert_eq!(
+                endpoint.addr,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 45678))
+            );
+            assert_eq!(
+                endpoint.adb_port().unwrap_err(),
+                "This viewer requires a raw TCP forward."
+            );
+        }
     }
 }

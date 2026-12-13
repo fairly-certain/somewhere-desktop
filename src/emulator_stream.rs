@@ -12,6 +12,7 @@ use crate::emulator_viewer::Target;
 use crate::state::{AppState, MachineDetailTab, Section};
 
 pub(crate) mod wire;
+pub(crate) mod ws;
 use wire::{Codec, Grant};
 pub(crate) use wire::{Control, Mode};
 
