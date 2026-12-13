@@ -17,59 +17,13 @@ use rune::{AppHandle, NativeSurface};
 use crate::link_hud::{LinkRoute, WaterfallSample, wall_clock_ms};
 use crate::state::AppState;
 
-pub(super) enum VideoBridgeSlot {
-    Ready(Box<RuneVideoBridge>),
-    #[cfg(target_os = "linux")]
-    Pending(Option<std::thread::JoinHandle<Result<RuneVideoBridge, String>>>),
-    #[cfg(target_os = "linux")]
-    Failed(String),
-}
-
-impl VideoBridgeSlot {
-    fn resolve(&mut self) -> Result<&mut RuneVideoBridge, String> {
-        #[cfg(target_os = "linux")]
-        if let Self::Pending(handle_opt) = self {
-            let res = match handle_opt.take() {
-                Some(h) => match h.join() {
-                    Ok(Ok(bridge)) => Ok(bridge),
-                    Ok(Err(e)) => Err(format!("failed to initialize Linux GPU video bridge: {e}")),
-                    Err(_) => Err("Linux GPU video bridge init thread panicked".to_owned()),
-                },
-                None => Err("Linux GPU video bridge init handle missing".to_owned()),
-            };
-            match res {
-                Ok(bridge) => *self = Self::Ready(Box::new(bridge)),
-                Err(msg) => *self = Self::Failed(msg),
-            }
-        }
-        match self {
-            Self::Ready(bridge) => Ok(bridge.as_mut()),
-            #[cfg(target_os = "linux")]
-            Self::Failed(msg) => Err(msg.clone()),
-            #[cfg(target_os = "linux")]
-            Self::Pending(_) => Err("Linux GPU video bridge still pending".to_owned()),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for VideoBridgeSlot {
-    fn drop(&mut self) {
-        if let Self::Pending(handle_opt) = self
-            && let Some(h) = handle_opt.take()
-        {
-            drop(h.join());
-        }
-    }
-}
-
 pub(super) struct SomewhereScreenHost {
     /// Session flight recorder fed one 10 Hz waterfall snapshot per stats tick.
     pub(super) recorder: Arc<SessionFlightRecorder>,
     /// The viewer handle, set right after spawn, for its live carrier tier and network path.
     pub(super) viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
     pub(super) surface: NativeSurface,
-    pub(super) bridge: Mutex<VideoBridgeSlot>,
+    pub(super) bridge: Mutex<RuneVideoBridge>,
     pub(super) app: AppHandle<AppState>,
     pub(super) session_id: String,
     /// Set synchronously before local `PinnedViewerHandle::shutdown` so intentional teardown never
@@ -139,7 +93,7 @@ impl SomewhereScreenHost {
 
 impl ScreenShareHost for SomewhereScreenHost {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
-        let mut bridge_slot = self
+        let mut bridge = self
             .bridge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -156,23 +110,19 @@ impl ScreenShareHost for SomewhereScreenHost {
                 }
             });
         }
-        let mut push_start = None;
-        let push_res = bridge_slot.resolve().and_then(|bridge| {
-            if video {
-                let start_us = now_monotonic_us();
-                push_start = Some(start_us);
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "compare with Rune FrameTiming::submitted_at"
-                )]
-                self.attempt
-                    .receiver()
-                    .frames
-                    .begin(frame.frame_id, Instant::now(), start_us);
-            }
-            bridge.push_frame(&self.surface, frame)
+        let push_start = video.then(|| {
+            let start_us = now_monotonic_us();
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "compare with Rune FrameTiming::submitted_at"
+            )]
+            self.attempt
+                .receiver()
+                .frames
+                .begin(frame.frame_id, Instant::now(), start_us);
+            start_us
         });
-        match push_res {
+        match bridge.push_frame(&self.surface, frame) {
             Ok(res) => {
                 if let Some(start_us) = push_start {
                     let first = self.attempt.submitted(start_us);

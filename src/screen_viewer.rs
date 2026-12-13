@@ -46,7 +46,7 @@ use crate::screen_input::ScreenInputSink;
 #[cfg(feature = "plugged-in-live")]
 use crate::screen_viewer_grant::parse_screen_start_response;
 #[cfg(feature = "plugged-in-live")]
-use crate::screen_viewer_host::{SomewhereScreenHost, VideoBridgeSlot};
+use crate::screen_viewer_host::SomewhereScreenHost;
 use crate::state::AppState;
 
 /// Pure UI-facing state for an active (or connecting) zero-copy GPU screen-viewing session.
@@ -405,29 +405,10 @@ impl ActivePinnedViewer {
         let surface = surface
             .ok_or_else(|| "GPU video surface is unavailable in headless mode".to_owned())?;
 
-        // Overlap Linux Vulkan/wgpu `RuneVideoBridge::new()` (~60 ms ICD probe) on a background
-        // thread with QUIC endpoint bind, `swd` signaling, QUIC dial, and Frame #1 encode so
-        // real-app Linux viewer TTFF hides the entire Vulkan device init latency.
-        #[cfg(target_os = "linux")]
-        let bridge_slot = {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "home(spawn): owned by VideoBridgeSlot which joins on resolve or Drop"
-            )]
-            let handle = std::thread::Builder::new()
-                .name("sw-wgpu-bridge-init".into())
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| format!("create tokio runtime: {e}"))
-                        .and_then(|rt| rt.block_on(RuneVideoBridge::new()))
-                })
-                .map_err(|e| format!("spawn Linux GPU video bridge init thread: {e}"))?;
-            VideoBridgeSlot::Pending(Some(handle))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let bridge_slot = VideoBridgeSlot::Ready(Box::new(RuneVideoBridge::without_wgpu()));
+        // Linux NV12 DMA-BUF frames present zero-copy directly via Rune's `push_dmabuf`, macOS
+        // presents zero-copy `IOSurface` frames, and `RuneVideoBridge` initializes
+        // `HeadlessVideoRenderer` lazily only if fallback is needed.
+        let bridge = RuneVideoBridge::without_wgpu();
 
         // Bind both `VO` (InteractiveVoice/Input) and `VI` (InteractiveVideo/Media) client-only
         // endpoints on `plugged-in-session`'s `'static` sync QUIC reactor so endpoint drivers
@@ -519,7 +500,7 @@ impl ActivePinnedViewer {
             recorder: Arc::clone(&recorder),
             viewer: Arc::clone(&viewer_slot),
             surface,
-            bridge: Mutex::new(bridge_slot),
+            bridge: Mutex::new(bridge),
             app: app.clone(),
             session_id: parsed.session_id.clone(),
             intentional_shutdown: Arc::clone(&intentional_shutdown),
