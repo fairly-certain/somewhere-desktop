@@ -540,7 +540,9 @@ impl ActivePinnedViewer {
             cfg.with_telemetry(hub)
         };
         #[cfg(all(target_os = "macos", not(feature = "screen-benchmark")))]
-        let handle = {
+        let handle = if matches!(parsed.source_mode.as_str(), "virtual" | "synthetic") {
+            spawn_pinned_viewer(cfg, host)
+        } else {
             let track = plugged_in_session::audio::desktop_track(&cfg.session_binding_token);
             match plugged_in_session::mac_audio::playback(track) {
                 Ok(audio) => plugged_in_session::spawn_pinned_viewer_with_audio(
@@ -548,7 +550,10 @@ impl ActivePinnedViewer {
                     host,
                     audio.wait_for_user(),
                 ),
-                Err(_) => spawn_pinned_viewer(cfg, host),
+                Err(error) => {
+                    eprintln!("Screen audio playback unavailable: {error}");
+                    plugged_in_session::spawn_pinned_viewer_audio_unavailable(cfg, host)
+                }
             }
         };
         #[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
