@@ -533,6 +533,12 @@ impl ActivePinnedViewer {
         }));
         check_grant()?;
         attempt.receiver().health = Some(receiver::ReceiverHealth::default());
+        #[cfg(feature = "screen-benchmark")]
+        let cfg = {
+            let hub = recorder.hub();
+            attempt.benchmark.hub.get_or_init(|| Arc::clone(&hub));
+            cfg.with_telemetry(hub)
+        };
         let handle = spawn_pinned_viewer(cfg, host);
         viewer_slot.store(Some(Arc::new(handle.clone())));
         input_sink.attach_live(handle.clone());

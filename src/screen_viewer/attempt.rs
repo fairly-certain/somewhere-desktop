@@ -38,6 +38,8 @@ pub(crate) struct Attempt {
     presented: OnceLock<u64>,
     route: Mutex<Route>,
     receiver: Mutex<super::receiver::Receiver>,
+    #[cfg(feature = "screen-benchmark")]
+    pub(crate) benchmark: crate::screen_benchmark::Measurements,
 }
 
 impl Attempt {
@@ -56,6 +58,8 @@ impl Attempt {
             presented: OnceLock::new(),
             route: Mutex::default(),
             receiver: Mutex::default(),
+            #[cfg(feature = "screen-benchmark")]
+            benchmark: Default::default(),
         }
     }
 
@@ -214,6 +218,10 @@ impl Attempt {
 
     /// Only the worker that owns the RPC writes the terminal result.
     pub(crate) fn finish(&self, outcome: &'static str, stop_ack: Option<bool>) {
+        #[cfg(feature = "screen-benchmark")]
+        self.benchmark
+            .finished
+            .get_or_init(|| (outcome, stop_ack.or_else(|| self.rollback.get().copied())));
         if std::env::var("SW_SCREEN_TRACE").as_deref() == Ok("1") {
             let mut record = self.snapshot();
             record["outcome"] = json!(outcome);

@@ -38,6 +38,8 @@ sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266d
 parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8" }
 
 [features]
+# Dedicated, view-only benchmark binary. Never enabled by the app installer.
+screen-benchmark = ["plugged-in-live"]
 plugged-in-live = [
     "plugged-in-core/engine",
     "dep:plugged-in-platform",

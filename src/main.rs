@@ -31,6 +31,8 @@ mod platform;
 mod plugged_in;
 mod prefs;
 mod private_staging;
+#[cfg(feature = "screen-benchmark")]
+mod screen_benchmark;
 mod screen_input;
 mod screen_viewer;
 #[cfg(any(test, feature = "plugged-in-live"))]
@@ -163,6 +165,8 @@ fn main() {
     #[cfg(not(debug_assertions))]
     let app = app.args([]);
     let handle = app.handle();
+    #[cfg(feature = "screen-benchmark")]
+    screen_benchmark::launch(handle.clone());
     let screen_surface = rune::NativeSurface::new();
     let socket_path = platform::resolve_socket_path();
     let store_path = platform::resolve_store_path();

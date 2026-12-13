@@ -8,6 +8,8 @@ mod devices_permissions;
 mod devices_screen;
 mod devices_screen_hud;
 mod devices_screen_input;
+#[cfg(feature = "screen-benchmark")]
+pub(crate) use devices_screen_input::dispatch_screen_start;
 mod emulator_canvas;
 mod icons;
 mod machine_controls;
