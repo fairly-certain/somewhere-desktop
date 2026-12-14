@@ -220,6 +220,100 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
         .label(label)
 }
 
+// Follow the native window, independently of the user's windowed Focus View.
+// Never cover host controls or a pending, failed or reconnecting session.
+pub(super) fn fullscreen_viewer(state: &AppState, p: Paint) -> Option<El> {
+    let sv = &state.devices.screen_viewer;
+    if !state.can_screen_focus_view()
+        || !sv.active
+        || sv.connecting
+        || !sv.first_visible_frame_presented()
+        || sv.error.is_some()
+        || !matches!(sv.effective_phase(), ScreenViewerPhase::Live)
+        || state
+            .devices
+            .active_screen_session
+            .as_ref()
+            .is_some_and(|s| s.role == "host")
+    {
+        return None;
+    }
+    Some(viewer_canvas(sv, p, true))
+}
+
+fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
+    let canvas = el()
+        .key("devices-screen-canvas")
+        .role("img")
+        .label(format!("Remote screen from {}", sv.peer_label))
+        .w_full()
+        .h_full()
+        .absolute(0.0, 0.0)
+        .fill(if immersive {
+            rune::Color::BLACK
+        } else {
+            p.bg_shell()
+        })
+        .radius(if immersive { 0.0 } else { p.k.radius.sm })
+        .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+            if !s
+                .devices
+                .screen_viewer
+                .set_viewport_size([rect[2], rect[3]])
+            {
+                tx.live_only();
+            }
+        });
+    let mut canvas = attach_canvas_input_handlers(canvas, sv, p);
+
+    if let Some(ref surface) = sv.surface {
+        canvas = canvas.child(
+            // The pending placeholder and negotiated video use different
+            // NativeSurfaces. Do not retain an old draw when frame IDs restart.
+            el().key(format!(
+                "devices-screen-native-surface-{}-{}",
+                sv.attempt_id().unwrap_or_default(),
+                sv.session_id.is_some()
+            ))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .native_surface(surface, SurfaceFit::Fit),
+        );
+    } else {
+        canvas = canvas.child(
+            col()
+                .key("devices-screen-preview-surface")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .gap(METRICS.gap_xs)
+                .padding(METRICS.pad_card)
+                .child(
+                    text(format!("{} · {}", sv.peer_label, sv.source_badge_label()))
+                        .font(p.detail_title())
+                        .color(p.text()),
+                )
+                .child(
+                    text(format!(
+                        "{}x{} · {:.0} fps · Zero-Copy GPU NativeSurface",
+                        sv.width, sv.height, sv.fps
+                    ))
+                    .font(p.k.ty.mono)
+                    .color(p.muted()),
+                ),
+        );
+    }
+
+    if let Some(cursor) = cursor_overlay(sv, p) {
+        canvas = canvas.child(cursor);
+    }
+
+    canvas
+}
+
 /// Embedded live zero-copy GPU screen viewer card rendered whenever a viewing session is active.
 #[must_use]
 pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) -> Option<El> {
@@ -346,70 +440,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .child(zero_copy_badge)
         .child(control_status_badge(sv, p));
 
-    let canvas = el()
-        .key("devices-screen-canvas")
-        .role("img")
-        .label(format!("Remote screen from {}", sv.peer_label))
-        .w_full()
-        .h_full()
-        .absolute(0.0, 0.0)
-        .fill(p.bg_shell())
-        .radius(p.k.radius.sm)
-        .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
-            if !s
-                .devices
-                .screen_viewer
-                .set_viewport_size([rect[2], rect[3]])
-            {
-                tx.live_only();
-            }
-        });
-    let mut canvas = attach_canvas_input_handlers(canvas, sv, p);
-
-    if let Some(ref surface) = sv.surface {
-        canvas = canvas.child(
-            // The pending placeholder and negotiated video use different
-            // NativeSurfaces. Do not retain an old draw when frame IDs restart.
-            el().key(format!(
-                "devices-screen-native-surface-{}-{}",
-                sv.attempt_id().unwrap_or_default(),
-                sv.session_id.is_some()
-            ))
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .native_surface(surface, SurfaceFit::Fit),
-        );
-    } else {
-        canvas = canvas.child(
-            col()
-                .key("devices-screen-preview-surface")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .gap(METRICS.gap_xs)
-                .padding(METRICS.pad_card)
-                .child(
-                    text(format!("{peer_title} · {}", sv.source_badge_label()))
-                        .font(p.detail_title())
-                        .color(p.text()),
-                )
-                .child(
-                    text(format!(
-                        "{res_value} · {fps_value} · Zero-Copy GPU NativeSurface"
-                    ))
-                    .font(p.k.ty.mono)
-                    .color(p.muted()),
-                ),
-        );
-    }
-
-    if let Some(cursor) = cursor_overlay(sv, p) {
-        canvas = canvas.child(cursor);
-    }
-
+    let canvas = viewer_canvas(sv, p, false);
     let aspect_ratio = if sv.width == 0 || sv.height == 0 {
         16.0 / 9.0
     } else {

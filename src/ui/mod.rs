@@ -185,6 +185,18 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
 /// Top-level Rune view function for `somewhere-desktop`.
 pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = Paint::new(is_dark(state, cx));
+    if cx.is_full_screen()
+        && let Some(canvas) = devices_screen::fullscreen_viewer(state, p)
+    {
+        let stage = row()
+            .key("fullscreen-viewer")
+            .w_full()
+            .h_full()
+            .fill(rune::Color::BLACK)
+            .on_key_preview(handle_global_shortcut)
+            .child(canvas);
+        return rune_kit::root(stage, Vec::new()).on_window_focus(viewer_focus);
+    }
     let mut layer = Vec::new();
     let hover_anim = Anim::new(Curve::tween(0.10, Easing::EASE));
     let focus_view = state.is_screen_focus_view_active();
@@ -218,13 +230,15 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     let shell = shell.child(content_shell);
 
-    rune_kit::root(shell, layer).on_window_focus(|s: &mut AppState, focused, tx| {
-        if !focused {
-            s.handle_window_focus_lost(tx);
-        } else {
-            tx.live_only();
-        }
-    })
+    rune_kit::root(shell, layer).on_window_focus(viewer_focus)
+}
+
+fn viewer_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
+    if !focused {
+        s.handle_window_focus_lost(tx);
+    } else {
+        tx.live_only();
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +248,34 @@ mod tests {
     use crate::prefs::AutoApproveMode;
     use crate::state::{ConfirmAction, MachineDetailTab, Section};
     use rune::{Env, Mods, Runtime};
+
+    #[test]
+    fn native_fullscreen_preserves_focus_and_host_controls() {
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (1280., 780.),
+            Env::new(true, 2.),
+        );
+        rt.set_full_screen(true);
+        rt.frame(0.);
+        assert!(rt.find("fullscreen-viewer").is_none());
+        rt.state.devices.active_screen_session = None;
+        rt.update(|s, tx| s.set_screen_focus_view(true, tx));
+        rt.frame(0.);
+        rt.frame(0.);
+        assert!(rt.find("fullscreen-viewer").is_some());
+        assert!(rt.find("devices-screen-focus-toggle").is_none());
+        assert_eq!(rt.state.devices.screen_viewer.viewport_size, [1280., 780.]);
+        rt.set_full_screen(false);
+        rt.frame(0.);
+        assert!(rt.find("devices-screen-focus-toggle").is_some());
+        assert!(rt.state.is_screen_focus_view_active());
+        rt.set_full_screen(true);
+        rt.update(|s, _| s.devices.screen_viewer.error = Some("lost".into()));
+        rt.frame(0.);
+        assert!(rt.find("fullscreen-viewer").is_none());
+    }
 
     #[test]
     fn mobile_fleet_exposes_trusted_viewer_and_forwards_the_selected_device() {
