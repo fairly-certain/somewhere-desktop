@@ -1,4 +1,4 @@
-//! Dedicated test build only. One normal view-only attempt, no inspector, no input
+//! Dedicated test build only. View-only attempts, no inspector, no input
 //! injection and no new daemon API. The parent owns stdin, EOF means stop.
 use crate::backend::BackendCommand;
 use crate::screen_viewer::attempt::Attempt;
@@ -38,19 +38,19 @@ pub(crate) fn launch(app: AppHandle<AppState>) {
     if args.first().map(String::as_str) != Some("--screen-benchmark") {
         return;
     }
-    if args.len() != 2 || !matches!(args[1].as_str(), "normal" | "focus") {
-        eprintln!("Expected --screen-benchmark normal|focus");
+    if args.len() != 2 || !matches!(args[1].as_str(), "normal" | "focus" | "rejoin") {
+        eprintln!("Expected --screen-benchmark normal|focus|rejoin");
         std::process::exit(2);
     }
     std::thread::spawn(move || {
-        if let Err(reason) = run(&app, args[1] == "focus") {
+        if let Err(reason) = run(&app, &args[1]) {
             emit(json!({"error":reason}));
         }
         app.quit();
     });
 }
 
-fn run(app: &AppHandle<AppState>, focus: bool) -> Result<(), &'static str> {
+fn run(app: &AppHandle<AppState>, mode: &str) -> Result<(), &'static str> {
     let (tx, rx) = mpsc::sync_channel(12);
     std::thread::spawn(move || {
         for line in std::io::stdin()
@@ -70,21 +70,11 @@ fn run(app: &AppHandle<AppState>, focus: bool) -> Result<(), &'static str> {
     if peer.is_empty() || peer.len() > 128 || peer.chars().any(char::is_control) {
         return Err("invalid_peer");
     }
-    let (start, started) = mpsc::sync_channel(1);
-    app.update(move |s, tx| {
-        if s.devices.screen_viewer.active || s.devices.screen_viewer.attempt.is_some() {
-            return;
-        }
-        s.set_section(Section::Devices, tx);
-        crate::ui::dispatch_screen_start(s, &peer, "Benchmark display", "display", false);
-        s.set_screen_focus_view(focus, tx);
-        if let Some(owner) = s.devices.screen_viewer.attempt.clone() {
-            let _ = start.send(owner);
-        }
-    });
-    let owner = started
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "start_rejected")?;
+    if mode == "rejoin" {
+        return rejoin(app, &peer, rx);
+    }
+    let focus = mode == "focus";
+    let owner = begin(app, peer, focus)?;
     let result = observe(app, &owner, focus, rx);
     let target = Arc::clone(&owner);
     app.update(move |s, _| {
@@ -201,4 +191,81 @@ fn observe(
         }
     }
     Err("too_many_markers")
+}
+
+fn begin(
+    app: &AppHandle<AppState>,
+    peer: String,
+    focus: bool,
+) -> Result<Arc<Attempt>, &'static str> {
+    let (start, started) = mpsc::sync_channel(1);
+    app.update(move |s, tx| {
+        if s.devices.screen_viewer.active || s.devices.screen_viewer.attempt.is_some() {
+            return;
+        }
+        s.set_section(Section::Devices, tx);
+        crate::ui::dispatch_screen_start(s, &peer, "Benchmark display", "display", false);
+        s.set_screen_focus_view(focus, tx);
+        if let Some(owner) = s.devices.screen_viewer.attempt.clone() {
+            let _ = start.send(owner);
+        }
+    });
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "start_rejected")
+}
+
+// Reuse the window and worker. A process per attempt hides stale cancellation state.
+fn rejoin(
+    app: &AppHandle<AppState>,
+    peer: &str,
+    rx: mpsc::Receiver<String>,
+) -> Result<(), &'static str> {
+    for delay in [2500, 130, 3000, 240, 3000, 450, 3200, 3500] {
+        if !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return Err("aborted");
+        }
+        let owner = begin(app, peer.to_owned(), false)?;
+        let interrupted = !matches!(
+            rx.recv_timeout(Duration::from_millis(delay)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let target = owner.clone();
+        app.update(move |s, tx| {
+            if !s.devices.screen_viewer.owns(&target) {
+                return;
+            }
+            target.cancel();
+            let _ = s.flush_screen_viewer_input();
+            s.devices.screen_viewer.reset(None);
+            s.sync_screen_window_transparency(tx);
+            s.devices.screen_busy = false;
+            if let Some(worker) = &s.backend {
+                worker.send(BackendCommand::DeviceScreenCancel(target));
+            }
+        });
+        for _ in 0..200 {
+            if owner.benchmark.finished.get().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let snap = owner.snapshot();
+        let terminal = owner.benchmark.finished.get();
+        if !emit(
+            json!({"after_ms":delay,"terminal":terminal,"gpu_us":snap["first_gpu_complete_us"],"connected_us":snap["connected_us"]}),
+        ) || interrupted
+        {
+            return Err("aborted");
+        }
+        if !matches!(terminal, Some(("cancelled", None | Some(true)))) {
+            return Err("cancel_failed");
+        }
+        if delay >= 2500 && !owner.has_presented() {
+            return Err("no_gpu_frame");
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    emit(json!({"rejoin":"passed"}));
+    Ok(())
 }
