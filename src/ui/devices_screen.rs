@@ -361,11 +361,17 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
 
     if let Some(ref surface) = sv.surface {
         canvas = canvas.child(
-            el().key("devices-screen-native-surface")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .native_surface(surface, SurfaceFit::Fit),
+            // The pending placeholder and negotiated video use different
+            // NativeSurfaces. Do not retain an old draw when frame IDs restart.
+            el().key(format!(
+                "devices-screen-native-surface-{}-{}",
+                sv.attempt_id().unwrap_or_default(),
+                sv.session_id.is_some()
+            ))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .native_surface(surface, SurfaceFit::Fit),
         );
     } else {
         canvas = canvas.child(
