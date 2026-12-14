@@ -188,6 +188,31 @@ impl fmt::Debug for BackendHandle {
 }
 
 impl BackendHandle {
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Self, mpsc::Receiver<BackendCommand>) {
+        let app = rune::App::new(rune::AppSpec::new(
+            "test",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let (tx, rx) = mpsc::channel();
+        let owner_tx = tx.clone();
+        let urgent = Arc::new(devices::Urgent::new(app.handle()));
+        (
+            Self {
+                tx,
+                _owner: Arc::new(WorkerOwner {
+                    urgent,
+                    tx: owner_tx,
+                    thread: Mutex::new(None),
+                    done_rx: Mutex::new(None),
+                }),
+            },
+            rx,
+        )
+    }
+
     /// Sends `cmd` to the worker; `false` when the worker has stopped.
     pub(crate) fn send(&self, cmd: BackendCommand) -> bool {
         let urgent = &self._owner.urgent;

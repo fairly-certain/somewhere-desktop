@@ -7,6 +7,7 @@ struct Pending {
     id: u32,
     start: Instant,
     start_us: u64,
+    epoch: u64,
     accepted: bool,
     early_us: Option<u64>,
 }
@@ -20,7 +21,12 @@ pub(crate) struct Presentations {
 
 impl Presentations {
     // Register before push_bytes wakes Rune. A static screen may only get one callback.
+    #[cfg(test)]
     pub(crate) fn begin(&mut self, id: u32, start: Instant, start_us: u64) {
+        self.begin_with_epoch(id, start, start_us, 0);
+    }
+
+    pub(crate) fn begin_with_epoch(&mut self, id: u32, start: Instant, start_us: u64, epoch: u64) {
         if id == 0 {
             return;
         }
@@ -31,6 +37,7 @@ impl Presentations {
             id,
             start,
             start_us,
+            epoch,
             accepted: false,
             early_us: None,
         });
@@ -41,17 +48,34 @@ impl Presentations {
     }
 
     // Only the second of push success and render completion releases the timestamp.
+    #[cfg(test)]
     pub(crate) fn accepted(&mut self, id: u32) -> Option<u64> {
+        self.accepted_with_epoch(id).map(|(at_us, _)| at_us)
+    }
+
+    pub(crate) fn accepted_with_epoch(&mut self, id: u32) -> Option<(u64, u64)> {
         let index = self.pending.iter().rposition(|p| p.id == id)?;
         let pending = self.pending.get_mut(index)?;
         pending.accepted = true;
         let at_us = pending.early_us?;
+        let epoch = pending.epoch;
         self.pending.remove(index);
         self.completed += 1;
-        Some(at_us)
+        Some((at_us, epoch))
     }
 
+    #[cfg(test)]
     pub(crate) fn complete(&mut self, id: u32, drawn: Instant, completed: Instant) -> Option<u64> {
+        self.complete_with_epoch(id, drawn, completed)
+            .map(|(at_us, _)| at_us)
+    }
+
+    pub(crate) fn complete_with_epoch(
+        &mut self,
+        id: u32,
+        drawn: Instant,
+        completed: Instant,
+    ) -> Option<(u64, u64)> {
         // clear() cannot retract an in-flight draw from a previous attempt using this ID.
         let index = self
             .pending
@@ -68,9 +92,10 @@ impl Presentations {
             pending.early_us.get_or_insert(at_us);
             return None;
         }
+        let epoch = pending.epoch;
         self.pending.remove(index);
         self.completed += 1;
-        Some(at_us)
+        Some((at_us, epoch))
     }
 }
 

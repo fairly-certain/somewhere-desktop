@@ -204,7 +204,7 @@ pub(crate) fn waterfall_panel(
     }
     let samples: Vec<WaterfallSample> = sv.waterfall.samples().copied().collect();
     let summary = sv.waterfall.summary();
-    let capped = sv.route.capped_recovery();
+    let capped = sv.route.is_capped_recovery();
     let (bitrate_scale, fps_scale) = if capped {
         (
             CAPPED_RECOVERY_MAX_MBPS * 1.5,

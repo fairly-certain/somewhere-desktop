@@ -8,6 +8,7 @@
 
 pub(crate) mod attempt;
 mod cursor;
+mod lifecycle;
 #[cfg(any(test, feature = "plugged-in-live"))]
 mod notices;
 #[cfg(any(test, feature = "plugged-in-live"))]
@@ -22,6 +23,7 @@ mod sound;
 #[cfg(any(test, feature = "plugged-in-live"))]
 mod telemetry;
 use attempt::Attempt;
+pub(crate) use lifecycle::{ReconnectTarget, ScreenViewerPhase};
 use std::sync::Arc;
 #[cfg(any(test, feature = "plugged-in-live"))]
 use telemetry::TelemetryDigest;
@@ -69,6 +71,8 @@ pub(crate) struct ScreenViewerState {
     pub(crate) surface: Option<NativeSurface>,
     pub(crate) active: bool,
     pub(crate) connecting: bool,
+    pub(crate) phase: ScreenViewerPhase,
+    pub(crate) last_reconnect_target: Option<ReconnectTarget>,
     pub(crate) session_id: Option<String>,
     pub(crate) peer_daemon: Option<String>,
     pub(crate) peer_label: String,
@@ -127,6 +131,8 @@ impl Default for ScreenViewerState {
             surface: None,
             active: false,
             connecting: false,
+            phase: ScreenViewerPhase::Idle,
+            last_reconnect_target: None,
             session_id: None,
             peer_daemon: None,
             peer_label: String::new(),
@@ -199,11 +205,13 @@ impl ScreenViewerState {
     }
 
     /// True when live in-window mouse/keyboard/scroll events should be forwarded to the host.
-    /// Requires at least one visibly presented video frame with valid dimensions so users never
-    /// blindly inject input onto a black `0`-frame or occluded unrendered canvas.
+    /// Requires [`ScreenViewerPhase::Live`] and at least one visibly presented video frame with
+    /// valid dimensions so users never blindly inject input onto a black `0`-frame, reconnecting,
+    /// or occluded unrendered canvas.
     #[must_use]
     pub(crate) fn can_send_input(&self) -> bool {
-        self.active
+        matches!(self.effective_phase(), ScreenViewerPhase::Live)
+            && self.active
             && self.attempt.as_ref().is_none_or(|a| !a.cancelled())
             && !self.connecting
             && self.allow_input
@@ -211,18 +219,6 @@ impl ScreenViewerState {
             && self.first_visible_frame_presented()
             && self.width > 0
             && self.height > 0
-    }
-
-    /// Transitions the viewer cleanly to live visible presentation, clearing any stale startup
-    /// waiting hints or error notices once a real compositor frame has rendered. Returns any
-    /// previously recorded viewer error so the caller can clear a matching app-level error banner.
-    #[cfg(any(test, feature = "plugged-in-live"))]
-    pub(crate) fn mark_visible_frame_presented(&mut self) -> Option<String> {
-        self.connecting = false;
-        self.status_label = "Live".into();
-        self.frames_rendered = self.frames_rendered.max(1);
-        self.waiting_hint = None;
-        self.error.take()
     }
 
     /// Pauses or resumes live remote input forwarding; pausing immediately sends `ReleaseAll`.
@@ -277,6 +273,8 @@ impl ScreenViewerState {
         self.attempt = Some(Arc::clone(&attempt));
         self.active = true;
         self.connecting = true;
+        self.phase = ScreenViewerPhase::Connecting;
+        self.last_reconnect_target = None;
         self.session_id = None;
         self.peer_daemon = Some(peer_daemon);
         self.peer_label = peer_label;
@@ -284,7 +282,7 @@ impl ScreenViewerState {
         self.allow_input = allow_input;
         self.input_paused = false;
         self.input_sink = ScreenInputSink::new();
-        self.status_label = "Connecting".into();
+        self.status_label = self.phase.status_label();
         self.transport_label = "Negotiating".into();
         self.route = LinkRoute::default();
         self.width = 0;
@@ -323,6 +321,8 @@ impl ScreenViewerState {
     ) {
         self.active = true;
         self.connecting = true;
+        self.phase = ScreenViewerPhase::Connecting;
+        self.last_reconnect_target = None;
         self.session_id = Some(session_id);
         self.peer_daemon = Some(peer_daemon);
         self.peer_label = peer_label;
@@ -330,7 +330,7 @@ impl ScreenViewerState {
         self.allow_input = allow_input;
         self.input_paused = false;
         self.input_sink = input_sink;
-        self.status_label = "Connecting".into();
+        self.status_label = self.phase.status_label();
         self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
         self.sync_cursor_offset();
@@ -340,25 +340,6 @@ impl ScreenViewerState {
         }
         self.waiting_hint = None;
         self.error = None;
-    }
-
-    /// Resets live viewer telemetry while retiring the previous GPU [`NativeSurface`].
-    pub(crate) fn reset(&mut self, error: Option<String>) {
-        if let Some(prev) = &self.attempt {
-            prev.clear_cursor_reconcile();
-        }
-        #[cfg(feature = "plugged-in-live")]
-        self.input_sink.detach_live();
-        let surface = self.surface.as_ref().map(|_| NativeSurface::new());
-        let viewport_size = self.viewport_size;
-        let waterfall_visible = self.waterfall.visible;
-        *self = Self {
-            surface,
-            error,
-            viewport_size,
-            ..Self::default()
-        };
-        self.waterfall.visible = waterfall_visible;
     }
 }
 
@@ -794,6 +775,7 @@ mod tests {
         let now_us = plugged_in_media::now_monotonic_us();
         assert!(old.submitted(now_us));
         assert!(old.present(1, now_us + 10));
+        viewer.mark_visible_frame_presented();
         let retained = viewer.clone();
         assert!(retained.first_visible_frame_presented());
         assert!(retained.can_send_input());

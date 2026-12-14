@@ -9,8 +9,8 @@ use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
 use crate::plugged_in::FederatedDevicePeer;
-use crate::screen_viewer::ScreenViewerState;
 use crate::screen_viewer::attempt::FirstFrame;
+use crate::screen_viewer::{ScreenViewerPhase, ScreenViewerState};
 use crate::seat_custody::{ScreenDecision, ScreenOutcome, SourceMode};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
@@ -27,20 +27,14 @@ use crate::ui::shared::{card, neutral_badge, status_pill};
 const MIN_VIEWER_CANVAS_H: f32 = 192.0;
 const VIEWER_CHROME_KEY: &str = "devices-screen-chrome";
 
+mod banners;
 mod host;
+pub(crate) use banners::terminal_reconnect_card;
+use banners::{reconnecting_banner, relay_cap_banner, viewer_status_colors, waiting_overlay};
 pub(crate) use host::host_screen_banner;
 
 #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
 mod sound;
-
-fn viewer_status_colors(sv: &ScreenViewerState, p: Paint) -> rune_kit::StateColors {
-    match sv.status_label.as_str() {
-        "Live" => p.success_colors(),
-        "Connecting" | "Waiting for video" | "Video decoded" | "Waiting for GPU" | "Degraded"
-        | "Disconnected" => p.warning_colors(),
-        _ => p.info_colors(),
-    }
-}
 
 fn first_frame_line(first: FirstFrame) -> String {
     let time = |us: Option<u64>| {
@@ -142,7 +136,8 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
     let owner = viewer.attempt.clone();
     let session_id = viewer.session_id.clone();
     let peer_id = viewer.peer_daemon.clone();
-    let cancelling = owner.is_some() && viewer.frames_rendered == 0;
+    let is_reconnecting = matches!(viewer.phase, ScreenViewerPhase::Reconnecting { .. });
+    let cancelling = is_reconnecting || (owner.is_some() && viewer.frames_rendered == 0);
     let (title, key, label) = match (cancelling, peer) {
         (true, None) => (
             "Cancel",
@@ -175,16 +170,25 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
             {
                 return;
             }
-            if cancelling && let Some(attempt) = &owner {
-                attempt.cancel();
+            if cancelling {
+                if let Some(attempt) = &owner {
+                    attempt.cancel();
+                }
                 let _flushed = s.flush_screen_viewer_input();
                 s.devices.screen_viewer.reset(None);
                 s.sync_screen_window_transparency(tx);
+                tx.instant();
                 s.devices.screen_busy = false;
-                if let Some(worker) = &s.backend {
+                if let Some(attempt) = &owner
+                    && let Some(worker) = &s.backend
+                {
                     worker.send(BackendCommand::DeviceScreenCancel(attempt.clone()));
                 }
-                s.set_toast("Screen start cancelled");
+                s.set_toast(if is_reconnecting {
+                    "Reconnect cancelled"
+                } else {
+                    "Screen start cancelled"
+                });
             } else if s.backend.is_some() {
                 if session_id.is_none() || s.devices.screen_viewer.session_id != session_id {
                     return;
@@ -192,6 +196,8 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
                 let _flushed = s.flush_screen_viewer_input();
                 s.devices.screen_viewer.input_paused = true;
                 s.devices.screen_viewer.focus_view = false;
+                s.devices.screen_viewer.error = None;
+                s.devices.screen_viewer.last_reconnect_target = None;
                 s.devices.screen_busy = true;
                 if let Some(worker) = &s.backend {
                     worker.send(BackendCommand::DeviceScreenStop {
@@ -205,6 +211,7 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
                 let _flushed = s.flush_screen_viewer_input();
                 s.devices.screen_viewer.reset(None);
                 s.sync_screen_window_transparency(tx);
+                tx.instant();
                 s.set_toast("Stopped viewing screen (preview)");
             }
         })
@@ -424,60 +431,8 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .min_h(MIN_VIEWER_CANVAS_H)
         .max_h(available_height)
         .child(canvas);
-    if sv.frames_rendered == 0 {
-        let (title, hint) = if first.is_some_and(|f| f.submitted_us.is_some()) {
-            (
-                format!("Video received from {peer_title}"),
-                "Waiting for the GPU to confirm rendering. Choose Cancel to stop waiting."
-                    .to_owned(),
-            )
-        } else if first.is_some_and(|f| f.decoded_us.is_some()) {
-            (
-                format!("Video decoded from {peer_title}"),
-                "Waiting for the viewer to submit the first frame. Choose Cancel to stop waiting."
-                    .to_owned(),
-            )
-        } else {
-            let linux_monitor = sv.source_mode == "display"
-                && state.devices.federated_peers.iter().any(|peer| {
-                    Some(&peer.daemon) == sv.peer_daemon.as_ref() && peer.os == "linux"
-                });
-            // The core's generic first-use notice can arrive after the overlay
-            // opens. Keep host-specific guidance, but surface other notices.
-            let hint = match sv.waiting_hint.as_deref() {
-                Some(note) if !note.starts_with("Waiting for remote video stream — if sharing") => {
-                    note.to_owned()
-                }
-                _ if linux_monitor => format!(
-                    "On {peer_title}, check for a screen sharing prompt. If it appears, select the monitor and choose Share. A saved permission may need approval again."
-                ),
-                _ => format!(
-                    "Check {peer_title} for a screen sharing prompt and approve it if shown."
-                ),
-            };
-            (format!("Waiting for video stream from {peer_title}…"), hint)
-        };
-        stage = stage.child(
-            col()
-                .key("devices-screen-waiting-overlay")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .gap(METRICS.gap_xs)
-                .padding(METRICS.pad_card)
-                .fill(p.bg_shell())
-                .radius(p.k.radius.sm)
-                .child(
-                    text(title)
-                        .role("status")
-                        .live_region(LiveRegion::Polite)
-                        .font(p.detail_title())
-                        .color(p.text()),
-                )
-                .child(text(hint).font(p.k.ty.small).color(p.muted()).wrap()),
-        );
+    if let Some(overlay) = waiting_overlay(state, sv, peer_title, first, p) {
+        stage = stage.child(overlay);
     }
 
     let mut chrome = col()
@@ -496,6 +451,12 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
                 .wrap()
                 .w_full()
         }));
+    if let Some(banner) = reconnecting_banner(sv, p) {
+        chrome = chrome.child(banner);
+    }
+    if let Some(banner) = relay_cap_banner(sv, p) {
+        chrome = chrome.child(banner);
+    }
     if let Some(hud) = waterfall_panel(sv, receiver, p) {
         chrome = chrome.child(hud);
     }
@@ -550,6 +511,9 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
                 }
                 if let Some(source) = decision.wire_source() {
                     dispatch_screen_start(s, &peer_id, &name, source, decision.request_input);
+                    // Snap the peer card below the newly mounted viewer so it cannot slide over
+                    // the viewer header and steal pointer clicks during layout motion.
+                    tx.instant();
                     tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
                 }
             })

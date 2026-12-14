@@ -96,9 +96,11 @@ pub(crate) fn dispatch_lockdown(s: &mut AppState) {
         let _flushed = s.flush_screen_viewer_input();
         if let Some(attempt) = &s.devices.screen_viewer.attempt {
             attempt.cancel();
-            s.devices.screen_viewer.reset(None);
             s.devices.screen_busy = false;
         }
+        // Always clear terminal disconnect errors and saved reconnect targets on lockdown,
+        // even when no live attempt is active.
+        s.devices.screen_viewer.reset(None);
         s.devices.custody.begin_lockdown();
         if let Some(worker) = &s.backend {
             worker.send(BackendCommand::DeviceSeat(SeatCommand::Lockdown {

@@ -15,7 +15,9 @@ use crate::ui::devices_diagnostics::{
     draining_badge, local_draining_controls, peer_remediation_section, peer_route_badge,
 };
 use crate::ui::devices_permissions::{dispatch_permission, permissions_card};
-use crate::ui::devices_screen::{host_screen_banner, peer_screen_actions, screen_viewer_card};
+use crate::ui::devices_screen::{
+    host_screen_banner, peer_screen_actions, screen_viewer_card, terminal_reconnect_card,
+};
 use crate::ui::devices_screen_input::screen_mode_request_toggle;
 use crate::ui::shared::{card, kv_row, neutral_badge, status_pill};
 
@@ -562,43 +564,10 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
     }
     if let Some(viewer) = screen_viewer_card(state, cx, p) {
         root = root.child(viewer);
-    } else if let Some(error) = &state.devices.screen_viewer.error {
+    } else if let Some(terminal) = terminal_reconnect_card(state, p) {
         // A successful cleanup can replace the error toast. Keep the failed
-        // attempt visible until the user dismisses it or starts a new one.
-        let previous = error.clone();
-        root = root.child(
-            card(p).key("devices-screen-last-error").child(
-                row()
-                    .items_center()
-                    .gap(METRICS.gap_sm)
-                    .child(
-                        text(error.clone())
-                            .role("alert")
-                            .label(format!("Screen sharing stopped. {error}"))
-                            .font(p.k.ty.small)
-                            .color(p.warning_colors().fg)
-                            .min_w(0.0)
-                            .grow(1.0)
-                            .wrap(),
-                    )
-                    .child(
-                        Button::new("Dismiss")
-                            .variant(ButtonVariant::Neutral)
-                            .on_press(move |s: &mut AppState| {
-                                let viewer = &mut s.devices.screen_viewer;
-                                if !viewer.active
-                                    && !viewer.connecting
-                                    && viewer.error.as_ref() == Some(&previous)
-                                {
-                                    viewer.error = None;
-                                }
-                            })
-                            .build(p.k)
-                            .key("devices-screen-dismiss-error")
-                            .label("Dismiss screen sharing error"),
-                    ),
-            ),
-        );
+        // attempt and one-click Reconnect visible until dismissed or restarted.
+        root = root.child(terminal);
     }
     // Put the actual screen actions above the setup and diagnostics for a
     // paired machine. Keep setup first when there is no peer yet.

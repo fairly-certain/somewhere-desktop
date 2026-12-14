@@ -65,6 +65,10 @@ pub(crate) struct Attempt {
     decoded: OnceLock<u64>,
     submitted: OnceLock<u64>,
     presented: OnceLock<u64>,
+    /// Packed recovery state: bits `63..1` = monotonic recovery epoch, bit `0` = awaiting fresh
+    /// visible presentation for that epoch. Updating both in one atomic prevents a stale
+    /// completion from consuming a newer epoch's presentation gate.
+    recovery_state: AtomicU64,
     route: Mutex<Route>,
     receiver: Mutex<super::receiver::Receiver>,
     #[cfg(feature = "screen-benchmark")]
@@ -90,6 +94,7 @@ impl Attempt {
             decoded: OnceLock::new(),
             submitted: OnceLock::new(),
             presented: OnceLock::new(),
+            recovery_state: AtomicU64::new(0),
             route: Mutex::default(),
             receiver: Mutex::default(),
             #[cfg(feature = "screen-benchmark")]
@@ -295,6 +300,69 @@ impl Attempt {
         self.presented.get().is_some()
     }
 
+    /// Current recovery epoch (`0` for the initial connection; incremented on each
+    /// same-attempt recovery so stale pre-recovery completions cannot promote recovery).
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn current_recovery_epoch(&self) -> u64 {
+        self.recovery_state.load(Ordering::Acquire) >> 1
+    }
+
+    /// Atomically advances the recovery epoch and arms its fresh-frame presentation gate.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn begin_recovery(&self) -> u64 {
+        let mut cur = self.recovery_state.load(Ordering::Acquire);
+        loop {
+            let next_epoch = (cur >> 1).saturating_add(1);
+            let next_state = (next_epoch << 1) | 1;
+            match self.recovery_state.compare_exchange_weak(
+                cur,
+                next_state,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next_epoch,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Records a visible frame presentation tagged with the `frame_epoch` captured when the
+    /// frame was submitted. Returns `true` when this completion proves the initial first frame
+    /// or the first fresh frame of the current recovery epoch.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn present_for_epoch(&self, frame_id: u32, ts_us: u64, frame_epoch: u64) -> bool {
+        if self.cancelled() || frame_id == 0 {
+            return false;
+        }
+        let state = self.recovery_state.load(Ordering::Acquire);
+        if (state >> 1) != frame_epoch {
+            return false;
+        }
+        if frame_epoch == 0 {
+            return self.present(frame_id, ts_us);
+        }
+        let submitted_ok = self
+            .submitted
+            .get()
+            .is_some_and(|t| ts_us >= self.start_us.saturating_add(*t));
+        if !submitted_ok {
+            return false;
+        }
+        let expected = (frame_epoch << 1) | 1;
+        let cleared = frame_epoch << 1;
+        if self
+            .recovery_state
+            .compare_exchange(expected, cleared, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = self.present(frame_id, ts_us);
+            self.occluded.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn route(&self, tier: Option<CarrierTier>, mask: Option<CarrierTier>) {
         let mut route = self
@@ -489,5 +557,28 @@ mod tests {
         assert_eq!(b.cursor_reconcile_deadline_us(), None);
         assert!(!b.record_media_progress(600_000));
         assert!(!b.has_media_progress());
+    }
+
+    #[test]
+    fn packed_recovery_epoch_prevents_stale_completion_from_consuming_newer_epoch_gate() {
+        let mut a = Attempt::new("display".into(), true);
+        a.start_us = 1_000;
+        assert!(a.submitted(1_200));
+        assert!(a.present_for_epoch(1, 1_300, 0));
+
+        // First recovery begins (epoch 1), then a second recovery supersedes it (epoch 2)
+        // before any epoch-1 frame completes.
+        let epoch1 = a.begin_recovery();
+        assert_eq!(epoch1, 1);
+        let epoch2 = a.begin_recovery();
+        assert_eq!(epoch2, 2);
+
+        // Stale epoch-0 and epoch-1 completions MUST fail and MUST NOT consume epoch 2's gate.
+        assert!(!a.present_for_epoch(2, 1_400, 0));
+        assert!(!a.present_for_epoch(3, 1_500, epoch1));
+
+        // The first fresh epoch-2 completion succeeds exactly once; subsequent ones return false.
+        assert!(a.present_for_epoch(4, 1_600, epoch2));
+        assert!(!a.present_for_epoch(5, 1_700, epoch2));
     }
 }

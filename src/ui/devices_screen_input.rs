@@ -11,7 +11,7 @@ use rune_kit::{Button, ButtonVariant};
 use crate::backend::BackendCommand;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_input::{ScreenInputSink, keycode_to_hid, local_to_stream_norm};
-use crate::screen_viewer::{ScreenViewerState, source_mode_label};
+use crate::screen_viewer::{ScreenViewerPhase, ScreenViewerState, source_mode_label};
 use crate::state::AppState;
 use crate::theme::Paint;
 use crate::ui::shared::{neutral_badge, status_pill};
@@ -21,6 +21,41 @@ use crate::ui::shared::{neutral_badge, status_pill};
 pub(crate) fn should_request_interactive(state: &AppState, peer: &FederatedDevicePeer) -> bool {
     state.devices.screen_interactive_requested
         && (peer.supports_input_sink() || state.devices.scene_preview)
+}
+
+/// Dispatches a live screen start through `send`, cancelling any preceding attempt first.
+pub(crate) fn dispatch_screen_start_live(
+    s: &mut AppState,
+    peer_id: &str,
+    peer_name: &str,
+    source_mode: &str,
+    allow_input: bool,
+    mut send: impl FnMut(BackendCommand),
+) {
+    let lockdown = &s.devices.custody.lockdown;
+    if s.devices.screen_busy || lockdown.locked || lockdown.busy {
+        return;
+    }
+    if let Some(previous) = &s.devices.screen_viewer.attempt {
+        previous.cancel();
+        send(BackendCommand::DeviceScreenCancel(previous.clone()));
+    }
+    s.devices.screen_busy = true;
+    let attempt = s.devices.screen_viewer.begin_connecting(
+        peer_id.to_owned(),
+        peer_name.to_owned(),
+        source_mode.to_owned(),
+        allow_input,
+    );
+    send(BackendCommand::DeviceScreenStart {
+        peer: peer_id.to_owned(),
+        peer_label: peer_name.to_owned(),
+        attempt,
+    });
+    s.set_toast(format!(
+        "Opening {} from {peer_name}...",
+        source_mode_label(source_mode)
+    ));
 }
 
 /// Starts (or restarts) a remote screen session in live or `scene_preview` mode.
@@ -35,31 +70,16 @@ pub(crate) fn dispatch_screen_start(
     if s.devices.screen_busy || lockdown.locked || lockdown.busy {
         return;
     }
-    if let Some(worker) = &s.backend {
-        if let Some(previous) = &s.devices.screen_viewer.attempt {
-            previous.cancel();
-            worker.send(BackendCommand::DeviceScreenCancel(previous.clone()));
-        }
-        s.devices.screen_busy = true;
-        let attempt = s.devices.screen_viewer.begin_connecting(
-            peer_id.to_owned(),
-            peer_name.to_owned(),
-            source_mode.to_owned(),
-            allow_input,
-        );
-        worker.send(BackendCommand::DeviceScreenStart {
-            peer: peer_id.to_owned(),
-            peer_label: peer_name.to_owned(),
-            attempt,
+    if let Some(worker) = s.backend.clone() {
+        dispatch_screen_start_live(s, peer_id, peer_name, source_mode, allow_input, |cmd| {
+            let _sent = worker.send(cmd);
         });
-        s.set_toast(format!(
-            "Opening {} from {peer_name}...",
-            source_mode_label(source_mode)
-        ));
     } else if s.devices.scene_preview {
         let sv = &mut s.devices.screen_viewer;
         sv.active = true;
         sv.connecting = false;
+        sv.phase = ScreenViewerPhase::Live;
+        sv.last_reconnect_target = None;
         sv.session_id = Some(format!("screen-preview-{peer_id}"));
         sv.peer_daemon = Some(peer_id.to_owned());
         sv.peer_label = peer_name.to_owned();
@@ -67,7 +87,7 @@ pub(crate) fn dispatch_screen_start(
         sv.allow_input = allow_input;
         sv.input_paused = false;
         sv.input_sink = ScreenInputSink::new();
-        sv.status_label = "Live".into();
+        sv.status_label = sv.phase.status_label();
         sv.transport_label = "Direct LAN".into();
         sv.width = 1920;
         sv.height = 1080;
@@ -185,6 +205,8 @@ pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
 pub(crate) fn control_status_badge(sv: &ScreenViewerState, p: Paint) -> El {
     let badge = if sv.can_send_input() {
         status_pill("Interactive", p.success_colors(), p)
+    } else if matches!(sv.phase, ScreenViewerPhase::Reconnecting { .. }) && sv.allow_input {
+        status_pill("Input Locked (Reconnecting)", p.warning_colors(), p)
     } else if sv.allow_input && sv.input_paused {
         status_pill("Control Paused", p.warning_colors(), p)
     } else {

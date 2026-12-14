@@ -2,8 +2,8 @@ use rune::{El, LiveRegion, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
-use crate::link_hud::LinkRoute;
-use crate::screen_viewer::source_mode_label;
+use crate::link_hud::{CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, LinkRoute};
+use crate::screen_viewer::{ScreenViewerPhase, source_mode_label};
 use crate::seat_custody::ScreenDecision;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
@@ -18,10 +18,12 @@ fn reverse_view(state: &AppState, id: &str) -> Result<&'static str, &'static str
     let devices = &state.devices;
     let viewer = &devices.screen_viewer;
     if viewer.is_viewing_peer(id) {
-        return Err(if viewer.connecting {
-            "Opening their screen below."
-        } else {
-            "You’re also viewing their screen. Stop Viewing ends only that direction."
+        return Err(match viewer.effective_phase() {
+            ScreenViewerPhase::Reconnecting { .. } => "Reconnecting to their screen below.",
+            ScreenViewerPhase::Connecting | ScreenViewerPhase::AwaitingCapture => {
+                "Opening their screen below."
+            }
+            _ => "You’re also viewing their screen. Stop Viewing ends only that direction.",
         });
     }
     if viewer.active || viewer.connecting {
@@ -80,7 +82,16 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
         input_scope,
     );
     let route = LinkRoute::from_active_session(sess);
-    let carrier = route.map_or(String::new(), |r| format!(" · {}", r.label()));
+    let carrier = route.map_or(String::new(), |r| {
+        if r.is_capped_recovery() {
+            format!(
+                " · {} (capped {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps / {CAPPED_RECOVERY_MAX_FPS:.0} fps)",
+                r.label()
+            )
+        } else {
+            format!(" · {}", r.label())
+        }
+    });
     let metrics_text = format!(
         "{dims} · {} frames · {mbps:.1} Mbps{carrier}",
         sess.frames_sent

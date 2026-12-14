@@ -16,6 +16,7 @@ use plugged_in_session::{
 use rune::{AppHandle, NativeSurface};
 
 use crate::link_hud::{LinkRoute, WaterfallSample, wall_clock_ms};
+use crate::screen_viewer::ScreenViewerPhase;
 use crate::state::AppState;
 
 pub(super) struct SomewhereScreenHost {
@@ -63,26 +64,29 @@ impl SomewhereScreenHost {
 
     pub(super) fn confirm_presented(&self, frame_id: u32, drawn: Instant, completed: Instant) {
         self.record_render(frame_id, |frames| {
-            frames.complete(frame_id, drawn, completed)
+            frames.complete_with_epoch(frame_id, drawn, completed)
         });
     }
 
     fn record_render(
         &self,
         frame_id: u32,
-        update: impl FnOnce(&mut crate::screen_viewer::presentation::Presentations) -> Option<u64>,
+        update: impl FnOnce(
+            &mut crate::screen_viewer::presentation::Presentations,
+        ) -> Option<(u64, u64)>,
     ) {
-        let (at_us, notify_visible) = {
+        let (at_us, frame_epoch, notify_visible) = {
             let mut receiver = self.attempt.receiver();
             if self.intentional_shutdown.load(Ordering::Acquire) || self.attempt.cancelled() {
                 return;
             }
-            let Some(at_us) = update(&mut receiver.frames) else {
+            let Some((at_us, frame_epoch)) = update(&mut receiver.frames) else {
                 return;
             };
-            let was_occluded = self.attempt.set_occluded(false);
-            let first = self.attempt.present(frame_id, at_us);
-            (at_us, first || was_occluded)
+            let current_epoch = self.attempt.current_recovery_epoch();
+            let promoted = self.attempt.present_for_epoch(frame_id, at_us, frame_epoch);
+            let was_occluded = frame_epoch == current_epoch && self.attempt.set_occluded(false);
+            (at_us, frame_epoch, promoted || was_occluded)
         };
         self.presentation_error_reported
             .store(false, Ordering::Release);
@@ -95,7 +99,7 @@ impl SomewhereScreenHost {
         }
         let owner = Arc::clone(&self.attempt);
         self.app.update(move |s, _tx| {
-            s.mark_screen_viewer_visible_frame_presented(&owner);
+            s.mark_screen_viewer_visible_frame_presented_for_epoch(&owner, frame_epoch);
         });
     }
 }
@@ -119,20 +123,23 @@ impl ScreenShareHost for SomewhereScreenHost {
             self.app.update(move |s, _tx| {
                 let sv = &mut s.devices.screen_viewer;
                 if sv.owns(&owner) && sv.frames_rendered == 0 && !owner.has_submitted() {
-                    sv.status_label = "Video decoded".into();
+                    sv.mark_awaiting_capture(Some("Video decoded".into()));
                 }
             });
         }
         let push_start = video.then(|| {
             let start_us = now_monotonic_us();
+            let frame_epoch = self.attempt.current_recovery_epoch();
             #[expect(
                 clippy::disallowed_methods,
                 reason = "compare with Rune FrameTiming::submitted_at"
             )]
-            self.attempt
-                .receiver()
-                .frames
-                .begin(frame.frame_id, Instant::now(), start_us);
+            self.attempt.receiver().frames.begin_with_epoch(
+                frame.frame_id,
+                Instant::now(),
+                start_us,
+                frame_epoch,
+            );
             start_us
         });
         let push_result = bridge.push_frame(&self.surface, frame);
@@ -147,7 +154,9 @@ impl ScreenShareHost for SomewhereScreenHost {
             Ok(res) => {
                 if let Some(start_us) = push_start {
                     let first = self.attempt.submitted(start_us);
-                    self.record_render(frame.frame_id, |frames| frames.accepted(frame.frame_id));
+                    self.record_render(frame.frame_id, |frames| {
+                        frames.accepted_with_epoch(frame.frame_id)
+                    });
                     if first {
                         let owner = Arc::clone(&self.attempt);
                         let w = frame.width;
@@ -161,8 +170,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                                     let _moved = sv.sync_cursor_offset();
                                 }
                                 if sv.frames_rendered == 0 {
-                                    sv.connecting = true;
-                                    sv.status_label = "Waiting for GPU".into();
+                                    sv.mark_awaiting_capture(Some("Waiting for GPU".into()));
                                 }
                             }
                         });
@@ -233,9 +241,14 @@ impl ScreenShareHost for SomewhereScreenHost {
                 let sv = &mut s.devices.screen_viewer;
                 if sv.owns(&owner) {
                     sv.active = true;
-                    if sv.frames_rendered == 0 && owner.first_frame().decoded_us.is_none() {
-                        sv.connecting = true;
-                        sv.status_label = "Waiting for video".into();
+                    if sv.frames_rendered == 0 && !sv.first_visible_frame_presented() {
+                        sv.mark_awaiting_capture(
+                            owner
+                                .first_frame()
+                                .decoded_us
+                                .is_none()
+                                .then(|| "Waiting for video".into()),
+                        );
                     }
                     true
                 } else {
@@ -319,7 +332,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             .or_else(|| self.latest_rtt_ms());
         let recorder = Arc::clone(&self.recorder);
         let status_label = match stats.status {
-            SessionLinkStatus::Waiting => "Waiting for video",
+            SessionLinkStatus::Waiting => "Awaiting capture",
             SessionLinkStatus::Live => "Live",
             SessionLinkStatus::IdleSkipping => "Idle",
             SessionLinkStatus::Degraded => "Degraded",
@@ -333,7 +346,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             }
             let cursor_rebuilt = sv.reconcile_idle_pointer(now_monotonic_us());
             // A decoder submission or a warm-up count cannot open the input gate.
-            if sv.frames_rendered > 0 {
+            if sv.frames_rendered > 0 && matches!(sv.phase, ScreenViewerPhase::Live) {
                 // An older waiting tick can arrive after the only frame of a static screen.
                 if stats.status != SessionLinkStatus::Waiting {
                     sv.status_label = status_label.to_owned();
@@ -669,13 +682,20 @@ mod tests {
             "0-frame session must stay connecting after informational notice"
         );
 
-        // Terminal disconnect resets the viewer cleanly.
+        // Terminal disconnect resets the viewer cleanly and preserves the reconnect target.
         state
             .devices
             .screen_viewer
             .reset(Some("Disconnected from remote screen host".into()));
         assert!(!state.devices.screen_viewer.connecting);
         assert!(!state.devices.screen_viewer.active);
+        assert_eq!(
+            state.devices.screen_viewer.phase,
+            ScreenViewerPhase::Terminal {
+                reason: "Disconnected from remote screen host".into(),
+            }
+        );
+        assert!(state.devices.screen_viewer.last_reconnect_target.is_some());
     }
 
     fn test_screen_host(

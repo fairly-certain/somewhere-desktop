@@ -183,6 +183,12 @@ impl LinkRoute {
         self.relayed
     }
 
+    /// Alias for [`Self::capped_recovery`], driving the relayed low-bandwidth cap banner (`F-20`).
+    #[must_use]
+    pub(crate) const fn is_capped_recovery(self) -> bool {
+        self.capped_recovery()
+    }
+
     #[must_use]
     pub(crate) const fn recovery_pill(self) -> Option<&'static str> {
         if self.capped_recovery() {
@@ -360,6 +366,7 @@ mod tests {
             let route = LinkRoute::from_transport_label(label);
             assert_eq!(route.tier, tier, "{label}");
             assert_eq!(route.capped_recovery(), relayed, "{label}");
+            assert_eq!(route.is_capped_recovery(), relayed, "{label}");
         }
         assert_eq!(
             LinkRoute::from_transport_label("Tailscale DERP").recovery_pill(),
