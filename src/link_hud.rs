@@ -1,7 +1,7 @@
 //! Carrier tier badge, `Relayed · Low-Bandwidth` capped-recovery pill and the toggleable
 //! 10 Hz Live Waterfall & Stress Suite HUD for the screen viewer (ADR-006).
 //!
-//! Built on the `plugged-in` 0.2.0 wire types: [`CarrierTier`], [`is_https_relayed`],
+//! Built on the `plugged-in` 0.2.0 wire types: [`CarrierTier`], [`is_capped_recovery_relayed`],
 //! [`StressPreset`] and [`StressDirective`]. Under `plugged-in-live` the samples also feed
 //! `plugged-in-session`'s `WaterfallRecorder` and flight-recorder bundle export.
 //!
@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use plugged_in_protocol::{
     ActiveScreenSession, NetworkPath, RELAYED_MAX_BITRATE_BPS, RELAYED_MAX_FPS, StressDirective,
-    StressPreset, is_https_relayed,
+    StressPreset, is_capped_recovery_relayed,
 };
 pub(crate) use plugged_in_protocol::{CarrierTier, RELAYED_LOW_BANDWIDTH_LABEL};
 
@@ -104,10 +104,13 @@ impl LinkRoute {
     }
 
     /// The live route from the viewer's carrier tier and canonical network path
-    /// (`is_https_relayed`: sovereign `iroh-relay` or Tailscale DERP).
+    /// (`is_capped_recovery_relayed`: sovereign `iroh-relay`, Tailscale DERP, or peer relay).
     #[must_use]
     pub(crate) const fn from_carrier(tier: CarrierTier, path: &NetworkPath) -> Self {
-        Self::new(tier, is_https_relayed(tier, path))
+        Self::new(
+            tier,
+            tier.is_capped_recovery() || is_capped_recovery_relayed(tier, path),
+        )
     }
 
     #[cfg_attr(

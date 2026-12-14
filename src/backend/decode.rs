@@ -68,6 +68,14 @@ pub(crate) fn decode_daemon(page: &ViewPage) -> Option<DaemonInfoView> {
 
 fn decode_emulator(value: &Value) -> Option<MachineEmulatorInfo> {
     let mut device = MachineEmulatorInfo::deserialize(value).ok()?;
+    // Keep Simulators without a boot ID visible but unviewable. Android requires
+    // the field even when booting, since its ADB fallback can run before boot.
+    if device.platform == "android"
+        && (value.get("boot_id").is_none()
+            || (device.state == "ready" && device.boot_id.is_empty()))
+    {
+        return None;
+    }
     let valid_id = |s: &str| {
         s.len() <= 128
             && s.bytes()
@@ -93,7 +101,6 @@ fn decode_emulator(value: &Value) -> Option<MachineEmulatorInfo> {
         && valid_id(&device.id)
         && !device.serial.is_empty()
         && valid_id(&device.serial)
-        && (device.state != "ready" || !device.boot_id.is_empty())
         && valid_id(&device.boot_id)
         && labels
             .into_iter()
@@ -630,6 +637,42 @@ pub(crate) fn decode_operation_details(op: &OperationRecord) -> OperationDetails
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emulator_decode_preserves_federated_ios_simulator_stream() {
+        let mut page = sample_page("machines", "kernel-view-machines.json");
+        page.body = serde_json::json!({"rows": [{
+            "owner": "dmn_02mac", "source": "dmn_02mac/local",
+            "current": {
+                "machine": "apple/ios-sim-01", "platform": "darwin-arm64",
+                "emulators": [{
+                    "id": "ios-sim-01", "platform": "ios",
+                    "serial": "A1B2C3D4-1111-4222-8333-444455556666",
+                    "boot_id": "boot-1", "state": "ready", "headless": true,
+                    "controller": "agent", "adb_port": null, "stream_port": 27183,
+                    "app_package": "com.example.ios"
+                }, {
+                    "id": "ios-sim-02", "platform": "ios",
+                    "serial": "A1B2C3D4-1111-4222-8333-444455556667",
+                    "state": "booting", "headless": true, "controller": "idle"
+                }]
+            }
+        }]})
+        .to_string();
+        let machines = decode_machines(&page);
+        assert_eq!(machines[0].unique_key(), "dmn_02mac:apple/ios-sim-01");
+        assert_eq!(machines[0].provider, "apple");
+        let device = &machines[0].emulators[0];
+        assert_eq!(device.platform, "ios");
+        assert_eq!(device.serial, "A1B2C3D4-1111-4222-8333-444455556666");
+        assert_eq!(device.adb_port, None);
+        assert_eq!(device.stream_port.map(u16::from), Some(27183));
+        assert_eq!(device.app_package.as_deref(), Some("com.example.ios"));
+
+        let booting = &machines[0].emulators[1];
+        assert_eq!(booting.state, "booting");
+        assert!(booting.boot_id.is_empty());
+    }
 
     #[test]
     fn emulator_decode_is_per_entry_and_optional() {

@@ -42,12 +42,6 @@ pub(super) fn section(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .label("Emulators")
         .key("machine-emulators")
         .child(text("Emulators").font(p.card_title()).color(p.text()));
-    if m.emulators
-        .iter()
-        .any(|e| e.stream_port.is_none() && Target::new(m, e).is_some())
-    {
-        group = group.child(warning_banner("emulator-trust", NOTICE, p).label(NOTICE));
-    }
     for (index, device) in m.emulators.iter().enumerate() {
         let colors = match device.state.as_str() {
             "ready" => p.success_colors(),
@@ -131,59 +125,81 @@ pub(super) fn section(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             }
         }
         row_group = row_group.child(build);
-        if device.stream_port.is_some() {
-            row_group = row_group.child(super::emulator_canvas::section(state, target, index, p));
-        } else if let Some(target) = target {
-            let busy = state.viewing_emulators.contains(&target);
-            let disabled = busy || !target.available(state);
-            let interactive = state.interactive_emulator.as_ref() == Some(&target);
-            let choice = target.clone();
-            row_group = row_group.child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(METRICS.gap_sm)
-                    .child(
-                        SegmentedControl::new(
-                            &["View-only", "Interactive control"],
-                            Some(usize::from(interactive)),
-                        )
-                        .label(format!("Control mode for {}", device.serial))
-                        .width(None)
-                        .on_pick(move |s: &mut AppState, index: usize, _: &mut Tx| {
-                            s.interactive_emulator = (index == 1).then(|| choice.clone());
-                        })
-                        .build(p.k)
-                        .key(format!("emulator-mode-{index}")),
-                    )
-                    .child(
-                        Button::new(if busy { "Viewing…" } else { "View Screen" })
-                            .variant(ButtonVariant::Contrast)
-                            .icon(&icons::EXTERNAL)
-                            .disabled(disabled)
-                            .on_press(move |s: &mut AppState| s.view_emulator(target.clone()))
-                            .build(p.k)
-                            .key(format!("emulator-view-{index}")),
-                    ),
-            );
-            if interactive {
+        match target {
+            Some(target) if target.stream => {
+                row_group =
+                    row_group.child(super::emulator_canvas::section(state, target, index, p));
+            }
+            Some(target) => {
                 row_group = row_group.child(
-                    text("Interactive control sends input without pausing the agent.")
+                    warning_banner(format!("emulator-trust-{index}"), NOTICE, p).label(NOTICE),
+                );
+                let busy = state.viewing_emulators.contains(&target);
+                let disabled = busy || !target.available(state);
+                let interactive = state.interactive_emulator.as_ref() == Some(&target);
+                let choice = target.clone();
+                row_group = row_group.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(METRICS.gap_sm)
+                        .child(
+                            SegmentedControl::new(
+                                &["View-only", "Interactive control"],
+                                Some(usize::from(interactive)),
+                            )
+                            .label(format!("Control mode for {}", device.serial))
+                            .width(None)
+                            .on_pick(move |s: &mut AppState, index: usize, _: &mut Tx| {
+                                s.interactive_emulator = (index == 1).then(|| choice.clone());
+                            })
+                            .build(p.k)
+                            .key(format!("emulator-mode-{index}")),
+                        )
+                        .child(
+                            Button::new(if busy { "Viewing…" } else { "View Screen" })
+                                .variant(ButtonVariant::Contrast)
+                                .icon(&icons::EXTERNAL)
+                                .disabled(disabled)
+                                .on_press(move |s: &mut AppState| s.view_emulator(target.clone()))
+                                .build(p.k)
+                                .key(format!("emulator-view-{index}")),
+                        ),
+                );
+                if interactive {
+                    row_group = row_group.child(
+                        text("Interactive control sends input without pausing the agent.")
+                            .font(p.k.ty.small)
+                            .color(p.warning_colors().fg)
+                            .wrap()
+                            .w_full(),
+                    );
+                }
+            }
+            None => {
+                let message = match device.platform.as_str() {
+                    "ios" => {
+                        "Screen unavailable · requires a booted iOS Simulator with an active stream port."
+                    }
+                    "android" if device.stream_port.is_some() => {
+                        "Stream unavailable. Check the emulator boot ID and video port."
+                    }
+                    "android" => {
+                        "Screen unavailable · requires a running Android emulator with an ADB port."
+                    }
+                    _ => "Screen unavailable.",
+                };
+                row_group = row_group.child(
+                    text(message)
+                        .role("status")
+                        .label(message)
                         .font(p.k.ty.small)
-                        .color(p.warning_colors().fg)
+                        .color(p.muted())
                         .wrap()
                         .w_full(),
                 );
             }
-        } else {
-            row_group = row_group.child(
-                text("Screen unavailable · requires a running Android emulator with an ADB port.")
-                    .font(p.k.ty.small)
-                    .color(p.muted())
-                    .wrap()
-                    .w_full(),
-            );
         }
         group = group
             .child(Divider::horizontal().build(p.k))

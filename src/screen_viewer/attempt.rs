@@ -1,6 +1,7 @@
 //! One bounded, redacted record per viewer attempt. No raw RPC, peer, input or frame data.
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use plugged_in_media::now_monotonic_us;
 use plugged_in_protocol::CarrierTier;
@@ -23,6 +24,29 @@ pub(crate) struct FirstFrame {
     pub(crate) gpu_complete_us: Option<u64>,
 }
 
+#[derive(Default)]
+struct ReconcileWake(OnceLock<Arc<dyn Fn() + Send + Sync>>);
+
+impl ReconcileWake {
+    fn set(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        drop(self.0.set(wake));
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = self.0.get() {
+            wake();
+        }
+    }
+}
+
+impl fmt::Debug for ReconcileWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ReconcileWake")
+            .field(&self.0.get().is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Attempt {
     pub(crate) id: u64,
@@ -33,6 +57,11 @@ pub(crate) struct Attempt {
     grant: OnceLock<Value>,
     rollback: OnceLock<bool>,
     connected: OnceLock<u64>,
+    first_media: OnceLock<u64>,
+    last_media_rel_us: AtomicU64,
+    occluded: AtomicBool,
+    cursor_reconcile_at_us: AtomicU64,
+    reconcile_wake: ReconcileWake,
     decoded: OnceLock<u64>,
     submitted: OnceLock<u64>,
     presented: OnceLock<u64>,
@@ -53,6 +82,11 @@ impl Attempt {
             grant: OnceLock::new(),
             rollback: OnceLock::new(),
             connected: OnceLock::new(),
+            first_media: OnceLock::new(),
+            last_media_rel_us: AtomicU64::new(0),
+            occluded: AtomicBool::new(false),
+            cursor_reconcile_at_us: AtomicU64::new(0),
+            reconcile_wake: ReconcileWake::default(),
             decoded: OnceLock::new(),
             submitted: OnceLock::new(),
             presented: OnceLock::new(),
@@ -65,6 +99,7 @@ impl Attempt {
 
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.cursor_reconcile_at_us.store(0, Ordering::Release);
     }
 
     pub(crate) fn cancelled(&self) -> bool {
@@ -119,18 +154,121 @@ impl Attempt {
         self.connected.get_or_init(|| self.elapsed());
     }
 
+    /// Lock-free recording of transport/decode media progress (real video frames or live stats),
+    /// distinct from compositor presentation confirmation. Returns `true` on the first transition.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn record_media_progress(&self, at_us: u64) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        let rel = at_us.saturating_sub(self.start_us);
+        self.last_media_rel_us.store(rel, Ordering::Release);
+        self.first_media.get().is_none() && self.first_media.set(rel).is_ok()
+    }
+
+    /// True once an accepted video submission or positive frame stats have arrived (even if
+    /// compositor presentation has not occurred because the window or surface is occluded/hidden).
+    /// Decoding alone does not count so persistent GPU surface submission failures still time out.
+    pub(crate) fn has_media_progress(&self) -> bool {
+        self.first_media.get().is_some()
+            || self.submitted.get().is_some()
+            || self.presented.get().is_some()
+    }
+
+    /// Marks whether visible compositor presentation is currently occluded/hidden; returns the
+    /// previous occluded state.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn set_occluded(&self, occluded: bool) -> bool {
+        self.occluded.swap(occluded, Ordering::AcqRel)
+    }
+
+    pub(crate) fn is_occluded(&self) -> bool {
+        self.occluded.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_reconcile_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.reconcile_wake.set(wake);
+        if self.cursor_reconcile_at_us.load(Ordering::Acquire) != 0 {
+            self.reconcile_wake.wake();
+        }
+    }
+
+    /// Arms or extends the monotonic deadline (in microseconds) for reconciling local cursor
+    /// prediction outside `on_stats`. Wakes the background worker only on `0 -> armed` transitions
+    /// so 120 Hz mouse motion incurs zero channel sends or allocations.
+    pub(crate) fn arm_cursor_reconcile(&self, until_us: u64) {
+        if self.cancelled() {
+            return;
+        }
+        let prev = self
+            .cursor_reconcile_at_us
+            .swap(until_us.max(1), Ordering::AcqRel);
+        if self.cancelled() {
+            self.cursor_reconcile_at_us.store(0, Ordering::Release);
+            return;
+        }
+        if prev == 0 {
+            self.reconcile_wake.wake();
+        }
+    }
+
+    pub(crate) fn clear_cursor_reconcile(&self) {
+        self.cursor_reconcile_at_us.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn cursor_reconcile_deadline_us(&self) -> Option<u64> {
+        let at = self.cursor_reconcile_at_us.load(Ordering::Acquire);
+        (at != 0).then_some(at)
+    }
+
+    /// Atomically claims an expired cursor-prediction deadline so exactly one caller dispatches a
+    /// lightweight UI reconciliation update.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn claim_due_cursor_reconcile(&self, now_us: u64) -> bool {
+        let mut deadline = self.cursor_reconcile_at_us.load(Ordering::Acquire);
+        loop {
+            if deadline == 0 || now_us < deadline || self.cancelled() {
+                return false;
+            }
+            match self.cursor_reconcile_at_us.compare_exchange_weak(
+                deadline,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => deadline = observed,
+            }
+        }
+    }
+
+    /// Atomically claims a specific previously-read cursor-prediction deadline, returning `false`
+    /// if another caller cleared, cancelled, or replaced it with a newer deadline.
+    pub(crate) fn claim_cursor_reconcile_deadline(&self, expected_deadline_us: u64) -> bool {
+        expected_deadline_us != 0
+            && !self.cancelled()
+            && self
+                .cursor_reconcile_at_us
+                .compare_exchange(expected_deadline_us, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn decoded(&self) -> bool {
+        if self.cancelled() {
+            return false;
+        }
         self.decoded.get().is_none() && self.decoded.set(self.elapsed()).is_ok()
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn submitted(&self, at_us: u64) -> bool {
-        !self.cancelled()
-            && self
-                .submitted
-                .set(at_us.saturating_sub(self.start_us))
-                .is_ok()
+        if self.cancelled() {
+            return false;
+        }
+        let rel = at_us.saturating_sub(self.start_us);
+        let _first_media = self.record_media_progress(at_us);
+        self.submitted.set(rel).is_ok()
     }
 
     pub(crate) fn has_submitted(&self) -> bool {
@@ -140,16 +278,19 @@ impl Attempt {
     /// Frame zero is the decoder warm-up. Never let it authorise input.
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn present(&self, frame_id: u32, ts_us: u64) -> bool {
-        !self.cancelled()
+        let presented = !self.cancelled()
             && frame_id != 0
             && self
                 .submitted
                 .get()
-                .is_some_and(|t| ts_us >= self.start_us + t)
-            && self.presented.set(ts_us - self.start_us).is_ok()
+                .is_some_and(|t| ts_us >= self.start_us.saturating_add(*t))
+            && self.presented.set(ts_us - self.start_us).is_ok();
+        if presented {
+            self.occluded.store(false, Ordering::Release);
+        }
+        presented
     }
 
-    #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn has_presented(&self) -> bool {
         self.presented.get().is_some()
     }
@@ -207,6 +348,12 @@ impl Attempt {
             "input_requested": self.request_input,
             "grant": self.grant.get(),
             "connected_us": self.connected.get(),
+            "first_media_us": self.first_media.get(),
+            "last_media_us": self
+                .first_media
+                .get()
+                .map(|_| self.last_media_rel_us.load(Ordering::Acquire)),
+            "occluded": self.is_occluded(),
             "first_decoded_us": first.decoded_us,
             "first_submitted_us": first.submitted_us,
             "first_gpu_complete_us": first.gpu_complete_us,
@@ -301,5 +448,46 @@ mod tests {
         assert_eq!(v["simulated_carrier"]["kind"], "iroh_relay");
         assert_eq!(v["grant"]["input_allowed"], false);
         assert!(!v.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn c08_media_progress_and_occlusion_are_distinct_from_visible_presentation() {
+        // Decoding without an accepted GPU submission must NOT count as media progress.
+        let mut a = Attempt::new("display".into(), true);
+        a.start_us = 1_000;
+        assert!(!a.has_media_progress());
+        assert!(a.decoded());
+        assert!(!a.has_media_progress());
+        assert!(!a.has_presented());
+        assert!(!a.is_occluded());
+
+        // Occluded media arrival advances first-media progress without opening visible presentation.
+        assert!(!a.set_occluded(true));
+        assert!(a.is_occluded());
+        assert!(a.record_media_progress(1_500));
+        assert!(!a.record_media_progress(2_500));
+        assert!(a.has_media_progress());
+        assert!(!a.has_presented());
+        let snap = a.snapshot();
+        assert_eq!(snap["first_media_us"], 500);
+        assert_eq!(snap["last_media_us"], 1_500);
+        assert_eq!(snap["occluded"], true);
+        assert!(snap["first_gpu_complete_us"].is_null());
+
+        // Visible presentation clears occlusion and opens the presentation gate.
+        assert!(a.submitted(2_600));
+        assert!(a.present(7, 2_900));
+        assert!(a.has_presented());
+        assert!(!a.is_occluded());
+        assert_eq!(a.snapshot()["occluded"], false);
+
+        // Cancellation clears pending cursor reconciliation and blocks new media progress.
+        let b = Attempt::new("display".into(), true);
+        b.arm_cursor_reconcile(500_000);
+        assert_eq!(b.cursor_reconcile_deadline_us(), Some(500_000));
+        b.cancel();
+        assert_eq!(b.cursor_reconcile_deadline_us(), None);
+        assert!(!b.record_media_progress(600_000));
+        assert!(!b.has_media_progress());
     }
 }

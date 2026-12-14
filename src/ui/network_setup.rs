@@ -34,7 +34,7 @@ pub(super) fn offer(state: &AppState, overview: bool, p: Paint) -> El {
                 ButtonVariant::Outline
             })
             .disabled(!state.is_live())
-            .on_press(|s: &mut AppState| s.open_device_setup())
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_device_setup(tx))
             .build(p.k)
             .key("network-setup-open"),
     );
@@ -81,11 +81,11 @@ pub(super) fn panel(state: &AppState, p: Paint) -> El {
         header = header.child(
             Button::new(if expanded { "Close" } else { "Choose device" })
                 .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut AppState| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if expanded {
                         s.network_setup.expanded = false;
                     } else {
-                        s.open_device_setup();
+                        s.open_device_setup(tx);
                     }
                 })
                 .build(p.k)

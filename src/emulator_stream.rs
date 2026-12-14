@@ -12,6 +12,7 @@ use crate::emulator_viewer::Target;
 use crate::state::{AppState, MachineDetailTab, Section};
 
 pub(crate) mod wire;
+pub(crate) mod ws;
 use wire::{Codec, Grant};
 pub(crate) use wire::{Control, Mode};
 
@@ -203,6 +204,33 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ios_simulator_requires_a_boot_and_stream_and_never_uses_adb() {
+        let scene = AppState::scene_machines_mobile_embedded();
+        let mac = scene
+            .find_machine_by_key("dmn_02mac:apple/ios-sim-01")
+            .unwrap();
+        let mut device = mac.emulators[0].clone();
+        let target = Target::new(mac, &device).unwrap();
+        assert!(target.stream);
+        assert_eq!(target.port.get(), 27183);
+        assert!(target.available(&scene));
+
+        device.adb_port = std::num::NonZeroU16::new(5555);
+        assert_eq!(Target::new(mac, &device).as_ref(), Some(&target));
+        device.stream_port = None;
+        assert!(Target::new(mac, &device).is_none());
+        device.stream_port = Some(target.port);
+        device.boot_id.clear();
+        assert!(Target::new(mac, &device).is_none());
+        device.boot_id = target.boot;
+        device.state = "stopped".into();
+        assert!(Target::new(mac, &device).is_none());
+        device.state = "ready".into();
+        device.platform = "unknown".into();
+        assert!(Target::new(mac, &device).is_none());
+    }
 
     #[test]
     fn stream_wins_over_adb_and_stale_boot_invalidates_the_viewer() {

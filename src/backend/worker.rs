@@ -4,15 +4,16 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, NativeSurface};
-use sw_client_core::{Core, CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
+use sw_client_core::{CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 
 use crate::backend::listeners::RawLogListener;
+pub(super) use crate::backend::worker_helpers::start_unavailable;
+use crate::backend::worker_helpers::{ensure_core, sweep_offline};
 use crate::backend::worker_submit::{clear_pending_submit, handle_submit_intent};
 use crate::backend::{
     BackendCommand, apply_view_page, apply_view_page_scoped, custody, probe_and_refresh,
     push_notice, repair, views,
 };
-use crate::model::DaemonStatus;
 use crate::state::AppState;
 
 #[expect(
@@ -23,60 +24,18 @@ pub(super) fn now_monotonic() -> Instant {
     Instant::now()
 }
 
-fn ensure_core(
-    config: &CoreConfig,
-    core_slot: &mut Option<Arc<Core>>,
-    view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
-    app: &AppHandle<AppState>,
-    worker_tx: &mpsc::Sender<BackendCommand>,
-) -> Option<Arc<Core>> {
-    if let Some(existing) = core_slot.as_ref() {
-        views::attach_view_subs(existing, app, worker_tx, view_subs);
-        return Some(existing.clone());
-    }
-    match repair::open_core_with_recovery(config) {
-        Ok((core, migrated)) => {
-            let host_snap =
-                crate::host_config::load_host_config_dir(&crate::host_config::resolve_config_dir());
-            if !host_snap.active_context.is_empty() {
-                drop(core.set_context(Some(host_snap.active_context)));
-            }
-            core.set_all_contexts(true);
-            if migrated {
-                push_notice(
-                    app,
-                    "Migrated legacy client cache database automatically.".into(),
-                    false,
-                );
-            }
-            probe_and_refresh(&core, app);
-            views::attach_view_subs(&core, app, worker_tx, view_subs);
-            *core_slot = Some(core.clone());
-            Some(core)
-        }
-        Err(err) => {
-            push_notice(app, format!("Client core init failed: {err}"), true);
-            app.update(|s, _tx| {
-                s.daemon_status = DaemonStatus::Offline;
-                s.initial_load_pending = false;
-                s.refreshing = false;
-            });
-            None
-        }
-    }
-}
-
-pub(crate) fn run_worker(
+pub(super) fn run_worker(
     config: CoreConfig,
     app: AppHandle<AppState>,
     rx: mpsc::Receiver<BackendCommand>,
     worker_tx: mpsc::Sender<BackendCommand>,
     screen_surface: Option<NativeSurface>,
+    urgent: Arc<super::devices::Urgent>,
 ) {
-    let mut core_slot: Option<Arc<Core>> = None;
+    let core_slot = &urgent.core;
     let mut view_subs: Vec<(&'static str, Arc<Subscription>)> = Vec::new();
     repair::load_host_config_into(&app);
-    let _ = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+    let _ = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
 
     let mut op_subs: Vec<Arc<Subscription>> = Vec::new();
     let mut emulator_stream = super::emulator_stream::Worker::default();
@@ -86,6 +45,7 @@ pub(crate) fn run_worker(
     let device_worker = Arc::new(super::devices::DeviceWorker::start(
         app.clone(),
         screen_surface,
+        urgent.clone(),
     ));
     let update_worker = super::updates_worker::UpdateWorker::start(
         app.clone(),
@@ -97,7 +57,7 @@ pub(crate) fn run_worker(
     loop {
         // First connection to `swd`: clear a drain this host signalled before the desktop quit,
         // and warm-populate local device permissions + federated peers before opening Devices.
-        if !presleep_woke && let Some(core) = core_slot.as_ref() {
+        if !presleep_woke && let Some(core) = core_slot.get() {
             presleep_woke = true;
             device_worker.enqueue_presleep(Arc::clone(core), "wake", "desktop-active");
             device_worker.enqueue_refresh(Arc::clone(core));
@@ -106,11 +66,15 @@ pub(crate) fn run_worker(
         let now = now_monotonic();
         if now >= devices_poll_at {
             devices_poll_at = now + Duration::from_secs(2);
-            if let Some(core) = core_slot.as_ref() {
+            if let Some(core) = core_slot.get() {
                 let core_c = Arc::clone(core);
                 let dw = Arc::downgrade(&device_worker);
                 app.update(move |s, _tx| {
                     s.check_emulator();
+                    // The machines stream also reports Ended independently of probes.
+                    if sweep_offline(s) {
+                        return;
+                    }
                     let should_poll = s.section == crate::nav::Section::Devices
                         || s.devices.active_session.is_some()
                         || s.devices.active_screen_session.is_some()
@@ -199,7 +163,7 @@ pub(crate) fn run_worker(
             }
             BackendCommand::EnableLocalRuntime { kind } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     repair::enable_local_runtime_from_worker(&core, &app, &kind, &worker_tx);
                 } else {
@@ -208,15 +172,17 @@ pub(crate) fn run_worker(
             }
             BackendCommand::ProbeAndRefresh => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     probe_and_refresh(&core, &app);
                 }
             }
             BackendCommand::RefreshAuxiliaryViews => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
+                    // The machines listener sends this on every stream reconnect.
+                    device_worker.enqueue_refresh(core.clone());
                     views::trigger_auxiliary_observes(&core);
                 }
             }
@@ -227,7 +193,7 @@ pub(crate) fn run_worker(
                             sub.cancel();
                         }
                         if let Some(core) =
-                            ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                            ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                         {
                             probe_and_refresh(&core, &app);
                             app.update(|s, _tx| {
@@ -238,7 +204,7 @@ pub(crate) fn run_worker(
                     }
                     Err(err) => {
                         app.update(|s, _tx| {
-                            s.daemon_status = DaemonStatus::Offline;
+                            super::daemon_offline(s);
                             s.refreshing = false;
                         });
                         push_notice(&app, err, true);
@@ -247,7 +213,7 @@ pub(crate) fn run_worker(
             }
             BackendCommand::RefreshDecisions => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                     && let Ok(page) = views::read_full_view(&core, "decisions", None)
                 {
                     apply_view_page(&app, "decisions", None, page);
@@ -255,7 +221,7 @@ pub(crate) fn run_worker(
             }
             BackendCommand::RefreshReadiness { subject, instance } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                     && let Ok(page) = views::read_full_view(&core, "readiness", Some(&subject))
                 {
                     apply_view_page_scoped(
@@ -268,7 +234,7 @@ pub(crate) fn run_worker(
                 }
             }
             BackendCommand::ConnectDevice(plan, summary) => {
-                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
                 super::worker_submit::connect_device(
                     core.as_ref(),
                     &app,
@@ -279,11 +245,11 @@ pub(crate) fn run_worker(
                 );
             }
             BackendCommand::StreamEmulator(request) => {
-                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
                 emulator_stream.start(core, &app, &worker_tx, &mut op_subs, *request);
             }
             BackendCommand::ViewEmulator(request) => {
-                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
                 super::emulator::start(core, &app, &worker_tx, &mut op_subs, *request);
             }
             BackendCommand::SubmitIntent {
@@ -296,7 +262,7 @@ pub(crate) fn run_worker(
                 open_when_ready,
             } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     handle_submit_intent(
                         &core,
@@ -322,8 +288,7 @@ pub(crate) fn run_worker(
                 arguments_json,
                 is_auto,
             } => {
-                let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                let Some(core) = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 else {
                     continue;
                 };
@@ -377,14 +342,14 @@ pub(crate) fn run_worker(
             }
             BackendCommand::CancelOperation { operation } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     super::worker_submit::cancel(&core, &app, operation);
                 }
             }
             BackendCommand::UndoOperation { operation } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     match core.undo(operation.clone()) {
                         Ok(sub) => {
@@ -410,8 +375,7 @@ pub(crate) fn run_worker(
                 filter,
                 follow,
             } => {
-                let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                let Some(core) = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 else {
                     continue;
                 };
@@ -466,7 +430,7 @@ pub(crate) fn run_worker(
                 open_in_browser,
             } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     repair::handle_resolve_preview(
                         &core,
@@ -482,7 +446,7 @@ pub(crate) fn run_worker(
             }
             BackendCommand::ReauthTailscale => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     repair::handle_reauth_tailscale(&core, &app, &worker_tx);
                 } else {
@@ -491,7 +455,7 @@ pub(crate) fn run_worker(
             }
             BackendCommand::RefreshDeviceSeats => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_refresh(Arc::clone(&core));
                     device_worker.network.check(&core);
@@ -499,7 +463,7 @@ pub(crate) fn run_worker(
             }
             BackendCommand::DeviceShare { peer, edge } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_share(Arc::clone(&core), peer, edge);
                 } else {
@@ -508,7 +472,7 @@ pub(crate) fn run_worker(
             }
             BackendCommand::DeviceStop { peer, session_id } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_stop(Arc::clone(&core), peer, session_id);
                 } else {
@@ -517,14 +481,14 @@ pub(crate) fn run_worker(
             }
             BackendCommand::DeviceFocus { remote } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_focus(Arc::clone(&core), remote);
                 }
             }
             BackendCommand::DevicePermission { kind } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_permission(Arc::clone(&core), kind);
                 }
@@ -535,7 +499,7 @@ pub(crate) fn run_worker(
                 attempt,
             } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_screen_start(
                         Arc::clone(&core),
@@ -544,48 +508,27 @@ pub(crate) fn run_worker(
                         attempt,
                     );
                 } else {
-                    attempt.finish(
-                        if attempt.cancelled() {
-                            "cancelled"
-                        } else {
-                            "offline"
-                        },
-                        None,
-                    );
-                    app.update(move |s, _tx| {
-                        if !s.devices.screen_viewer.owns(&attempt) {
-                            return;
-                        }
-                        s.devices.screen_busy = false;
-                        s.devices
-                            .screen_viewer
-                            .reset(Some("Local daemon is offline".into()));
-                    });
+                    start_unavailable(&app, attempt);
                 }
             }
-            BackendCommand::DeviceScreenCancel(attempt) => {
-                device_worker.enqueue_screen_cancel(attempt);
-            }
-            BackendCommand::DeviceScreenStop { peer, session_id } => {
-                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
-                device_worker.enqueue_screen_stop(core, peer, session_id);
-            }
+            BackendCommand::DeviceScreenCancel(attempt) => urgent.cancel(&attempt, "cancelled"),
+            BackendCommand::DeviceScreenStop { peer, session_id } => urgent.stop(peer, session_id),
             BackendCommand::DeviceScreenForceKeyframe => {
                 device_worker.enqueue_screen_force_keyframe();
             }
             BackendCommand::DevicePresleep { action, reason } => {
                 if let Some(core) =
-                    ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx)
+                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
                     device_worker.enqueue_presleep_owned(core, action, reason);
                 }
             }
             BackendCommand::DeviceSeat(cmd) => {
-                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
                 custody::handle(cmd, &device_worker, core, &app, &config.store_path);
             }
             BackendCommand::Update(cmd) => {
-                let core = ensure_core(&config, &mut core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
                 let cx = super::updates::HandleCx {
                     core,
                     app: &app,
@@ -603,7 +546,6 @@ pub(crate) fn run_worker(
     // Note: quitting the desktop GUI client must NOT emit `presleep(sleep)`, because `swd`
     // continues running in the background and observes real OS sleep directly (`IORegisterForSystemPower`
     // on macOS / `login1` `PrepareForSleep` on Linux).
-    drop(core_slot.take());
 
     if let Some(prev) = active_logs.take() {
         prev.cancel();
@@ -613,5 +555,52 @@ pub(crate) fn run_worker(
     }
     for sub in op_subs {
         sub.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::worker_helpers::reset_offline_start;
+    use super::*;
+    use crate::model::DaemonStatus;
+
+    #[test]
+    fn offline_sweep_clears_live_sessions_without_peers() {
+        let mut s = AppState {
+            daemon_status: DaemonStatus::Offline,
+            ..AppState::default()
+        };
+        s.devices.federated_peers.clear();
+        s.devices.local_agent_running = true;
+        s.devices.active_screen_session = Some(Default::default());
+        assert!(sweep_offline(&mut s));
+        assert!(!s.devices.local_agent_running);
+        assert!(s.devices.active_session.is_none());
+        assert!(s.devices.active_screen_session.is_none());
+        assert!(s.devices.federated_peers.is_empty());
+    }
+
+    #[test]
+    fn offline_screen_start_restores_focus_view_transparency() {
+        let mut s = AppState {
+            section: crate::nav::Section::Devices,
+            ..AppState::default()
+        };
+        let attempt = s.devices.screen_viewer.begin_connecting(
+            "peer".into(),
+            "Peer".into(),
+            "display".into(),
+            true,
+        );
+        s.devices.screen_busy = true;
+        s.devices.screen_viewer.focus_view = true;
+        s.sync_screen_window_transparency(&mut rune::Tx::default());
+        assert!(!s.window_transparent);
+        reset_offline_start(&mut s, &mut rune::Tx::default(), &attempt);
+        assert!(s.window_transparent);
+        assert!(!s.devices.screen_viewer.focus_view);
+        assert!(!s.devices.screen_busy);
+        assert!(!s.devices.screen_viewer.active);
+        assert!(s.devices.screen_viewer.attempt.is_none());
     }
 }

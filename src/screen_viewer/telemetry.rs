@@ -15,6 +15,8 @@ struct WaterfallReceiverDigest {
 /// header, telemetry-strip, or open waterfall metric changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TelemetryDigest {
+    #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+    sound: Option<plugged_in_session::audio::SoundState>,
     status_label: String,
     transport_label: String,
     route: LinkRoute,
@@ -87,6 +89,8 @@ impl ScreenViewerState {
             })
             .flatten();
         TelemetryDigest {
+            #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+            sound: self.input_sink.sound_handle().and_then(|h| h.sound_state()),
             status_label: self.status_label.clone(),
             transport_label: self.transport_label.clone(),
             route: self.route,

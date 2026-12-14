@@ -89,10 +89,10 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
             Button::new("Ports")
                 .variant(ButtonVariant::Neutral)
                 .icon(&icons::EXTERNAL)
-                .on_press(move |s: &mut AppState| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.selected_machine = Some(m_ports.clone());
                     s.machine_tab = MachineDetailTab::Access;
-                    s.section = Section::Machines;
+                    s.set_section(Section::Machines, tx);
                 })
                 .build(p.k)
                 .key(format!("overview-machine-ports-{unique_key}"))
@@ -149,10 +149,10 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
     row_el.child(pill).child(quick_btn).child(
         Button::new("Manage")
             .variant(ButtonVariant::Outline)
-            .on_press(move |s: &mut AppState| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.selected_machine = Some(target_open.clone());
                 s.machine_tab = MachineDetailTab::Controls;
-                s.section = Section::Machines;
+                s.set_section(Section::Machines, tx);
             })
             .build(p.k)
             .key(format!("overview-machine-manage-{unique_key}")),
@@ -226,7 +226,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .child(
                 Button::new("All machines")
                     .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| s.section = Section::Machines)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.set_section(Section::Machines, tx))
                     .build(p.k)
                     .key("overview-open-machines"),
             ),
@@ -260,9 +260,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                         .variant(ButtonVariant::Contrast)
                         .icon(&icons::PLUS)
                         .disabled(!live)
-                        .on_press(|s: &mut AppState| {
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.show_create_machine = true;
-                            s.section = Section::Machines;
+                            s.set_section(Section::Machines, tx);
                         })
                         .build(p.k)
                         .key("overview-create-machine"),
@@ -350,7 +350,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let vpn_action_btn = if state.pending_code_decision().is_some() {
         Button::new("Enter MFA code")
             .variant(ButtonVariant::Contrast)
-            .on_press(|s: &mut AppState| s.section = Section::Vpn)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.set_section(Section::Vpn, tx))
             .build(p.k)
             .key("overview-vpn-code")
     } else if let Some(prof) = primary_profile {
@@ -377,7 +377,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     } else {
         Button::new("Import VPN")
             .variant(ButtonVariant::Contrast)
-            .on_press(|s: &mut AppState| s.section = Section::Vpn)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.set_section(Section::Vpn, tx))
             .build(p.k)
             .key("overview-vpn-import")
     };
@@ -408,7 +408,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Manage VPN")
                         .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| s.section = Section::Vpn)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.set_section(Section::Vpn, tx))
                         .build(p.k)
                         .key("overview-open-vpn"),
                 ),
@@ -448,7 +448,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     activity_header = activity_header.child(
         Button::new("Open")
             .variant(ButtonVariant::Outline)
-            .on_press(|s: &mut AppState| s.section = Section::Operations)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.set_section(Section::Operations, tx))
             .build(p.k)
             .key("overview-open-operations"),
     );
@@ -480,7 +480,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Settings")
                         .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut AppState| s.section = Section::Settings)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.set_section(Section::Settings, tx);
+                        })
                         .build(p.k)
                         .key("overview-open-settings"),
                 ),

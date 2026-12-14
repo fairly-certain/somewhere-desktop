@@ -189,8 +189,8 @@ impl ScreenInputSink {
 
     /// Attaches a live [`PinnedViewerHandle`] for lock-free zero-hop forwarding.
     #[cfg(feature = "plugged-in-live")]
-    pub(crate) fn attach_live(&self, handle: PinnedViewerHandle) {
-        self.inner.live.store(Some(Arc::new(handle)));
+    pub(crate) fn attach_live(&self, handle: Arc<PinnedViewerHandle>) {
+        self.inner.live.store(Some(handle));
     }
 
     #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
@@ -198,7 +198,7 @@ impl ScreenInputSink {
         self.inner.live.load_full()
     }
 
-    /// Detaches any live [`PinnedViewerHandle`] so the viewer thread is joined on `DeviceWorker`,
+    /// Detaches any live [`PinnedViewerHandle`] so the viewer thread is joined on the retirement worker,
     /// never on the GUI thread.
     #[cfg(feature = "plugged-in-live")]
     pub(crate) fn detach_live(&self) {

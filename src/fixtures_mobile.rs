@@ -1,5 +1,5 @@
-//! Headless Android fleet. Fixture actions never open a socket or start a process.
-use crate::model::MachineEmulatorInfo;
+//! Mobile fleet. Fixture actions never open a socket or start a process.
+use crate::model::{MachineEmulatorInfo, MachineInfo};
 use crate::state::AppState;
 
 impl AppState {
@@ -10,6 +10,38 @@ impl AppState {
         if let Some(target) = crate::emulator_viewer::Target::new(machine, &machine.emulators[0]) {
             scene.view_emulator(target);
         }
+        scene
+            .peer_names
+            .insert("dmn_02mac".into(), "mac-lab".into());
+        scene.peer_reachable.insert("dmn_02mac".into(), true);
+        scene.machines.push(MachineInfo {
+            key: "res_apple_ios-sim-01".into(),
+            source: "dmn_02mac/local".into(),
+            machine: "apple/ios-sim-01".into(),
+            name: "ios-sim-01".into(),
+            provider: "apple".into(),
+            provider_instance: "local".into(),
+            host: "mac-lab".into(),
+            platform: "darwin-arm64".into(),
+            owner: "dmn_02mac".into(),
+            preview_capable: false,
+            emulators: vec![MachineEmulatorInfo {
+                id: "ios-sim-01".into(),
+                platform: "ios".into(),
+                serial: "A1B2C3D4-1111-4222-8333-444455556666".into(),
+                boot_id: "8472e7fa-8783-4f66-8878-d10424475489".into(),
+                state: "ready".into(),
+                headless: true,
+                controller: "agent".into(),
+                adb_port: None,
+                stream_port: std::num::NonZeroU16::new(27183),
+                app_package: Some("com.example.ios".into()),
+                apk_sha256: None,
+                js_revision: None,
+                updated_at: Some("2026-12-13T02:00:00Z".into()),
+            }],
+            ..scene.machines[0].clone()
+        });
         scene
     }
 

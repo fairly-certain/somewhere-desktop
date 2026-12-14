@@ -132,4 +132,31 @@ mod tests {
         assert_eq!(frames.complete(198, t, t), Some(100));
         assert_eq!(frames.completed, 2);
     }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn c08_occluded_45s_burst_stays_bounded_and_completes_cleanly_on_restore() {
+        let mut frames = Presentations::default();
+        let t0 = Instant::now();
+        let base_us = 1_000_000_u64;
+        // 45 seconds at 60 fps = 2,700 frames with zero compositor presentation callbacks.
+        for id in 1..=2_700_u32 {
+            let offset_us = u64::from(id) * 16_667;
+            let at = t0 + Duration::from_micros(offset_us);
+            frames.begin(id, at, base_us + offset_us);
+            assert_eq!(frames.accepted(id), None);
+        }
+        assert_eq!(frames.completed, 0);
+        assert_eq!(frames.pending.len(), 128);
+
+        // Window restores after 45 s and compositor draws the latest surface frame (2,700).
+        let last_offset_us = 2_700_u64 * 16_667;
+        let drawn = t0 + Duration::from_micros(last_offset_us + 2_000);
+        let completed = t0 + Duration::from_micros(last_offset_us + 6_000);
+        assert_eq!(
+            frames.complete(2_700, drawn, completed),
+            Some(base_us + last_offset_us + 6_000)
+        );
+        assert_eq!(frames.completed, 1);
+    }
 }

@@ -1,0 +1,162 @@
+//! Screen-viewer notice and visible-presentation error synchronization on [`AppState`].
+
+use std::sync::Arc;
+
+use crate::screen_viewer::attempt::Attempt;
+use crate::state::AppState;
+
+impl AppState {
+    /// Applies a `ScreenShareHost::on_notice` message for the owning viewer attempt.
+    ///
+    /// While a session has rendered zero video frames (`frames_rendered == 0`), notices (including
+    /// non-fatal diagnostic/probe errors containing `"failed"` or `"timed out"`) must never
+    /// prematurely clear `connecting`: a 0-frame session remains in `connecting` until an actual
+    /// video frame is confirmed rendered (`record_render`) or teardown/disconnect resets the
+    /// viewer (`on_peer_disconnected`).
+    ///
+    /// When `emitted_before_present` is `true`, a delayed startup notice arriving after the owning
+    /// attempt has already completed visible presentation is dropped so it cannot re-set a stale
+    /// startup error banner.
+    pub(crate) fn apply_screen_viewer_notice_for_phase(
+        &mut self,
+        owner: &Arc<Attempt>,
+        message: String,
+        emitted_before_present: bool,
+    ) {
+        if !self.devices.screen_viewer.owns(owner) {
+            return;
+        }
+        if emitted_before_present
+            && (owner.has_presented() || self.devices.screen_viewer.first_visible_frame_presented())
+        {
+            return;
+        }
+        let lower = message.to_ascii_lowercase();
+        let is_err =
+            lower.starts_with("error") || lower.contains("failed") || lower.contains("timed out");
+        if is_err {
+            self.devices.screen_viewer.error = Some(message.clone());
+            if self.devices.screen_viewer.frames_rendered > 0 {
+                self.devices.screen_viewer.connecting = false;
+            }
+            self.set_error(message);
+        } else {
+            self.set_toast(message);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_screen_viewer_notice(&mut self, owner: &Arc<Attempt>, message: String) {
+        let emitted_before_present =
+            !owner.has_presented() && self.devices.screen_viewer.frames_rendered == 0;
+        self.apply_screen_viewer_notice_for_phase(owner, message, emitted_before_present);
+    }
+
+    /// Clears the owning attempt's transient viewer error and removes `last_error` only when it
+    /// matches the cleared viewer error (preserving unrelated application errors).
+    #[cfg(feature = "plugged-in-live")]
+    pub(crate) fn clear_screen_viewer_error(&mut self, owner: &Arc<Attempt>) {
+        if !self.devices.screen_viewer.owns(owner) {
+            return;
+        }
+        let cleared_error = self.devices.screen_viewer.error.take();
+        if let Some(err) = cleared_error
+            && self.last_error.as_deref() == Some(err.as_str())
+        {
+            self.last_error = None;
+            self.last_error_detail = None;
+        }
+    }
+
+    /// Marks the owning attempt as visibly presented on the compositor and clears `last_error`
+    /// only when it matches the cleared viewer error for this attempt (preserving unrelated app
+    /// errors).
+    pub(crate) fn mark_screen_viewer_visible_frame_presented(&mut self, owner: &Arc<Attempt>) {
+        if !self.devices.screen_viewer.owns(owner) {
+            return;
+        }
+        let cleared_error = self.devices.screen_viewer.mark_visible_frame_presented();
+        if let Some(err) = cleared_error
+            && self.last_error.as_deref() == Some(err.as_str())
+        {
+            self.last_error = None;
+            self.last_error_detail = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_presentation_clears_matching_startup_error_but_preserves_unrelated_app_error() {
+        let mut state = AppState::scene_devices();
+        let attempt = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        let notice = "Direct LAN probe timed out; falling back to relay";
+        state.apply_screen_viewer_notice(&attempt, notice.into());
+        assert_eq!(state.devices.screen_viewer.error.as_deref(), Some(notice));
+        assert_eq!(state.last_error.as_deref(), Some(notice));
+
+        // Completing visible presentation clears BOTH `sv.error` and the matching `last_error`.
+        let now_us = plugged_in_media::now_monotonic_us();
+        assert!(attempt.submitted(now_us));
+        assert!(attempt.present(1, now_us + 10));
+        state.mark_screen_viewer_visible_frame_presented(&attempt);
+        assert_eq!(state.devices.screen_viewer.error, None);
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.devices.screen_viewer.status_label, "Live");
+        assert!(!state.devices.screen_viewer.connecting);
+
+        // A delayed startup notice emitted before presentation must not re-set `sv.error` or
+        // `last_error` once visible presentation has already occurred.
+        state.apply_screen_viewer_notice_for_phase(&attempt, notice.into(), true);
+        assert_eq!(state.devices.screen_viewer.error, None);
+        assert_eq!(state.last_error, None);
+
+        // A genuine post-presentation runtime error notice still surfaces cleanly.
+        state.apply_screen_viewer_notice_for_phase(
+            &attempt,
+            "error: encoder stalled".into(),
+            false,
+        );
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("error: encoder stalled")
+        );
+        assert_eq!(state.last_error.as_deref(), Some("error: encoder stalled"));
+
+        // Repeat with an unrelated intervening `AppState.last_error`: presentation clears only
+        // `sv.error` and preserves the unrelated application error.
+        let mut state = AppState::scene_devices();
+        let attempt2 = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        state.apply_screen_viewer_notice(&attempt2, notice.into());
+        assert_eq!(state.devices.screen_viewer.error.as_deref(), Some(notice));
+        assert_eq!(state.last_error.as_deref(), Some(notice));
+
+        let unrelated = "Daemon refresh failed: permission denied";
+        state.set_error(unrelated);
+        assert_eq!(state.last_error.as_deref(), Some(unrelated));
+
+        let t2 = plugged_in_media::now_monotonic_us();
+        assert!(attempt2.submitted(t2));
+        assert!(attempt2.present(2, t2 + 10));
+        state.mark_screen_viewer_visible_frame_presented(&attempt2);
+        assert_eq!(state.devices.screen_viewer.error, None);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some(unrelated),
+            "unrelated intervening AppState.last_error must survive visible presentation"
+        );
+    }
+}

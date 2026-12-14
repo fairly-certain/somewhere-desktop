@@ -1,7 +1,7 @@
 use super::*;
 use crate::emulator_stream::wire::Codec;
 use crate::screen_input::local_to_stream_norm;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
 
 fn packet(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut bytes = vec![kind];
@@ -11,7 +11,7 @@ fn packet(kind: u8, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn pair(mode: Mode, status: u8, grant: u8) -> (TcpStream, TcpStream, Request) {
+fn sockets(mode: Mode) -> (TcpStream, TcpStream, Request) {
     let mut r = AppState::scene_machines_mobile_embedded()
         .embedded_emulator
         .unwrap()
@@ -20,10 +20,15 @@ fn pair(mode: Mode, status: u8, grant: u8) -> (TcpStream, TcpStream, Request) {
     r.target.boot = "é".into();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (mut server, _) = listener.accept().unwrap();
+    let (server, _) = listener.accept().unwrap();
     server
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
+    (client, server, r)
+}
+
+fn pair(mode: Mode, status: u8, grant: u8) -> (TcpStream, TcpStream, Request) {
+    let (client, mut server, r) = sockets(mode);
     let mut reply = *b"SWEM\x01\0\0\x02\x04\x38\x07\x80";
     reply[5] = status;
     reply[6] = grant;
@@ -34,7 +39,7 @@ fn pair(mode: Mode, status: u8, grant: u8) -> (TcpStream, TcpStream, Request) {
 #[test]
 fn view_only_receives_config_and_frames_and_never_writes_controls() {
     let (socket, mut bridge, r) = pair(Mode::ViewOnly, 0, 0);
-    let (mut c, tx) = Connection::open(socket, &r).unwrap();
+    let (mut c, tx) = Connection::open(socket, true, &r).unwrap();
     assert_eq!(
         c.grant,
         wire::Grant {
@@ -84,7 +89,7 @@ fn view_only_receives_config_and_frames_and_never_writes_controls() {
 #[test]
 fn interactive_writes_normalised_input_and_release_blocks_queued_controls() {
     let (socket, mut bridge, r) = pair(Mode::Interactive, 0, 1);
-    let (mut c, tx) = Connection::open(socket, &r).unwrap();
+    let (mut c, tx) = Connection::open(socket, true, &r).unwrap();
     let (_, _, x, y) = local_to_stream_norm(100.0, 300.0, 200.0, 400.0, 1080, 2160).unwrap();
     tx.send(Control::Touch { action: 0, x, y }).unwrap();
     tx.send(Control::Key {
@@ -122,7 +127,7 @@ fn refusal_or_unexpected_upgrade_fails_closed() {
         (5, 0, "status"),
     ] {
         let (socket, mut bridge, r) = pair(Mode::ViewOnly, status, mode);
-        let err = Connection::open(socket, &r).err().unwrap();
+        let err = Connection::open(socket, true, &r).err().unwrap();
         assert!(err.to_string().contains(message));
         let mut bytes = Vec::new();
         bridge.read_to_end(&mut bytes).unwrap();
@@ -130,7 +135,7 @@ fn refusal_or_unexpected_upgrade_fails_closed() {
     }
     let (socket, _bridge, mut r) = pair(Mode::Interactive, 0, 0);
     r.target.boot = "A".repeat(129);
-    assert!(Connection::open(socket, &r).is_err());
+    assert!(Connection::open(socket, true, &r).is_err());
 }
 
 #[test]
@@ -177,7 +182,7 @@ fn malformed_frames_rejected_before_decode_or_oversized_read() {
 #[test]
 fn revoked_grants_never_reactivate_from_controller_updates() {
     let (socket, mut bridge, r) = pair(Mode::Interactive, 0, 1);
-    let (mut client, tx) = Connection::open(socket, &r).unwrap();
+    let (mut client, tx) = Connection::open(socket, true, &r).unwrap();
     for controller in ["agent", "human"] {
         let json = format!(r#"{{"controller":"{controller}","width":1080,"height":1920}}"#);
         bridge.write_all(&packet(4, json.as_bytes())).unwrap();
@@ -199,7 +204,7 @@ fn revoked_grants_never_reactivate_from_controller_updates() {
 #[test]
 fn stalled_partial_packet_does_not_block_control_or_close() {
     let (socket, mut bridge, r) = pair(Mode::Interactive, 0, 1);
-    let (mut client, tx) = Connection::open(socket, &r).unwrap();
+    let (mut client, tx) = Connection::open(socket, true, &r).unwrap();
     bridge.write_all(&[2, 0, 0]).unwrap();
     let mut ticks = 0;
     let err = client
@@ -219,4 +224,135 @@ fn stalled_partial_packet_does_not_block_control_or_close() {
     let mut bytes = Vec::new();
     bridge.read_to_end(&mut bytes).unwrap();
     assert_eq!(&bytes[10..], &[0x13]);
+}
+
+fn websocket_request(bridge: &mut TcpStream) -> String {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        assert!(bytes.len() < 8192);
+        let mut byte = [0];
+        bridge.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
+    let request = String::from_utf8(bytes).unwrap();
+    let mut lines = request.lines();
+    assert_eq!(lines.next(), Some("GET /sw-emu-stream HTTP/1.1"));
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("Host: {}", bridge.local_addr().unwrap())
+    );
+    assert_eq!(lines.next(), Some("Upgrade: websocket"));
+    assert_eq!(lines.next(), Some("Connection: Upgrade"));
+    let key = lines
+        .next()
+        .unwrap()
+        .strip_prefix("Sec-WebSocket-Key: ")
+        .unwrap();
+    assert_eq!(key.len(), 24);
+    assert!(key.ends_with("=="));
+    assert_eq!(lines.next(), Some("Sec-WebSocket-Version: 13"));
+    ws::accept(key)
+}
+
+fn masked_frame(bridge: &mut TcpStream, opcode: u8) -> Vec<u8> {
+    let mut header = [0; 2];
+    bridge.read_exact(&mut header).unwrap();
+    assert_eq!(header[0], 0x80 | opcode);
+    assert_ne!(header[1] & 0x80, 0, "client frame must be masked");
+    let mut len = usize::from(header[1] & 127);
+    if len == 126 {
+        let mut bytes = [0; 2];
+        bridge.read_exact(&mut bytes).unwrap();
+        len = usize::from(u16::from_be_bytes(bytes));
+    }
+    let mut mask = [0; 4];
+    bridge.read_exact(&mut mask).unwrap();
+    let mut data = vec![0; len];
+    bridge.read_exact(&mut data).unwrap();
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte ^= mask[i % 4];
+    }
+    data
+}
+
+#[test]
+fn websocket_video_and_takeover_preserve_grants_and_mask_every_client_frame() {
+    for mode in [Mode::ViewOnly, Mode::Interactive] {
+        let (socket, mut bridge, request) = sockets(mode);
+        let mut video = vec![0; 65536];
+        video[..4].copy_from_slice(b"\0\0\x01\x65");
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let accept = websocket_request(&mut bridge);
+                write!(
+                    bridge,
+                    "HTTP/1.1 101 Switching Protocols\r\nupgrade: WebSocket\r\n\
+                    Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .unwrap();
+                let mut hello = *b"SWEM\x01\0\0\x02\xc3\xa9";
+                hello[5] = mode as u8;
+                assert_eq!(masked_frame(&mut bridge, 2), hello);
+
+                // Split the reply around a Ping. The final fragment also starts a video packet.
+                let mut reply = *b"SWEM\x01\0\0\x01\x04\x38\x07\x80";
+                reply[6] = mode as u8;
+                bridge.write_all(&[0x02, 4]).unwrap();
+                bridge.write_all(&reply[..4]).unwrap();
+                bridge.write_all(b"\x89\x02hi\x8a\x00").unwrap();
+                assert_eq!(masked_frame(&mut bridge, 10), b"hi");
+                bridge.write_all(&[0x80, 8 + 13]).unwrap();
+                bridge.write_all(&reply[4..]).unwrap();
+                let packet = packet(2, &video);
+                bridge.write_all(&packet[..13]).unwrap();
+                bridge.write_all(&[0x82, 127]).unwrap();
+                bridge
+                    .write_all(&(video.len() as u64).to_be_bytes())
+                    .unwrap();
+                bridge.write_all(&video).unwrap();
+                if mode == Mode::Interactive {
+                    let mut text = vec![0x12, 0, 128];
+                    text.extend([b'a'; 128]);
+                    assert_eq!(masked_frame(&mut bridge, 2), text);
+                    assert_eq!(masked_frame(&mut bridge, 2), [0x13]);
+                }
+                let mut extra = Vec::new();
+                bridge.read_to_end(&mut extra).unwrap();
+                assert!(extra.is_empty(), "view-only or post-release input leaked");
+            });
+            let (mut client, tx) = Connection::open(socket, false, &request).unwrap();
+            assert_eq!(client.grant.mode, mode);
+            assert_eq!(client.grant.codec, Codec::H264);
+            tx.send(Control::Text("a".repeat(128))).unwrap();
+            tx.send(Control::Release).unwrap();
+            tx.send(Control::Key { up: false, code: 4 }).unwrap();
+            assert_eq!(
+                client.next(&request, || Ok(())).unwrap(),
+                Frame::Video {
+                    key: true,
+                    pts_us: 0x1020304050607080,
+                    data: video.clone()
+                }
+            );
+            assert_eq!(client.grant.mode, Mode::ViewOnly);
+            drop(client);
+            server.join().unwrap();
+        });
+    }
+}
+
+#[test]
+fn websocket_refusals_never_receive_the_stream_handshake() {
+    for (response, reason) in [
+        ("HTTP/1.1 403 Forbidden\r\n\r\n".to_owned(), "101"),
+        ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n".to_owned(), "Sec-WebSocket-Accept"),
+        ("x".repeat(8192), "8 KiB"),
+    ] {
+        let (socket, mut bridge, request) = sockets(Mode::Interactive);
+        bridge.write_all(response.as_bytes()).unwrap();
+        let err = Connection::open(socket, false, &request).err().unwrap();
+        assert!(err.to_string().contains(reason), "{err}");
+        websocket_request(&mut bridge);
+        assert_eq!(bridge.read(&mut [0]).unwrap(), 0);
+    }
 }

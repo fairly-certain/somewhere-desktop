@@ -3,13 +3,15 @@
 //! `BackendCommand` worker thread.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::Core;
 
+use super::devices_urgent::ActiveView;
+pub(super) use super::devices_urgent::Urgent;
 use super::{push_error_detailed, push_notice, worker::now_monotonic};
 use crate::errors::format_core_error;
 use crate::screen_viewer::ActivePinnedViewer;
@@ -17,26 +19,46 @@ use crate::screen_viewer::attempt::Attempt;
 use crate::state::AppState;
 
 // The Linux ScreenCast portal gives the host 30 seconds to approve capture.
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(35);
+// This watchdog bounds time until the first accepted video submission or positive frame stats
+// arrive; once media flows, visible compositor presentation stays suspended while occluded.
+pub(crate) const FIRST_MEDIA_TIMEOUT: Duration = Duration::from_secs(35);
 
-struct ActiveView {
-    attempt: Arc<Attempt>,
-    viewer: ActivePinnedViewer,
-    core: Arc<Core>,
-    first_frame_deadline: Option<Instant>,
+#[derive(Debug)]
+pub(crate) enum WatchdogAction {
+    Idle,
+    WaitUntil(Instant),
+    Suspended,
+    TimedOut(Arc<Attempt>),
 }
 
-impl ActiveView {
-    fn stop(self, reason: &'static str) {
-        self.viewer.shutdown();
-        let result = self.core.devices_screen_stop(
-            Some(self.viewer.peer_daemon().to_owned()),
-            Some(self.viewer.session_id().to_owned()),
-        );
-        self.attempt.finish(reason, Some(result.is_ok()));
-        if let Err(err) = result {
-            eprintln!("[somewhere-desktop] Could not stop remote screen session: {err}");
+#[derive(Debug, Default)]
+pub(crate) struct StartupWatchdog {
+    pending: Option<(Instant, Arc<Attempt>)>,
+}
+
+impl StartupWatchdog {
+    pub(crate) fn arm(&mut self, attempt: Arc<Attempt>, now: Instant) {
+        self.pending = Some((now + FIRST_MEDIA_TIMEOUT, attempt));
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant, viewer_alive: bool) -> WatchdogAction {
+        let Some((deadline, owner)) = self.pending.as_ref() else {
+            return WatchdogAction::Idle;
+        };
+        if !viewer_alive || owner.cancelled() || owner.has_presented() {
+            self.pending = None;
+            return WatchdogAction::Idle;
         }
+        if owner.has_media_progress() {
+            return WatchdogAction::Suspended;
+        }
+        if now >= *deadline {
+            let Some((_, timed_out)) = self.pending.take() else {
+                return WatchdogAction::Idle;
+            };
+            return WatchdogAction::TimedOut(timed_out);
+        }
+        WatchdogAction::WaitUntil(*deadline)
     }
 }
 
@@ -66,15 +88,10 @@ enum DeviceTask {
         peer_label: String,
         attempt: Arc<Attempt>,
     },
-    ScreenCancel(Arc<Attempt>),
-    ScreenStop {
-        core: Option<Arc<Core>>,
-        peer: Option<String>,
-        session_id: Option<String>,
-    },
     ScreenForceKeyframe,
     ScreenStress(plugged_in_protocol::StressDirective),
     ScreenExportFlightBundle,
+    ReconcileCursor,
     Presleep {
         core: Arc<Core>,
         action: String,
@@ -84,24 +101,36 @@ enum DeviceTask {
 }
 
 pub(super) struct DeviceWorker {
+    pub(super) urgent: Arc<Urgent>,
     pub(super) network: super::network::Observer,
-    tx: mpsc::Sender<DeviceTask>,
+    tx: Arc<mpsc::Sender<DeviceTask>>,
     refresh_queued: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl DeviceWorker {
-    pub(super) fn start(app: AppHandle<AppState>, surface: Option<NativeSurface>) -> Self {
+    pub(super) fn start(
+        app: AppHandle<AppState>,
+        surface: Option<NativeSurface>,
+        urgent: Arc<Urgent>,
+    ) -> Self {
         let network = super::network::Observer::start(app.clone());
         let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let wake_tx = Arc::downgrade(&tx);
         let refresh_queued = Arc::new(AtomicBool::new(false));
+        let control = urgent.clone();
         let rq_thread = Arc::clone(&refresh_queued);
-        #[allow(clippy::disallowed_methods)] // owned and joined in DeviceWorker::drop
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "DeviceWorker detaches an unfinished RPC on close"
+        )]
         let handle = std::thread::Builder::new()
             .name("somewhere-devices-worker".into())
-            .spawn(move || run_device_loop(app, surface, rx, rq_thread))
+            .spawn(move || run_device_loop(app, surface, rx, wake_tx, rq_thread, control))
             .ok();
         Self {
+            urgent,
             network,
             tx,
             refresh_queued,
@@ -121,7 +150,15 @@ impl DeviceWorker {
     }
 
     pub(super) fn enqueue_share(&self, core: Arc<Core>, peer: String, edge: String) {
-        drop(self.tx.send(DeviceTask::Share { core, peer, edge }));
+        if self
+            .tx
+            .send(DeviceTask::Share { core, peer, edge })
+            .is_err()
+        {
+            self.urgent
+                .app
+                .update(|s, _| s.devices.sharing_busy = false);
+        }
     }
 
     pub(super) fn enqueue_stop(
@@ -130,11 +167,19 @@ impl DeviceWorker {
         peer: Option<String>,
         session_id: Option<String>,
     ) {
-        drop(self.tx.send(DeviceTask::Stop {
-            core,
-            peer,
-            session_id,
-        }));
+        if self
+            .tx
+            .send(DeviceTask::Stop {
+                core,
+                peer,
+                session_id,
+            })
+            .is_err()
+        {
+            self.urgent
+                .app
+                .update(|s, _| s.devices.sharing_busy = false);
+        }
     }
 
     pub(super) fn enqueue_focus(&self, core: Arc<Core>, remote: bool) {
@@ -152,29 +197,18 @@ impl DeviceWorker {
         peer_label: String,
         attempt: Arc<Attempt>,
     ) {
-        drop(self.tx.send(DeviceTask::ScreenStart {
-            core,
-            peer,
-            peer_label,
-            attempt,
-        }));
-    }
-
-    pub(super) fn enqueue_screen_cancel(&self, attempt: Arc<Attempt>) {
-        drop(self.tx.send(DeviceTask::ScreenCancel(attempt)));
-    }
-
-    pub(super) fn enqueue_screen_stop(
-        &self,
-        core: Option<Arc<Core>>,
-        peer: Option<String>,
-        session_id: Option<String>,
-    ) {
-        drop(self.tx.send(DeviceTask::ScreenStop {
-            core,
-            peer,
-            session_id,
-        }));
+        if self
+            .tx
+            .send(DeviceTask::ScreenStart {
+                core,
+                peer,
+                peer_label,
+                attempt: attempt.clone(),
+            })
+            .is_err()
+        {
+            super::worker::start_unavailable(&self.urgent.app, attempt);
+        }
     }
 
     pub(super) fn enqueue_screen_force_keyframe(&self) {
@@ -182,7 +216,11 @@ impl DeviceWorker {
     }
 
     pub(super) fn enqueue_screen_stress(&self, directive: plugged_in_protocol::StressDirective) {
-        drop(self.tx.send(DeviceTask::ScreenStress(directive)));
+        if self.tx.send(DeviceTask::ScreenStress(directive)).is_err() {
+            self.urgent.app.update(|s, _| {
+                let _directive = s.devices.screen_viewer.waterfall.stop_stress();
+            });
+        }
     }
 
     pub(super) fn enqueue_screen_export_flight_bundle(&self) {
@@ -210,22 +248,88 @@ impl DeviceWorker {
 
 impl Drop for DeviceWorker {
     fn drop(&mut self) {
+        self.urgent.stop(None, None);
         drop(self.tx.send(DeviceTask::Shutdown));
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.handle.take()
+            && handle.is_finished()
+        {
             drop(handle.join());
         }
     }
 }
 
-fn should_stop_local_viewer(
-    viewer: &ActivePinnedViewer,
-    peer: Option<&str>,
-    session_id: Option<&str>,
-) -> bool {
-    match (peer, session_id) {
-        (None, None) => true,
-        (_, Some(sid)) => viewer.session_id() == sid,
-        (Some(p), None) => viewer.peer_daemon() == p,
+fn handle_first_media_timeout(app: &AppHandle<AppState>, urgent: &Urgent, owner: Arc<Attempt>) {
+    let waiting = owner.waiting_message();
+    urgent.cancel(&owner, "first_media_timeout");
+    app.update(move |state, tx| {
+        let viewer = &mut state.devices.screen_viewer;
+        if viewer
+            .attempt
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, &owner))
+        {
+            let message = format!("Timed out viewing {}. {waiting}", viewer.peer_label);
+            viewer.reset(Some(message.clone()));
+            state.sync_screen_window_transparency(tx);
+            state.devices.screen_busy = false;
+            state.set_error(message);
+        }
+    });
+}
+
+type AppUpdateFn = Box<dyn FnOnce(&mut AppState, &mut rune::Tx) -> bool + Send>;
+
+fn poll_cursor_reconcile(
+    app: &AppHandle<AppState>,
+    active_attempt: &mut Option<Arc<Attempt>>,
+    viewer_alive: bool,
+    now: Instant,
+    now_us: u64,
+) -> Option<Instant> {
+    poll_cursor_reconcile_with(
+        active_attempt,
+        viewer_alive,
+        now,
+        now_us,
+        |_| {},
+        |update| app.update_if(update),
+    )
+}
+
+fn poll_cursor_reconcile_with(
+    active_attempt: &mut Option<Arc<Attempt>>,
+    viewer_alive: bool,
+    now: Instant,
+    now_us: u64,
+    mut before_claim: impl FnMut(u64),
+    mut post_update: impl FnMut(AppUpdateFn),
+) -> Option<Instant> {
+    loop {
+        if active_attempt
+            .as_ref()
+            .is_none_or(|owner| !viewer_alive || owner.cancelled())
+        {
+            *active_attempt = None;
+            return None;
+        }
+        let owner = active_attempt.as_ref()?;
+        let deadline_us = owner.cursor_reconcile_deadline_us()?;
+        if now_us < deadline_us {
+            let wait = Duration::from_micros(deadline_us - now_us).max(Duration::from_millis(1));
+            return Some(now + wait);
+        }
+        before_claim(deadline_us);
+        if owner.claim_cursor_reconcile_deadline(deadline_us) {
+            let owner = Arc::clone(owner);
+            post_update(Box::new(move |s, _tx| {
+                let sv = &mut s.devices.screen_viewer;
+                sv.owns(&owner)
+                    && sv.reconcile_idle_pointer(plugged_in_media::now_monotonic_us().max(now_us))
+            }));
+            return None;
+        }
+        // Deadline changed between read and CAS (extended to a future D2, cleared, or cancelled);
+        // loop and re-read so D2 is scheduled instead of stranding the worker in `rx.recv()`.
     }
 }
 
@@ -233,47 +337,41 @@ fn run_device_loop(
     app: AppHandle<AppState>,
     surface: Option<NativeSurface>,
     rx: mpsc::Receiver<DeviceTask>,
+    wake_tx: Weak<mpsc::Sender<DeviceTask>>,
     refresh_queued: Arc<AtomicBool>,
+    urgent: Arc<Urgent>,
 ) {
-    let mut active_viewer: Option<ActiveView> = None;
-
+    let mut active_viewer = Weak::<ActivePinnedViewer>::new();
+    let mut active_attempt = None::<Arc<Attempt>>;
+    let mut watchdog = StartupWatchdog::default();
     loop {
-        let deadline = active_viewer.as_mut().and_then(|view| {
-            if view.first_frame_deadline.is_some() && view.viewer.has_first_frame() {
-                view.first_frame_deadline = None;
+        let now = now_monotonic();
+        let viewer_alive = active_viewer.upgrade().is_some();
+        let media_deadline = match watchdog.poll(now, viewer_alive) {
+            WatchdogAction::Idle | WatchdogAction::Suspended => None,
+            WatchdogAction::WaitUntil(at) => Some(at),
+            WatchdogAction::TimedOut(owner) => {
+                handle_first_media_timeout(&app, &urgent, owner);
+                active_attempt = None;
+                continue;
             }
-            view.first_frame_deadline
-        });
-        let task = if let Some(deadline) = deadline {
+        };
+        let cursor_deadline = poll_cursor_reconcile(
+            &app,
+            &mut active_attempt,
+            viewer_alive,
+            now,
+            plugged_in_media::now_monotonic_us(),
+        );
+        let next_deadline = [media_deadline, cursor_deadline]
+            .into_iter()
+            .flatten()
+            .min();
+        let task = if let Some(deadline) = next_deadline {
             match rx.recv_timeout(deadline.saturating_duration_since(now_monotonic())) {
                 Ok(task) => task,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if active_viewer
-                        .as_ref()
-                        .is_some_and(|view| !view.viewer.has_first_frame())
-                        && let Some(view) = active_viewer.take()
-                    {
-                        let owner = Arc::clone(&view.attempt);
-                        let waiting = view.attempt.waiting_message();
-                        app.update(move |state, tx| {
-                            let viewer = &mut state.devices.screen_viewer;
-                            if viewer.owns(&owner) {
-                                let message =
-                                    format!("Timed out viewing {}. {waiting}", viewer.peer_label);
-                                viewer.reset(Some(message.clone()));
-                                state.sync_screen_window_transparency(tx);
-                                state.devices.screen_busy = false;
-                                state.set_error(message);
-                            }
-                        });
-                        view.stop("first_frame_timeout");
-                        if let Some(ref surface) = surface {
-                            surface.clear();
-                        }
-                    }
-                    continue;
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         } else {
             let Ok(task) = rx.recv() else { break };
@@ -359,35 +457,37 @@ fn run_device_loop(
                     attempt.finish("cancelled", None);
                     continue;
                 }
-                if let Some(prev) = active_viewer.take() {
-                    prev.stop("replaced");
-                }
-                if let Some(ref surf) = surface {
-                    surf.clear();
-                }
-                match ActivePinnedViewer::start(
-                    &core,
-                    &app,
-                    surface.clone(),
-                    peer,
-                    peer_label.clone(),
-                    Arc::clone(&attempt),
-                ) {
+                let result = if urgent
+                    .retirement
+                    .worker
+                    .as_ref()
+                    .is_none_or(JoinHandle::is_finished)
+                {
+                    Err("Local viewer retirement worker unavailable".into())
+                } else {
+                    ActivePinnedViewer::start(
+                        &core,
+                        &app,
+                        surface.clone(),
+                        peer,
+                        peer_label.clone(),
+                        Arc::clone(&attempt),
+                        |sid| urgent.granted(&attempt, sid),
+                    )
+                };
+                match result {
                     Ok(viewer) => {
-                        let view = ActiveView {
-                            attempt: Arc::clone(&attempt),
-                            viewer,
-                            core: Arc::clone(&core),
-                            first_frame_deadline: Some(now_monotonic() + FIRST_FRAME_TIMEOUT),
-                        };
-                        if attempt.cancelled() {
-                            view.stop("cancelled");
-                            if let Some(ref surf) = surface {
-                                surf.clear();
+                        let wake = wake_tx.clone();
+                        attempt.set_reconcile_wake(Arc::new(move || {
+                            if let Some(tx) = wake.upgrade() {
+                                drop(tx.send(DeviceTask::ReconcileCursor));
                             }
-                            continue;
-                        }
-                        active_viewer = Some(view);
+                        }));
+                        let viewer = Arc::new(viewer);
+                        active_viewer = Arc::downgrade(&viewer);
+                        active_attempt = Some(attempt.clone());
+                        watchdog.arm(attempt.clone(), now_monotonic());
+                        urgent.install(ActiveView::new(attempt.clone(), viewer));
                         app.update(move |s, _tx| {
                             if s.devices.screen_viewer.owns(&attempt) {
                                 s.devices.screen_busy = false;
@@ -416,94 +516,16 @@ fn run_device_loop(
                 }
                 refresh_sync(&core, &app);
             }
-            DeviceTask::ScreenCancel(attempt) => {
-                // A queued cancellation can arrive after rollback or after a retry.
-                // Never fall back to stopping a peer or a daemon-wide session.
-                if active_viewer
-                    .as_ref()
-                    .is_some_and(|view| Arc::ptr_eq(&view.attempt, &attempt))
-                    && let Some(view) = active_viewer.take()
-                {
-                    view.stop("cancelled");
-                    if let Some(ref surf) = surface {
-                        surf.clear();
-                    }
-                }
-            }
-            DeviceTask::ScreenStop {
-                mut core,
-                peer,
-                session_id,
-            } => {
-                let mut stop_peer = peer;
-                let mut stop_sid = session_id;
-                let mut stopped = None;
-                let stop_local = active_viewer.as_ref().is_some_and(|v| {
-                    should_stop_local_viewer(&v.viewer, stop_peer.as_deref(), stop_sid.as_deref())
-                });
-                if stop_local && let Some(prev) = active_viewer.take() {
-                    if stop_peer.is_none() {
-                        stop_peer = Some(prev.viewer.peer_daemon().to_owned());
-                    }
-                    if stop_sid.is_none() {
-                        stop_sid = Some(prev.viewer.session_id().to_owned());
-                    }
-                    prev.viewer.shutdown();
-                    let owner = Arc::clone(&prev.attempt);
-                    stopped = Some(Arc::clone(&owner));
-                    if core.is_none() {
-                        core = Some(Arc::clone(&prev.core));
-                    }
-                    drop(prev);
-                    if let Some(ref surf) = surface {
-                        surf.clear();
-                    }
-                    app.update(move |s, tx| {
-                        if !s.devices.screen_viewer.owns(&owner) {
-                            return;
-                        }
-                        let prev_err = s.devices.screen_viewer.error.clone();
-                        s.devices.screen_viewer.reset(prev_err);
-                        s.sync_screen_window_transparency(tx);
-                    });
-                }
-
-                if let Some(core) = core {
-                    let result = core.devices_screen_stop(stop_peer, stop_sid);
-                    if let Some(attempt) = stopped {
-                        attempt.finish("stop", Some(result.is_ok()));
-                    }
-                    match result {
-                        Ok(raw) => {
-                            let msg = extract_message(&raw, "Screen sharing stopped");
-                            app.update(|s, _tx| s.devices.screen_busy = false);
-                            push_notice(&app, msg, false);
-                            refresh_sync(&core, &app);
-                        }
-                        Err(err) => {
-                            app.update(|s, _tx| s.devices.screen_busy = false);
-                            push_error_detailed(
-                                &app,
-                                format_core_error("Couldn't stop screen sharing", &err),
-                            );
-                            refresh_sync(&core, &app);
-                        }
-                    }
-                } else {
-                    app.update(|s, _tx| s.devices.screen_busy = false);
-                    push_notice(&app, "Screen viewer stopped".into(), false);
-                }
-            }
             DeviceTask::ScreenForceKeyframe => {
-                if let Some(ref viewer) = active_viewer {
-                    viewer.viewer.force_keyframe();
+                if let Some(viewer) = active_viewer.upgrade() {
+                    viewer.force_keyframe();
                     push_notice(&app, "Requested fresh video keyframe".into(), false);
                 }
             }
             DeviceTask::ScreenStress(directive) => {
                 let sent = active_viewer
-                    .as_ref()
-                    .is_some_and(|view| view.viewer.send_stress(directive));
+                    .upgrade()
+                    .is_some_and(|view| view.send_stress(directive));
                 if !sent {
                     app.update(|s, _tx| {
                         let _directive = s.devices.screen_viewer.waterfall.stop_stress();
@@ -516,8 +538,9 @@ fn run_device_loop(
                 }
             }
             DeviceTask::ScreenExportFlightBundle => {
-                export_flight_bundle(&app, active_viewer.as_ref().map(|view| &view.viewer));
+                export_flight_bundle(&app, active_viewer.upgrade().as_deref());
             }
+            DeviceTask::ReconcileCursor => {}
             DeviceTask::Presleep {
                 core,
                 action,
@@ -525,13 +548,6 @@ fn run_device_loop(
             } => presleep_sync(&core, &app, action, reason),
             DeviceTask::Shutdown => break,
         }
-    }
-
-    if let Some(viewer) = active_viewer.take() {
-        viewer.stop("shutdown");
-    }
-    if let Some(ref surf) = surface {
-        surf.clear();
     }
 }
 
@@ -592,6 +608,9 @@ fn refresh_sync(core: &Core, app: &AppHandle<AppState>) {
             // `GET /v1/devices/seat/list` is Wave 6: an older `swd` keeps the last grants.
             let seat_list = core.devices_seat_list_json().ok();
             app.update(move |s, _tx| {
+                if matches!(s.daemon_status, crate::model::DaemonStatus::Offline) {
+                    return;
+                }
                 s.devices.apply_daemon_seats_json(&raw);
                 if let Some(status) = status {
                     s.devices.apply_daemon_status_json(&status);
@@ -603,8 +622,13 @@ fn refresh_sync(core: &Core, app: &AppHandle<AppState>) {
         }
         Err(err) => {
             let msg = err.to_string();
+            let unreachable = matches!(err, sw_client_core::CoreError::Unreachable { .. });
             app.update(move |s, _tx| {
-                s.devices.clear_on_refresh_error(msg);
+                if unreachable {
+                    s.devices.clear_on_daemon_offline(msg);
+                } else {
+                    s.devices.clear_on_refresh_error(msg);
+                }
             });
         }
     }
@@ -613,14 +637,460 @@ fn refresh_sync(core: &Core, app: &AppHandle<AppState>) {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Mutex;
 
     use sw_client_core::SystemClock;
     use sw_client_core::fake::FakeDaemon;
     use sw_client_core::fixture::load_client_fixture;
 
+    use super::super::devices_urgent::{MAX_URGENT_IN_FLIGHT, Request, UrgentPool};
     use super::*;
     use crate::backend::make_core_config;
     use crate::plugged_in::{DevicesState, PeerNetworkPath};
+
+    use crate::backend::{BackendCommand, BackendHandle, SeatCommand, WorkerOwner};
+    use crate::screen_input::ScreenInputSink;
+
+    fn test_backend() -> (BackendHandle, mpsc::Receiver<BackendCommand>) {
+        let app = rune::App::new(rune::AppSpec::new(
+            "test",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let (tx, rx) = mpsc::channel();
+        let owner = WorkerOwner {
+            urgent: Arc::new(Urgent::new(app.handle())),
+            tx: tx.clone(),
+            thread: Mutex::new(None),
+            done_rx: Mutex::new(None),
+        };
+        (
+            BackendHandle {
+                tx,
+                _owner: Arc::new(owner),
+            },
+            rx,
+        )
+    }
+
+    fn fake_view(control: &Urgent, sid: &str) -> (Arc<Attempt>, ScreenInputSink) {
+        let attempt = Arc::new(Attempt::new("display".into(), true));
+        let sink = ScreenInputSink::new();
+        let release = sink.clone();
+        control.install(ActiveView {
+            attempt: attempt.clone(),
+            peer: "peer".into(),
+            sid: sid.into(),
+            shutdown: Box::new(move |_, _| release.release_all_now()),
+        });
+        (attempt, sink)
+    }
+
+    #[cfg(unix)]
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[cfg(unix)]
+    fn request(listener: &UnixListener, deadline: Instant) -> (UnixStream, String) {
+        use std::io::{BufRead, BufReader};
+        loop {
+            assert!(
+                now_monotonic() < deadline,
+                "daemon request missed its deadline"
+            );
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(deadline.saturating_duration_since(now_monotonic())))
+                        .unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&socket).read_line(&mut line).unwrap();
+                    return (socket, line);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn hung_backend() -> (tempfile::TempDir, UnixListener, BackendHandle) {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("s");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let core = Core::new(make_core_config(
+            socket.display().to_string(),
+            &dir.path().join("db"),
+        ))
+        .unwrap();
+        let (backend, _) = test_backend();
+        assert!(backend._owner.urgent.core.set(core).is_ok());
+        (dir, listener, backend)
+    }
+
+    #[test]
+    fn deadline_delivers_once_and_keeps_blocked_socket_in_flight() {
+        let pool = UrgentPool::new();
+        let (release, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        pool.submit(
+            Request::Keyboard,
+            move || {
+                wait.recv().unwrap();
+                Ok(String::new())
+            },
+            move |answer| tx.send(answer).unwrap(),
+        );
+        pool.flights
+            .lock()
+            .unwrap()
+            .get_mut(&Request::Keyboard)
+            .unwrap()
+            .deadline = now_monotonic();
+        let _wake = pool.wake.try_send(());
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+        assert!(
+            pool.flights
+                .lock()
+                .unwrap()
+                .contains_key(&Request::Keyboard)
+        );
+        let (tx, duplicate) = mpsc::channel();
+        pool.submit(
+            Request::Keyboard,
+            || panic!("duplicate RPC"),
+            move |r| tx.send(r).unwrap(),
+        );
+        assert!(
+            duplicate
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .contains("still running")
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_urgent_burst_is_bounded_and_coalesces_duplicate_calls() {
+        let (_dir, listener, backend) = hung_backend();
+        let urgent = &backend._owner.urgent;
+        let gate = std::sync::Barrier::new(32);
+        std::thread::scope(|scope| {
+            for i in 0..32 {
+                let backend = &backend;
+                let gate = &gate;
+                scope.spawn(move || {
+                    let command = if i % 2 == 0 {
+                        BackendCommand::DeviceSeat(SeatCommand::Lockdown { locked: true })
+                    } else {
+                        BackendCommand::DeviceScreenStop {
+                            peer: None,
+                            session_id: Some("same".into()),
+                        }
+                    };
+                    gate.wait();
+                    let start = now_monotonic();
+                    assert!(backend.send(command));
+                    assert!(start.elapsed() < Duration::from_millis(50));
+                });
+            }
+        });
+        let deadline = now_monotonic() + Duration::from_secs(2);
+        let mut held: Vec<_> = (0..4).map(|_| request(&listener, deadline)).collect();
+        assert_eq!(urgent.pool.flights.lock().unwrap().len(), 4);
+        for i in 0..32 {
+            let start = now_monotonic();
+            urgent.stop(None, Some(format!("unique-{i}")));
+            assert!(start.elapsed() < Duration::from_millis(50));
+        }
+        held.extend((4..MAX_URGENT_IN_FLIGHT).map(|_| request(&listener, deadline)));
+        assert_eq!(
+            urgent.pool.flights.lock().unwrap().len(),
+            MAX_URGENT_IN_FLIGHT
+        );
+        assert_eq!(urgent.pool.workers.len(), MAX_URGENT_IN_FLIGHT);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let (tx, rx) = mpsc::channel();
+        urgent.pool.submit(
+            Request::Screen(Some("overflow".into())),
+            || panic!("overloaded"),
+            move |r| tx.send(r).unwrap(),
+        );
+        assert!(rx.try_recv().unwrap().unwrap_err().contains("not sent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_between_grant_and_install_retires_once_and_preserves_successor() {
+        let (_dir, listener, backend) = hung_backend();
+        let urgent = &backend._owner.urgent;
+        let attempt = Arc::new(Attempt::new("display".into(), true));
+        urgent.register("peer".into(), &attempt);
+        urgent.granted(&attempt, "s1");
+        urgent.stop(Some("peer".into()), Some("s1".into()));
+        assert!(attempt.cancelled());
+        let (socket, line) = request(&listener, now_monotonic() + Duration::from_secs(2));
+        assert!(line.starts_with("POST /v1/devices/screen/stop "));
+        drop(socket);
+        urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+        let next = Arc::new(Attempt::new("display".into(), true));
+        urgent.register("peer".into(), &next);
+        let sink = ScreenInputSink::new();
+        let release = sink.clone();
+        urgent.install(ActiveView {
+            attempt,
+            peer: "peer".into(),
+            sid: "s1".into(),
+            shutdown: Box::new(move |_, _| release.release_all_now()),
+        });
+        assert_eq!(sink.release_all_count(), 1);
+        assert!(urgent.slots().active.is_none());
+        assert!(
+            urgent
+                .slots()
+                .pending
+                .as_ref()
+                .unwrap()
+                .1
+                .ptr_eq(&Arc::downgrade(&next))
+        );
+        assert!(urgent.pool.flights.lock().unwrap().is_empty());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn host_stop_completion_clears_busy_during_reverse_connection() {
+        let (backend, _) = test_backend();
+        let urgent = &backend._owner.urgent;
+        let mut state = AppState::scene_devices_starting();
+        assert!(state.devices.screen_viewer.connecting && state.devices.screen_busy);
+        urgent.stop(None, Some("sid-host".into()));
+        urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+        Urgent::finish_stop(&mut state, &urgent.slots);
+        assert!(!state.devices.screen_busy);
+        assert!(state.devices.screen_viewer.connecting);
+        let owner = state.devices.screen_viewer.attempt.clone().unwrap();
+        urgent.register("peer".into(), &owner);
+        state.devices.screen_busy = true;
+        Urgent::finish_stop(&mut state, &urgent.slots);
+        assert!(state.devices.screen_busy);
+    }
+
+    #[test]
+    fn retirement_worker_owns_final_drop_after_transient_upgrade() {
+        struct Probe(mpsc::Sender<String>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0
+                    .send(std::thread::current().name().unwrap_or_default().into())
+                    .unwrap();
+            }
+        }
+        let (backend, _) = test_backend();
+        let urgent = &backend._owner.urgent;
+        let (tx, rx) = mpsc::channel();
+        let viewer = Arc::new(Probe(tx));
+        let weak = Arc::downgrade(&viewer);
+        urgent.install(ActiveView {
+            attempt: Arc::new(Attempt::new("display".into(), true)),
+            peer: "peer".into(),
+            sid: "s1".into(),
+            shutdown: Box::new(move |retirement, drain| {
+                retirement.enqueue(viewer, |_| true, drain)
+            }),
+        });
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let transient = weak.upgrade().unwrap();
+                barrier.wait();
+                barrier.wait();
+                drop(transient);
+            });
+            barrier.wait();
+            urgent.stop(None, Some("s1".into()));
+            barrier.wait();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "somewhere-viewer-retirement"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_lockdown_still_stops_hosted_screen_without_local_viewer() {
+        use std::io::Write;
+        let (_dir, listener, backend) = hung_backend();
+        assert!(
+            backend.send(BackendCommand::DeviceSeat(SeatCommand::Lockdown {
+                locked: true
+            }))
+        );
+        let deadline = now_monotonic() + Duration::from_secs(2);
+        let mut lines = Vec::new();
+        for _ in 0..3 {
+            let (mut socket, line) = request(&listener, deadline);
+            socket
+                .write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            lines.push(line);
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("POST /v1/devices/seat/lockdown "))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("POST /v1/devices/screen/stop "))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b08_urgent_commands_bypass_blocked_refresh_and_backend_queue() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("s");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let core = Core::new(make_core_config(
+            socket.display().to_string(),
+            &dir.path().join("db"),
+        ))
+        .unwrap();
+        let (backend, queue) = test_backend();
+        let urgent = &backend._owner.urgent;
+        assert!(urgent.core.set(core.clone()).is_ok());
+        let devices = DeviceWorker::start(urgent.app.clone(), None, urgent.clone());
+        devices.enqueue_refresh(core);
+        // Keep the accepted socket open without answering. The actual device
+        // worker cannot advance, and nobody is draining the main queue.
+        let (blocked, line) = request(&listener, now_monotonic() + Duration::from_secs(3));
+        assert!(line.starts_with("GET /v1/devices/seats "));
+        let pending = Arc::new(Attempt::new("display".into(), true));
+        assert!(backend.send(BackendCommand::DeviceScreenStart {
+            peer: "peer".into(),
+            peer_label: "Peer".into(),
+            attempt: pending.clone()
+        }));
+        let deadline = now_monotonic() + Duration::from_millis(250);
+        assert!(backend.send(BackendCommand::DeviceScreenCancel(pending.clone())));
+        assert!(pending.cancelled());
+        let (cancelled, input) = fake_view(urgent, "cancelled");
+        assert!(backend.send(BackendCommand::DeviceScreenCancel(cancelled.clone())));
+        assert!(cancelled.cancelled());
+        assert_eq!(input.release_all_count(), 1);
+        let (first, input) = fake_view(urgent, "first");
+        assert!(backend.send(BackendCommand::DeviceScreenStop {
+            peer: Some("peer".into()),
+            session_id: Some("first".into())
+        }));
+        assert!(first.cancelled());
+        assert_eq!(input.release_all_count(), 1);
+        let (second, input) = fake_view(urgent, "second");
+        let blocked_start = Arc::new(Attempt::new("display".into(), true));
+        urgent.register("peer".into(), &blocked_start);
+        assert!(
+            backend.send(BackendCommand::DeviceSeat(SeatCommand::Lockdown {
+                locked: true
+            }))
+        );
+        assert!(second.cancelled());
+        assert!(blocked_start.cancelled());
+        assert_eq!(input.release_all_count(), 1);
+        let requests: Vec<_> = (0..6).map(|_| request(&listener, deadline)).collect();
+        assert!(now_monotonic() < deadline);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, l)| l.starts_with("POST /v1/devices/screen/stop "))
+                .count(),
+            4
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(_, l)| l.starts_with("POST /v1/devices/seat/lockdown "))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(_, l)| l.starts_with("POST /v1/devices/stop "))
+        );
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(BackendCommand::DeviceScreenStart { .. })
+        ));
+        assert!(queue.try_recv().is_err());
+        drop(devices);
+        drop(blocked);
+    }
+
+    #[test]
+    fn stop_and_disconnect_claim_once_and_leave_successor_live() {
+        let (backend, _queue) = test_backend();
+        let urgent = &backend._owner.urgent;
+        let (old, input) = fake_view(urgent, "old");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                backend.send(BackendCommand::DeviceScreenCancel(old.clone()));
+            });
+            barrier.wait();
+            backend.send(BackendCommand::DeviceScreenStop {
+                peer: Some("peer".into()),
+                session_id: Some("old".into()),
+            });
+        });
+        assert!(old.cancelled());
+        assert_eq!(input.release_all_count(), 1);
+        let (new, next_input) = fake_view(urgent, "new");
+        backend.send(BackendCommand::DeviceScreenCancel(old));
+        backend.send(BackendCommand::DeviceScreenStop {
+            peer: Some("peer".into()),
+            session_id: Some("old".into()),
+        });
+        assert!(!new.cancelled());
+        assert_eq!(next_input.release_all_count(), 0);
+    }
+
+    #[test]
+    fn offline_clears_peers_and_reconnect_queues_one_seat_refresh() {
+        let (backend, queue) = test_backend();
+        let mut state = AppState::scene_devices();
+        state.backend = Some(backend);
+        assert!(!state.devices.federated_peers.is_empty());
+        state
+            .devices
+            .clear_on_refresh_error("Invalid seats response".into());
+        assert!(!state.devices.federated_peers.is_empty());
+        crate::backend::daemon_offline(&mut state);
+        assert!(state.devices.federated_peers.is_empty());
+        crate::backend::daemon_connected(&mut state);
+        crate::backend::daemon_connected(&mut state);
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(BackendCommand::RefreshDeviceSeats)
+        ));
+        assert!(queue.try_recv().is_err());
+    }
 
     #[test]
     fn fake_daemon_status_and_presleep_round_trip_into_devices_state() {
@@ -700,5 +1170,443 @@ mod tests {
             "invalid action refused client-side"
         );
         drop(fake);
+    }
+
+    #[test]
+    fn c08_occluded_stream_receiving_media_for_45s_suspends_timeout_blocks_input_and_restores_live()
+    {
+        let mut sv = crate::screen_viewer::ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        sv.width = 1920;
+        sv.height = 1080;
+        sv.error = Some("Direct LAN probe timed out; retrying Tailscale".into());
+
+        let t0 = now_monotonic();
+        let mut watchdog = StartupWatchdog::default();
+        watchdog.arm(Arc::clone(&attempt), t0);
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(1), true),
+            WatchdogAction::WaitUntil(at) if at == t0 + FIRST_MEDIA_TIMEOUT
+        ));
+
+        // Window is occluded while media frames arrive and decode for 45 s with zero compositor
+        // presentation callbacks.
+        assert!(!attempt.set_occluded(true));
+        let media_t0 = plugged_in_media::now_monotonic_us();
+        assert!(attempt.decoded());
+        assert!(attempt.submitted(media_t0));
+        assert!(!attempt.record_media_progress(media_t0 + 45_000_000));
+
+        assert!(matches!(
+            watchdog.poll(t0 + FIRST_MEDIA_TIMEOUT, true),
+            WatchdogAction::Suspended
+        ));
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(45), true),
+            WatchdogAction::Suspended
+        ));
+        assert!(!attempt.cancelled());
+        assert!(!attempt.has_presented());
+        assert!(!sv.first_visible_frame_presented());
+        assert!(
+            !sv.can_send_input(),
+            "remote interactive input must stay disabled while occluded with zero visible frames"
+        );
+
+        // Restoring the window presents a visible frame, transitions cleanly to live with zero
+        // stale error notices, unlocks interactive input, and disarms the startup watchdog.
+        assert!(attempt.present(2_701, media_t0 + 45_016_000));
+        sv.mark_visible_frame_presented();
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(46), true),
+            WatchdogAction::Idle
+        ));
+        assert!(!attempt.is_occluded());
+        assert!(sv.first_visible_frame_presented());
+        assert!(!sv.connecting);
+        assert_eq!(sv.status_label, "Live");
+        assert_eq!(sv.error, None);
+        assert_eq!(sv.waiting_hint, None);
+        assert!(sv.can_send_input());
+    }
+
+    #[test]
+    fn c08_dead_stream_with_zero_media_triggers_35s_first_media_watchdog() {
+        for occluded in [false, true] {
+            let attempt = Arc::new(Attempt::new("display".into(), true));
+            if occluded {
+                let _prev = attempt.set_occluded(true);
+            }
+            let t0 = now_monotonic();
+            let mut watchdog = StartupWatchdog::default();
+            watchdog.arm(Arc::clone(&attempt), t0);
+
+            assert!(matches!(
+                watchdog.poll(t0 + Duration::from_secs(34), true),
+                WatchdogAction::WaitUntil(at) if at == t0 + FIRST_MEDIA_TIMEOUT
+            ));
+            let action = watchdog.poll(t0 + FIRST_MEDIA_TIMEOUT, true);
+            match action {
+                WatchdogAction::TimedOut(timed_out) => {
+                    assert!(Arc::ptr_eq(&timed_out, &attempt));
+                }
+                other => panic!("expected TimedOut for dead 0-media stream, got {other:?}"),
+            }
+            assert!(matches!(
+                watchdog.poll(t0 + Duration::from_secs(36), true),
+                WatchdogAction::Idle
+            ));
+        }
+    }
+
+    #[test]
+    fn c08_visible_stream_occluded_for_45s_and_restored_continues_without_timeout() {
+        let mut sv = crate::screen_viewer::ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        sv.width = 1920;
+        sv.height = 1080;
+
+        let t0 = now_monotonic();
+        let mut watchdog = StartupWatchdog::default();
+        watchdog.arm(Arc::clone(&attempt), t0);
+
+        // Starts visible and presents frame 1.
+        let media_t0 = plugged_in_media::now_monotonic_us();
+        assert!(attempt.decoded());
+        assert!(attempt.submitted(media_t0));
+        assert!(attempt.present(1, media_t0 + 8_000));
+        sv.mark_visible_frame_presented();
+        assert!(sv.can_send_input());
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(1), true),
+            WatchdogAction::Idle
+        ));
+
+        // Window becomes occluded for 45 s while media keeps arriving.
+        assert!(!attempt.set_occluded(true));
+        assert!(!attempt.record_media_progress(media_t0 + 46_000_000));
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(47), true),
+            WatchdogAction::Idle
+        ));
+        assert!(!attempt.cancelled());
+        assert!(attempt.has_presented());
+
+        // Restoring clears occlusion cleanly with zero disconnect or error.
+        assert!(attempt.set_occluded(false));
+        sv.mark_visible_frame_presented();
+        assert!(!attempt.is_occluded());
+        assert!(sv.can_send_input());
+        assert_eq!(sv.error, None);
+    }
+
+    #[test]
+    fn c08_decoded_without_accepted_submission_still_times_out_at_35s() {
+        let attempt = Arc::new(Attempt::new("display".into(), true));
+        let t0 = now_monotonic();
+        let mut watchdog = StartupWatchdog::default();
+        watchdog.arm(Arc::clone(&attempt), t0);
+
+        // Decoded frames whose `bridge.push_frame` fails never call `submitted` or
+        // `record_media_progress`, so startup must stay bounded at 35 s.
+        assert!(attempt.decoded());
+        assert!(!attempt.has_submitted());
+        assert!(!attempt.has_media_progress());
+        assert!(attempt.waiting_message().contains("submit"));
+        assert!(matches!(
+            watchdog.poll(t0 + Duration::from_secs(34), true),
+            WatchdogAction::WaitUntil(at) if at == t0 + FIRST_MEDIA_TIMEOUT
+        ));
+        assert!(matches!(
+            watchdog.poll(t0 + FIRST_MEDIA_TIMEOUT, true),
+            WatchdogAction::TimedOut(timed_out) if Arc::ptr_eq(&timed_out, &attempt)
+        ));
+    }
+
+    #[test]
+    fn c08_worker_cursor_reconciler_wakes_and_reconciles_idle_pointer_without_on_stats() {
+        use plugged_in_protocol::CursorOwner;
+
+        let setup_visible_viewer =
+            |sv: &mut crate::screen_viewer::ScreenViewerState, peer: &str, host_pos: (f32, f32)| {
+                let attempt = sv.begin_connecting(peer.into(), peer.into(), "display".into(), true);
+                let t_present = plugged_in_media::now_monotonic_us();
+                assert!(attempt.submitted(t_present));
+                assert!(attempt.present(1, t_present + 5));
+                let _cleared = sv.mark_visible_frame_presented();
+                sv.width = 1920;
+                sv.height = 1080;
+                sv.cursor_visible = true;
+                sv.cursor_owner = CursorOwner::PicrOverlay;
+                sv.cursor_x = host_pos.0;
+                sv.cursor_y = host_pos.1;
+                let _mounted = sv.set_viewport_size([800.0, 450.0]);
+                let _synced = sv.sync_cursor_offset();
+                attempt
+            };
+
+        let real_app = rune::App::new(rune::AppSpec::new(
+            "c08-cursor-test",
+            (800.0, 600.0),
+            AppState::scene_devices,
+            crate::ui::view,
+        ));
+        let real_handle = real_app.handle();
+
+        let mut rt = rune::Runtime::new(
+            AppState::scene_devices(),
+            crate::ui::view,
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        let attempt =
+            setup_visible_viewer(&mut rt.state.devices.screen_viewer, "maybe", (0.2, 0.3));
+        let host_origin = rt.state.devices.screen_viewer.cursor_overlay_origin();
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            host_origin
+        );
+
+        let (tx, rx) = mpsc::channel::<DeviceTask>();
+        let tx = Arc::new(tx);
+        let wake_tx = Arc::downgrade(&tx);
+        attempt.set_reconcile_wake(Arc::new(move || {
+            if let Some(sender) = wake_tx.upgrade() {
+                drop(sender.send(DeviceTask::ReconcileCursor));
+            }
+        }));
+
+        // First move arms the deadline and wakes the worker once; extending sends zero extra wakes.
+        let base_us = plugged_in_media::now_monotonic_us() + 1_000_000;
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.8, 0.7, base_us);
+        let d1 = attempt.cursor_reconcile_deadline_us().unwrap();
+        assert_eq!(d1, base_us + 150_000);
+        assert!(matches!(rx.try_recv(), Ok(DeviceTask::ReconcileCursor)));
+        assert!(rx.try_recv().is_err());
+        assert_ne!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            host_origin
+        );
+
+        let t0 = now_monotonic();
+        let mut active = Some(Arc::clone(&attempt));
+        let mut posted: Vec<AppUpdateFn> = Vec::new();
+        let before = poll_cursor_reconcile_with(
+            &mut active,
+            true,
+            t0,
+            d1 - 10_000,
+            |_| panic!("unexpired deadline must not attempt claim"),
+            |u| posted.push(u),
+        );
+        assert_eq!(before, Some(t0 + Duration::from_micros(10_000)));
+        assert!(posted.is_empty());
+
+        // Deterministic Blocker 1 race: between reading expired D1 and CAS claim, a new pointer
+        // move extends the deadline to future D2 (with zero new wakeups since prev == D1 != 0).
+        // `poll_cursor_reconcile_with` must re-read D2 and schedule it instead of returning None.
+        let mut extended = false;
+        let rescheduled = poll_cursor_reconcile_with(
+            &mut active,
+            true,
+            t0,
+            d1,
+            |seen| {
+                assert_eq!(seen, d1);
+                if !extended {
+                    extended = true;
+                    rt.state
+                        .devices
+                        .screen_viewer
+                        .predict_pointer(0.85, 0.75, d1 + 10_000);
+                }
+            },
+            |u| posted.push(u),
+        );
+        let d2 = attempt.cursor_reconcile_deadline_us().unwrap();
+        assert_eq!(d2, d1 + 160_000);
+        assert_eq!(rescheduled, Some(t0 + Duration::from_micros(d2 - d1)));
+        assert!(posted.is_empty());
+        assert!(
+            rx.try_recv().is_err(),
+            "extending an already-armed deadline must not require an extra wake message"
+        );
+
+        let drain_updates = |rt: &mut rune::Runtime<AppState>, posted: &mut Vec<AppUpdateFn>| {
+            let mut any_rebuilt = false;
+            for update in posted.drain(..) {
+                let mut rebuilt = false;
+                let _stale = rt.update_if(|s, tx| {
+                    rebuilt = update(s, tx);
+                    rebuilt
+                });
+                any_rebuilt |= rebuilt;
+            }
+            any_rebuilt
+        };
+
+        // Once D2 elapses (zero on_stats, zero video callbacks, zero extra messages), the worker
+        // claims D2 and drains into the real Rune Runtime to reconcile cursor position & Live offset.
+        let after =
+            poll_cursor_reconcile_with(&mut active, true, t0, d2, |_| {}, |u| posted.push(u));
+        assert_eq!(after, None);
+        assert_eq!(attempt.cursor_reconcile_deadline_us(), None);
+        assert_eq!(posted.len(), 1);
+        assert!(
+            !drain_updates(&mut rt, &mut posted),
+            "position-only idle reconciliation must update Live offset without rebuilding view"
+        );
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.2, 0.3)
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            host_origin
+        );
+
+        // Cancellation before callback delivery: queued closure must be a no-op once cancelled.
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.9, 0.8, d2 + 10_000);
+        let d3 = attempt.cursor_reconcile_deadline_us().unwrap();
+        let predicted_origin = rt.state.devices.screen_viewer.cursor_offset.get();
+        let after_d3 =
+            poll_cursor_reconcile_with(&mut active, true, t0, d3, |_| {}, |u| posted.push(u));
+        assert_eq!(after_d3, None);
+        assert_eq!(posted.len(), 1);
+        attempt.cancel();
+        assert!(!drain_updates(&mut rt, &mut posted));
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.9, 0.8),
+            "cancelled attempt callback must not mutate viewer state after cancellation"
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            predicted_origin
+        );
+        assert_eq!(
+            poll_cursor_reconcile(&real_handle, &mut active, true, t0, d3 + 1_000),
+            None
+        );
+        assert!(active.is_none());
+
+        // Replacement attempt ownership: a stale queued closure from `first` must not touch
+        // `second`'s cursor state, while `second` reconciles cleanly on its own deadline.
+        let first =
+            setup_visible_viewer(&mut rt.state.devices.screen_viewer, "peer1", (0.15, 0.25));
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.75, 0.65, d3 + 20_000);
+        let d4 = first.cursor_reconcile_deadline_us().unwrap();
+        let mut active_first = Some(Arc::clone(&first));
+        assert_eq!(
+            poll_cursor_reconcile_with(
+                &mut active_first,
+                true,
+                t0,
+                d4,
+                |_| {},
+                |u| {
+                    posted.push(u);
+                }
+            ),
+            None
+        );
+        assert_eq!(posted.len(), 1);
+
+        let second = setup_visible_viewer(&mut rt.state.devices.screen_viewer, "peer2", (0.4, 0.4));
+        let second_host_origin = rt.state.devices.screen_viewer.cursor_overlay_origin();
+        rt.state
+            .devices
+            .screen_viewer
+            .predict_pointer(0.6, 0.6, d4 + 10_000);
+        let second_pred_origin = rt.state.devices.screen_viewer.cursor_offset.get();
+        let d5 = second.cursor_reconcile_deadline_us().unwrap();
+
+        // Drain the stale `first` closure while `second` owns the UI: must be ignored.
+        assert!(!drain_updates(&mut rt, &mut posted));
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.6, 0.6)
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            second_pred_origin
+        );
+
+        // Now `second`'s own deadline reconciles cleanly.
+        let mut active_second = Some(Arc::clone(&second));
+        assert_eq!(
+            poll_cursor_reconcile_with(
+                &mut active_second,
+                true,
+                t0,
+                d5,
+                |_| {},
+                |u| {
+                    posted.push(u);
+                }
+            ),
+            None
+        );
+        assert_eq!(posted.len(), 1);
+        assert!(!drain_updates(&mut rt, &mut posted));
+        assert_eq!(
+            (
+                rt.state.devices.screen_viewer.cursor_x,
+                rt.state.devices.screen_viewer.cursor_y,
+            ),
+            (0.4, 0.4)
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.cursor_offset.get(),
+            second_host_origin
+        );
+
+        // Real `poll_cursor_reconcile(&real_handle, ...)` smoke check and Weak sender disconnect.
+        second.arm_cursor_reconcile(d5 + 50_000);
+        assert_eq!(
+            poll_cursor_reconcile(&real_handle, &mut active_second, true, t0, d5 + 50_000),
+            None
+        );
+        assert_eq!(second.cursor_reconcile_deadline_us(), None);
+
+        // Weak wake sender never retains the channel once the strong sender is dropped.
+        let (weak_tx, weak_rx) = mpsc::channel::<DeviceTask>();
+        let weak_tx = Arc::new(weak_tx);
+        let weak_handle = Arc::downgrade(&weak_tx);
+        second.set_reconcile_wake(Arc::new(move || {
+            if let Some(sender) = weak_handle.upgrade() {
+                drop(sender.send(DeviceTask::ReconcileCursor));
+            }
+        }));
+        drop(weak_tx);
+        second.arm_cursor_reconcile(d5 + 90_000);
+        assert!(matches!(
+            weak_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        drop(tx);
+        while rx.try_recv().is_ok() {}
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

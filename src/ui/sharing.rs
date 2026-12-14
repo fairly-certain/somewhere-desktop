@@ -89,7 +89,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Go to Machines")
                         .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| s.section = Section::Machines)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.set_section(Section::Machines, tx);
+                        })
                         .build(p.k)
                         .key("sharing-go-machines"),
                 ),

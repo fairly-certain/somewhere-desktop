@@ -14,8 +14,10 @@ impl AppState {
     /// Multi-peer federated mesh scene: Linux `firecracker` + Mac `apple` + US `boat` + EU `daytona`.
     #[must_use]
     pub(crate) fn scene_federated_mesh() -> Self {
-        let mut s = Self::scene_machines();
-        s.section = Section::Machines;
+        let mut s = Self {
+            section: Section::Machines,
+            ..Self::scene_machines()
+        };
         s.machine_tab = MachineDetailTab::Access;
         s.capabilities = Capabilities::for_os(HostOs::Linux);
         s.context_name = "work".into();

@@ -110,10 +110,10 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         actions.push(
             Button::new("Inspect")
                 .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut AppState| {
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.selected_machine = Some(machine_key.clone());
                     s.machine_tab = MachineDetailTab::Controls;
-                    s.section = Section::Machines;
+                    s.set_section(Section::Machines, tx);
                 })
                 .build(p.k)
                 .key(format!("overview-issue-machine-{key_id}")),
@@ -123,9 +123,9 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         actions.push(
             Button::new("Diagnostics")
                 .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.settings_pane = SettingsPane::Diagnostics;
-                    s.section = Section::Settings;
+                    s.set_section(Section::Settings, tx);
                 })
                 .build(p.k)
                 .key(format!("overview-issue-diag-{key_id}")),
@@ -135,9 +135,9 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         actions.push(
             Button::new("Compute")
                 .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| {
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.settings_pane = SettingsPane::Compute;
-                    s.section = Section::Settings;
+                    s.set_section(Section::Settings, tx);
                 })
                 .build(p.k)
                 .key(format!("overview-issue-provider-{key_id}")),

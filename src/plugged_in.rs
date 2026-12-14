@@ -378,6 +378,13 @@ impl DevicesState {
         }
     }
 
+    /// An offline daemon invalidates the entire peer list. An agent error
+    /// or malformed seats response alone does not establish that.
+    pub(crate) fn clear_on_daemon_offline(&mut self, msg: String) {
+        self.federated_peers.clear();
+        self.clear_on_refresh_error(msg);
+    }
+
     /// Clear stale live session state whenever the daemon or local agent becomes unreachable.
     pub(crate) fn clear_on_refresh_error(&mut self, msg: String) {
         self.local_agent_running = false;

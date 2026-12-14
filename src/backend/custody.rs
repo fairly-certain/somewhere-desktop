@@ -44,7 +44,7 @@ pub(super) fn handle(
     store_path: &str,
 ) {
     match cmd {
-        SeatCommand::Lockdown { locked } => lockdown(device_worker, core, app, locked),
+        SeatCommand::Lockdown { locked } => device_worker.urgent.lockdown(locked),
         SeatCommand::Pair { caps_preset } => pair(core.as_deref(), app, &caps_preset),
         SeatCommand::Redeem { uri, label } => {
             pair_redeem(core.as_deref(), app, store_path, &uri, &label);
@@ -63,45 +63,45 @@ const NO_DAEMON: &str = "The Somewhere daemon is not running";
 /// Emergency Seat Lockdown (`locked: true`) or its clear (`false`) through
 /// `devices_seat_lockdown_json`. An engage also closes this desktop's own viewer and KVM
 /// sessions, even when the daemon call fails.
-fn lockdown(
-    device_worker: &DeviceWorker,
+pub(super) fn lockdown(
+    urgent: &super::devices::Urgent,
     core: Option<Arc<Core>>,
-    app: &AppHandle<AppState>,
+    app: AppHandle<AppState>,
     locked: bool,
 ) {
-    let answer = match core.as_deref() {
-        Some(core) => core
-            .devices_seat_lockdown_json(locked)
-            .map_err(|e| format_core_error("Couldn't change the seat lockdown", &e).0),
-        None => Err(NO_DAEMON.to_owned()),
-    };
-    if locked {
-        device_worker.enqueue_screen_stop(core.clone(), None, None);
-        if let Some(core) = core.clone() {
-            device_worker.enqueue_stop(core, None, None);
-        }
-    }
-    let outcome = answer.and_then(|raw| LockdownOutcome::from_answer(&raw));
-    app.update(move |s, _tx| match outcome {
-        Ok(outcome) => {
-            s.devices.custody.apply_lockdown(outcome);
-            s.set_toast(if outcome.locked {
-                format!(
-                    "Emergency lockdown: {} session(s) closed, {} lease(s) revoked",
-                    outcome.sessions_closed, outcome.leases_revoked
-                )
-            } else {
-                "Seat lockdown cleared".to_owned()
+    urgent.lockdown_rpc(
+        locked,
+        move || {
+            core.ok_or_else(|| NO_DAEMON.to_owned())?
+                .devices_seat_lockdown_json(locked)
+                .map_err(|e| format_core_error("Couldn't change the seat lockdown", &e).0)
+        },
+        move |answer| {
+            let outcome = answer.and_then(|raw| LockdownOutcome::from_answer(&raw));
+            app.update(move |s, _tx| match outcome {
+                Ok(outcome) => {
+                    s.devices.custody.apply_lockdown(outcome);
+                    s.set_toast(if outcome.locked {
+                        format!(
+                            "Emergency lockdown: {} session(s) closed, {} lease(s) revoked",
+                            outcome.sessions_closed, outcome.leases_revoked
+                        )
+                    } else {
+                        "Seat lockdown cleared".to_owned()
+                    });
+                }
+                Err(err) => {
+                    s.devices.custody.fail_lockdown(err.clone());
+                    s.set_toast(err);
+                }
             });
-        }
-        Err(err) => {
-            s.devices.custody.fail_lockdown(err.clone());
-            s.set_toast(err);
-        }
-    });
-    if let Some(core) = core {
-        device_worker.enqueue_refresh(core);
-    }
+            app.update(|s, _| {
+                if let Some(worker) = &s.backend {
+                    worker.send(super::BackendCommand::RefreshDeviceSeats);
+                }
+            });
+        },
+    );
 }
 
 /// Mints a single-use pairing link on this host.

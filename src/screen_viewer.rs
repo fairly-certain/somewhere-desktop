@@ -9,6 +9,8 @@
 pub(crate) mod attempt;
 mod cursor;
 #[cfg(any(test, feature = "plugged-in-live"))]
+mod notices;
+#[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
 pub(crate) mod receiver;
 #[cfg(any(test, feature = "plugged-in-live"))]
@@ -54,7 +56,7 @@ use crate::state::AppState;
 /// Pure UI-facing state for an active (or connecting) zero-copy GPU screen-viewing session.
 ///
 /// Stored on [`crate::plugged_in::DevicesState`] so [`AppState`] stays `Clone + Debug`.
-/// The owning [`ActivePinnedViewer`] lives exclusively on `DeviceWorker`.
+/// The backend owns the live [`ActivePinnedViewer`] independently of the UI.
 #[derive(Debug, Clone)]
 pub(crate) struct ScreenViewerState {
     pub(crate) attempt: Option<Arc<Attempt>>,
@@ -104,6 +106,12 @@ pub(crate) struct ScreenViewerState {
     /// an opaque native window (`Tx::set_window_transparent(false)`) to bypass alpha-blended
     /// compositing during live screen viewing.
     pub(crate) focus_view: bool,
+    /// Physical key swallowed by a local canvas shortcut (e.g. `Cmd/Ctrl+Shift+F`), retained
+    /// until its matching `KeyUp` or focus loss so repeats/release never leak to the host.
+    pub(crate) swallowed_shortcut_key: Option<rune::PhysicalKeyCode>,
+    /// Set after an intercepted local shortcut flushes `ReleaseAll` to the host; swallows
+    /// non-shortcut key events while stale modifiers remain held locally until modifiers clear.
+    pub(crate) shortcut_modifier_quarantine: bool,
 }
 
 impl Default for ScreenViewerState {
@@ -147,6 +155,8 @@ impl Default for ScreenViewerState {
             error: None,
             viewport_size: [0.0, 0.0],
             focus_view: false,
+            swallowed_shortcut_key: None,
+            shortcut_modifier_quarantine: false,
         }
     }
 }
@@ -175,9 +185,16 @@ impl ScreenViewerState {
         source_mode_label(&self.source_mode)
     }
 
+    /// True once a real visible frame has presented on the compositor (or, in attempt-less
+    /// headless preview scenes, when fixture `frames_rendered > 0`).
+    #[must_use]
+    pub(crate) fn first_visible_frame_presented(&self) -> bool {
+        self.frames_rendered > 0 && self.attempt.as_ref().is_none_or(|a| a.has_presented())
+    }
+
     /// True when live in-window mouse/keyboard/scroll events should be forwarded to the host.
-    /// Requires at least one rendered video frame with valid dimensions so users never blindly
-    /// inject input onto a black `0`-frame waiting canvas.
+    /// Requires at least one visibly presented video frame with valid dimensions so users never
+    /// blindly inject input onto a black `0`-frame or occluded unrendered canvas.
     #[must_use]
     pub(crate) fn can_send_input(&self) -> bool {
         self.active
@@ -185,9 +202,21 @@ impl ScreenViewerState {
             && !self.connecting
             && self.allow_input
             && !self.input_paused
-            && self.frames_rendered > 0
+            && self.first_visible_frame_presented()
             && self.width > 0
             && self.height > 0
+    }
+
+    /// Transitions the viewer cleanly to live visible presentation, clearing any stale startup
+    /// waiting hints or error notices once a real compositor frame has rendered. Returns any
+    /// previously recorded viewer error so the caller can clear a matching app-level error banner.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) fn mark_visible_frame_presented(&mut self) -> Option<String> {
+        self.connecting = false;
+        self.status_label = "Live".into();
+        self.frames_rendered = self.frames_rendered.max(1);
+        self.waiting_hint = None;
+        self.error.take()
     }
 
     /// Pauses or resumes live remote input forwarding; pausing immediately sends `ReleaseAll`.
@@ -228,9 +257,16 @@ impl ScreenViewerState {
         allow_input: bool,
     ) -> Arc<Attempt> {
         self.release_all_ungated();
+        if let Some(prev) = &self.attempt {
+            prev.clear_cursor_reconcile();
+        }
         #[cfg(feature = "plugged-in-live")]
         self.input_sink.detach_live();
         self.waterfall.clear();
+        // Detach the preceding target even while the next RPC is still pending.
+        if self.surface.is_some() {
+            self.surface = Some(NativeSurface::new());
+        }
         let attempt = Arc::new(Attempt::new(source_mode.clone(), allow_input));
         self.attempt = Some(Arc::clone(&attempt));
         self.active = true;
@@ -263,6 +299,8 @@ impl ScreenViewerState {
         self.waiting_hint = None;
         self.error = None;
         self.focus_view = false;
+        self.swallowed_shortcut_key = None;
+        self.shortcut_modifier_quarantine = false;
         attempt
     }
 
@@ -298,11 +336,14 @@ impl ScreenViewerState {
         self.error = None;
     }
 
-    /// Resets live viewer telemetry while preserving the shared GPU [`NativeSurface`].
+    /// Resets live viewer telemetry while retiring the previous GPU [`NativeSurface`].
     pub(crate) fn reset(&mut self, error: Option<String>) {
+        if let Some(prev) = &self.attempt {
+            prev.clear_cursor_reconcile();
+        }
         #[cfg(feature = "plugged-in-live")]
         self.input_sink.detach_live();
-        let surface = self.surface.clone();
+        let surface = self.surface.as_ref().map(|_| NativeSurface::new());
         let viewport_size = self.viewport_size;
         let waterfall_visible = self.waterfall.visible;
         *self = Self {
@@ -344,6 +385,7 @@ impl ActivePinnedViewer {
         _d: String,
         _l: String,
         _attempt: Arc<Attempt>,
+        _publish: impl FnOnce(&str),
     ) -> Result<Self, String> {
         Err("Live QUIC screen viewing requires `--features plugged-in-live`.".into())
     }
@@ -364,16 +406,34 @@ impl ActivePinnedViewer {
         match self.0 {}
     }
     pub(crate) fn shutdown(&self) {}
-    pub(crate) fn has_first_frame(&self) -> bool {
+    pub(crate) fn handle_idle(&self) -> bool {
         match self.0 {}
     }
+}
+
+#[cfg(any(test, feature = "plugged-in-live"))]
+fn generation_surface() -> NativeSurface {
+    NativeSurface::new()
+}
+
+#[cfg(any(test, feature = "plugged-in-live"))]
+fn retire_generation(attempt: &Attempt, retired: &std::sync::atomic::AtomicBool) {
+    retired.store(true, std::sync::atomic::Ordering::Release);
+    attempt.cancel();
+}
+
+#[cfg(any(test, feature = "plugged-in-live"))]
+fn release_before_detach(interactive: bool, release: impl FnOnce(), detach: impl FnOnce()) {
+    if interactive {
+        release();
+    }
+    detach();
 }
 
 /// Owned handle to a live dual-channel (`VO` + `VI`) mutually-pinned screen viewer on `DeviceWorker`.
 #[cfg(feature = "plugged-in-live")]
 pub(crate) struct ActivePinnedViewer {
-    handle: PinnedViewerHandle,
-    host: std::sync::Weak<SomewhereScreenHost>,
+    handle: Arc<PinnedViewerHandle>,
     /// 10 Hz waterfall ring + stress state for the flight-recorder bundle.
     recorder: Arc<SessionFlightRecorder>,
     /// The host adapter's handle slot, cleared on shutdown so no handle outlives the session.
@@ -407,11 +467,16 @@ impl ActivePinnedViewer {
         peer_daemon: String,
         peer_label: String,
         attempt: Arc<Attempt>,
+        publish: impl FnOnce(&str),
     ) -> Result<Self, String> {
         let source_mode = attempt.source.clone();
         let allow_input = attempt.request_input;
-        let surface = surface
-            .ok_or_else(|| "GPU video surface is unavailable in headless mode".to_owned())?;
+        surface.ok_or_else(|| "GPU video surface is unavailable in headless mode".to_owned())?;
+        // Never reuse a decoder's target. A push already inside a wedged bridge can
+        // finish after shutdown, but it can only paint that generation's surface.
+        let surface = generation_surface();
+        let wake = app.clone();
+        surface.set_waker(Arc::new(move || wake.wake()));
 
         // Linux NV12 DMA-BUF frames present zero-copy directly via Rune's `push_dmabuf`, macOS
         // presents zero-copy `IOSurface` frames, and `RuneVideoBridge` initializes
@@ -479,21 +544,13 @@ impl ActivePinnedViewer {
 
         let input_sink = ScreenInputSink::new();
         let sink_ui = input_sink.clone();
+        let target = surface.clone();
         let sid_ui = parsed.session_id.clone();
         let peer_ui = parsed.peer_daemon.clone();
         let label_ui = parsed.peer_label.clone();
         let mode_ui = parsed.source_mode.clone();
         let allow_ui = parsed.allow_input;
         let owner = Arc::clone(&attempt);
-        app.update(move |s, _tx| {
-            if !s.devices.screen_viewer.owns(&owner) {
-                return;
-            }
-            s.devices
-                .screen_viewer
-                .mark_negotiated(sid_ui, peer_ui, label_ui, mode_ui, allow_ui, sink_ui);
-        });
-
         let intentional_shutdown = Arc::new(AtomicBool::new(false));
 
         let surface_for_observer = surface.clone();
@@ -510,7 +567,6 @@ impl ActivePinnedViewer {
             surface,
             bridge: Mutex::new(bridge),
             app: app.clone(),
-            session_id: parsed.session_id.clone(),
             intentional_shutdown: Arc::clone(&intentional_shutdown),
             pending_cursor: Arc::new(Mutex::new(None)),
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
@@ -519,10 +575,8 @@ impl ActivePinnedViewer {
             presentation_error_reported: AtomicBool::new(false),
         });
 
-        let host_ref = Arc::downgrade(&host);
-        let presenter = host_ref.clone();
-        // The bridge helper discards submitted_at and deduplicates by ID before
-        // we can reject a delayed draw from a previous user of this surface.
+        let presenter = Arc::downgrade(&host);
+        // Preserve submitted_at for the generation’s presentation ledger.
         surface_for_observer.set_observer(Arc::new(move |timing| {
             if let Some(completed) = timing.completed_at
                 && let Ok(id) = u32::try_from(timing.frame_id)
@@ -532,6 +586,19 @@ impl ActivePinnedViewer {
             }
         }));
         check_grant()?;
+        // From publication onwards an exact stop belongs to Urgent, never
+        // to the synchronous grant rollback path above.
+        publish(&parsed.session_id);
+        app.update(move |s, _tx| {
+            if !s.devices.screen_viewer.owns(&owner) {
+                return;
+            }
+            s.devices.screen_viewer.surface = Some(target);
+            s.devices
+                .screen_viewer
+                .mark_negotiated(sid_ui, peer_ui, label_ui, mode_ui, allow_ui, sink_ui);
+        });
+
         attempt.receiver().health = Some(receiver::ReceiverHealth::default());
         #[cfg(feature = "screen-benchmark")]
         let cfg = {
@@ -558,12 +625,12 @@ impl ActivePinnedViewer {
         };
         #[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
         let handle = spawn_pinned_viewer(cfg, host);
-        viewer_slot.store(Some(Arc::new(handle.clone())));
+        let handle = Arc::new(handle);
+        viewer_slot.store(Some(handle.clone()));
         input_sink.attach_live(handle.clone());
 
         Ok(Self {
             handle,
-            host: host_ref,
             recorder,
             viewer_slot,
             input_sink,
@@ -572,10 +639,6 @@ impl ActivePinnedViewer {
             intentional_shutdown,
             attempt,
         })
-    }
-
-    pub(crate) fn has_first_frame(&self) -> bool {
-        self.attempt.has_presented()
     }
 
     #[must_use]
@@ -627,18 +690,20 @@ impl ActivePinnedViewer {
 
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
     pub(crate) fn shutdown(&self) {
-        self.intentional_shutdown.store(true, Ordering::Release);
-        self.input_sink.detach_live();
+        retire_generation(&self.attempt, &self.intentional_shutdown);
+        release_before_detach(
+            self.handle.allow_input(),
+            || {
+                self.handle.release_all_now();
+            },
+            || self.input_sink.detach_live(),
+        );
         self.clear_viewer_slot();
         self.handle.shutdown();
-        // Drain a push already inside the bridge before the worker clears and reuses the surface.
-        if let Some(host) = self.host.upgrade() {
-            drop(
-                host.bridge
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-        }
+    }
+
+    pub(crate) fn handle_idle(&self) -> bool {
+        Arc::strong_count(&self.handle) == 1
     }
 
     fn clear_viewer_slot(&self) {
@@ -660,6 +725,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interactive_shutdown_releases_before_live_detach() {
+        for interactive in [true, false] {
+            let sink = ScreenInputSink::new();
+            release_before_detach(
+                interactive,
+                || sink.release_all_now(),
+                || {
+                    assert_eq!(sink.release_all_count(), u64::from(interactive));
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn replacement_releases_previous_interactive_sink() {
+        let mut state = ScreenViewerState::default();
+        let _first = state.begin_connecting("old".into(), "Old".into(), "display".into(), true);
+        let old = state.input_sink.clone();
+        let _second = state.begin_connecting("new".into(), "New".into(), "display".into(), true);
+        assert_eq!(old.release_all_count(), 1);
+        assert_eq!(state.input_sink.release_all_count(), 0);
+    }
+
+    #[test]
+    fn retirement_ignores_held_bridge_and_late_frame_cannot_paint_successor() {
+        use std::sync::{Mutex, atomic::AtomicBool, mpsc};
+        use std::time::Duration;
+        let old = generation_surface();
+        let mut state = ScreenViewerState {
+            surface: Some(old.clone()),
+            ..ScreenViewerState::default()
+        };
+        let bridge = Mutex::new(plugged_in_desktop_surface::RuneVideoBridge::without_wgpu());
+        let owner = Attempt::new("display".into(), true);
+        let retired = AtomicBool::new(false);
+        let (ready, held) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let old = old.clone();
+            let bridge = &bridge;
+            scope.spawn(move || {
+                let mut guard = bridge.lock().unwrap();
+                ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                guard.push_test_card(&old, 320, 240, 42).unwrap();
+            });
+            held.recv().unwrap();
+            retire_generation(&owner, &retired);
+            state.reset(None);
+            let _new_owner =
+                state.begin_connecting("peer".into(), "Peer".into(), "display".into(), true);
+            assert!(owner.cancelled());
+            assert!(retired.load(std::sync::atomic::Ordering::Acquire));
+            assert!(!owner.submitted(1));
+            release.send(()).unwrap();
+        });
+        assert!(old.latest().is_some());
+        assert!(state.surface.unwrap().latest().is_none());
+    }
+
+    #[test]
     fn cancellation_closes_even_a_retained_interactive_state_and_retry_has_a_new_owner() {
         let mut viewer = ScreenViewerState::default();
         let start = |sv: &mut ScreenViewerState| {
@@ -671,7 +797,14 @@ mod tests {
         viewer.frames_rendered = 1;
         viewer.width = 640;
         viewer.height = 480;
+        // Media/UI flags alone cannot open interactive input without compositor presentation.
+        assert!(!viewer.first_visible_frame_presented());
+        assert!(!viewer.can_send_input());
+        let now_us = plugged_in_media::now_monotonic_us();
+        assert!(old.submitted(now_us));
+        assert!(old.present(1, now_us + 10));
         let retained = viewer.clone();
+        assert!(retained.first_visible_frame_presented());
         assert!(retained.can_send_input());
         old.cancel();
         assert!(!retained.send_input(InputKind::MouseButton, 0, 1, 0));
@@ -681,6 +814,45 @@ mod tests {
         assert!(!viewer.owns(&old));
         assert!(viewer.owns(&retry));
         assert!(!viewer.can_send_input());
+    }
+
+    #[test]
+    fn c08_media_received_while_occluded_keeps_input_disabled_until_visible_presentation() {
+        let mut sv = ScreenViewerState::default();
+        let attempt = sv.begin_connecting("peer".into(), "maybe".into(), "display".into(), true);
+        sv.width = 1920;
+        sv.height = 1080;
+        sv.error = Some("Direct LAN probe timed out; retrying Tailscale".into());
+
+        // Decoded/submitted frames arrive while occluded, with zero compositor presentation acks.
+        assert!(!attempt.set_occluded(true));
+        let now_us = plugged_in_media::now_monotonic_us();
+        assert!(attempt.decoded());
+        assert!(attempt.submitted(now_us));
+        assert!(!attempt.record_media_progress(now_us + 45_000_000));
+        assert!(attempt.has_media_progress());
+        assert!(!attempt.has_presented());
+        assert!(!sv.first_visible_frame_presented());
+        assert!(!sv.can_send_input());
+        assert!(!sv.send_input(InputKind::MouseButton, 0, 1, 0));
+
+        // Even if UI fields were toggled prematurely, input stays strictly disabled until real
+        // visible presentation completes on the compositor.
+        sv.connecting = false;
+        sv.frames_rendered = 100;
+        assert!(!sv.first_visible_frame_presented());
+        assert!(!sv.can_send_input());
+
+        // Restoring the window and completing visible presentation unlocks input and clears stale
+        // startup error notices.
+        assert!(attempt.present(2_701, now_us + 45_016_000));
+        sv.mark_visible_frame_presented();
+        assert!(!attempt.is_occluded());
+        assert!(sv.first_visible_frame_presented());
+        assert!(sv.can_send_input());
+        assert_eq!(sv.status_label, "Live");
+        assert_eq!(sv.error, None);
+        assert_eq!(sv.waiting_hint, None);
     }
 
     #[test]

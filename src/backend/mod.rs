@@ -7,10 +7,12 @@ mod custody;
 pub(crate) mod decode;
 pub(crate) mod decode_ingress;
 mod devices;
+mod devices_urgent;
 mod emulator;
 mod emulator_stream;
 mod listeners;
 mod network;
+mod operations;
 pub(crate) mod repair;
 pub(crate) mod updates;
 mod updates_actions;
@@ -18,6 +20,7 @@ mod updates_coupled;
 mod updates_worker;
 pub(crate) mod views;
 mod worker;
+mod worker_helpers;
 mod worker_submit;
 
 use std::fmt;
@@ -25,12 +28,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rune::{AppHandle, NativeSurface};
-use sw_client_core::{Core, CoreConfig, OperationRecord, ViewPage, default_config};
+use sw_client_core::{Core, CoreConfig, ViewPage, default_config};
 
 pub(crate) use custody::SeatCommand;
+use operations::merge_vpn_gateway_state;
+pub(crate) use operations::{
+    apply_ingress_operation_update, apply_secrets_operation_update,
+    apply_vpn_gateway_operation_update, apply_vpn_operation_updates, update_operation_record,
+};
 pub(crate) use updates_actions::UpdateCommand;
 
-use crate::model::{DaemonStatus, ProxyStatusView, ResolvedPreview};
+use crate::model::DaemonStatus;
 use crate::prefs::DesktopPrefs;
 use crate::state::AppState;
 
@@ -155,6 +163,7 @@ pub(crate) struct BackendHandle {
 }
 
 struct WorkerOwner {
+    urgent: Arc<devices::Urgent>,
     tx: mpsc::Sender<BackendCommand>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     done_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -162,8 +171,11 @@ struct WorkerOwner {
 
 impl Drop for WorkerOwner {
     fn drop(&mut self) {
+        self.urgent.stop(None, None);
         drop(self.tx.send(BackendCommand::Shutdown));
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && handle.is_finished()
+        {
             drop(handle.join());
         }
     }
@@ -178,12 +190,49 @@ impl fmt::Debug for BackendHandle {
 impl BackendHandle {
     /// Sends `cmd` to the worker; `false` when the worker has stopped.
     pub(crate) fn send(&self, cmd: BackendCommand) -> bool {
-        self.tx.send(cmd).is_ok()
+        let urgent = &self._owner.urgent;
+        match cmd {
+            BackendCommand::DeviceScreenCancel(attempt) => urgent.cancel(&attempt, "cancelled"),
+            BackendCommand::DeviceScreenStop { peer, session_id } => urgent.stop(peer, session_id),
+            BackendCommand::DeviceSeat(SeatCommand::Lockdown { locked }) => urgent.lockdown(locked),
+            cmd => {
+                if let BackendCommand::DeviceScreenStart { peer, attempt, .. } = &cmd {
+                    urgent.register(peer.clone(), attempt);
+                }
+                if let Err(mpsc::SendError(failed)) = self.tx.send(cmd) {
+                    match failed {
+                        BackendCommand::DeviceScreenStart { attempt, .. } => {
+                            worker::start_unavailable(&urgent.app, attempt)
+                        }
+                        BackendCommand::DeviceShare { .. } | BackendCommand::DeviceStop { .. } => {
+                            urgent.app.update(|s, _| s.devices.sharing_busy = false)
+                        }
+                        BackendCommand::DeviceSeat(
+                            SeatCommand::Pair { .. } | SeatCommand::Redeem { .. },
+                        ) => urgent.app.update(|s, _| {
+                            s.devices.custody.pairing.busy = false;
+                            s.devices.custody.pairing.error =
+                                Some("Backend worker unavailable".into());
+                        }),
+                        BackendCommand::DeviceSeat(SeatCommand::Stress(_)) => {
+                            urgent.app.update(|s, _| {
+                                let _directive = s.devices.screen_viewer.waterfall.stop_stress();
+                            })
+                        }
+                        _ => {}
+                    }
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Signals shutdown and waits up to 800 ms for the worker & active screen viewer to flush
     /// `ReleaseAll` + `CONNECTION_CLOSE` cleanly before process exit.
     pub(crate) fn shutdown_bounded(&self) {
+        let deadline = worker::now_monotonic() + std::time::Duration::from_millis(800);
+        self._owner.urgent.stop(None, None);
         drop(self.tx.send(BackendCommand::Shutdown));
         if let Some(done_rx) = self
             ._owner
@@ -193,9 +242,10 @@ impl BackendHandle {
             .take()
         {
             let _ok = done_rx
-                .recv_timeout(std::time::Duration::from_millis(800))
+                .recv_timeout(deadline.saturating_duration_since(worker::now_monotonic()))
                 .is_ok();
         }
+        self._owner.urgent.drain_until(deadline);
     }
 }
 
@@ -221,22 +271,25 @@ pub(crate) fn spawn(
 ) -> BackendHandle {
     let (tx, rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
+    let urgent = Arc::new(devices::Urgent::new(app.clone()));
+    let control = urgent.clone();
     let worker_tx = tx.clone();
     let owner_tx = tx.clone();
     #[expect(
         clippy::disallowed_methods,
-        reason = "owned by WorkerOwner inside BackendHandle; joined on shutdown"
+        reason = "WorkerOwner waits for bounded shutdown and detaches a stalled worker"
     )]
     let handle = std::thread::Builder::new()
         .name("somewhere-core-worker".into())
         .spawn(move || {
-            worker::run_worker(config, app, rx, worker_tx, screen_surface);
+            worker::run_worker(config, app, rx, worker_tx, screen_surface, control);
             let _ok = done_tx.send(()).is_ok();
         })
         .ok();
     BackendHandle {
         tx,
         _owner: Arc::new(WorkerOwner {
+            urgent,
             tx: owner_tx,
             thread: Mutex::new(handle),
             done_rx: Mutex::new(Some(done_rx)),
@@ -260,6 +313,20 @@ pub(crate) fn push_error_detailed(app: &AppHandle<AppState>, (human, raw): (Stri
     });
 }
 
+fn daemon_offline(s: &mut AppState) {
+    s.daemon_status = DaemonStatus::Offline;
+    s.devices
+        .clear_on_daemon_offline("Local daemon is offline".into());
+}
+
+fn daemon_connected(s: &mut AppState) {
+    let reconnect = !s.is_live();
+    s.daemon_status = DaemonStatus::Connected;
+    if reconnect && let Some(worker) = &s.backend {
+        worker.send(BackendCommand::RefreshDeviceSeats);
+    }
+}
+
 pub(crate) fn apply_view_page(
     app: &AppHandle<AppState>,
     view_name: &str,
@@ -281,7 +348,7 @@ pub(crate) fn apply_view_page_scoped(
     let inst = instance.map(str::to_owned);
     app.update(move |s, _tx| {
         if !page.cached {
-            s.daemon_status = DaemonStatus::Connected;
+            daemon_connected(s);
             s.initial_load_pending = false;
         }
         match view.as_str() {
@@ -359,225 +426,6 @@ pub(crate) fn apply_view_page_scoped(
     });
 }
 
-pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &OperationRecord) {
-    let (error_info, forward_listen, proxy_update) = decode::decode_operation_details(record);
-    let formatted_error = error_info
-        .as_ref()
-        .map(|(msg, reason)| crate::errors::format_human_error(msg, reason.as_deref()));
-    let ingress_update = decode_ingress::decode_ingress_operation(record);
-    let vpn_profiles_update = crate::vpn_profiles::decode_vpn_profiles_operation(record);
-    let vpn_discover_update = crate::vpn_discover::decode_vpn_discover_operation(record);
-    let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(record);
-    let secrets_update = crate::secrets::decode_secrets_operation(record);
-    let privileged_update = crate::updates::decode_operation_pending_privileged(record);
-    let op_id = record.id.clone();
-    let capability = record.capability.clone().unwrap_or_default();
-    let state = record.state.clone();
-    let terminal = record.terminal;
-    let cancel_requested = record.cancel_requested;
-    app.update(move |s, tx| {
-        let mut launch_url: Option<(String, u16, String)> = None;
-        let mut was_terminal = false;
-        if let Some(op) = s.operations.iter_mut().find(|o| o.id == op_id) {
-            was_terminal = op.terminal;
-            op.state = state.clone();
-            op.terminal = terminal;
-            op.cancel_requested = cancel_requested;
-            if let Some(ref err) = formatted_error {
-                op.error = Some(err.clone());
-            }
-            if let Some(listen) = forward_listen {
-                if op.open_when_ready && crate::ingress::is_http_or_https_url(&listen) {
-                    op.open_when_ready = false;
-                    if let Some(machine) = op.machine.clone() {
-                        launch_url = Some((machine, op.forward_port.unwrap_or(0), listen.clone()));
-                    }
-                }
-                op.forward_listen = Some(listen);
-            }
-        }
-        // Always release loading spinners when an async read/discovery op settles (even on failure).
-        if terminal {
-            if capability == sw_names::UPDATES_CLIENT_REGISTER_V1 {
-                s.updates.settle_registration(&op_id, &state);
-            } else if capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS {
-                s.secrets.discovery.loading = false;
-            } else if capability == crate::vpn_gateway_setup::CAP_SECRETS_STORE
-                && !state.eq_ignore_ascii_case("succeeded")
-            {
-                s.vpn_gateway.setup.clear_pending_store();
-            } else if capability == sw_names::VPN_PROFILES_DISCOVER_V1 {
-                s.vpn_discover.scanning = false;
-            } else if capability.starts_with("vpn.") {
-                s.pending_vpn_submit = None;
-            }
-            if !was_terminal
-                && (state.eq_ignore_ascii_case("failed") || state.eq_ignore_ascii_case("faulted"))
-                && let Some(err) = formatted_error
-            {
-                s.set_error(err);
-            }
-        }
-        if let Some((machine_key, port, listen)) = launch_url {
-            let wire_machine = s
-                .machines
-                .iter()
-                .find(|m| m.unique_key() == machine_key)
-                .map_or_else(|| machine_key.clone(), |m| m.machine.clone());
-            s.resolved_preview = Some(ResolvedPreview {
-                machine_key,
-                machine: wire_machine,
-                instance: None,
-                port,
-                url: listen.clone(),
-                access: "forward".into(),
-            });
-            if crate::ingress::open_validated_url(s, tx, &listen) {
-                s.set_toast(format!("Opened {listen}"));
-            }
-        }
-        if let Some((running, detail)) = proxy_update {
-            s.proxy_status = ProxyStatusView {
-                checked: true,
-                running,
-                detail,
-            };
-        }
-        apply_vpn_operation_updates(s, vpn_profiles_update, vpn_discover_update);
-        apply_vpn_gateway_operation_update(s, vpn_gateway_update);
-        apply_secrets_operation_update(s, secrets_update);
-        apply_ingress_operation_update(s, ingress_update);
-        s.updates
-            .apply_operation_pending_privileged(privileged_update);
-    });
-}
-
-pub(crate) fn apply_vpn_operation_updates(
-    s: &mut AppState,
-    profiles: Option<Vec<crate::vpn_profiles::VpnProfileItem>>,
-    discovered: Option<(Vec<crate::vpn_discover::DiscoveredVpnItem>, Vec<String>)>,
-) {
-    if let Some(profiles) = profiles {
-        s.vpn_profiles = profiles;
-    }
-    if let Some((items, scanned)) = discovered {
-        s.vpn_discover.items = items;
-        s.vpn_discover.scanned_locations = scanned;
-        s.vpn_discover.scanning = false;
-        s.vpn_discover.open = true;
-    }
-}
-
-fn merge_vpn_gateway_state(s: &mut AppState, mut gw: crate::vpn_gateway::VpnGatewaySplitDnsState) {
-    let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
-    let prev_test = s.vpn_gateway.oauth_test.clone();
-    let prev_adv = s.vpn_gateway.show_advanced;
-    let mut prev_setup = s.vpn_gateway.setup.clone();
-    let identity_changed = s.vpn_gateway.placement != gw.placement
-        || s.vpn_gateway.active_gateway_ip != gw.active_gateway_ip
-        || s.vpn_gateway.bridge_tailnet_ip != gw.bridge_tailnet_ip;
-    let current_gateway_ip = gw
-        .active_gateway_ip
-        .as_deref()
-        .or(gw.bridge_tailnet_ip.as_deref());
-    let report_ip_mismatch = prev_setup
-        .verify_report
-        .as_ref()
-        .and_then(|r| r.gateway_ip.as_deref())
-        .is_some_and(|report_ip| current_gateway_ip != Some(report_ip));
-    if identity_changed {
-        prev_setup.on_gateway_identity_changed();
-    } else if report_ip_mismatch {
-        prev_setup.verify_report = None;
-    }
-    if !prev_oauth.text.trim().is_empty() {
-        gw.oauth_binding_input = prev_oauth;
-    }
-    if gw.oauth_test.is_none() {
-        gw.oauth_test = prev_test;
-    }
-    gw.show_advanced = prev_adv;
-    gw.setup = prev_setup;
-    s.vpn_gateway = gw;
-}
-
-pub(crate) fn apply_vpn_gateway_operation_update(
-    s: &mut AppState,
-    update: crate::vpn_gateway::VpnGatewayOperationUpdate,
-) {
-    if let Some(gw) = update.gateway_split_dns {
-        merge_vpn_gateway_state(s, gw);
-    }
-    if let Some(packs) = update.packs {
-        s.vpn_packs = packs;
-    }
-    if let Some(report) = update.verify_report {
-        let current_gateway_ip = s
-            .vpn_gateway
-            .active_gateway_ip
-            .as_deref()
-            .or(s.vpn_gateway.bridge_tailnet_ip.as_deref())
-            .map(str::to_owned);
-        let placement = s.vpn_gateway.placement.clone();
-        s.vpn_gateway.setup.apply_verify_report(
-            update.verify_op_id.as_deref(),
-            &placement,
-            current_gateway_ip.as_deref(),
-            report,
-        );
-    }
-    if update.oauth_secret_stored && s.vpn_gateway.setup.verify_after_store {
-        s.vpn_gateway.setup.clear_pending_store();
-        s.vpn_gateway.setup.wizard_open = false;
-        s.submit_vpn_gateway_verify();
-    }
-}
-
-pub(crate) fn apply_secrets_operation_update(
-    s: &mut AppState,
-    update: crate::secrets::SecretsOperationUpdate,
-) {
-    if let Some(providers) = update.providers {
-        s.secrets.providers = providers;
-    }
-    if let Some(bindings) = update.bindings {
-        s.secrets.bindings = bindings;
-    }
-    if let Some((provider, items)) = update.discovered_items {
-        s.secrets.discovery.provider = provider;
-        s.secrets.discovery.items = items;
-        s.secrets.discovery.loading = false;
-        s.secrets.discovery.open = true;
-    }
-    if let Some((name, badge)) = update.test_result {
-        s.secrets.test_results.insert(name, badge);
-    }
-}
-
-pub(crate) fn apply_ingress_operation_update(
-    s: &mut AppState,
-    update: decode_ingress::IngressOperationUpdate,
-) {
-    if let Some(info) = update.runtime_info {
-        let detail = match info.mux_port {
-            Some(mp) => format!("*.sw.localhost · mux :{mp}"),
-            None => "*.sw.localhost".into(),
-        };
-        s.proxy_status = ProxyStatusView {
-            checked: true,
-            running: info.serving,
-            detail,
-        };
-        s.ingress_runtime = info;
-    }
-    if let Some(catalog) = update.persona_catalog {
-        s.ingress_persona_catalog = catalog;
-    }
-    if let Some(url) = update.shared_url {
-        s.set_toast(format!("Shared at {url}"));
-    }
-}
-
 fn refresh_readiness_all(core: &Core, app: &AppHandle<AppState>) {
     for subject in ["vpn", "machine", "daemon"] {
         if let Ok(page) = views::read_full_view(core, "readiness", Some(subject)) {
@@ -594,7 +442,7 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
             let epoch = info.epoch.unwrap_or(0);
             let api_max = info.api_max.unwrap_or(8);
             app.update(move |s, _tx| {
-                s.daemon_status = DaemonStatus::Connected;
+                daemon_connected(s);
                 s.initial_load_pending = false;
                 s.last_error = None;
                 if s.daemon_info.is_none() {
@@ -613,7 +461,7 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
         Err(err) => {
             let msg = err.to_string();
             app.update(move |s, _tx| {
-                s.daemon_status = DaemonStatus::Offline;
+                daemon_offline(s);
                 s.initial_load_pending = false;
                 s.set_error(msg);
             });
@@ -639,8 +487,18 @@ fn apply_vpn_view_snapshot(s: &mut AppState, page: &ViewPage) {
     s.vpn_packs = crate::vpn_gateway::decode_vpn_packs(page);
 }
 
+#[cfg(all(test, feature = "plugged-in-live"))]
+pub(crate) use devices::{FIRST_MEDIA_TIMEOUT, StartupWatchdog, WatchdogAction};
+
+#[cfg(all(test, feature = "plugged-in-live"))]
+pub(crate) fn test_now_monotonic() -> std::time::Instant {
+    worker::now_monotonic()
+}
+
 #[cfg(test)]
 mod tests {
+    use sw_client_core::OperationRecord;
+
     use super::*;
 
     #[test]

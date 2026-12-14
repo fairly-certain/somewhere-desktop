@@ -64,8 +64,10 @@ impl AppState {
     /// Deterministic Devices scene with a live Mac ↔ Linux (`maybe`) federated KVM link.
     #[must_use]
     pub(crate) fn scene_devices() -> Self {
-        let mut s = Self::scene_overview();
-        s.section = Section::Devices;
+        let mut s = Self {
+            section: Section::Devices,
+            ..Self::scene_overview()
+        };
         let mut selected_edges = BTreeMap::new();
         let _prev = selected_edges.insert("01MAYBEPEER0000000000000000".into(), Edge::Left);
         s.devices = DevicesState {

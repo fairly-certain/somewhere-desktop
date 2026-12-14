@@ -576,7 +576,10 @@ mod tests {
         old.action = sw_names::UPDATES_CLIENT_REGISTER_V1.into();
         let id = old.operation.clone();
         state.decisions = vec![old];
-        state.section = Section::Vpn;
+        let mut state = AppState {
+            section: Section::Vpn,
+            ..state
+        };
         assert_eq!(inline_decisions(&state).count(), 0);
         assert_eq!(state.decisions.len(), 1);
         let mut setup = AppState::scene_operations().decisions.pop().unwrap();
@@ -587,9 +590,15 @@ mod tests {
             inline_decisions(&state).next().unwrap().operation,
             "op_setup"
         );
-        state.section = Section::Updates;
+        let state = AppState {
+            section: Section::Updates,
+            ..state
+        };
         assert_eq!(inline_decisions(&state).count(), 2);
-        state.section = Section::Vpn;
+        let mut state = AppState {
+            section: Section::Vpn,
+            ..state
+        };
         state.triggered_operations.insert(id);
         assert_eq!(inline_decisions(&state).count(), 2);
     }

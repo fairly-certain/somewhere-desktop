@@ -2,7 +2,7 @@
 //! and any reload or privileged step `swd` asks for. Shown once the `updates` View loads, so
 //! older daemons without it see no change. The full Updates & Fleet surface is `Section::Updates`; this card links to it.
 
-use rune::{El, row, text};
+use rune::{El, Tx, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::{BackendCommand, UpdateCommand};
@@ -49,7 +49,7 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
     .key("settings-updates-check");
     let open = Button::new("Open Updates")
         .variant(ButtonVariant::Outline)
-        .on_press(|s: &mut AppState| s.section = crate::state::Section::Updates)
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.set_section(crate::state::Section::Updates, tx))
         .build(p.k)
         .key("settings-updates-open");
 

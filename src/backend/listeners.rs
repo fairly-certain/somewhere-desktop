@@ -50,7 +50,7 @@ impl StreamListener for ViewListener {
         match state {
             StreamState::Connected { .. } => {
                 app.update(|s, _tx| {
-                    s.daemon_status = DaemonStatus::Connected;
+                    super::daemon_connected(s);
                 });
                 drop(self.worker_tx.send(BackendCommand::RefreshAuxiliaryViews));
                 // Refresh the catalogue without asking for permission to register a client.
@@ -62,7 +62,7 @@ impl StreamListener for ViewListener {
                 s.daemon_status = DaemonStatus::Reconnecting;
             }),
             StreamState::Ended { .. } => app.update(|s, _tx| {
-                s.daemon_status = DaemonStatus::Offline;
+                super::daemon_offline(s);
             }),
         }
     }

@@ -467,8 +467,10 @@ impl AppState {
 
     #[must_use]
     pub(crate) fn scene_vpn_code_entry() -> Self {
-        let mut s = Self::sample_base();
-        s.section = Section::Vpn;
+        let mut s = Self {
+            section: Section::Vpn,
+            ..Self::sample_base()
+        };
         if let Some(prof) = s.vpn_profiles.first_mut() {
             prof.state = "needs_code".into();
         }
@@ -498,8 +500,10 @@ impl AppState {
 
     #[must_use]
     pub(crate) fn scene_operations() -> Self {
-        let mut s = Self::scene_vpn_code_entry();
-        s.section = Section::Operations;
+        let mut s = Self {
+            section: Section::Operations,
+            ..Self::scene_vpn_code_entry()
+        };
         s.decisions.push(DecisionItem {
             operation: "op_01M6GZ0NM81S1D9JQ8GS4GHR99".into(),
             tree_root: "op_01M6GZ0NM81S1D9JQ8GS4GHR99".into(),
@@ -579,8 +583,10 @@ impl AppState {
 
     #[must_use]
     pub(crate) fn scene_offline() -> Self {
-        let mut s = Self::sample_base();
-        s.section = Section::Overview;
+        let mut s = Self {
+            section: Section::Overview,
+            ..Self::sample_base()
+        };
         s.daemon_status = DaemonStatus::Offline;
         s.machines_cached = true;
         s.machines_age_ms = 142_000;

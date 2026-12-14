@@ -1,4 +1,4 @@
-//! Trusted operators only. ADB stays on loopback but exposes more than video.
+//! Embedded viewer targets and the trusted-operator Android ADB fallback.
 use std::io;
 use std::num::NonZeroU16;
 use std::process::{Command, Stdio};
@@ -12,9 +12,11 @@ use crate::state::AppState;
 pub(crate) struct Target {
     pub(crate) key: String,
     pub(crate) machine: String,
+    pub(crate) owner: Option<String>,
     pub(crate) instance: String,
     pub(crate) context: String,
     generation: u64,
+    platform: String,
     id: String,
     serial: String,
     pub(crate) boot: String,
@@ -24,24 +26,33 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(m: &MachineInfo, device: &MachineEmulatorInfo) -> Option<Self> {
-        if device.platform != "android" || device.state == "stopped" {
+        if device.state == "stopped" {
             return None;
         }
-        if let Some(port) = device.stream_port
-            && (device.boot_id.is_empty() || m.emulators.iter().any(|e| e.adb_port == Some(port)))
-        {
+        let port = match (device.platform.as_str(), device.stream_port) {
+            ("android", None) => device.adb_port?,
+            ("android", Some(port)) if m.emulators.iter().any(|e| e.adb_port == Some(port)) => {
+                return None;
+            }
+            ("android" | "ios", Some(port)) if !device.boot_id.is_empty() => port,
+            _ => return None,
+        };
+        let peer = !m.is_local_owner(None);
+        if peer && m.owner.is_empty() {
             return None;
         }
         Some(Self {
             key: m.unique_key(),
             machine: m.machine.clone(),
+            owner: peer.then(|| m.owner.clone()),
             instance: m.provider_instance.clone(),
             context: m.context_label().into(),
             generation: m.generation,
+            platform: device.platform.clone(),
             id: device.id.clone(),
             serial: device.serial.clone(),
             boot: device.boot_id.clone(),
-            port: device.stream_port.or(device.adb_port)?,
+            port,
             stream: device.stream_port.is_some(),
         })
     }
@@ -53,7 +64,7 @@ impl Target {
                 m.is_running()
                     && !m.is_stale()
                     && state.is_peer_reachable(&m.owner, m.reachable)
-                    && !state.machine_ambiguous_for_local_intent(m)
+                    && (self.owner.is_some() || !state.machine_ambiguous_for_local_intent(m))
                     && m.emulators
                         .iter()
                         .any(|e| Self::new(m, e).as_ref() == Some(self))
@@ -61,10 +72,13 @@ impl Target {
     }
 
     pub(crate) fn arguments(&self) -> String {
-        serde_json::json!({"machine": self.machine, "instance": self.instance,
+        let mut args = serde_json::json!({"machine": self.machine, "instance": self.instance,
             "guest_port": self.port, "listen_host":"127.0.0.1", "listen_port":0,
-            "duration_seconds":3600})
-        .to_string()
+            "duration_seconds":3600});
+        if let Some(owner) = &self.owner {
+            args["owner"] = owner.as_str().into();
+        }
+        args.to_string()
     }
 }
 
@@ -184,8 +198,8 @@ fn command(name: &str) -> Command {
 }
 
 pub(crate) fn run(request: &Request, host: &str, port: u16) -> Result<(), String> {
-    if request.target.stream {
-        return Err("Cannot attach ADB to a video stream.".into());
+    if request.target.stream || request.target.platform != "android" {
+        return Err("ADB requires an Android emulator without a video stream.".into());
     }
     let (adb, scrcpy) = arguments(&request.target, host, port, request.interactive)?;
     let output = command("adb")
@@ -224,6 +238,30 @@ mod tests {
         let state = AppState::scene_machines_mobile();
         let m = &state.machines[0];
         Target::new(m, &m.emulators[0]).expect("fixture target")
+    }
+
+    #[test]
+    fn peer_forward_names_the_owner_even_with_a_local_namesake() {
+        let mut state = AppState::scene_machines_mobile_embedded();
+        let local = &state.embedded_emulator.as_ref().unwrap().request.target;
+        let args: serde_json::Value = serde_json::from_str(&local.arguments()).unwrap();
+        assert!(args.get("owner").is_none());
+        let mac = state
+            .find_machine_by_key("dmn_02mac:apple/ios-sim-01")
+            .unwrap();
+        let remote = Target::new(mac, &mac.emulators[0]).unwrap();
+        let args: serde_json::Value = serde_json::from_str(&remote.arguments()).unwrap();
+        assert_eq!(args["owner"], "dmn_02mac");
+        assert_eq!(args["machine"], "apple/ios-sim-01");
+        state.machines[0].machine = remote.machine.clone();
+        assert!(
+            state.machine_ambiguous_for_local_intent(
+                state.find_machine_by_key(&remote.key).unwrap()
+            )
+        );
+        assert!(remote.available(&state));
+        state.peer_reachable.insert("dmn_02mac".into(), false);
+        assert!(!remote.available(&state));
     }
 
     #[test]
