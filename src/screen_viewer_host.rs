@@ -293,6 +293,47 @@ impl ScreenShareHost for SomewhereScreenHost {
         });
     }
 
+    fn on_recovery_state(&self, status: plugged_in_session::RecoveryStatus) {
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let owner = Arc::clone(&self.attempt);
+        self.app.update(move |s, _tx| {
+            let sv = &mut s.devices.screen_viewer;
+            if !sv.owns(&owner) {
+                return;
+            }
+            match status.phase {
+                plugged_in_session::RecoveryPhase::Reconnecting => {
+                    sv.mark_reconnecting(
+                        status.attempt,
+                        status.max_attempts,
+                        status.reason,
+                        status.next_retry_ms,
+                    );
+                }
+                plugged_in_session::RecoveryPhase::AwaitingFirstFrame => {
+                    sv.mark_reconnecting(
+                        status.attempt,
+                        status.max_attempts,
+                        status
+                            .reason
+                            .or_else(|| Some("Awaiting fresh video frame".into())),
+                        None,
+                    );
+                }
+                plugged_in_session::RecoveryPhase::FailedTerminal => {
+                    if let Some(reason) = status.reason {
+                        sv.error = Some(reason);
+                    }
+                }
+                plugged_in_session::RecoveryPhase::Idle
+                | plugged_in_session::RecoveryPhase::Recovered
+                | plugged_in_session::RecoveryPhase::Cancelled => {}
+            }
+        });
+    }
+
     fn on_stats(&self, stats: SessionStats) {
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return;
@@ -333,6 +374,7 @@ impl ScreenShareHost for SomewhereScreenHost {
         let recorder = Arc::clone(&self.recorder);
         let status_label = match stats.status {
             SessionLinkStatus::Waiting => "Awaiting capture",
+            SessionLinkStatus::Reconnecting => "Reconnecting",
             SessionLinkStatus::Live => "Live",
             SessionLinkStatus::IdleSkipping => "Idle",
             SessionLinkStatus::Degraded => "Degraded",
@@ -348,7 +390,10 @@ impl ScreenShareHost for SomewhereScreenHost {
             // A decoder submission or a warm-up count cannot open the input gate.
             if sv.frames_rendered > 0 && matches!(sv.phase, ScreenViewerPhase::Live) {
                 // An older waiting tick can arrive after the only frame of a static screen.
-                if stats.status != SessionLinkStatus::Waiting {
+                if !matches!(
+                    stats.status,
+                    SessionLinkStatus::Waiting | SessionLinkStatus::Reconnecting
+                ) {
                     sv.status_label = status_label.to_owned();
                 }
                 sv.frames_rendered = sv.frames_rendered.max(completed);

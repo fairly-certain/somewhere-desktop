@@ -140,9 +140,10 @@ impl ScreenViewerState {
         reason: Option<String>,
         next_retry_ms: Option<u64>,
     ) {
+        let entering = !matches!(self.phase, ScreenViewerPhase::Reconnecting { .. });
         self.release_all_ungated();
         let _reconciled = self.finish_prediction();
-        if let Some(attempt) = &self.attempt {
+        if entering && let Some(attempt) = &self.attempt {
             let _epoch = attempt.begin_recovery();
         }
         self.swallowed_shortcut_key = None;
