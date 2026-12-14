@@ -42,7 +42,7 @@ impl Refresh {
 
     pub(super) fn request(&self, core: Arc<Core>) {
         // A pending refresh will read the current generation when it starts.
-        let _ = self.tx.try_send(core);
+        drop(self.tx.try_send(core));
     }
 
     pub(super) fn after_action(&self, core: Arc<Core>) {
