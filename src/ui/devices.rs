@@ -462,11 +462,23 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
                                     );
                                     return;
                                 }
-                                match std::process::Command::new(exe).arg("--share-sound").spawn() {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "standalone desktop helper window lives independently of Somewhere"
+                                )]
+                                let spawned =
+                                    std::process::Command::new(exe).arg("--share-sound").spawn();
+                                match spawned {
                                     Ok(mut child) => {
-                                        std::thread::spawn(move || {
-                                            let _ = child.wait();
-                                        });
+                                        #[expect(
+                                            clippy::disallowed_methods,
+                                            reason = "reap independent helper window child process"
+                                        )]
+                                        let _reaper = std::thread::Builder::new()
+                                            .name("somewhere-share-sound-reaper".into())
+                                            .spawn(move || {
+                                                drop(child.wait());
+                                            });
                                     }
                                     Err(_) => {
                                         s.set_toast("Could not open the Plugged-In sound window")
