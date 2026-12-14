@@ -47,6 +47,28 @@ impl fmt::Debug for ReconcileWake {
     }
 }
 
+pub(crate) use super::stop_state::{CleanupState, StopConfirmation, StopFailureKind};
+
+/// Typed granted-source metadata without session identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrantedSummary {
+    pub(crate) source: &'static str,
+    pub(crate) input_allowed: bool,
+}
+
+/// Typed monotonic attempt milestones and recovery state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttemptMilestones {
+    pub(crate) connected_us: Option<u64>,
+    pub(crate) first_media_us: Option<u64>,
+    pub(crate) decoded_us: Option<u64>,
+    pub(crate) submitted_us: Option<u64>,
+    pub(crate) gpu_complete_us: Option<u64>,
+    pub(crate) occluded: bool,
+    pub(crate) recovery_epoch: u64,
+    pub(crate) awaiting_recovery_frame: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct Attempt {
     pub(crate) id: u64,
@@ -55,6 +77,7 @@ pub(crate) struct Attempt {
     pub(crate) source: String,
     pub(crate) request_input: bool,
     grant: OnceLock<Value>,
+    granted_summary: OnceLock<GrantedSummary>,
     rollback: OnceLock<bool>,
     connected: OnceLock<u64>,
     first_media: OnceLock<u64>,
@@ -71,6 +94,8 @@ pub(crate) struct Attempt {
     recovery_state: AtomicU64,
     route: Mutex<Route>,
     receiver: Mutex<super::receiver::Receiver>,
+    outcome: OnceLock<&'static str>,
+    cleanup: Mutex<CleanupState>,
     #[cfg(feature = "screen-benchmark")]
     pub(crate) benchmark: crate::screen_benchmark::Measurements,
 }
@@ -84,6 +109,7 @@ impl Attempt {
             source,
             request_input,
             grant: OnceLock::new(),
+            granted_summary: OnceLock::new(),
             rollback: OnceLock::new(),
             connected: OnceLock::new(),
             first_media: OnceLock::new(),
@@ -97,6 +123,8 @@ impl Attempt {
             recovery_state: AtomicU64::new(0),
             route: Mutex::default(),
             receiver: Mutex::default(),
+            outcome: OnceLock::new(),
+            cleanup: Mutex::default(),
             #[cfg(feature = "screen-benchmark")]
             benchmark: Default::default(),
         }
@@ -117,10 +145,10 @@ impl Attempt {
         &self,
         peer: &str,
         session: &str,
-        stop: impl FnOnce(&str, &str) -> bool,
+        stop: impl FnOnce(&str, &str) -> StopConfirmation,
     ) -> Result<(), String> {
         if self.cancelled() {
-            self.rolled_back(stop(peer, session));
+            self.record_rollback(stop(peer, session));
             return Err("Screen start cancelled".into());
         }
         Ok(())
@@ -130,28 +158,67 @@ impl Attempt {
         now_monotonic_us().saturating_sub(self.start_us)
     }
 
-    fn source_label(source: &str) -> &str {
+    fn source_label(source: &str) -> &'static str {
         match source {
-            "display" | "virtual" | "auto" | "synthetic" => source,
+            "display" => "display",
+            "virtual" => "virtual",
+            "auto" => "auto",
+            "synthetic" => "synthetic",
             _ => "unknown",
         }
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn granted(&self, session_id: &str, source: &str, input: bool) {
+        let label = Self::source_label(source);
+        self.granted_summary.get_or_init(|| GrantedSummary {
+            source: label,
+            input_allowed: input,
+        });
         self.grant.get_or_init(|| {
             json!({
                 "at_us": self.elapsed(),
                 "session_sha256": Sha256::digest(session_id.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                "source": Self::source_label(source),
+                "source": label,
                 "input_allowed": input,
             })
         });
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
-    pub(crate) fn rolled_back(&self, acknowledged: bool) {
-        self.rollback.get_or_init(|| acknowledged);
+    pub(crate) fn record_rollback(&self, confirmation: StopConfirmation) {
+        self.rollback
+            .get_or_init(|| confirmation == StopConfirmation::Confirmed);
+        self.record_stop_result(confirmation);
+    }
+
+    /// Allocates one sequence slot for an exact-session Stop RPC so timeout + late reply cannot
+    /// double-count one request or allow a timeout to overwrite a final response.
+    pub(crate) fn begin_stop_attempt(&self) -> u32 {
+        self.cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_attempt()
+    }
+
+    /// Records the result of Stop attempt `seq`. A non-final timeout (`is_final == false`) cannot
+    /// overwrite a final response (`is_final == true`) for the same or newer attempt.
+    pub(crate) fn record_stop_result_for(
+        &self,
+        seq: u32,
+        confirmation: StopConfirmation,
+        is_final: bool,
+    ) {
+        self.cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_for(seq, confirmation, is_final);
+    }
+
+    /// Updates the latest exact-session Stop cleanup result as a new single-shot attempt.
+    pub(crate) fn record_stop_result(&self, confirmation: StopConfirmation) {
+        let seq = self.begin_stop_attempt();
+        self.record_stop_result_for(seq, confirmation, true);
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
@@ -431,16 +498,78 @@ impl Attempt {
         })
     }
 
-    /// Only the worker that owns the RPC writes the terminal result.
+    pub(crate) fn source_requested(&self) -> &'static str {
+        Self::source_label(&self.source)
+    }
+
+    pub(crate) fn granted_summary(&self) -> Option<GrantedSummary> {
+        self.granted_summary.get().copied()
+    }
+
+    pub(crate) fn milestones(&self) -> AttemptMilestones {
+        let first = self.first_frame();
+        let recovery = self.recovery_state.load(Ordering::Acquire);
+        AttemptMilestones {
+            connected_us: self.connected.get().copied(),
+            first_media_us: self.first_media.get().copied(),
+            decoded_us: first.decoded_us,
+            submitted_us: first.submitted_us,
+            gpu_complete_us: first.gpu_complete_us,
+            occluded: self.is_occluded(),
+            recovery_epoch: recovery >> 1,
+            awaiting_recovery_frame: (recovery & 1) == 1,
+        }
+    }
+
+    pub(crate) fn carriers(&self) -> (Option<CarrierTier>, Option<CarrierTier>) {
+        let route = self
+            .route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (route.media, route.simulated)
+    }
+
+    pub(crate) fn outcome(&self) -> Option<&'static str> {
+        self.outcome.get().copied()
+    }
+
+    pub(crate) fn cleanup_state(&self) -> CleanupState {
+        *self
+            .cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Only the worker that owns the RPC writes the terminal lifecycle outcome.
     pub(crate) fn finish(&self, outcome: &'static str, stop_ack: Option<bool>) {
+        let confirmation = match stop_ack {
+            Some(true) => Some(StopConfirmation::Confirmed),
+            Some(false) => Some(StopConfirmation::Failed(StopFailureKind::Other)),
+            None => None,
+        };
+        self.finish_with_stop(outcome, confirmation);
+    }
+
+    /// Records the terminal lifecycle outcome and optionally updates the exact-session Stop state.
+    pub(crate) fn finish_with_stop(&self, outcome: &'static str, stop: Option<StopConfirmation>) {
+        self.outcome.get_or_init(|| outcome);
+        if let Some(confirmation) = stop {
+            self.record_stop_result(confirmation);
+        }
+        let cleanup = self.cleanup_state();
+        let effective_stop_ack = cleanup
+            .stop
+            .is_acknowledged()
+            .or_else(|| self.rollback.get().copied());
         #[cfg(feature = "screen-benchmark")]
         self.benchmark
             .finished
-            .get_or_init(|| (outcome, stop_ack.or_else(|| self.rollback.get().copied())));
+            .get_or_init(|| (outcome, effective_stop_ack));
         if std::env::var("SW_SCREEN_TRACE").as_deref() == Ok("1") {
             let mut record = self.snapshot();
             record["outcome"] = json!(outcome);
-            record["stop_acknowledged"] = json!(stop_ack.or_else(|| self.rollback.get().copied()));
+            record["stop_acknowledged"] = json!(effective_stop_ack);
+            record["stop_error"] = json!(cleanup.stop.failure_kind().map(StopFailureKind::as_str));
             eprintln!("{record}");
         }
     }
@@ -460,10 +589,14 @@ mod tests {
         a.cancel();
         let result = a.check_grant("peer", "late-session", |peer, sid| {
             assert_eq!((peer, sid), ("peer", "late-session"));
-            false
+            StopConfirmation::Failed(StopFailureKind::Timeout)
         });
         assert!(result.is_err());
         assert_eq!(a.rollback.get(), Some(&false));
+        assert_eq!(
+            a.cleanup_state().stop,
+            StopConfirmation::Failed(StopFailureKind::Timeout)
+        );
         assert!(!a.present(1, u64::MAX));
         assert!(a.snapshot()["first_gpu_complete_us"].is_null());
         assert!(!a.snapshot().to_string().contains("late-session"));
@@ -501,7 +634,7 @@ mod tests {
     #[test]
     fn redacts_the_grant_and_separates_simulated_paths() {
         let a = Attempt::new("unrecognised-secret".into(), true);
-        a.rolled_back(false);
+        a.record_rollback(StopConfirmation::Failed(StopFailureKind::Transport));
         assert_eq!(a.rollback.get(), Some(&false));
         a.granted("secret-id", "virtual", false);
         a.connected();

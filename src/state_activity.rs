@@ -50,9 +50,13 @@ impl AppState {
             .iter()
             .filter(|pr| pr.is_connected())
             .count();
+        let runtime = crate::screen_viewer::summary::RuntimeMediaProbe::detect();
         format!(
-            "Somewhere Desktop diagnostics\nOS: {}\nContext: {}\nDaemon status: {}\nDaemon ID: {daemon_id}\nBuild: {build}\nContract: {contract}\nSocket: {}\nMachines: {}/{} running\nVPN: {}/{} profiles connected (gateway: {})\nDesktop auto-approve: {}",
+            "Somewhere Desktop diagnostics\nOS: {}\nDesktop version: {} (install_method={})\nLaunch media env hint: {}\nContext: {}\nDaemon status: {}\nDaemon ID: {daemon_id}\nBuild: {build}\nContract: {contract}\nSocket: {}\nMachines: {}/{} running\nVPN: {}/{} profiles connected (gateway: {})\nDesktop auto-approve: {}",
             self.capabilities.os.label(),
+            runtime.desktop_version,
+            runtime.install_method,
+            runtime.launch_media_env_hint,
             self.context_name,
             self.daemon_status.label(),
             self.socket_path,

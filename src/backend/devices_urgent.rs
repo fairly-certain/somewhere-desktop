@@ -122,6 +122,16 @@ impl UrgentPool {
         call: impl FnOnce() -> Answer + Send + 'static,
         complete: impl FnOnce(Answer) + Send + 'static,
     ) {
+        self.submit_with_accept(key, || {}, call, complete);
+    }
+
+    pub(super) fn submit_with_accept(
+        &self,
+        key: Request,
+        on_accepted: impl FnOnce(),
+        call: impl FnOnce() -> Answer + Send + 'static,
+        complete: impl FnOnce(Answer) + Send + 'static,
+    ) {
         let mut map = self.flights.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
             let expired = existing.complete.is_none();
@@ -142,6 +152,7 @@ impl UrgentPool {
             ));
             return;
         }
+        on_accepted();
         map.insert(
             key.clone(),
             InFlight {
@@ -279,6 +290,7 @@ pub(super) struct Slots {
     stopped_before_install: Option<u64>,
     pub(super) active: Option<ActiveView>,
     retired_sid: Option<String>,
+    retryable_attempt: Option<(String, Arc<Attempt>)>,
     draining: Vec<mpsc::Receiver<()>>,
 }
 
@@ -357,6 +369,7 @@ impl Urgent {
             }
             return;
         }
+        slots.retryable_attempt = None;
         let old = slots.active.replace(view);
         drop(slots);
         if let Some(old) = old {
@@ -412,26 +425,85 @@ impl Urgent {
         let ticket = self.drain_ticket();
         let control = self.slots.clone();
         let requested_sid = sid.clone();
-        self.pool.submit(
+        let stop_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let owner_for_accept = owner.as_ref().map(|(a, _)| Arc::clone(a));
+        let seq_for_accept = Arc::clone(&stop_seq);
+        let owner_for_call = owner.as_ref().map(|(a, _)| Arc::clone(a));
+        let seq_for_call = Arc::clone(&stop_seq);
+        let seq_for_complete = Arc::clone(&stop_seq);
+        self.pool.submit_with_accept(
             Request::Screen(sid.clone()),
             move || {
-                core.ok_or_else(|| "Local daemon is offline".to_owned())?
-                    .devices_screen_stop(peer, sid)
-                    .map(|_| String::new())
+                if let Some(attempt) = &owner_for_accept {
+                    seq_for_accept.store(
+                        attempt.begin_stop_attempt(),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+            },
+            move || {
+                let seq = seq_for_call.load(std::sync::atomic::Ordering::Acquire);
+                let Some(core) = core else {
+                    if let Some(attempt) = &owner_for_call
+                        && seq != 0
+                    {
+                        attempt.record_stop_result_for(
+                            seq,
+                            crate::screen_viewer::attempt::StopConfirmation::Failed(
+                                crate::screen_viewer::attempt::StopFailureKind::DaemonOffline,
+                            ),
+                            true,
+                        );
+                    }
+                    return Err("Local daemon is offline".to_owned());
+                };
+                let res = core.devices_screen_stop(peer, sid);
+                if let Some(attempt) = &owner_for_call
+                    && seq != 0
+                {
+                    attempt.record_stop_result_for(
+                        seq,
+                        crate::screen_viewer::attempt::StopConfirmation::from_core_result(&res),
+                        true,
+                    );
+                }
+                res.map(|_| String::new())
                     .map_err(|e| format_core_error("Couldn't stop screen sharing", &e).0)
             },
             move |answer| {
+                let failed_owner = owner.as_ref().map(|(a, _)| Arc::clone(a));
                 if let Some((attempt, reason)) = owner {
-                    attempt.finish(reason, Some(answer.is_ok()));
+                    let seq = seq_for_complete.load(std::sync::atomic::Ordering::Acquire);
+                    if let Err(err) = &answer
+                        && (seq != 0 || attempt.cleanup_state().attempts == 0)
+                    {
+                        attempt.record_stop_result_for(
+                            seq,
+                            crate::screen_viewer::attempt::StopConfirmation::Failed(
+                                crate::screen_viewer::attempt::StopFailureKind::from_error_message(
+                                    err,
+                                ),
+                            ),
+                            false,
+                        );
+                    }
+                    attempt.finish_with_stop(reason, None);
                 }
                 if let Err(err) = answer {
-                    // A failed host stop must remain retryable after the socket returns.
-                    control
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                    // A failed host stop must remain retryable after the socket returns, and a
+                    // subsequent retry must still locate this exact Attempt owner.
+                    let mut slots = control.lock().unwrap_or_else(|e| e.into_inner());
+                    slots
                         .retired_sid
                         .take_if(|sid| Some(&*sid) == requested_sid.as_ref());
+                    if let (Some(sid), Some(attempt)) = (requested_sid.as_ref(), failed_owner) {
+                        slots.retryable_attempt = Some((sid.clone(), attempt));
+                    }
+                    drop(slots);
                     push_notice(&app, err, true);
+                } else if let Some(sid) = requested_sid.as_ref() {
+                    let mut slots = control.lock().unwrap_or_else(|e| e.into_inner());
+                    slots.retryable_attempt.take_if(|(saved, _)| saved == sid);
                 }
                 app.update(move |s, _| {
                     Self::finish_stop(s, &control);
@@ -502,13 +574,22 @@ impl Urgent {
         if let Some(view) = &view {
             slots.retired_sid = Some(view.sid.clone());
         }
+        let retry_owner = if view.is_none() && pending.is_none() {
+            slots
+                .retryable_attempt
+                .take_if(|(saved, _)| Some(&*saved) == sid.as_ref())
+                .map(|(_, a)| a)
+        } else {
+            None
+        };
         let owner = view.as_ref().map(|v| v.attempt.clone());
         drop(slots);
         if let Some(view) = view {
             self.retire(view, "stop");
         } else if sid.is_some() && !duplicate {
             // A host-side stop has no local viewer. Never broaden it to a peer.
-            self.remote_stop(peer, sid, pending.clone().map(|a| (a, "stop")));
+            let stop_owner = pending.clone().or(retry_owner);
+            self.remote_stop(peer, sid, stop_owner.map(|a| (a, "stop")));
         }
         let control = self.slots.clone();
         self.app.update(move |s, tx| {

@@ -1,7 +1,7 @@
 //! Screen viewer link chrome (ADR-006): carrier tier badge, `Relayed · Low-Bandwidth` pill,
 //! and the toggleable Live Waterfall & Stress Suite HUD.
 
-use rune::{El, LiveRegion, col, el, row, text};
+use rune::{El, LiveRegion, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use plugged_in_protocol::StressPreset;
@@ -101,6 +101,17 @@ fn export_flight_bundle(s: &mut AppState) {
     }
 }
 
+fn copy_attempt_summary(
+    s: &mut AppState,
+    tx: &mut Tx,
+    bound: Option<&std::sync::Arc<crate::screen_viewer::attempt::Attempt>>,
+) {
+    let summary = s.redacted_screen_attempt_summary_for(bound.map(std::sync::Arc::as_ref));
+    tx.copy(summary);
+    s.mark_copied("devices-screen-copy-summary");
+    s.set_toast("Copied redacted screen attempt summary");
+}
+
 /// Stress Suite presets (`path_roam`, `netem_loss_2pct`, `abr_keyframe_sweep`), stop, and
 /// flight-recorder bundle export.
 fn stress_controls(sv: &ScreenViewerState, p: Paint) -> El {
@@ -134,6 +145,7 @@ fn stress_controls(sv: &ScreenViewerState, p: Paint) -> El {
                 )),
         );
     }
+    let bound_attempt = sv.active_or_last_attempt().cloned();
     controls
         .child(
             Button::new("Stop Stress")
@@ -151,6 +163,16 @@ fn stress_controls(sv: &ScreenViewerState, p: Paint) -> El {
                 .build(p.k)
                 .key("devices-screen-flight-export")
                 .label("Export the flight-recorder bundle as JSON"),
+        )
+        .child(
+            Button::new("Copy Summary")
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    copy_attempt_summary(s, tx, bound_attempt.as_ref());
+                })
+                .build(p.k)
+                .key("devices-screen-copy-summary")
+                .label("Copy a redacted screen attempt summary"),
         )
 }
 

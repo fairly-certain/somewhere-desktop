@@ -1609,4 +1609,33 @@ mod tests {
             Err(mpsc::TryRecvError::Disconnected)
         ));
     }
+
+    #[test]
+    fn failed_stop_retains_attempt_owner_for_subsequent_exact_session_retry() {
+        let (backend, _queue) = test_backend();
+        let urgent = &backend._owner.urgent;
+        let (attempt, _input) = fake_view(urgent, "sid-retry");
+
+        // First Stop consumes `slots.active` and fails offline, saving `retryable_attempt`.
+        urgent.stop(Some("peer".into()), Some("sid-retry".into()));
+        urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+        assert_eq!(attempt.cleanup_state().attempts, 1);
+        assert_eq!(
+            attempt.cleanup_state().stop,
+            crate::screen_viewer::attempt::StopConfirmation::Failed(
+                crate::screen_viewer::attempt::StopFailureKind::DaemonOffline
+            )
+        );
+
+        // Retry with the same session ID must still locate the original Attempt owner.
+        urgent.stop(Some("peer".into()), Some("sid-retry".into()));
+        urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+        assert_eq!(attempt.cleanup_state().attempts, 2);
+        assert_eq!(
+            attempt.cleanup_state().stop,
+            crate::screen_viewer::attempt::StopConfirmation::Failed(
+                crate::screen_viewer::attempt::StopFailureKind::DaemonOffline
+            )
+        );
+    }
 }

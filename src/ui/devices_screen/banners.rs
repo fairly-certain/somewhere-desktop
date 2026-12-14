@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant};
 use crate::link_hud::{
     CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, RELAYED_LOW_BANDWIDTH_LABEL,
 };
-use crate::screen_viewer::attempt::FirstFrame;
+use crate::screen_viewer::attempt::{FirstFrame, StopConfirmation};
 use crate::screen_viewer::{
     ReconnectTarget, ScreenViewerPhase, ScreenViewerState, source_mode_label,
 };
@@ -357,16 +357,36 @@ pub(crate) fn terminal_reconnect_card(state: &AppState, p: Paint) -> Option<El> 
             .w_full()
             .wrap(),
     );
-    actions = actions.child(
-        Button::new("Dismiss")
+    let summary_copied = state.is_copied("devices-screen-copy-summary-terminal");
+    let bound_attempt = sv.active_or_last_attempt().cloned();
+    actions = actions
+        .child(
+            Button::new(if summary_copied {
+                "Copied"
+            } else {
+                "Copy Summary"
+            })
             .variant(ButtonVariant::Neutral)
-            .on_press(move |s: &mut AppState| {
-                s.devices.screen_viewer.dismiss_terminal_error(&previous);
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let summary = s.redacted_screen_attempt_summary_for(bound_attempt.as_deref());
+                tx.copy(summary);
+                s.mark_copied("devices-screen-copy-summary-terminal");
+                s.set_toast("Copied redacted screen attempt summary");
             })
             .build(p.k)
-            .key("devices-screen-dismiss-error")
-            .label("Dismiss screen sharing error"),
-    );
+            .key("devices-screen-copy-summary-terminal")
+            .label("Copy a redacted screen attempt summary"),
+        )
+        .child(
+            Button::new("Dismiss")
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut AppState| {
+                    s.devices.screen_viewer.dismiss_terminal_error(&previous);
+                })
+                .build(p.k)
+                .key("devices-screen-dismiss-error")
+                .label("Dismiss screen sharing error"),
+        );
 
     Some(
         card(p).key("devices-screen-last-error").child(
@@ -378,6 +398,112 @@ pub(crate) fn terminal_reconnect_card(state: &AppState, p: Paint) -> Option<El> 
                 .gap(METRICS.gap_sm)
                 .child(body)
                 .child(actions),
+        ),
+    )
+}
+
+/// Compact summary strip retained after intentional Stop Viewing, cancellation, or rollback when
+/// no error/reconnect card is mounted. Keeps Copy Summary bound directly to the displayed attempt.
+#[must_use]
+pub(crate) fn last_attempt_card(state: &AppState, p: Paint) -> Option<El> {
+    let sv = &state.devices.screen_viewer;
+    if sv.active || sv.connecting || sv.terminal_error().is_some() {
+        return None;
+    }
+    let attempt = sv.last_attempt.as_ref()?.clone();
+    let cleanup = attempt.cleanup_state();
+    let (pill_label, pill_colors, detail) = match cleanup.stop {
+        StopConfirmation::Confirmed => (
+            "Stop confirmed",
+            p.success_colors(),
+            "Exact screen attempt ended and host cleanup was confirmed.",
+        ),
+        StopConfirmation::NoMatchingSession => (
+            "No active session",
+            p.info_colors(),
+            "Host reported no matching active session for this attempt.",
+        ),
+        StopConfirmation::Failed(_) => (
+            "Stop unconfirmed",
+            p.warning_colors(),
+            "Host cleanup failed or timed out. Copy the redacted summary or verify on the host.",
+        ),
+        StopConfirmation::Unknown => (
+            "Stop pending",
+            p.info_colors(),
+            "Cleanup confirmation has not been observed yet for this attempt.",
+        ),
+    };
+    let copy_attempt = attempt.clone();
+    let dismiss_attempt = attempt.clone();
+    let copied = state.is_copied("devices-screen-copy-summary-last");
+    Some(
+        card(p).key("devices-screen-last-attempt").child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(220.0)
+                        .gap(METRICS.gap_xs)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .items_center()
+                                .flex_wrap()
+                                .gap(METRICS.gap_xs)
+                                .child(status_pill(pill_label, pill_colors, p))
+                                .child(
+                                    text(format!("Last screen attempt #{}", attempt.id))
+                                        .font(p.k.ty.small_medium)
+                                        .color(p.text()),
+                                ),
+                        )
+                        .child(
+                            text(detail)
+                                .font(p.k.ty.small)
+                                .color(p.muted())
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(METRICS.gap_xs)
+                        .child(
+                            Button::new(if copied { "Copied" } else { "Copy Summary" })
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                    let summary = s.redacted_screen_attempt_summary_for(Some(
+                                        copy_attempt.as_ref(),
+                                    ));
+                                    tx.copy(summary);
+                                    s.mark_copied("devices-screen-copy-summary-last");
+                                    s.set_toast("Copied redacted screen attempt summary");
+                                })
+                                .build(p.k)
+                                .key("devices-screen-copy-summary-last")
+                                .label("Copy redacted summary for last screen attempt"),
+                        )
+                        .child(
+                            Button::new("Dismiss")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(move |s: &mut AppState| {
+                                    s.devices
+                                        .screen_viewer
+                                        .dismiss_last_attempt(&dismiss_attempt);
+                                })
+                                .build(p.k)
+                                .key("devices-screen-dismiss-last-attempt")
+                                .label("Dismiss last screen attempt summary"),
+                        ),
+                ),
         ),
     )
 }
@@ -747,5 +873,42 @@ mod tests {
         rt_no_role.state.backend = Some(backend2);
         click(&mut rt_no_role, "devices-screen-reconnect");
         assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn intentional_stop_retains_last_attempt_card_with_bound_copy_and_dismiss() {
+        let mut state = AppState::scene_devices_screen();
+        let attempt = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            false,
+        );
+        attempt.finish_with_stop(
+            "stop",
+            Some(StopConfirmation::Failed(
+                crate::screen_viewer::attempt::StopFailureKind::Timeout,
+            )),
+        );
+        // Intentional Stop Viewing clears the live viewer and error banner back to Idle.
+        state.devices.screen_viewer.reset(None);
+        let mut rt = runtime(state);
+        assert!(rt.find("devices-screen-last-error").is_none());
+        assert!(rt.find("devices-screen-last-attempt").is_some());
+        assert!(rt.find("devices-screen-copy-summary-last").is_some());
+
+        click(&mut rt, "devices-screen-copy-summary-last");
+        assert!(rt.state.is_copied("devices-screen-copy-summary-last"));
+
+        // A later Stop retry updates the retained attempt in place.
+        attempt.record_stop_result(StopConfirmation::Confirmed);
+        let summary = rt
+            .state
+            .redacted_screen_attempt_summary_for(Some(attempt.as_ref()));
+        assert!(summary.contains("Exact attempt Stop confirmed: yes (stop_attempts=2)"));
+
+        click(&mut rt, "devices-screen-dismiss-last-attempt");
+        assert!(rt.find("devices-screen-last-attempt").is_none());
+        assert!(rt.state.devices.screen_viewer.last_attempt.is_none());
     }
 }

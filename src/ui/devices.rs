@@ -16,7 +16,8 @@ use crate::ui::devices_diagnostics::{
 };
 use crate::ui::devices_permissions::{dispatch_permission, permissions_card};
 use crate::ui::devices_screen::{
-    host_screen_banner, peer_screen_actions, screen_viewer_card, terminal_reconnect_card,
+    host_screen_banner, last_attempt_card, peer_screen_actions, screen_viewer_card,
+    terminal_reconnect_card,
 };
 use crate::ui::devices_screen_input::screen_mode_request_toggle;
 use crate::ui::shared::{card, kv_row, neutral_badge, status_pill};
@@ -580,6 +581,9 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
         // A successful cleanup can replace the error toast. Keep the failed
         // attempt and one-click Reconnect visible until dismissed or restarted.
         root = root.child(terminal);
+    } else if let Some(last) = last_attempt_card(state, p) {
+        // Keep intentional Stop / cancel cleanup outcome copyable until dismissed or replaced.
+        root = root.child(last);
     }
     // Put the actual screen actions above the setup and diagnostics for a
     // paired machine. Keep setup first when there is no peer yet.

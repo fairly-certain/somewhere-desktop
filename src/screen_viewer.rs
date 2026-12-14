@@ -20,6 +20,8 @@ pub(crate) mod receiver;
     not(feature = "screen-benchmark")
 ))]
 mod sound;
+pub(crate) mod stop_state;
+pub(crate) mod summary;
 #[cfg(any(test, feature = "plugged-in-live"))]
 mod telemetry;
 use attempt::Attempt;
@@ -68,6 +70,7 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub(crate) struct ScreenViewerState {
     pub(crate) attempt: Option<Arc<Attempt>>,
+    pub(crate) last_attempt: Option<Arc<Attempt>>,
     pub(crate) surface: Option<NativeSurface>,
     pub(crate) active: bool,
     pub(crate) connecting: bool,
@@ -128,6 +131,7 @@ impl Default for ScreenViewerState {
     fn default() -> Self {
         Self {
             attempt: None,
+            last_attempt: None,
             surface: None,
             active: false,
             connecting: false,
@@ -176,6 +180,10 @@ impl Default for ScreenViewerState {
 impl ScreenViewerState {
     pub(crate) fn attempt_id(&self) -> Option<u64> {
         self.attempt.as_ref().map(|a| a.id)
+    }
+
+    pub(crate) fn active_or_last_attempt(&self) -> Option<&Arc<Attempt>> {
+        self.attempt.as_ref().or(self.last_attempt.as_ref())
     }
 
     pub(crate) fn owns(&self, attempt: &Arc<Attempt>) -> bool {
@@ -499,8 +507,8 @@ impl ActivePinnedViewer {
             Ok(p) => p,
             Err((cleanup_peer, cleanup_sid, msg)) => {
                 if cleanup_sid.is_some() {
-                    attempt
-                        .rolled_back(core.devices_screen_stop(cleanup_peer, cleanup_sid).is_ok());
+                    let res = core.devices_screen_stop(cleanup_peer, cleanup_sid);
+                    attempt.record_rollback(attempt::StopConfirmation::from_core_result(&res));
                 }
                 return Err(msg);
             }
@@ -509,8 +517,8 @@ impl ActivePinnedViewer {
         attempt.granted(&parsed.session_id, &parsed.source_mode, parsed.allow_input);
         let check_grant = || {
             attempt.check_grant(&parsed.peer_daemon, &parsed.session_id, |peer, sid| {
-                core.devices_screen_stop(Some(peer.to_owned()), Some(sid.to_owned()))
-                    .is_ok()
+                let res = core.devices_screen_stop(Some(peer.to_owned()), Some(sid.to_owned()));
+                attempt::StopConfirmation::from_core_result(&res)
             })
         };
         check_grant()?;
@@ -521,10 +529,9 @@ impl ActivePinnedViewer {
         ) {
             Ok(cfg) => cfg.with_power(plugged_in_platform::PowerCoordinator::system()),
             Err(msg) => {
-                attempt.rolled_back(
-                    core.devices_screen_stop(Some(parsed.peer_daemon), Some(parsed.session_id))
-                        .is_ok(),
-                );
+                let res =
+                    core.devices_screen_stop(Some(parsed.peer_daemon), Some(parsed.session_id));
+                attempt.record_rollback(attempt::StopConfirmation::from_core_result(&res));
                 return Err(msg);
             }
         };

@@ -29,7 +29,7 @@ const VIEWER_CHROME_KEY: &str = "devices-screen-chrome";
 
 mod banners;
 mod host;
-pub(crate) use banners::terminal_reconnect_card;
+pub(crate) use banners::{last_attempt_card, terminal_reconnect_card};
 use banners::{reconnecting_banner, relay_cap_banner, viewer_status_colors, waiting_overlay};
 pub(crate) use host::host_screen_banner;
 

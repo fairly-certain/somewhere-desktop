@@ -198,8 +198,25 @@ impl ScreenViewerState {
         if !self.active && !self.connecting && self.terminal_error() == Some(expected_reason) {
             self.error = None;
             self.last_reconnect_target = None;
+            self.last_attempt = None;
             self.phase = ScreenViewerPhase::Idle;
             self.status_label = self.phase.status_label();
+        }
+    }
+
+    /// Dismisses the completed/stopped last-attempt card only if `expected` is still current.
+    pub(crate) fn dismiss_last_attempt(
+        &mut self,
+        expected: &std::sync::Arc<super::attempt::Attempt>,
+    ) {
+        if !self.active
+            && !self.connecting
+            && self
+                .last_attempt
+                .as_ref()
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, expected))
+        {
+            self.last_attempt = None;
         }
     }
 
@@ -212,6 +229,13 @@ impl ScreenViewerState {
         if let Some(prev) = &self.attempt {
             prev.clear_cursor_reconcile();
         }
+        // Keep the attempt just retired by this reset, or preserve an existing terminal attempt
+        // only while staying in Terminal. An attempt-less Idle reset (such as lockdown) clears it.
+        let last_attempt = self.attempt.clone().or_else(|| {
+            matches!(phase, ScreenViewerPhase::Terminal { .. })
+                .then(|| self.last_attempt.clone())
+                .flatten()
+        });
         #[cfg(feature = "plugged-in-live")]
         self.input_sink.detach_live();
         let surface = self.surface.as_ref().map(|_| NativeSurface::new());
@@ -219,6 +243,7 @@ impl ScreenViewerState {
         let waterfall_visible = self.waterfall.visible;
         let status_label = phase.status_label();
         *self = Self {
+            last_attempt,
             surface,
             phase,
             status_label,
