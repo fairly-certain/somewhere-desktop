@@ -13,6 +13,12 @@ mod notices;
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
 pub(crate) mod receiver;
+#[cfg(all(
+    feature = "plugged-in-live",
+    target_os = "macos",
+    not(feature = "screen-benchmark")
+))]
+mod sound;
 #[cfg(any(test, feature = "plugged-in-live"))]
 mod telemetry;
 use attempt::Attempt;
@@ -607,22 +613,7 @@ impl ActivePinnedViewer {
             cfg.with_telemetry(hub)
         };
         #[cfg(all(target_os = "macos", not(feature = "screen-benchmark")))]
-        let handle = if matches!(parsed.source_mode.as_str(), "virtual" | "synthetic") {
-            spawn_pinned_viewer(cfg, host)
-        } else {
-            let track = plugged_in_session::audio::desktop_track(&cfg.session_binding_token);
-            match plugged_in_session::mac_audio::playback(track) {
-                Ok(audio) => plugged_in_session::spawn_pinned_viewer_with_audio(
-                    cfg,
-                    host,
-                    audio.wait_for_user(),
-                ),
-                Err(error) => {
-                    eprintln!("Screen audio playback unavailable: {error}");
-                    plugged_in_session::spawn_pinned_viewer_audio_unavailable(cfg, host)
-                }
-            }
-        };
+        let handle = sound::spawn(cfg, host, &parsed.source_mode);
         #[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
         let handle = spawn_pinned_viewer(cfg, host);
         let handle = Arc::new(handle);
