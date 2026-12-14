@@ -14,6 +14,14 @@ mod notices;
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
 pub(crate) mod receiver;
+#[cfg(feature = "plugged-in-live")]
+mod recovery;
+#[cfg(feature = "plugged-in-live")]
+mod recovery_rpc;
+#[cfg(not(feature = "plugged-in-live"))]
+mod stub;
+#[cfg(not(feature = "plugged-in-live"))]
+pub(crate) use stub::ActivePinnedViewer;
 #[cfg(all(
     feature = "plugged-in-live",
     target_os = "macos",
@@ -45,14 +53,18 @@ use arc_swap::ArcSwapOption;
 use plugged_in_desktop_surface::RuneVideoBridge;
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::ScreenDialDirection;
+#[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::StressDirective;
 use plugged_in_protocol::{CursorOwner, CursorShape, InputKind};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::{
-    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, SessionFlightRecorder,
-    StressController, spawn_pinned_viewer,
+    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, ReplacementPairProvider,
+    SessionFlightRecorder, StressController, spawn_pinned_viewer,
 };
-use rune::{AppHandle, Live, NativeSurface};
+#[cfg(feature = "plugged-in-live")]
+use rune::AppHandle;
+use rune::{Live, NativeSurface};
+#[cfg(feature = "plugged-in-live")]
 use sw_client_core::Core;
 
 use crate::link_hud::{LinkRoute, WaterfallHud};
@@ -61,6 +73,7 @@ use crate::screen_input::ScreenInputSink;
 use crate::screen_viewer_grant::parse_screen_start_response;
 #[cfg(feature = "plugged-in-live")]
 use crate::screen_viewer_host::SomewhereScreenHost;
+#[cfg(feature = "plugged-in-live")]
 use crate::state::AppState;
 
 /// Pure UI-facing state for an active (or connecting) zero-copy GPU screen-viewing session.
@@ -362,53 +375,9 @@ pub(crate) fn source_mode_label(mode: &str) -> &'static str {
     }
 }
 
-#[cfg(not(feature = "plugged-in-live"))]
-#[derive(Debug)]
-pub(crate) struct ActivePinnedViewer(std::convert::Infallible);
-
-#[cfg(not(feature = "plugged-in-live"))]
-impl Drop for ActivePinnedViewer {
-    fn drop(&mut self) {}
-}
-
-#[cfg(not(feature = "plugged-in-live"))]
-impl ActivePinnedViewer {
-    pub(crate) fn start(
-        _c: &Core,
-        _a: &AppHandle<AppState>,
-        _s: Option<NativeSurface>,
-        _d: String,
-        _l: String,
-        _attempt: Arc<Attempt>,
-        _publish: impl FnOnce(&str),
-    ) -> Result<Self, String> {
-        Err("Live QUIC screen viewing requires `--features plugged-in-live`.".into())
-    }
-    #[must_use]
-    pub(crate) fn session_id(&self) -> &str {
-        match self.0 {}
-    }
-    #[must_use]
-    pub(crate) fn peer_daemon(&self) -> &str {
-        match self.0 {}
-    }
-    pub(crate) fn force_keyframe(&self) {}
-    pub(crate) fn send_stress(&self, _directive: StressDirective) -> bool {
-        match self.0 {}
-    }
-    #[must_use]
-    pub(crate) fn export_flight_bundle_json(&self) -> String {
-        match self.0 {}
-    }
-    pub(crate) fn shutdown(&self) {}
-    pub(crate) fn handle_idle(&self) -> bool {
-        match self.0 {}
-    }
-}
-
 #[cfg(any(test, feature = "plugged-in-live"))]
-fn generation_surface() -> NativeSurface {
-    NativeSurface::new()
+fn generation_surface() -> rune::NativeSurface {
+    rune::NativeSurface::new()
 }
 
 #[cfg(any(test, feature = "plugged-in-live"))]
@@ -438,6 +407,7 @@ pub(crate) struct ActivePinnedViewer {
     peer_daemon: String,
     intentional_shutdown: Arc<AtomicBool>,
     attempt: Arc<Attempt>,
+    replacement_provider: Arc<recovery::SwdReplacementProvider>,
 }
 
 #[cfg(feature = "plugged-in-live")]
@@ -455,8 +425,13 @@ impl fmt::Debug for ActivePinnedViewer {
 impl ActivePinnedViewer {
     /// Negotiates a Seat v2 dual-channel mutually-pinned screen session via `swd` and spawns the
     /// zero-copy GPU viewer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "negotiation needs core, swd socket path, UI handles, peer info, attempt, and grant publisher"
+    )]
     pub(crate) fn start(
         core: &Core,
+        socket_path: &str,
         app: &AppHandle<AppState>,
         surface: Option<NativeSurface>,
         peer_daemon: String,
@@ -523,10 +498,11 @@ impl ActivePinnedViewer {
             })
         };
         check_grant()?;
-        let cfg = match PinnedViewerConfig::from_grant_with_network(
+        let network = plugged_in_platform::NetworkCoordinator::system();
+        let mut cfg = match PinnedViewerConfig::from_grant_with_network(
             &parsed.viewer_grant,
             transport,
-            Some(plugged_in_platform::NetworkCoordinator::system()),
+            Some(Arc::clone(&network)),
         ) {
             Ok(cfg) => cfg.with_power(plugged_in_platform::PowerCoordinator::system()),
             Err(msg) => {
@@ -536,6 +512,16 @@ impl ActivePinnedViewer {
                 return Err(msg);
             }
         };
+        let replacement_provider = recovery::SwdReplacementProvider::attach_to_config(
+            &mut cfg,
+            parsed.session_id.clone(),
+            parsed.peer_daemon.clone(),
+            parsed.viewer_grant.pin_scheme,
+            network,
+            Arc::clone(&attempt),
+            socket_path.to_owned(),
+            core.context(),
+        );
 
         let input_sink = ScreenInputSink::new();
         let sink_ui = input_sink.clone();
@@ -618,6 +604,7 @@ impl ActivePinnedViewer {
             peer_daemon: parsed.peer_daemon,
             intentional_shutdown,
             attempt,
+            replacement_provider,
         })
     }
 
@@ -670,6 +657,7 @@ impl ActivePinnedViewer {
 
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
     pub(crate) fn shutdown(&self) {
+        self.replacement_provider.cancel();
         retire_generation(&self.attempt, &self.intentional_shutdown);
         release_before_detach(
             self.handle.allow_input(),
@@ -694,6 +682,7 @@ impl ActivePinnedViewer {
 #[cfg(feature = "plugged-in-live")]
 impl Drop for ActivePinnedViewer {
     fn drop(&mut self) {
+        self.replacement_provider.cancel();
         self.intentional_shutdown.store(true, Ordering::Release);
         self.input_sink.detach_live();
         self.clear_viewer_slot();

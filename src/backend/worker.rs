@@ -46,6 +46,7 @@ pub(super) fn run_worker(
         app.clone(),
         screen_surface,
         urgent.clone(),
+        config.socket_path.clone(),
     ));
     let update_worker = super::updates_worker::UpdateWorker::start(
         app.clone(),

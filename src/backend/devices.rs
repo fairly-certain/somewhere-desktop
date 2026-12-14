@@ -113,6 +113,7 @@ impl DeviceWorker {
         app: AppHandle<AppState>,
         surface: Option<NativeSurface>,
         urgent: Arc<Urgent>,
+        socket_path: String,
     ) -> Self {
         let network = super::network::Observer::start(app.clone());
         let (tx, rx) = mpsc::channel();
@@ -127,7 +128,9 @@ impl DeviceWorker {
         )]
         let handle = std::thread::Builder::new()
             .name("somewhere-devices-worker".into())
-            .spawn(move || run_device_loop(app, surface, rx, wake_tx, rq_thread, control))
+            .spawn(move || {
+                run_device_loop(app, surface, rx, wake_tx, rq_thread, control, socket_path)
+            })
             .ok();
         Self {
             urgent,
@@ -333,6 +336,7 @@ fn run_device_loop(
     wake_tx: Weak<mpsc::Sender<DeviceTask>>,
     refresh: Refresh,
     urgent: Arc<Urgent>,
+    socket_path: String,
 ) {
     let mut active_viewer = Weak::<ActivePinnedViewer>::new();
     let mut active_attempt = None::<Arc<Attempt>>;
@@ -457,6 +461,7 @@ fn run_device_loop(
                 } else {
                     ActivePinnedViewer::start(
                         &core,
+                        &socket_path,
                         &app,
                         surface.clone(),
                         peer,
@@ -932,7 +937,12 @@ mod tests {
         let (backend, _queue) = test_backend();
         let urgent = &backend._owner.urgent;
         assert!(urgent.core.set(core.clone()).is_ok());
-        let devices = DeviceWorker::start(urgent.app.clone(), None, urgent.clone());
+        let devices = DeviceWorker::start(
+            urgent.app.clone(),
+            None,
+            urgent.clone(),
+            socket.display().to_string(),
+        );
         devices.enqueue_refresh(core.clone());
         let (blocked, line) = request(&listener, now_monotonic() + Duration::from_secs(3));
         assert!(line.starts_with("GET /v1/devices/seats "));
@@ -968,7 +978,12 @@ mod tests {
         let (backend, queue) = test_backend();
         let urgent = &backend._owner.urgent;
         assert!(urgent.core.set(core.clone()).is_ok());
-        let devices = DeviceWorker::start(urgent.app.clone(), None, urgent.clone());
+        let devices = DeviceWorker::start(
+            urgent.app.clone(),
+            None,
+            urgent.clone(),
+            socket.display().to_string(),
+        );
         devices.enqueue_refresh(core);
         // Keep the snapshot socket open. Nobody drains the main queue.
         let (blocked, line) = request(&listener, now_monotonic() + Duration::from_secs(3));

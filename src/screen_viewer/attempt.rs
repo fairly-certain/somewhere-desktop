@@ -90,6 +90,7 @@ pub(crate) struct Attempt {
     occluded: AtomicBool,
     cursor_reconcile_at_us: AtomicU64,
     reconcile_wake: ReconcileWake,
+    cancel_hook: ReconcileWake,
     decoded: OnceLock<u64>,
     submitted: OnceLock<u64>,
     presented: OnceLock<u64>,
@@ -124,6 +125,7 @@ impl Attempt {
             occluded: AtomicBool::new(false),
             cursor_reconcile_at_us: AtomicU64::new(0),
             reconcile_wake: ReconcileWake::default(),
+            cancel_hook: ReconcileWake::default(),
             decoded: OnceLock::new(),
             submitted: OnceLock::new(),
             presented: OnceLock::new(),
@@ -140,6 +142,15 @@ impl Attempt {
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.cursor_reconcile_at_us.store(0, Ordering::Release);
+        self.cancel_hook.wake();
+    }
+
+    #[cfg(feature = "plugged-in-live")]
+    pub(crate) fn set_cancel_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.cancel_hook.set(hook);
+        if self.cancelled() {
+            self.cancel_hook.wake();
+        }
     }
 
     pub(crate) fn cancelled(&self) -> bool {
