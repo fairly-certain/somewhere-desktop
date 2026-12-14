@@ -253,7 +253,7 @@ fn rejoin(
         let snap = owner.snapshot();
         let terminal = owner.benchmark.finished.get();
         if !emit(
-            json!({"after_ms":delay,"terminal":terminal,"decoded_us":snap["first_decoded_us"],"submitted_us":snap["first_submitted_us"],"occluded":snap["occluded"],"gpu_us":snap["first_gpu_complete_us"],"connected_us":snap["connected_us"]}),
+            json!({"after_ms":delay,"terminal":terminal,"worker_us":snap["worker_us"],"request_us":snap["request_us"],"grant_us":snap["grant"]["at_us"],"first_media_us":snap["first_media_us"],"decoded_us":snap["first_decoded_us"],"submitted_us":snap["first_submitted_us"],"occluded":snap["occluded"],"gpu_us":snap["first_gpu_complete_us"],"connected_us":snap["connected_us"]}),
         ) || interrupted
         {
             return Err("aborted");

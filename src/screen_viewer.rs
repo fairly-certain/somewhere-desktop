@@ -490,6 +490,7 @@ impl ActivePinnedViewer {
         if attempt.cancelled() {
             return Err("Screen start cancelled".into());
         }
+        attempt.request_started();
         let raw = core
             .devices_screen_start_v2(
                 peer_daemon.clone(),

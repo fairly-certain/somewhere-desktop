@@ -2,7 +2,8 @@
 //! GPU pinned screen viewer so multi-second Tailscale handshakes never stall the primary
 //! `BackendCommand` worker thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+mod refresh;
+use refresh::Refresh;
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -63,7 +64,6 @@ impl StartupWatchdog {
 }
 
 enum DeviceTask {
-    Refresh(Arc<Core>),
     Share {
         core: Arc<Core>,
         peer: String,
@@ -104,7 +104,7 @@ pub(super) struct DeviceWorker {
     pub(super) urgent: Arc<Urgent>,
     pub(super) network: super::network::Observer,
     tx: Arc<mpsc::Sender<DeviceTask>>,
-    refresh_queued: Arc<AtomicBool>,
+    refresh: Refresh,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -118,9 +118,9 @@ impl DeviceWorker {
         let (tx, rx) = mpsc::channel();
         let tx = Arc::new(tx);
         let wake_tx = Arc::downgrade(&tx);
-        let refresh_queued = Arc::new(AtomicBool::new(false));
+        let refresh = Refresh::start(app.clone());
         let control = urgent.clone();
-        let rq_thread = Arc::clone(&refresh_queued);
+        let rq_thread = refresh.clone();
         #[expect(
             clippy::disallowed_methods,
             reason = "DeviceWorker detaches an unfinished RPC on close"
@@ -133,20 +133,13 @@ impl DeviceWorker {
             urgent,
             network,
             tx,
-            refresh_queued,
+            refresh,
             handle,
         }
     }
 
     pub(super) fn enqueue_refresh(&self, core: Arc<Core>) {
-        if self
-            .refresh_queued
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-            && self.tx.send(DeviceTask::Refresh(core)).is_err()
-        {
-            self.refresh_queued.store(false, Ordering::Release);
-        }
+        self.refresh.request(core);
     }
 
     pub(super) fn enqueue_share(&self, core: Arc<Core>, peer: String, edge: String) {
@@ -338,7 +331,7 @@ fn run_device_loop(
     surface: Option<NativeSurface>,
     rx: mpsc::Receiver<DeviceTask>,
     wake_tx: Weak<mpsc::Sender<DeviceTask>>,
-    refresh_queued: Arc<AtomicBool>,
+    refresh: Refresh,
     urgent: Arc<Urgent>,
 ) {
     let mut active_viewer = Weak::<ActivePinnedViewer>::new();
@@ -378,21 +371,17 @@ fn run_device_loop(
             task
         };
         match task {
-            DeviceTask::Refresh(core) => {
-                refresh_queued.store(false, Ordering::Release);
-                refresh_sync(&core, &app);
-            }
             DeviceTask::Share { core, peer, edge } => match core.devices_share(peer, edge, true) {
                 Ok(raw) => {
                     let msg = extract_message(&raw, "Mouse & keyboard sharing armed");
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                     push_notice(&app, msg, false);
-                    refresh_sync(&core, &app);
+                    refresh.after_action(core);
                 }
                 Err(err) => {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                     push_error_detailed(&app, format_core_error("Couldn't share mouse", &err));
-                    refresh_sync(&core, &app);
+                    refresh.after_action(core);
                 }
             },
             DeviceTask::Stop {
@@ -404,12 +393,12 @@ fn run_device_loop(
                     let msg = extract_message(&raw, "Mouse & keyboard sharing stopped");
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                     push_notice(&app, msg, false);
-                    refresh_sync(&core, &app);
+                    refresh.after_action(core);
                 }
                 Err(err) => {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                     push_error_detailed(&app, format_core_error("Couldn't stop sharing", &err));
-                    refresh_sync(&core, &app);
+                    refresh.after_action(core);
                 }
             },
             DeviceTask::Focus { core, remote } => match core.devices_focus(remote) {
@@ -423,7 +412,7 @@ fn run_device_loop(
                         },
                         false,
                     );
-                    refresh_sync(&core, &app);
+                    refresh.after_action(core);
                 }
                 Err(err) => {
                     push_error_detailed(&app, format_core_error("Couldn't switch focus", &err));
@@ -439,7 +428,7 @@ fn run_device_loop(
                             "Opened system privacy settings for Plugged-In Agent".into()
                         };
                         push_notice(&app, msg, false);
-                        refresh_sync(&core, &app);
+                        refresh.after_action(core);
                     }
                     Err(err) => push_error_detailed(
                         &app,
@@ -453,6 +442,7 @@ fn run_device_loop(
                 peer_label,
                 attempt,
             } => {
+                attempt.worker_started();
                 if attempt.cancelled() {
                     attempt.finish("cancelled", None);
                     continue;
@@ -514,7 +504,7 @@ fn run_device_loop(
                         });
                     }
                 }
-                refresh_sync(&core, &app);
+                refresh.after_action(core);
             }
             DeviceTask::ScreenForceKeyframe => {
                 if let Some(viewer) = active_viewer.upgrade() {
@@ -597,41 +587,6 @@ fn presleep_sync(core: &Core, app: &AppHandle<AppState>, action: String, reason:
         .and_then(|v| v.get("draining").and_then(serde_json::Value::as_bool))
         .unwrap_or_else(|| action.eq_ignore_ascii_case("sleep"));
     app.update(move |s, _tx| s.devices.local_draining = draining);
-}
-
-fn refresh_sync(core: &Core, app: &AppHandle<AppState>) {
-    match core.devices_seats_json() {
-        Ok(raw) => {
-            // `GET /v1/devices/status` is newer than seats: an older `swd` that refuses it
-            // leaves the seats refresh intact and the route fields at their last value.
-            let status = core.devices_status_json().ok();
-            // `GET /v1/devices/seat/list` is Wave 6: an older `swd` keeps the last grants.
-            let seat_list = core.devices_seat_list_json().ok();
-            app.update(move |s, _tx| {
-                if matches!(s.daemon_status, crate::model::DaemonStatus::Offline) {
-                    return;
-                }
-                s.devices.apply_daemon_seats_json(&raw);
-                if let Some(status) = status {
-                    s.devices.apply_daemon_status_json(&status);
-                }
-                if let Some(list) = seat_list {
-                    drop(s.devices.custody.apply_seat_list_json(&list));
-                }
-            });
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            let unreachable = matches!(err, sw_client_core::CoreError::Unreachable { .. });
-            app.update(move |s, _tx| {
-                if unreachable {
-                    s.devices.clear_on_daemon_offline(msg);
-                } else {
-                    s.devices.clear_on_refresh_error(msg);
-                }
-            });
-        }
-    }
 }
 
 #[cfg(test)]
@@ -964,6 +919,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn screen_start_reaches_worker_while_device_poll_is_blocked() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("s");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let core = Core::new(make_core_config(
+            socket.display().to_string(),
+            &dir.path().join("db"),
+        ))
+        .unwrap();
+        let (backend, _queue) = test_backend();
+        let urgent = &backend._owner.urgent;
+        assert!(urgent.core.set(core.clone()).is_ok());
+        let devices = DeviceWorker::start(urgent.app.clone(), None, urgent.clone());
+        devices.enqueue_refresh(core.clone());
+        let (blocked, line) = request(&listener, now_monotonic() + Duration::from_secs(3));
+        assert!(line.starts_with("GET /v1/devices/seats "));
+        for _ in 0..50 {
+            devices.enqueue_refresh(core.clone());
+        }
+        let attempt = Arc::new(Attempt::new("display".into(), false));
+        // No GPU surface. Reaching the ordinary failure path proves the
+        // connection worker ran without the held socket being answered.
+        devices.enqueue_screen_start(core, "peer".into(), "Peer".into(), attempt.clone());
+        let deadline = now_monotonic() + Duration::from_secs(2);
+        while attempt.outcome().is_none() && now_monotonic() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(attempt.outcome(), Some("start_failed"));
+        assert!(attempt.milestones().worker_us.is_some());
+        assert!(attempt.milestones().request_us.is_none());
+        drop(blocked);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn b08_urgent_commands_bypass_blocked_refresh_and_backend_queue() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("s");
@@ -979,8 +970,7 @@ mod tests {
         assert!(urgent.core.set(core.clone()).is_ok());
         let devices = DeviceWorker::start(urgent.app.clone(), None, urgent.clone());
         devices.enqueue_refresh(core);
-        // Keep the accepted socket open without answering. The actual device
-        // worker cannot advance, and nobody is draining the main queue.
+        // Keep the snapshot socket open. Nobody drains the main queue.
         let (blocked, line) = request(&listener, now_monotonic() + Duration::from_secs(3));
         assert!(line.starts_with("GET /v1/devices/seats "));
         let pending = Arc::new(Attempt::new("display".into(), true));

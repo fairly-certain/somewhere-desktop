@@ -59,6 +59,9 @@ pub(crate) struct GrantedSummary {
 /// Typed monotonic attempt milestones and recovery state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AttemptMilestones {
+    pub(crate) worker_us: Option<u64>,
+    pub(crate) request_us: Option<u64>,
+    pub(crate) grant_us: Option<u64>,
     pub(crate) connected_us: Option<u64>,
     pub(crate) first_media_us: Option<u64>,
     pub(crate) decoded_us: Option<u64>,
@@ -79,6 +82,8 @@ pub(crate) struct Attempt {
     grant: OnceLock<Value>,
     granted_summary: OnceLock<GrantedSummary>,
     rollback: OnceLock<bool>,
+    worker: OnceLock<u64>,
+    request: OnceLock<u64>,
     connected: OnceLock<u64>,
     first_media: OnceLock<u64>,
     last_media_rel_us: AtomicU64,
@@ -111,6 +116,8 @@ impl Attempt {
             grant: OnceLock::new(),
             granted_summary: OnceLock::new(),
             rollback: OnceLock::new(),
+            worker: OnceLock::new(),
+            request: OnceLock::new(),
             connected: OnceLock::new(),
             first_media: OnceLock::new(),
             last_media_rel_us: AtomicU64::new(0),
@@ -166,6 +173,15 @@ impl Attempt {
             "synthetic" => "synthetic",
             _ => "unknown",
         }
+    }
+
+    pub(crate) fn worker_started(&self) {
+        self.worker.get_or_init(|| self.elapsed());
+    }
+
+    #[cfg(feature = "plugged-in-live")]
+    pub(crate) fn request_started(&self) {
+        self.request.get_or_init(|| self.elapsed());
     }
 
     #[cfg(any(test, feature = "plugged-in-live"))]
@@ -482,6 +498,8 @@ impl Attempt {
             "source_requested": Self::source_label(&self.source),
             "input_requested": self.request_input,
             "grant": self.grant.get(),
+            "worker_us": self.worker.get(),
+            "request_us": self.request.get(),
             "connected_us": self.connected.get(),
             "first_media_us": self.first_media.get(),
             "last_media_us": self
@@ -511,6 +529,9 @@ impl Attempt {
         let recovery = self.recovery_state.load(Ordering::Acquire);
         AttemptMilestones {
             connected_us: self.connected.get().copied(),
+            grant_us: self.grant.get().and_then(|v| v.get("at_us")?.as_u64()),
+            request_us: self.request.get().copied(),
+            worker_us: self.worker.get().copied(),
             first_media_us: self.first_media.get().copied(),
             decoded_us: first.decoded_us,
             submitted_us: first.submitted_us,

@@ -396,7 +396,7 @@ pub(crate) fn format_attempt_summary(
          Input: requested={} granted={input_granted}\n\
          Carrier: live={media_carrier} simulated={simulated_carrier}\n\
          Occluded: {}\n\
-         Milestones (ms): connected={} decoded={} submitted={} gpu_complete={}\n\
+         Milestones (ms): worker={} request={} grant={} connected={} first_media={} decoded={} submitted={} gpu_complete={}\n\
          Receiver counters: gpu_confirmed={gpu_confirmed} drops_total={drops_total} fec_recovered={fec_recovered}\n\
          Viewer sound state: {} (remote_consent=unknown, local_trusted_sound_config={})",
         ctx.os_label,
@@ -411,7 +411,11 @@ pub(crate) fn format_attempt_summary(
         attempt.source_requested(),
         attempt.request_input,
         m.occluded,
+        format_ms_opt(m.worker_us),
+        format_ms_opt(m.request_us),
+        format_ms_opt(m.grant_us),
         format_ms_opt(m.connected_us),
+        format_ms_opt(m.first_media_us),
         format_ms_opt(m.decoded_us),
         format_ms_opt(m.submitted_us),
         format_ms_opt(m.gpu_complete_us),
