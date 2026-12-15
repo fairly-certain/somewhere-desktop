@@ -1,6 +1,7 @@
-//! Zero-trust seat custody controls for the Devices pane (ADR-006): Source Mode selector,
-//! per-device grant badges, grants on this host with revoke, the
-//! `sw://pair?...` pairing dialog (mint and redeem), and one-click Emergency Seat Lockdown.
+//! Zero-trust seat custody controls for the Devices pane (ADR-006), shown to people as
+//! "Remote control access": the screen source selector, per-device access badges, devices
+//! that can control this host (with revoke), the `sw://pair?...` pairing dialog (create and
+//! redeem), and one-click emergency lockdown.
 
 use rune::{El, LiveRegion, col, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, TextInput};
@@ -20,11 +21,11 @@ fn source_mode_selector(state: &AppState, p: Paint) -> El {
     let mut selector = row()
         .key("devices-source-mode")
         .role("radiogroup")
-        .label("Screen source mode")
+        .label("Screen source")
         .items_center()
         .flex_wrap()
         .gap(METRICS.gap_xs)
-        .child(text("Source").font(p.field_label()).color(p.muted()));
+        .child(text("Screen source").font(p.field_label()).color(p.muted()));
     for mode in SourceMode::ALL {
         let active = mode == current;
         selector = selector.child(
@@ -48,7 +49,7 @@ fn source_mode_selector(state: &AppState, p: Paint) -> El {
 
 fn grant_pill(grant: Option<&DeviceGrant>, p: Paint) -> El {
     match grant.map(|g| g.status) {
-        None => neutral_badge("No Grant", p),
+        None => neutral_badge("No access", p),
         Some(status @ GrantStatus::Unattended(_)) => {
             status_pill(status.label(), p.success_colors(), p)
         }
@@ -90,7 +91,7 @@ fn device_custody_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) ->
     line
 }
 
-/// Emergency Seat Lockdown: closes every session and revokes every unattended lease.
+/// Emergency lockdown (Emergency Seat Lockdown): closes every session and revokes every unattended lease.
 pub(crate) fn dispatch_lockdown(s: &mut AppState) {
     if s.backend.is_some() {
         let _flushed = s.flush_screen_viewer_input();
@@ -107,7 +108,7 @@ pub(crate) fn dispatch_lockdown(s: &mut AppState) {
                 locked: true,
             }));
         }
-        s.set_toast("Emergency lockdown requested...");
+        s.set_toast("Starting emergency lockdown…");
     } else if s.devices.scene_preview {
         let _flushed = s.flush_screen_viewer_input();
         let sessions = usize::from(s.devices.screen_viewer.active)
@@ -141,7 +142,7 @@ fn dispatch_clear_lockdown(s: &mut AppState) {
         worker.send(BackendCommand::DeviceSeat(SeatCommand::Lockdown {
             locked: false,
         }));
-        s.set_toast("Clearing the seat lockdown...");
+        s.set_toast("Ending the lockdown…");
     } else if s.devices.scene_preview {
         s.devices.custody.apply_lockdown(LockdownOutcome {
             locked: false,
@@ -156,7 +157,7 @@ fn revoke_grant(s: &mut AppState, grant_id: &str) {
         worker.send(BackendCommand::DeviceSeat(SeatCommand::Revoke {
             grant_id: grant_id.to_owned(),
         }));
-        s.set_toast(format!("Revoking {grant_id}..."));
+        s.set_toast(format!("Revoking access {grant_id}…"));
     } else if s.devices.scene_preview
         && let Some(grant) = s
             .devices
@@ -195,7 +196,7 @@ fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
         && grant.status != GrantStatus::Revoked
     {
         let key = format!("devices-grant-revoke-{grant_id}");
-        let label = format!("Revoke grant {grant_id} for {}", grant.controller_id);
+        let label = format!("Revoke access for {} ({grant_id})", grant.controller_id);
         line = line.child(
             Button::new("Revoke")
                 .variant(ButtonVariant::Outline)
@@ -208,23 +209,24 @@ fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
     line
 }
 
-/// Seat custody card: source mode, per-device grants, pairing and lockdown.
+/// "Remote control access" card (seat custody): source mode, per-device grants, pairing and
+/// lockdown.
 #[must_use]
 pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
     let custody = &state.devices.custody;
     let (status_label, status_colors) = if custody.lockdown.locked {
-        ("Locked Down", p.danger_colors())
+        ("Locked", p.danger_colors())
     } else if custody.lockdown.busy {
         ("Locking…", p.warning_colors())
     } else {
-        ("Hardware-Bound P-256", p.info_colors())
+        ("Hardware key required", p.info_colors())
     };
     let header = row()
         .w_full()
         .items_center()
         .gap(METRICS.gap_sm)
         .child(
-            text("Seat Custody (Zero-Trust)")
+            text("Remote control access")
                 .font(p.card_title())
                 .color(p.text())
                 .grow(1.0),
@@ -232,7 +234,7 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
         .child(
             status_pill(status_label, status_colors, p)
                 .role("status")
-                .label(format!("Seat custody status: {status_label}")),
+                .label(format!("Remote control status: {status_label}")),
         );
 
     let ssh_host = state
@@ -246,17 +248,17 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
         .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
-            Button::new("Pair Controller…")
+            Button::new("Pair a device…")
                 .variant(ButtonVariant::Neutral)
                 .on_press(move |s: &mut AppState| {
                     s.devices.custody.open_pairing(ssh_host.clone());
                 })
                 .build(p.k)
                 .key("devices-pairing-open")
-                .label("Pair a controller with a sw://pair link or over SSH"),
+                .label("Pair a device that can control this computer, with a sw://pair link or over SSH"),
         )
         .child(
-            Button::new("Emergency Seat Lockdown")
+            Button::new("Emergency lockdown")
                 .variant(ButtonVariant::Danger)
                 .disabled(custody.lockdown.busy)
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
@@ -266,24 +268,24 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
                 .build(p.k)
                 .key("devices-seat-lockdown")
                 .label(format!(
-                    "Emergency seat lockdown: close every session and revoke unattended leases ({LOCKDOWN_ENDPOINT})"
+                    "Emergency lockdown: end every remote session and revoke all unattended access ({LOCKDOWN_ENDPOINT})"
                 )),
         )
         .children(custody.lockdown.locked.then(|| {
-            Button::new("Clear Lockdown")
+            Button::new("End lockdown")
                 .variant(ButtonVariant::Outline)
                 .disabled(custody.lockdown.busy)
                 .on_press(dispatch_clear_lockdown)
                 .build(p.k)
                 .key("devices-seat-lockdown-clear")
-                .label("Clear the seat lockdown on this host")
+                .label("End the emergency lockdown on this computer")
         }));
 
     let mut body = card(p)
         .key("devices-seat-custody")
         .child(header)
         .child(
-            text("Seats open only for a hardware-bound p256 controller with a signed 60 s request. Same-login trust is off. Unattended leases slide 90 days (personal) or 30 days (org) and renew on every session.")
+            text("Only a paired device with a hardware-backed key can take control. Every request is signed and expires after 60 seconds, and being signed in to the same account is not enough. Unattended access lasts 90 days for personal devices or 30 days for organisation devices, and renews each time it is used.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
@@ -309,12 +311,12 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
         let mut list = col()
             .key("devices-host-grants")
             .role("list")
-            .label("Controllers granted on this host")
+            .label("Devices that can control this computer")
             .w_full()
             .min_w(0.0)
             .gap(METRICS.gap_xs)
             .child(
-                text("Controllers granted on this host")
+                text("Devices that can control this computer")
                     .font(p.field_label())
                     .color(p.text()),
             );
@@ -357,7 +359,7 @@ fn redeem_pairing(s: &mut AppState) {
             uri: uri.clone(),
             label,
         }));
-        s.set_toast(format!("Redeeming pairing link for {}...", uri.daemon));
+        s.set_toast(format!("Pairing with {}…", uri.daemon));
     } else if s.devices.scene_preview {
         let _prev = s.devices.custody.grants.insert(
             uri.daemon.clone(),
@@ -384,7 +386,7 @@ fn mint_pairing(s: &mut AppState) {
         }));
     } else if s.devices.scene_preview {
         s.devices.custody.pairing.error =
-            Some("Preview: minting a link needs a running Somewhere daemon".into());
+            Some("Preview: creating a link needs Somewhere running on this computer".into());
     }
 }
 
@@ -395,7 +397,7 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
         .min_w(0.0)
         .gap(METRICS.gap_sm)
         .child(
-            text("Paste or scan a one-time pairing link from the host. Links are single-use and expire within 10 minutes. Redeeming signs it with this desktop's P-256 controller key.")
+            text("Paste or scan a pairing link from the computer you want to control. Each link works once and expires within 10 minutes. Pairing signs the link with this desktop's hardware-backed key.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
@@ -444,7 +446,7 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
             uri.addrs.join(", ")
         };
         body = body.child(
-            text(format!("Verified daemon {} · {pin} · {route}", uri.daemon))
+            text(format!("Verified host {} · {pin} · {route}", uri.daemon))
                 .font(p.k.ty.small)
                 .color(p.success_colors().fg)
                 .wrap()
@@ -459,7 +461,7 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
                 .min_w(0.0)
                 .gap(METRICS.gap_xs)
                 .child(
-                    text("Single-use link for another controller (expires in 10 minutes):")
+                    text("One-time link for another device (expires in 10 minutes):")
                         .font(p.field_label())
                         .color(p.text()),
                 )
@@ -474,7 +476,7 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
     }
     let ssh_host = pairing.ssh_host.as_deref().unwrap_or("<host>");
     body.child(
-        text("Or mint a link on the host over SSH:")
+        text("Or create a link on that computer over SSH:")
             .font(p.field_label())
             .color(p.text()),
     )
@@ -498,22 +500,22 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
                     .key("devices-pairing-close"),
             )
             .child(
-                Button::new("Mint Link on This Host")
+                Button::new("Create link here")
                     .variant(ButtonVariant::Neutral)
                     .disabled(pairing.busy)
                     .on_press(mint_pairing)
                     .build(p.k)
                     .key("devices-pairing-mint")
-                    .label("Mint a single-use pairing link on this host"),
+                    .label("Create a one-time pairing link on this computer"),
             )
             .child(
-                Button::new("Verify & Pair")
+                Button::new("Verify and pair")
                     .variant(ButtonVariant::Contrast)
                     .disabled(pairing.busy)
                     .on_press(redeem_pairing)
                     .build(p.k)
                     .key("devices-pairing-redeem")
-                    .label("Verify the pairing link and pair this controller"),
+                    .label("Verify the pairing link and pair this desktop"),
             ),
     )
 }
@@ -523,7 +525,7 @@ pub(crate) fn mount_pairing_modal(state: &AppState, p: Paint, layer: &mut Vec<El
     if !state.devices.custody.pairing.open {
         return;
     }
-    Dialog::new("devices-pairing-dialog", "Pair a controller")
+    Dialog::new("devices-pairing-dialog", "Pair a device")
         .open(true)
         .fit()
         .width(540.0)

@@ -66,29 +66,44 @@ impl Section {
     pub(crate) const fn subtitle(self) -> &'static str {
         match self {
             Self::Overview => {
-                "Your machines, VPN connections, active shares, and pending approvals"
+                "What needs your attention across machines, VPN, shared links and approvals"
             }
-            Self::Machines => "Start, stop, open ports, stream logs, and check machine health",
+            Self::Machines => "Start and stop machines, open ports, read logs and check health",
             Self::Sharing => {
-                "Active HTTPS shares and scoped agent browser grants across your fleet"
+                "Links that open a machine's port, and short-lived browser access for agents"
             }
-            Self::Vpn => "Manage VPN connections, import configs, and enter verification codes",
+            Self::Vpn => "Connect VPNs, import configs and enter verification codes",
             Self::Routing => {
-                "Share work domains over Tailscale, inspect managed domains & routes, and check DNS health"
+                "Send work domains through Tailscale, review managed domains and routes, and check DNS"
             }
-            Self::Operations => "Pending approvals, running actions, and recent daemon activity",
+            Self::Operations => {
+                "Requests waiting for your approval, actions in progress and recent history"
+            }
             Self::Secrets => {
-                "Connect password managers and manage secret pointers — Somewhere never stores secret values"
+                "Connect password managers and point to secrets. Somewhere never stores secret values."
             }
             Self::Devices => {
-                "Embedded Plugged-In KVM peer link, focus routing, and sub-millisecond input telemetry"
+                "Use another computer's keyboard, mouse and screen, and choose who can control this one"
             }
             Self::Updates => {
-                "Desktop and host releases, and rolling one release out across your fleet"
+                "Update this desktop and its host, and roll one release out across your machines"
             }
             Self::Settings => {
-                "Appearance, approval rules, host configuration, compute providers, and diagnostics"
+                "Appearance, approval rules, host setup, compute providers and diagnostics"
             }
+        }
+    }
+
+    /// The sidebar group this section sits in; `None` for rows above every group heading
+    /// (Home) or outside the grouped list (Settings, pinned to the footer).
+    #[must_use]
+    pub(crate) const fn group(self) -> Option<NavGroup> {
+        match self {
+            Self::Overview | Self::Settings => None,
+            Self::Machines | Self::Sharing => Some(NavGroup::Workspace),
+            Self::Vpn | Self::Routing => Some(NavGroup::Network),
+            Self::Operations | Self::Secrets | Self::Devices => Some(NavGroup::Access),
+            Self::Updates => Some(NavGroup::Maintenance),
         }
     }
 
@@ -105,6 +120,33 @@ impl Section {
             Self::Devices => '8',
             Self::Updates => '9',
             Self::Settings => ',',
+        }
+    }
+}
+
+/// Contextual heading over a run of related sidebar rows.
+///
+/// Groups follow the shortcut order (Cmd/Ctrl+1..9), so the digits read top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NavGroup {
+    /// Machines and what they expose.
+    Workspace,
+    /// VPN connections, split routing and DNS.
+    Network,
+    /// Who and what may act: approvals, secrets and remote control of devices.
+    Access,
+    /// Keeping the desktop and hosts current.
+    Maintenance,
+}
+
+impl NavGroup {
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "Workspace",
+            Self::Network => "Network",
+            Self::Access => "Access",
+            Self::Maintenance => "Maintenance",
         }
     }
 }
@@ -198,4 +240,36 @@ pub(crate) enum ConfirmAction {
     /// `fleet.converge.v1` with exactly this plan: the dialog previews it and confirming
     /// submits it unchanged.
     ConvergeFleet(Box<crate::fleet::FleetPlan>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NavGroup, Section};
+
+    /// Each group is one unbroken run of rows, so a heading never repeats and the
+    /// shortcut digits still read top to bottom.
+    #[test]
+    fn nav_groups_are_contiguous_in_shortcut_order() {
+        let mut seen: Vec<NavGroup> = Vec::new();
+        let mut last = None;
+        for section in Section::ALL {
+            let group = section.group();
+            if group != last
+                && let Some(g) = group
+            {
+                assert!(!seen.contains(&g), "{g:?} split by {section:?}");
+                seen.push(g);
+            }
+            last = group;
+        }
+        assert_eq!(
+            seen,
+            [
+                NavGroup::Workspace,
+                NavGroup::Network,
+                NavGroup::Access,
+                NavGroup::Maintenance
+            ]
+        );
+    }
 }

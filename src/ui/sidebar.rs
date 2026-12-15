@@ -3,6 +3,7 @@
 use rune::{El, Icon, Spring, SystemMaterial, col, el, icon, row, text};
 
 use crate::model::DaemonStatus;
+use crate::nav::NavGroup;
 use crate::platform::HostOs;
 use crate::prefs::AutoApproveMode;
 use crate::state::{AppState, Section, SettingsPane};
@@ -40,7 +41,8 @@ fn section_icon(section: Section) -> &'static Icon {
     }
 }
 
-fn section_group_label(label: &str, p: Paint) -> El {
+fn section_group_label(group: NavGroup, p: Paint) -> El {
+    let label = group.label();
     row()
         .w_full()
         .px(METRICS.gap_sm)
@@ -241,17 +243,18 @@ fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint
     item
 }
 
-/// Primary nav rows in order; `Some(label)` starts a labelled group before the row.
-const NAV: [(Option<&str>, Section); 9] = [
-    (None, Section::Overview),
-    (None, Section::Machines),
-    (None, Section::Sharing),
-    (Some("NETWORK"), Section::Vpn),
-    (None, Section::Routing),
-    (Some("TRUST"), Section::Operations),
-    (None, Section::Secrets),
-    (None, Section::Devices),
-    (Some("FLEET"), Section::Updates),
+/// Primary nav rows in shortcut order. Group headings come from [`Section::group`]; Settings
+/// is pinned to the footer instead.
+const NAV: [Section; 9] = [
+    Section::Overview,
+    Section::Machines,
+    Section::Sharing,
+    Section::Vpn,
+    Section::Routing,
+    Section::Operations,
+    Section::Secrets,
+    Section::Devices,
+    Section::Updates,
 ];
 
 /// Everything the primary nav draws: its region rebuilds only when this changes.
@@ -266,7 +269,7 @@ fn nav_model(state: &AppState, p: Paint) -> NavModel {
     NavModel {
         dark: p.dark,
         section: state.section,
-        badges: NAV.iter().map(|&(_, s)| nav_badge(state, s)).collect(),
+        badges: NAV.iter().map(|&s| nav_badge(state, s)).collect(),
     }
 }
 
@@ -278,10 +281,15 @@ fn primary_nav(model: &NavModel, p: Paint) -> El {
         .gap(METRICS.gap_xs)
         .grow(1.0)
         .min_h(0.0);
-    for (&(group, section), b) in NAV.iter().zip(&model.badges) {
-        if let Some(group) = group {
-            nav = nav.child(section_group_label(group, p));
+    let mut current: Option<NavGroup> = None;
+    for (&section, b) in NAV.iter().zip(&model.badges) {
+        let group = section.group();
+        if group != current
+            && let Some(g) = group
+        {
+            nav = nav.child(section_group_label(g, p));
         }
+        current = group;
         nav = nav.child(nav_item(section, model.section == section, b.as_ref(), p));
     }
     nav
@@ -394,11 +402,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     }
 
     let mode_caption = if state.backend.is_none() {
-        "Preview fixture".to_owned()
+        "Sample data (preview)".to_owned()
     } else if !state.is_live() {
-        "Cached read-only".to_owned()
+        "Saved data, read-only".to_owned()
     } else {
-        "Daemon connected".to_owned()
+        "Showing live data".to_owned()
     };
     footer = footer.child(text(mode_caption).font(p.k.ty.small).color(p.muted()));
 

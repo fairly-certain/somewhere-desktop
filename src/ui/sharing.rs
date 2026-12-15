@@ -1,4 +1,5 @@
-//! Dedicated Sharing view: fleet-wide active HTTPS shares and scoped agent browser grants.
+//! Dedicated Sharing view: fleet-wide shared links (HTTPS shares) and agent browser access
+//! (scoped agent browser grants).
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
@@ -26,12 +27,12 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .min_w(180.0)
                 .gap(2.0)
                 .child(
-                    text("Active HTTPS shares")
+                    text("Shared links")
                         .font(p.card_title())
                         .color(p.text()),
                 )
                 .child(
-                    text("Time-bounded Tailnet and public links exposing machine ports.")
+                    text("HTTPS links that open a port on one of your machines, on your tailnet or publicly. Each link expires.")
                         .font(p.k.ty.small)
                         .color(p.muted())
                         .wrap()
@@ -39,7 +40,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 ),
         )
         .child(neutral_badge(
-            &format_count(state.ingress_shares.len() as u64, "share", "shares"),
+            &format_count(state.ingress_shares.len() as u64, "link", "links"),
             p,
         ));
     if has_stale_shares {
@@ -78,7 +79,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .gap(METRICS.gap_sm)
                 .child(
                     text(
-                        "Nothing is shared right now. Open a machine's Access tab to share a port.",
+                        "Nothing is shared right now. To share a port, open a machine and choose its Access tab.",
                     )
                     .font(p.k.ty.ui)
                     .color(p.muted())
@@ -186,12 +187,12 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .min_w(180.0)
                 .gap(2.0)
                 .child(
-                    text("Scoped agent browser grants")
+                    text("Agent browser access")
                         .font(p.card_title())
                         .color(p.text()),
                 )
                 .child(
-                    text("Short-lived access grants issued to delegated agents.")
+                    text("Short-lived access that lets an agent working for you open a machine's page in a browser.")
                         .font(p.k.ty.small)
                         .color(p.muted())
                         .wrap()
@@ -230,7 +231,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     if state.ingress_grants.is_empty() {
         grants_card = grants_card.child(
-            text("No active agent grants.")
+            text("No agent has browser access right now.")
                 .font(p.k.ty.ui)
                 .color(p.muted()),
         );
@@ -249,7 +250,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 )
                 .child(neutral_badge(&g.agent_principal, p));
             if let Some(ref persona) = g.persona {
-                badges = badges.child(neutral_badge(&format!("persona:{persona}"), p));
+                badges = badges.child(neutral_badge(&format!("Persona: {persona}"), p));
             }
             if g.stale || expired {
                 badges = badges.child(status_pill(

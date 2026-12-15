@@ -4,6 +4,7 @@
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
+use crate::format::format_count;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, neutral_badge, readiness_card, status_pill};
@@ -21,9 +22,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(vpn_gateway::split_gateway_card(state, p))
         .child(vpn::rules_card(state, p))
         .child(readiness_card(
-            "DNS & routing health",
+            "DNS and routing checks",
             &state.vpn_readiness,
-            "Re-check routing",
+            "Check again",
             "vpn-readiness-check",
             |s: &mut AppState| {
                 s.submit_vpn_gateway_verify();
@@ -56,12 +57,12 @@ pub(crate) fn vpn_packs_card(state: &AppState, p: Paint) -> Option<El> {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Enrolled VPN packs")
+                            text("Organisation VPN packs")
                                 .font(p.card_title())
                                 .color(p.text()),
                         )
                         .child(
-                            text("Organisation packs supplying split-tunnel domain rules, profile templates, and recommended secret bindings.")
+                            text("Settings from your organisation: which domains go through the VPN, ready-made profiles and the secrets they need.")
                                 .font(p.k.ty.small)
                                 .color(p.muted())
                                 .wrap()
@@ -77,7 +78,7 @@ pub(crate) fn vpn_packs_card(state: &AppState, p: Paint) -> Option<El> {
 
     for (p_idx, pack) in state.vpn_packs.iter().enumerate() {
         let rules_summary = if pack.rules.is_empty() {
-            "No domain rules".into()
+            "No domain rules yet".into()
         } else {
             pack.rules
                 .iter()
@@ -96,9 +97,12 @@ pub(crate) fn vpn_packs_card(state: &AppState, p: Paint) -> Option<El> {
                     .flex_wrap()
                     .gap(METRICS.gap_sm)
                     .child(text(&pack.bundle).font(p.k.ty.mono).color(p.text()))
-                    .child(neutral_badge(&format!("{} rules", pack.rules.len()), p))
                     .child(neutral_badge(
-                        &format!("{} templates", pack.profiles.len()),
+                        &format_count(pack.rules.len() as u64, "domain rule", "domain rules"),
+                        p,
+                    ))
+                    .child(neutral_badge(
+                        &format_count(pack.profiles.len() as u64, "profile", "profiles"),
                         p,
                     )),
             )
