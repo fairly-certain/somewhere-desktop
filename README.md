@@ -183,7 +183,7 @@ See the [visible screen benchmark](docs/visible-screen-plan.md) for a view-only 
 ### Diagnose a screen attempt
 
 To see an existing Linux monitor from the Mac, open **Devices**, select
-**Monitor**, set **View Only** and choose **View Screen** on
+**Monitor**, turn off **Request mouse and keyboard control** and choose **View Screen** on
 the Linux peer. Sidecar creates a virtual display. If GNOME asks on Linux,
 select the monitor and choose **Share** promptly. The host waits up to 30
 seconds for approval and the viewer can time out sooner. A saved permission

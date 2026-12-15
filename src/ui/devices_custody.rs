@@ -592,7 +592,7 @@ mod tests {
         let mut rt = runtime(AppState::scene_devices_mixed());
         let tree = rt.a11y_json();
         assert!(tree.contains("Approve screen sharing on the other computer."));
-        assert!(tree.contains("Sidecar · Host reports ready"));
+        assert!(tree.contains("Extra display · Host reports ready"));
         click(
             &mut rt,
             "devices-peer-view-screen-01MAYBEPEER0000000000000000",

@@ -16,16 +16,29 @@ pub(crate) enum Section {
 }
 
 impl Section {
+    /// Visual order is independent of the existing keyboard shortcuts.
+    pub(crate) const PRIMARY: [Self; 9] = [
+        Self::Overview,
+        Self::Machines,
+        Self::Devices,
+        Self::Vpn,
+        Self::Routing,
+        Self::Sharing,
+        Self::Secrets,
+        Self::Operations,
+        Self::Updates,
+    ];
+
     #[cfg(test)]
     pub(crate) const ALL: &[Self] = &[
         Self::Overview,
         Self::Machines,
-        Self::Sharing,
+        Self::Devices,
         Self::Vpn,
         Self::Routing,
-        Self::Operations,
+        Self::Sharing,
         Self::Secrets,
-        Self::Devices,
+        Self::Operations,
         Self::Updates,
         Self::Settings,
     ];
@@ -83,7 +96,7 @@ impl Section {
                 "Connect password managers and point to secrets. Somewhere never stores secret values."
             }
             Self::Devices => {
-                "Use another computer's keyboard, mouse and screen, and choose who can control this one"
+                "View another screen, share your mouse and keyboard, or manage access to this computer"
             }
             Self::Updates => {
                 "Update this desktop and its host, and roll one release out across your machines"
@@ -100,10 +113,10 @@ impl Section {
     pub(crate) const fn group(self) -> Option<NavGroup> {
         match self {
             Self::Overview | Self::Settings => None,
-            Self::Machines | Self::Sharing => Some(NavGroup::Workspace),
+            Self::Machines | Self::Devices => Some(NavGroup::Workspace),
             Self::Vpn | Self::Routing => Some(NavGroup::Network),
-            Self::Operations | Self::Secrets | Self::Devices => Some(NavGroup::Access),
-            Self::Updates => Some(NavGroup::Maintenance),
+            Self::Sharing | Self::Secrets => Some(NavGroup::Access),
+            Self::Operations | Self::Updates => Some(NavGroup::System),
         }
     }
 
@@ -126,17 +139,17 @@ impl Section {
 
 /// Contextual heading over a run of related sidebar rows.
 ///
-/// Groups follow the shortcut order (Cmd/Ctrl+1..9), so the digits read top to bottom.
+/// Keep shortcut bindings stable when regrouping sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum NavGroup {
-    /// Machines and what they expose.
+    /// Machines and computers.
     Workspace,
     /// VPN connections, split routing and DNS.
     Network,
-    /// Who and what may act: approvals, secrets and remote control of devices.
+    /// Shared links and credentials.
     Access,
-    /// Keeping the desktop and hosts current.
-    Maintenance,
+    /// Activity, approvals and updates.
+    System,
 }
 
 impl NavGroup {
@@ -146,7 +159,7 @@ impl NavGroup {
             Self::Workspace => "Workspace",
             Self::Network => "Network",
             Self::Access => "Access",
-            Self::Maintenance => "Maintenance",
+            Self::System => "System",
         }
     }
 }
@@ -246,13 +259,13 @@ pub(crate) enum ConfirmAction {
 mod tests {
     use super::{NavGroup, Section};
 
-    /// Each group is one unbroken run of rows, so a heading never repeats and the
-    /// shortcut digits still read top to bottom.
+    /// Each group is one unbroken run of rows, so a heading never repeats.
     #[test]
-    fn nav_groups_are_contiguous_in_shortcut_order() {
+    fn nav_groups_are_contiguous_in_visual_order() {
         let mut seen: Vec<NavGroup> = Vec::new();
         let mut last = None;
-        for section in Section::ALL {
+        assert_eq!(Section::PRIMARY, &Section::ALL[..Section::ALL.len() - 1]);
+        for section in Section::PRIMARY {
             let group = section.group();
             if group != last
                 && let Some(g) = group
@@ -268,7 +281,7 @@ mod tests {
                 NavGroup::Workspace,
                 NavGroup::Network,
                 NavGroup::Access,
-                NavGroup::Maintenance
+                NavGroup::System
             ]
         );
     }

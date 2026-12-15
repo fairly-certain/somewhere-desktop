@@ -481,9 +481,9 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .flex_wrap()
         .gap(METRICS.gap_xs)
         .child(telemetry_item("Resolution", res_value, p))
-        .child(telemetry_item("Session FPS", fps_value, p))
+        .child(telemetry_item("Frame rate", fps_value, p))
         .child(telemetry_item("Bitrate", bitrate_value, p))
-        .child(telemetry_item("Control RTT", rtt_value, p))
+        .child(telemetry_item("Input round trip", rtt_value, p))
         .children(
             receiver
                 .filter(|h| h.needs_keyframe == Some(true))
@@ -637,7 +637,7 @@ pub(crate) fn peer_screen_actions(
         };
         let detail = match mode {
             SourceMode::PhysicalDisplay => format!("Monitor · {reason}"),
-            SourceMode::VirtualDisplay => format!("Sidecar · {reason}"),
+            SourceMode::VirtualDisplay => format!("Extra display · {reason}"),
             SourceMode::Auto => match decision.observed.map(|row| row.mode) {
                 Some(plugged_in_protocol::SourceMode::Virtual) => {
                     format!("Auto (Sidecar) · {reason}")

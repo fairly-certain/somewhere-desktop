@@ -111,32 +111,21 @@ pub(crate) fn dispatch_screen_start(
 /// Compact pre-start toggle button switching new screen sessions between Interactive and View-Only.
 #[must_use]
 pub(crate) fn screen_mode_request_toggle(state: &AppState, p: Paint) -> El {
-    let interactive = state.devices.screen_interactive_requested;
-    let label = if interactive {
-        "Request Control"
-    } else {
-        "View Only"
-    };
-    Button::new(label)
-        .variant(if interactive {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Neutral
-        })
-        .on_press(|s: &mut AppState| {
+    super::shared::labelled_switch(
+        "devices-screen-request-interactive-toggle",
+        "Request mouse and keyboard control",
+        state.devices.screen_interactive_requested,
+        false,
+        |s| {
             s.devices.screen_interactive_requested = !s.devices.screen_interactive_requested;
-            let msg = if s.devices.screen_interactive_requested {
-                "New screen sessions will request interactive remote control"
+            s.set_toast(if s.devices.screen_interactive_requested {
+                "New sessions will request mouse and keyboard control"
             } else {
-                "New screen sessions will open view-only"
-            };
-            s.set_toast(msg);
-        })
-        .build(p.k)
-        .key("devices-screen-request-interactive-toggle")
-        .label(format!(
-            "New screens: {label}. Switch between viewing and requesting control"
-        ))
+                "New sessions will open view-only"
+            });
+        },
+        p,
+    )
 }
 
 /// Live header button inside `screen_viewer_card` to pause/resume interactive control or upgrade

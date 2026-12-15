@@ -48,7 +48,13 @@ fn section_group_label(group: NavGroup, p: Paint) -> El {
         .px(METRICS.gap_sm)
         .pt(METRICS.gap_sm)
         .pb(2.0)
-        .child(text(label).font(p.k.ty.small_medium).color(p.muted()))
+        .child(
+            text(label)
+                .role("heading")
+                .level(2)
+                .font(p.k.ty.small_medium)
+                .color(p.muted()),
+        )
 }
 
 /// Semantic tone of a nav badge; resolved to colours only when drawn.
@@ -145,7 +151,7 @@ fn nav_badge(state: &AppState, section: Section) -> Option<NavBadge> {
         Section::Vpn => vpn_status_badge(state),
         Section::Routing if !state.vpn_gateway.findings.is_empty() => {
             if state.is_live() {
-                badge("Drift", Tone::Warning, Some("split DNS drift"))
+                badge("Check", Tone::Warning, Some("split DNS drift"))
             } else {
                 badge("Cached", Tone::Neutral, Some("cached routing state"))
             }
@@ -169,7 +175,7 @@ fn nav_badge(state: &AppState, section: Section) -> Option<NavBadge> {
             if state.devices.is_remote_focus() {
                 badge("Remote", Tone::Info, Some("remote focus active"))
             } else {
-                badge("Link", Tone::Success, Some("peer linked"))
+                badge("Linked", Tone::Success, Some("peer linked"))
             }
         }
         Section::Updates => sidebar_update::nav_badge(state).and_then(|(label, urgent)| {
@@ -181,8 +187,16 @@ fn nav_badge(state: &AppState, section: Section) -> Option<NavBadge> {
 }
 
 fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint) -> El {
-    let fill = if selected { p.bg_panel() } else { p.bg_shell() };
-    let border = if selected { p.border() } else { p.bg_shell() };
+    let fill = if selected {
+        p.bg_panel()
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let border = if selected {
+        p.border()
+    } else {
+        rune::Color::TRANSPARENT
+    };
     let label_color = if selected { p.text() } else { p.muted() };
     let font = if selected {
         p.k.ty.ui_medium
@@ -243,20 +257,6 @@ fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint
     item
 }
 
-/// Primary nav rows in shortcut order. Group headings come from [`Section::group`]; Settings
-/// is pinned to the footer instead.
-const NAV: [Section; 9] = [
-    Section::Overview,
-    Section::Machines,
-    Section::Sharing,
-    Section::Vpn,
-    Section::Routing,
-    Section::Operations,
-    Section::Secrets,
-    Section::Devices,
-    Section::Updates,
-];
-
 /// Everything the primary nav draws: its region rebuilds only when this changes.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NavModel {
@@ -269,7 +269,10 @@ fn nav_model(state: &AppState, p: Paint) -> NavModel {
     NavModel {
         dark: p.dark,
         section: state.section,
-        badges: NAV.iter().map(|&s| nav_badge(state, s)).collect(),
+        badges: Section::PRIMARY
+            .iter()
+            .map(|&s| nav_badge(state, s))
+            .collect(),
     }
 }
 
@@ -277,12 +280,13 @@ fn primary_nav(model: &NavModel, p: Paint) -> El {
     let mut nav = col()
         .role("navigation")
         .label("Primary navigation")
+        .scroll(rune::ScrollSpec::default())
         .w_full()
         .gap(METRICS.gap_xs)
         .grow(1.0)
         .min_h(0.0);
     let mut current: Option<NavGroup> = None;
-    for (&section, b) in NAV.iter().zip(&model.badges) {
+    for (&section, b) in Section::PRIMARY.iter().zip(&model.badges) {
         let group = section.group();
         if group != current
             && let Some(g) = group
