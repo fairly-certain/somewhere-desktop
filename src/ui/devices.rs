@@ -3,7 +3,7 @@
 //! and bounded engine log tail).
 
 use plugged_in_protocol::{Edge, PermissionKind};
-use rune::{El, col, row, text};
+use rune::{El, LiveRegion, col, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
@@ -22,10 +22,66 @@ use crate::ui::devices_screen::{
 use crate::ui::devices_screen_input::screen_mode_request_toggle;
 use crate::ui::shared::{card, kv_row, neutral_badge, status_pill};
 
+/// Smallest width of a latency tile before the row wraps it onto its own line.
+const METRIC_TILE_MIN_W: f32 = 160.0;
+/// Width bounds shared with the View Screen and Sidecar Display groups so every
+/// peer action lines up as button-over-caption columns.
+const ACTION_GROUP_MIN_W: f32 = 160.0;
+const ACTION_GROUP_MAX_W: f32 = 230.0;
+/// Text column floor before an inline button wraps below it.
+const WRAP_TEXT_MIN_W: f32 = 220.0;
+
+/// One peer action: its control on top and a one-line caption below, matching
+/// the View Screen and Sidecar Display groups.
+fn action_group(control: El, caption: String, key: String, blocked: bool, p: Paint) -> El {
+    col()
+        .gap(METRICS.gap_xs)
+        .min_w(ACTION_GROUP_MIN_W)
+        .max_w(ACTION_GROUP_MAX_W)
+        .child(control)
+        .child(
+            text(caption)
+                .key(key)
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .font(p.k.ty.small)
+                .color(if blocked {
+                    p.warning_colors().fg
+                } else {
+                    p.muted()
+                })
+                .wrap()
+                .w_full(),
+        )
+}
+
+/// Why Share Mouse is unavailable for this peer, or `None` when it can start.
+fn share_block_reason(state: &AppState, peer: &FederatedDevicePeer) -> Option<&'static str> {
+    if state.devices.scene_preview {
+        return state
+            .devices
+            .sharing_busy
+            .then_some("Another request is running");
+    }
+    if state.devices.sharing_busy {
+        Some("Another request is running")
+    } else if !state.devices.local_agent_running {
+        Some("Start Plugged-In Agent on this computer first")
+    } else if !peer.reachable {
+        Some("Peer is offline")
+    } else if peer.readiness == "needs_consent" {
+        Some("Peer needs permission first")
+    } else if peer.readiness != "ready" {
+        Some("Peer is not ready yet")
+    } else {
+        None
+    }
+}
+
 fn metric_tile(label: &str, value: String, detail: &str, p: Paint) -> El {
     col()
         .grow(1.0)
-        .min_w(0.0)
+        .min_w(METRIC_TILE_MIN_W)
         .padding(METRICS.gap_sm)
         .gap(METRICS.gap_xs)
         .radius(p.k.radius.sm)
@@ -56,7 +112,7 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
         ("Offline", p.warning_colors())
     };
 
-    let mut edge_row = row().gap(METRICS.gap_xs).items_center();
+    let mut edge_row = row().gap(METRICS.gap_xs).items_center().flex_wrap();
     for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
         let peer_id = peer.daemon.clone();
         let edge_label = format!("Set {} edge to {edge:?}", peer.display_name);
@@ -111,9 +167,7 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
         let peer_id = peer.daemon.clone();
         let peer_name = peer.display_name.clone();
         let btn_text = format!("Share Mouse with {}", peer.display_name);
-        let peer_ready = peer.reachable && peer.readiness == "ready";
-        let can_share = !state.devices.sharing_busy
-            && ((state.devices.local_agent_running && peer_ready) || state.devices.scene_preview);
+        let can_share = share_block_reason(state, peer).is_none();
         Button::new(btn_text.clone())
             .variant(ButtonVariant::Contrast)
             .disabled(!can_share)
@@ -142,36 +196,54 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
             .label(btn_text)
     };
 
-    let subtitle = if let Some(ref err) = peer.error {
-        format!("{} · {} · {err}", peer.os, peer.form_factor)
-    } else if let Some(running_edge) = active_edge {
-        if running_edge == selected_edge {
-            format!(
-                "{} · {} · active on {running_edge:?} edge",
-                peer.os, peer.form_factor
-            )
-        } else {
-            format!(
-                "{} · {} · active on {running_edge:?} edge (next share: {selected_edge:?})",
-                peer.os, peer.form_factor
-            )
-        }
-    } else {
-        format!(
-            "{} · {} · cross {selected_edge:?} edge to enter {}",
-            peer.os, peer.form_factor, peer.display_name
-        )
+    let subtitle = match peer.error {
+        Some(ref err) => format!("{} · {} · {err}", peer.os, peer.form_factor),
+        None => format!("{} · {}", peer.os, peer.form_factor),
     };
+
+    // Share Mouse mirrors the screen groups: button on top, state or block reason below.
+    let share_block = if is_active_peer {
+        None
+    } else {
+        share_block_reason(state, peer)
+    };
+    let share_caption = match (active_edge, share_block) {
+        (Some(running), _) if running == selected_edge => {
+            format!("Mouse & keyboard · Active on {running:?} edge")
+        }
+        (Some(running), _) => {
+            format!("Mouse & keyboard · Active on {running:?} edge, next share {selected_edge:?}")
+        }
+        (None, Some(reason)) => format!("Mouse & keyboard · {reason}"),
+        (None, None) => format!("Mouse & keyboard · Cross the {selected_edge:?} edge to enter"),
+    };
+    let share_group = action_group(
+        action_btn,
+        share_caption,
+        format!("devices-peer-share-reason-{}", peer.daemon),
+        share_block.is_some(),
+        p,
+    );
+    let edge_group = col().gap(METRICS.gap_xs).child(edge_row).child(
+        text(format!("Screen edge that leads to {}", peer.display_name))
+            .font(p.k.ty.small)
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+    );
 
     let mut title_row = row()
         .w_full()
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             text(&peer.display_name)
                 .font(p.card_title())
                 .color(p.text())
-                .grow(1.0),
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
         )
         .child(neutral_badge(&peer.os, p))
         .child(peer_route_badge(peer, p));
@@ -207,15 +279,18 @@ fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
     if let Some(hints) = peer_remediation_section(state, peer, p) {
         peer_col = peer_col.child(hints);
     }
+    // Top-align every group so the three buttons share one baseline even when
+    // a caption wraps to two lines.
     peer_col.child(
         row()
+            .key(format!("devices-peer-actions-{}", peer.daemon))
             .w_full()
-            .items_center()
+            .items_start()
             .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(peer_screen_actions(state, peer, p))
-            .child(action_btn)
-            .child(edge_row),
+            .child(share_group)
+            .child(edge_group),
     )
 }
 
@@ -254,12 +329,15 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
     let mut status_header = row()
         .w_full()
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             text("Plugged-In Device Fabric")
                 .font(p.card_title())
                 .color(p.text())
-                .grow(1.0),
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
         )
         .child(
             status_pill(status_label, status_colors, p)
@@ -290,14 +368,19 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
         .key("devices-status")
         .child(status_header)
         .child(
-            text("1-click mouse & keyboard sharing coordinated over Somewhere Tailscale federation via your single-owner Plugged-In Agent. Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local).")
+            text("1-click mouse & keyboard sharing coordinated over Somewhere Tailscale federation via your single-owner Plugged-In Agent.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
                 .w_full(),
         )
         .child(kv_row("Local seat", &state.devices.local_host_name, p))
-        .child(kv_row("Active link", &active_summary, p));
+        .child(kv_row("Active link", &active_summary, p))
+        .child(kv_row(
+            "Hotkeys",
+            "Ctrl+Opt+Shift+S remote · Ctrl+Opt+Shift+Esc local",
+            p,
+        ));
 
     if !state.capabilities.plugged_in {
         status_card = status_card.child(
@@ -330,6 +413,7 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
                     .key("devices-accessibility-banner")
                     .w_full()
                     .items_center()
+                    .flex_wrap()
                     .gap(METRICS.gap_sm)
                     .padding(METRICS.gap_sm)
                     .radius(p.k.radius.sm)
@@ -343,7 +427,8 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
                         .font(p.k.ty.small)
                         .color(warn.fg)
                         .wrap()
-                        .grow(1.0),
+                        .grow(1.0)
+                        .min_w(WRAP_TEXT_MIN_W),
                     )
                     .child(
                         Button::new("Grant & Open Settings")
@@ -368,6 +453,7 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
             .w_full()
             .gap(METRICS.gap_sm)
             .items_center()
+            .flex_wrap()
             .child(
                 Button::new(toggle_label)
                     .variant(if remote_focus {
@@ -437,10 +523,22 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
             .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
-                text("Federated Devices (Tailscale)")
-                    .font(p.card_title())
-                    .color(p.text())
-                    .grow(1.0),
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text("Federated Devices (Tailscale)")
+                            .font(p.card_title())
+                            .color(p.text())
+                            .wrap()
+                            .min_w(0.0),
+                    )
+                    .child(neutral_badge(
+                        &format!("{} peer(s)", state.devices.federated_peers.len()),
+                        p,
+                    )),
             )
             .children({
                 #[cfg(all(target_os = "linux", feature = "plugged-in-live"))]
@@ -495,11 +593,7 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
                     None::<El>
                 }
             })
-            .child(screen_mode_request_toggle(state, p))
-            .child(neutral_badge(
-                &format!("{} peer(s)", state.devices.federated_peers.len()),
-                p,
-            )),
+            .child(screen_mode_request_toggle(state, p)),
     );
     if state.devices.federated_peers.is_empty() {
         peers_card = peers_card.child(
@@ -525,6 +619,7 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
     };
     let metrics_row = row()
         .w_full()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(metric_tile(
             "Wakeup + Send",
@@ -552,7 +647,14 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
             p,
         ));
 
-    let mut log_card = card(p).child(text("Agent Log Tail").font(p.card_title()).color(p.text()));
+    let metrics_card = card(p)
+        .key("devices-metrics")
+        .child(text("Sharing Latency").font(p.card_title()).color(p.text()))
+        .child(metrics_row);
+
+    let mut log_card = card(p)
+        .key("devices-log")
+        .child(text("Agent Log Tail").font(p.card_title()).color(p.text()));
     if state.devices.log_tail.is_empty() {
         log_card = log_card.child(
             text("No agent log lines recorded yet.")
@@ -604,5 +706,5 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
         }
         root = root.child(permissions_card(state, p));
     }
-    root.child(metrics_row).child(log_card)
+    root.child(metrics_card).child(log_card)
 }

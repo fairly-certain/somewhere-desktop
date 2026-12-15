@@ -85,6 +85,7 @@ pub(crate) fn local_draining_controls(state: &AppState, p: Paint) -> Option<El> 
         row()
             .key("devices-local-draining")
             .items_center()
+            .flex_wrap()
             .gap(METRICS.gap_xs)
             .child(
                 draining_badge(p)
@@ -130,6 +131,7 @@ pub(crate) fn peer_remediation_section(
     let header = row()
         .w_full()
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             text(&top.title)

@@ -10,6 +10,9 @@ use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
+/// Text column floor before a row's Grant button wraps below its description.
+const DETAIL_MIN_W: f32 = 220.0;
+
 pub(crate) fn dispatch_permission(s: &mut AppState, kind: PermissionKind) {
     if let Some(worker) = &s.backend {
         worker.send(BackendCommand::DevicePermission {
@@ -37,6 +40,7 @@ fn permission_row(entry: &PermissionEntry, agent_unprobed: bool, p: Paint) -> El
     let mut header = row()
         .w_full()
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_xs)
         .child(text(entry.title()).font(p.k.ty.ui).color(p.text()))
         .child(
@@ -52,19 +56,25 @@ fn permission_row(entry: &PermissionEntry, agent_unprobed: bool, p: Paint) -> El
         .key(format!("devices-perm-row-{}", kind.key()))
         .w_full()
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .padding(METRICS.gap_sm)
         .radius(p.k.radius.sm)
         .fill(p.bg_panel())
         .border(1.0, p.border())
         .child(
-            col().grow(1.0).min_w(0.0).gap(2.0).child(header).child(
-                text(&entry.detail)
-                    .font(p.k.ty.small)
-                    .color(p.muted())
-                    .wrap()
-                    .w_full(),
-            ),
+            col()
+                .grow(1.0)
+                .min_w(DETAIL_MIN_W)
+                .gap(METRICS.gap_xs)
+                .child(header)
+                .child(
+                    text(&entry.detail)
+                        .font(p.k.ty.small)
+                        .color(p.muted())
+                        .wrap()
+                        .w_full(),
+                ),
         );
 
     if entry.status.is_missing() {
@@ -110,12 +120,15 @@ pub(crate) fn permissions_card(state: &AppState, p: Paint) -> El {
             row()
                 .w_full()
                 .items_center()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
                     text("System Permissions")
                         .font(p.card_title())
                         .color(p.text())
-                        .grow(1.0),
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(neutral_badge(&report.responsible_app, p)),
         )
@@ -133,8 +146,9 @@ pub(crate) fn permissions_card(state: &AppState, p: Paint) -> El {
         .child(
             row()
                 .w_full()
-                .gap(METRICS.gap_xs)
+                .gap(METRICS.gap_sm)
                 .items_center()
+                .flex_wrap()
                 .child(
                     Button::new("Refresh")
                         .variant(ButtonVariant::Neutral)
