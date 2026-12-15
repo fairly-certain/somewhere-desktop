@@ -135,41 +135,34 @@ impl Paint {
         rune_theme_opencode::scale("amber", self.dark, 9)
     }
 
+    // Rune mixes in linear light. Cap the luminance of light-mode status ink
+    // without changing the hue or washing out the background and border.
+    fn status(self, mut colors: StateColors) -> StateColors {
+        let luminance = colors.fg.luminance();
+        if !self.dark && luminance > 0.13 {
+            colors.fg = colors.fg.mix(Color::BLACK, 1.0 - 0.13 / luminance);
+        }
+        colors
+    }
+
     #[must_use]
     pub(crate) fn success_colors(self) -> StateColors {
-        let mut c = self.k.c.success;
-        // Strengthen light-theme pill foreground from ~3.97:1 to >5.5:1 (WCAG 2.2 AA 4.5:1).
-        if !self.dark {
-            c.fg = c.fg.mix(Color::BLACK, 0.35);
-        }
-        c
+        self.status(self.k.c.success)
     }
 
     #[must_use]
     pub(crate) fn warning_colors(self) -> StateColors {
-        let mut c = self.k.c.warning;
-        if !self.dark {
-            c.fg = c.fg.mix(Color::BLACK, 0.25);
-        }
-        c
+        self.status(self.k.c.warning)
     }
 
     #[must_use]
     pub(crate) fn danger_colors(self) -> StateColors {
-        let mut c = self.k.c.danger;
-        if !self.dark {
-            c.fg = c.fg.mix(Color::BLACK, 0.20);
-        }
-        c
+        self.status(self.k.c.danger)
     }
 
     #[must_use]
     pub(crate) fn info_colors(self) -> StateColors {
-        let mut c = self.k.c.info;
-        if !self.dark {
-            c.fg = c.fg.mix(Color::BLACK, 0.20);
-        }
-        c
+        self.status(self.k.c.info)
     }
 
     /// Distinct top-level page heading (H1, 20 / 26).
@@ -204,5 +197,34 @@ impl Paint {
     #[must_use]
     pub(crate) fn field_label(self) -> TextStyle {
         self.k.ty.small_medium.lh(16.0)
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_text_has_contrast_on_cards_and_tinted_badges() {
+        for dark in [false, true] {
+            let p = Paint::new(dark);
+            for colors in [
+                p.success_colors(),
+                p.warning_colors(),
+                p.danger_colors(),
+                p.info_colors(),
+            ] {
+                for base in [p.bg_panel(), p.bg_subtle()] {
+                    let bg = base.mix(colors.bg, colors.bg.a).luminance();
+                    let fg = colors.fg.luminance();
+                    let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                    assert!(
+                        ratio >= 4.5,
+                        "dark={dark}, ink={}, contrast={ratio}",
+                        colors.fg.hex()
+                    );
+                }
+            }
+        }
     }
 }
