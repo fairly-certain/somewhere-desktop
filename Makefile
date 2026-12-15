@@ -25,6 +25,8 @@ test:
 
 pins:
 	python3 scripts/check-rune-pins.py
+	python3 scripts/check-plugged-in-pins.py --self-test
+	python3 scripts/check-plugged-in-pins.py
 
 tokens:
 	python3 scripts/check-design-tokens.py
