@@ -61,6 +61,7 @@ pub(super) fn run_worker(
         if !presleep_woke && let Some(core) = core_slot.get() {
             presleep_woke = true;
             device_worker.enqueue_presleep(Arc::clone(core), "wake", "desktop-active");
+            drop(urgent.screens.set(device_worker.screen_queue()));
             device_worker.enqueue_refresh(Arc::clone(core));
             device_worker.network.check(core);
         }
@@ -136,6 +137,7 @@ pub(super) fn run_worker(
         };
 
         op_subs.retain(|sub| sub.is_active());
+        let barrier = cmd.orders_screen_start();
         match cmd {
             BackendCommand::ScheduleToastExpiry { seq } => {
                 toast_expiry = Some((seq, now_monotonic() + Duration::from_millis(2500)));
@@ -516,7 +518,8 @@ pub(super) fn run_worker(
                 if let Some(core) =
                     ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {
-                    device_worker.enqueue_screen_start(
+                    device_worker.screen_queue().send(
+                        &urgent,
                         Arc::clone(&core),
                         peer,
                         peer_label,
@@ -555,6 +558,11 @@ pub(super) fn run_worker(
                 super::updates::handle(cmd, cx);
             }
             BackendCommand::Shutdown => break,
+        }
+        if barrier {
+            urgent
+                .screen_barriers
+                .fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
     }
 

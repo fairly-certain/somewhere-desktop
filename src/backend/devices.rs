@@ -100,6 +100,39 @@ enum DeviceTask {
     Shutdown,
 }
 
+// A warmed viewer can use the existing serial device queue directly. Publish
+// only after the startup wake has been queued. Never keep a worker alive from
+// the UI or run DeviceWorker::drop there.
+pub(super) struct ScreenQueue(Weak<mpsc::Sender<DeviceTask>>);
+
+impl ScreenQueue {
+    pub(super) fn send(
+        &self,
+        urgent: &Urgent,
+        core: Arc<Core>,
+        peer: String,
+        peer_label: String,
+        attempt: Arc<Attempt>,
+    ) -> bool {
+        attempt.backend_received();
+        attempt.device_queued();
+        if self.0.upgrade().is_some_and(|tx| {
+            tx.send(DeviceTask::ScreenStart {
+                core,
+                peer,
+                peer_label,
+                attempt: attempt.clone(),
+            })
+            .is_ok()
+        }) {
+            true
+        } else {
+            super::worker::start_unavailable(&urgent.app, attempt);
+            false
+        }
+    }
+}
+
 pub(super) struct DeviceWorker {
     pub(super) urgent: Arc<Urgent>,
     pub(super) network: super::network::Observer,
@@ -186,26 +219,8 @@ impl DeviceWorker {
         drop(self.tx.send(DeviceTask::Permission { core, kind }));
     }
 
-    pub(super) fn enqueue_screen_start(
-        &self,
-        core: Arc<Core>,
-        peer: String,
-        peer_label: String,
-        attempt: Arc<Attempt>,
-    ) {
-        attempt.device_queued();
-        if self
-            .tx
-            .send(DeviceTask::ScreenStart {
-                core,
-                peer,
-                peer_label,
-                attempt: attempt.clone(),
-            })
-            .is_err()
-        {
-            super::worker::start_unavailable(&self.urgent.app, attempt);
-        }
+    pub(super) fn screen_queue(&self) -> ScreenQueue {
+        ScreenQueue(Arc::downgrade(&self.tx))
     }
 
     pub(super) fn enqueue_screen_force_keyframe(&self) {
@@ -245,7 +260,7 @@ impl DeviceWorker {
 
 impl Drop for DeviceWorker {
     fn drop(&mut self) {
-        self.urgent.stop(None, None);
+        self.urgent.close();
         drop(self.tx.send(DeviceTask::Shutdown));
         if let Some(handle) = self.handle.take()
             && handle.is_finished()
@@ -923,9 +938,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn closing_backend_cancels_pending_and_rejects_late_starts() {
+        let (backend, queue) = test_backend();
+        let start = |attempt| BackendCommand::DeviceScreenStart {
+            peer: "peer".into(),
+            peer_label: "Peer".into(),
+            attempt,
+        };
+        let pending = Arc::new(Attempt::new("display".into(), false));
+        assert!(backend.send(start(pending.clone())));
+        backend.shutdown_bounded();
+        assert!(pending.cancelled());
+        let late = Arc::new(Attempt::new("display".into(), false));
+        assert!(!backend.send(start(late.clone())));
+        assert!(late.cancelled());
+        assert_eq!(late.outcome(), Some("cancelled"));
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(BackendCommand::DeviceScreenStart { .. })
+        ));
+        assert!(matches!(queue.try_recv(), Ok(BackendCommand::Shutdown)));
+        assert!(queue.try_recv().is_err());
+    }
+
     #[cfg(unix)]
     #[test]
-    fn screen_start_reaches_worker_while_device_poll_is_blocked() {
+    fn warm_screen_start_bypasses_blocked_backend_and_device_poll() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("s");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -935,7 +974,7 @@ mod tests {
             &dir.path().join("db"),
         ))
         .unwrap();
-        let (backend, _queue) = test_backend();
+        let (backend, queue) = test_backend();
         let urgent = &backend._owner.urgent;
         assert!(urgent.core.set(core.clone()).is_ok());
         let devices = DeviceWorker::start(
@@ -953,7 +992,13 @@ mod tests {
         let attempt = Arc::new(Attempt::new("display".into(), false));
         // No GPU surface. Reaching the ordinary failure path proves the
         // connection worker ran without the held socket being answered.
-        devices.enqueue_screen_start(core, "peer".into(), "Peer".into(), attempt.clone());
+        assert!(urgent.screens.set(devices.screen_queue()).is_ok());
+        assert!(backend.send(BackendCommand::ProbeAndRefresh));
+        assert!(backend.send(BackendCommand::DeviceScreenStart {
+            peer: "peer".into(),
+            peer_label: "Peer".into(),
+            attempt: attempt.clone(),
+        }));
         let deadline = now_monotonic() + Duration::from_secs(2);
         while attempt.outcome().is_none() && now_monotonic() < deadline {
             std::thread::yield_now();
@@ -961,6 +1006,35 @@ mod tests {
         assert_eq!(attempt.outcome(), Some("start_failed"));
         assert!(attempt.milestones().worker_us.is_some());
         assert!(attempt.milestones().request_us.is_none());
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(BackendCommand::ProbeAndRefresh)
+        ));
+        assert!(queue.try_recv().is_err());
+
+        // Conversely a queued revocation must run first, even on a warm core.
+        assert!(
+            backend.send(BackendCommand::DeviceSeat(SeatCommand::Revoke {
+                grant_id: "grant".into(),
+            }))
+        );
+        let pending = Arc::new(Attempt::new("display".into(), false));
+        assert!(backend.send(BackendCommand::DeviceScreenStart {
+            peer: "peer".into(),
+            peer_label: "Peer".into(),
+            attempt: pending.clone(),
+        }));
+        assert!(backend.send(BackendCommand::DeviceScreenCancel(pending.clone())));
+        assert!(pending.cancelled());
+        assert!(pending.milestones().queued_us.is_none());
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(BackendCommand::DeviceSeat(_))
+        ));
+        assert!(matches!(
+            queue.try_recv(),
+            Ok(BackendCommand::DeviceScreenStart { .. })
+        ));
         drop(blocked);
     }
 

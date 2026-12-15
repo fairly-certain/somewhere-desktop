@@ -152,6 +152,26 @@ pub(crate) enum BackendCommand {
     Shutdown,
 }
 
+impl BackendCommand {
+    // These UI commands must retain FIFO order with View Screen. They are
+    // submitted only by BackendHandle and released after worker dispatch.
+    fn orders_screen_start(&self) -> bool {
+        matches!(
+            self,
+            Self::DeviceSeat(_)
+                | Self::DevicePresleep { .. }
+                | Self::DeviceShare { .. }
+                | Self::DeviceStop { .. }
+                | Self::DeviceFocus { .. }
+                | Self::DevicePermission { .. }
+                | Self::SaveHostConfig { .. }
+                | Self::SaveApprovals { .. }
+                | Self::ConnectDevice(..)
+                | Self::ReauthTailscale
+        )
+    }
+}
+
 /// Cloneable UI-to-worker handle held inside `AppState`.
 ///
 /// The worker thread is owned by `WorkerOwner` (kept alive until the last handle drops, when
@@ -171,7 +191,7 @@ struct WorkerOwner {
 
 impl Drop for WorkerOwner {
     fn drop(&mut self) {
-        self.urgent.stop(None, None);
+        self.urgent.close();
         drop(self.tx.send(BackendCommand::Shutdown));
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
             && handle.is_finished()
@@ -221,10 +241,36 @@ impl BackendHandle {
             BackendCommand::DeviceScreenStop { peer, session_id } => urgent.stop(peer, session_id),
             BackendCommand::DeviceSeat(SeatCommand::Lockdown { locked }) => urgent.lockdown(locked),
             cmd => {
-                if let BackendCommand::DeviceScreenStart { peer, attempt, .. } = &cmd {
-                    urgent.register(peer.clone(), attempt);
+                use std::sync::atomic::Ordering;
+                if let BackendCommand::DeviceScreenStart {
+                    peer,
+                    peer_label,
+                    attempt,
+                } = &cmd
+                {
+                    if !urgent.register(peer.clone(), attempt) {
+                        worker::start_unavailable(&urgent.app, attempt.clone());
+                        return false;
+                    }
+                    if let (Some(queue), Some(core)) = (urgent.screens.get(), urgent.core.get())
+                        && urgent.screen_barriers.load(Ordering::Acquire) == 0
+                    {
+                        return queue.send(
+                            urgent,
+                            core.clone(),
+                            peer.clone(),
+                            peer_label.clone(),
+                            attempt.clone(),
+                        );
+                    }
+                }
+                if cmd.orders_screen_start() {
+                    urgent.screen_barriers.fetch_add(1, Ordering::Release);
                 }
                 if let Err(mpsc::SendError(failed)) = self.tx.send(cmd) {
+                    if failed.orders_screen_start() {
+                        urgent.screen_barriers.fetch_sub(1, Ordering::Release);
+                    }
                     match failed {
                         BackendCommand::DeviceScreenStart { attempt, .. } => {
                             worker::start_unavailable(&urgent.app, attempt)
@@ -257,7 +303,7 @@ impl BackendHandle {
     /// `ReleaseAll` + `CONNECTION_CLOSE` cleanly before process exit.
     pub(crate) fn shutdown_bounded(&self) {
         let deadline = worker::now_monotonic() + std::time::Duration::from_millis(800);
-        self._owner.urgent.stop(None, None);
+        self._owner.urgent.close();
         drop(self.tx.send(BackendCommand::Shutdown));
         if let Some(done_rx) = self
             ._owner

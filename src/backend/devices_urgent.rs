@@ -285,6 +285,7 @@ impl ActiveView {
 
 #[derive(Default)]
 pub(super) struct Slots {
+    closing: bool,
     pub(super) pending: Option<(String, Weak<Attempt>, Option<String>)>,
     // Only the serial DeviceWorker can be between grant publication and install.
     stopped_before_install: Option<u64>,
@@ -299,6 +300,8 @@ pub(super) struct Slots {
 pub(super) struct Urgent {
     pub(super) app: AppHandle<AppState>,
     pub(super) core: OnceLock<Arc<Core>>,
+    pub(super) screens: OnceLock<super::devices::ScreenQueue>,
+    pub(super) screen_barriers: std::sync::atomic::AtomicUsize,
     pub(super) slots: Arc<Mutex<Slots>>,
     pub(super) pool: UrgentPool,
     pub(super) retirement: Retirement,
@@ -319,6 +322,8 @@ impl Urgent {
         Self {
             app,
             core: OnceLock::new(),
+            screens: OnceLock::new(),
+            screen_barriers: Default::default(),
             slots: Arc::default(),
             pool: UrgentPool::new(),
             retirement: Retirement::new(),
@@ -329,15 +334,23 @@ impl Urgent {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn register(&self, peer: String, attempt: &Arc<Attempt>) {
-        if let Some((_, old, _)) =
-            self.slots()
-                .pending
-                .replace((peer, Arc::downgrade(attempt), None))
+    pub(super) fn close(&self) {
+        self.slots().closing = true;
+        self.stop(None, None);
+    }
+
+    pub(super) fn register(&self, peer: String, attempt: &Arc<Attempt>) -> bool {
+        let mut slots = self.slots();
+        if slots.closing {
+            attempt.cancel();
+            return false;
+        }
+        if let Some((_, old, _)) = slots.pending.replace((peer, Arc::downgrade(attempt), None))
             && let Some(old) = old.upgrade()
         {
             old.cancel();
         }
+        true
     }
 
     pub(super) fn granted(&self, attempt: &Arc<Attempt>, sid: &str) {
