@@ -426,10 +426,24 @@ pub(crate) fn controls_tab(
     let peer_name = state.peer_display_name(&m.owner);
     if !reachable {
         let msg = if let Some(warn) = state.coverage_warning_for(m) {
-            format!(
-                "Peer {peer_name} ({}) is {}: {} Controls are disabled until this peer reconnects.",
-                m.host, warn.status, warn.detail
-            )
+            if warn.detail.starts_with("Syncing catalogue")
+                || warn.detail.starts_with("Refreshing catalogue")
+            {
+                format!(
+                    "Connected to {peer_name} ({}). {} Controls re-enable once synchronisation completes.",
+                    m.host, warn.detail
+                )
+            } else if warn.detail.starts_with("Replication blocked") {
+                format!(
+                    "Peer {peer_name} ({}) replication is blocked: {} Controls are disabled until replication recovers.",
+                    m.host, warn.detail
+                )
+            } else {
+                format!(
+                    "Peer {peer_name} ({}) is {}: {} Controls are disabled until this peer reconnects.",
+                    m.host, warn.status, warn.detail
+                )
+            }
         } else {
             format!(
                 "Peer {peer_name} ({}) is currently unreachable (freshness: {}). Showing last known row; controls are disabled until this peer reconnects.",

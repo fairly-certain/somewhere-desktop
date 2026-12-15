@@ -446,7 +446,7 @@ impl AppState {
             return false;
         }
         !self.machines_coverage_warnings.iter().any(|w| {
-            (w.source == owner || w.source.starts_with(&format!("{owner}/")))
+            w.source == owner
                 && (w.status.eq_ignore_ascii_case("unavailable")
                     || w.freshness.eq_ignore_ascii_case("unavailable"))
         })
