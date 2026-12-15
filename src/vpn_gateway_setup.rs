@@ -379,14 +379,19 @@ impl AppState {
         };
         let arguments_json = serde_json::json!({ "code": secret }).to_string();
         if let Some(backend) = &self.backend {
-            self.pending_decision_answers.insert(op_id.clone());
-            backend.send(BackendCommand::AnswerDecision {
-                operation: op_id,
-                attempt,
+            if backend.send(BackendCommand::AnswerDecision {
+                operation: op_id.clone(),
+                attempt: attempt.clone(),
                 arguments_json,
                 is_auto: false,
-            });
-            self.set_toast("Saving Tailscale OAuth secret securely…");
+            }) {
+                self.pending_decision_answers.insert(op_id);
+                self.set_toast("Saving Tailscale OAuth secret securely…");
+            } else {
+                let msg = "Daemon worker stopped; Tailscale OAuth secret was not sent.".to_owned();
+                self.decision_errors.insert((op_id, attempt), msg.clone());
+                self.set_error(msg);
+            }
         }
     }
 }

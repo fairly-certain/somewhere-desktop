@@ -656,6 +656,7 @@ mod tests {
                 on_expiry: "deny".into(),
                 replies: vec!["once".into(), "always".into(), "reject".into()],
                 save_pattern: Some("machine.start.v1 on apple/*".into()),
+                addressed_to: None,
                 interaction: None,
             });
         });
@@ -691,6 +692,7 @@ mod tests {
                 vec!["once".into(), "reject".into()]
             },
             save_pattern: None,
+            addressed_to: None,
             interaction: is_mfa.then(|| DecisionInteraction {
                 kind: InteractionKindView::CodeEntry,
                 place: "app".into(),
@@ -1036,6 +1038,7 @@ mod tests {
                 on_expiry: "deny".into(),
                 replies: vec!["once".into(), "always".into(), "reject".into()],
                 save_pattern: None,
+                addressed_to: None,
                 interaction: None,
             },
             DecisionItem {
@@ -1050,6 +1053,7 @@ mod tests {
                 on_expiry: "deny".into(),
                 replies: vec!["once".into(), "reject".into()],
                 save_pattern: None,
+                addressed_to: None,
                 interaction: None,
             },
         ];
@@ -1345,6 +1349,7 @@ mod tests {
                 on_expiry: "deny".into(),
                 replies: vec!["once".into(), "always".into(), "reject".into()],
                 save_pattern: None,
+                addressed_to: None,
                 interaction: None,
             });
         });
@@ -1539,6 +1544,7 @@ mod tests {
             on_expiry: "deny".into(),
             replies: vec!["once".into(), "reject".into()],
             save_pattern: None,
+            addressed_to: None,
             interaction: None,
         }];
         state.logs.machine = Some("dmn_01linux:boat/web-us".into());

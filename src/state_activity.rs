@@ -544,46 +544,85 @@ impl AppState {
         } else {
             cleaned.len() == 6 && cleaned.bytes().all(|b| b.is_ascii_digit())
         };
+        let key = (operation.to_owned(), attempt.to_owned());
         if !valid {
             let msg = if is_profile_connect {
                 "Enter your 2FA verification code (4–128 characters)."
             } else {
                 "Enter a 6-digit numeric code from your authenticator app."
             };
-            self.decision_errors
-                .insert(operation.to_owned(), msg.into());
+            self.decision_errors.insert(key, msg.into());
             return;
         }
-        self.decision_errors.remove(operation);
+        self.decision_errors.remove(&key);
         self.code_input = TextEdit::default();
         let arguments_json = serde_json::json!({ "code": cleaned }).to_string();
         if let Some(backend) = &self.backend {
-            self.pending_decision_answers.insert(operation.to_owned());
-            backend.send(BackendCommand::AnswerDecision {
+            if backend.send(BackendCommand::AnswerDecision {
                 operation: operation.to_owned(),
                 attempt: attempt.to_owned(),
                 arguments_json,
                 is_auto: false,
-            });
+            }) {
+                self.pending_decision_answers.insert(operation.to_owned());
+            } else {
+                let msg = "Daemon worker stopped; verification code was not sent.".to_owned();
+                self.decision_errors.insert(key, msg.clone());
+                self.set_error(msg);
+            }
         } else {
             self.decisions.retain(|d| d.operation != operation);
             self.set_toast("Verification code submitted");
         }
     }
 
+    /// Returns the local OS principal (`user@host`) when a real non-localhost hostname is known.
+    ///
+    /// Never reads `saved-approvals.yaml`, which may hold stale or foreign principals.
+    #[must_use]
+    pub(crate) fn known_local_principal() -> Option<String> {
+        let p = crate::host_approvals::infer_local_principal();
+        let trimmed = p.trim();
+        (!trimmed.is_empty() && !trimmed.ends_with("@localhost")).then(|| trimmed.to_owned())
+    }
+
+    /// True when `addressed_to` names a principal that differs from a known local principal.
+    #[must_use]
+    pub(crate) fn principal_differs(addressed_to: Option<&str>, local: Option<&str>) -> bool {
+        let (Some(target), Some(local)) = (addressed_to.map(str::trim), local.map(str::trim))
+        else {
+            return false;
+        };
+        !target.is_empty() && !local.is_empty() && !target.eq_ignore_ascii_case(local)
+    }
+
+    /// True when `dec` names a target principal (`to`) that differs from this host's OS principal.
+    #[must_use]
+    pub(crate) fn is_addressed_to_other_principal(&self, dec: &DecisionItem) -> bool {
+        Self::principal_differs(
+            dec.addressed_to.as_deref(),
+            Self::known_local_principal().as_deref(),
+        )
+    }
+
     /// Evaluates newly arrived Decisions against Desktop's client-side `auto_approve` preference.
     ///
-    /// MFA (`CodeEntry`) and unknown interactions are never auto-approved. Cards remain visible
-    /// in a sending state until the daemon acknowledges acceptance (no silent disappearance on error).
+    /// MFA (`CodeEntry`), unknown interactions, errored/failed attempts, and asks addressed to
+    /// another host's principal are never auto-approved.
     pub(crate) fn apply_desktop_auto_approve(&mut self) {
         if self.auto_approve == AutoApproveMode::Off || !self.is_live() {
             return;
         }
+        let local_principal = Self::known_local_principal();
         let mut to_answer: Vec<(String, String, String, String)> = Vec::new();
         for dec in &self.decisions {
+            let attempt_key = (dec.operation.clone(), dec.attempt_key().to_owned());
             if self.auto_answered_ops.contains(&dec.operation)
                 || self.auto_in_flight_ops.contains(&dec.operation)
                 || self.pending_decision_answers.contains(&dec.operation)
+                || self.auto_failed_attempts.contains(&attempt_key)
+                || self.decision_errors.contains_key(&attempt_key)
+                || Self::principal_differs(dec.addressed_to.as_deref(), local_principal.as_deref())
             {
                 continue;
             }
@@ -608,15 +647,21 @@ impl AppState {
         }
         for (op_id, attempt, arguments_json, label) in to_answer {
             if let Some(backend) = &self.backend {
-                self.auto_in_flight_ops.insert(op_id.clone());
-                self.pending_decision_answers.insert(op_id.clone());
-                backend.send(BackendCommand::AnswerDecision {
-                    operation: op_id,
-                    attempt,
+                if backend.send(BackendCommand::AnswerDecision {
+                    operation: op_id.clone(),
+                    attempt: attempt.clone(),
                     arguments_json,
                     is_auto: true,
-                });
-                self.set_toast(format!("Auto-approving: {label}…"));
+                }) {
+                    self.auto_in_flight_ops.insert(op_id.clone());
+                    self.pending_decision_answers.insert(op_id);
+                    self.set_toast(format!("Auto-approving: {label}…"));
+                } else {
+                    let key = (op_id, attempt);
+                    self.auto_failed_attempts.insert(key.clone());
+                    self.decision_errors
+                        .insert(key, "Daemon worker stopped; reply was not sent.".into());
+                }
             } else {
                 self.auto_answered_ops.insert(op_id.clone());
                 self.decisions.retain(|d| d.operation != op_id);

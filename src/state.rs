@@ -41,8 +41,11 @@ pub(crate) struct AppState {
     pub(crate) triggered_operations: BTreeSet<String>,
     pub(crate) auto_answered_ops: BTreeSet<String>,
     pub(crate) auto_in_flight_ops: BTreeSet<String>,
+    /// `(operation, attempt)` pairs whose automatic reply failed or was refused, preventing
+    /// hot-loop retries on the same attempt while allowing a new escalated attempt to be evaluated.
+    pub(crate) auto_failed_attempts: BTreeSet<(String, String)>,
     pub(crate) pending_decision_answers: BTreeSet<String>,
-    pub(crate) decision_errors: BTreeMap<String, String>,
+    pub(crate) decision_errors: BTreeMap<(String, String), String>,
     pub(crate) host_config: HostConfigState,
 
     pub(crate) capabilities: Capabilities,
@@ -152,6 +155,7 @@ impl Default for AppState {
             triggered_operations: BTreeSet::new(),
             auto_answered_ops: BTreeSet::new(),
             auto_in_flight_ops: BTreeSet::new(),
+            auto_failed_attempts: BTreeSet::new(),
             pending_decision_answers: BTreeSet::new(),
             decision_errors: BTreeMap::new(),
             host_config: HostConfigState::default(),
@@ -598,16 +602,22 @@ impl AppState {
             self.set_error("Daemon is offline; cannot answer decision.");
             return;
         }
-        self.decision_errors.remove(operation);
+        let key = (operation.to_owned(), attempt.to_owned());
+        self.decision_errors.remove(&key);
         let arguments_json = serde_json::json!({ "reply": reply }).to_string();
         if let Some(backend) = &self.backend {
-            self.pending_decision_answers.insert(operation.to_owned());
-            backend.send(BackendCommand::AnswerDecision {
+            if backend.send(BackendCommand::AnswerDecision {
                 operation: operation.to_owned(),
                 attempt: attempt.to_owned(),
                 arguments_json,
                 is_auto: false,
-            });
+            }) {
+                self.pending_decision_answers.insert(operation.to_owned());
+            } else {
+                let msg = "Daemon worker stopped; reply was not sent.".to_owned();
+                self.decision_errors.insert(key, msg.clone());
+                self.set_error(msg);
+            }
         } else {
             self.decisions.retain(|d| d.operation != operation);
             self.set_toast(format!("Replied '{reply}'"));
@@ -620,16 +630,22 @@ impl AppState {
             self.set_error("Daemon is offline; cannot confirm action.");
             return;
         }
-        self.decision_errors.remove(operation);
+        let key = (operation.to_owned(), attempt.to_owned());
+        self.decision_errors.remove(&key);
         let arguments_json = serde_json::json!({ "confirmed": true }).to_string();
         if let Some(backend) = &self.backend {
-            self.pending_decision_answers.insert(operation.to_owned());
-            backend.send(BackendCommand::AnswerDecision {
+            if backend.send(BackendCommand::AnswerDecision {
                 operation: operation.to_owned(),
                 attempt: attempt.to_owned(),
                 arguments_json,
                 is_auto: false,
-            });
+            }) {
+                self.pending_decision_answers.insert(operation.to_owned());
+            } else {
+                let msg = "Daemon worker stopped; confirmation was not sent.".to_owned();
+                self.decision_errors.insert(key, msg.clone());
+                self.set_error(msg);
+            }
         } else {
             self.decisions.retain(|d| d.operation != operation);
             self.set_toast("Confirmed action");

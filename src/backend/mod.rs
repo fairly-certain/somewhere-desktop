@@ -401,6 +401,7 @@ pub(crate) fn apply_view_page_scoped(
             }
             "decisions" => {
                 s.decisions = decode::decode_decisions(&page);
+                prune_stale_decision_state(s);
                 s.deliver_pending_oauth_secret();
                 s.apply_desktop_auto_approve();
             }
@@ -510,6 +511,18 @@ fn apply_vpn_view_snapshot(s: &mut AppState, page: &ViewPage) {
         merge_vpn_gateway_state(s, gw);
     }
     s.vpn_packs = crate::vpn_gateway::decode_vpn_packs(page);
+}
+
+pub(crate) fn prune_stale_decision_state(s: &mut AppState) {
+    let active: std::collections::BTreeSet<(&str, &str)> = s
+        .decisions
+        .iter()
+        .map(|d| (d.operation.as_str(), d.attempt_key()))
+        .collect();
+    s.decision_errors
+        .retain(|(op, att), _| active.contains(&(op.as_str(), att.as_str())));
+    s.auto_failed_attempts
+        .retain(|(op, att)| active.contains(&(op.as_str(), att.as_str())));
 }
 
 #[cfg(all(test, feature = "plugged-in-live"))]

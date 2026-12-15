@@ -341,6 +341,8 @@ pub(crate) struct DecisionItem {
     pub(crate) on_expiry: String,
     pub(crate) replies: Vec<String>,
     pub(crate) save_pattern: Option<String>,
+    /// The principal this ask is addressed to (`to` in the `decisions` View), when reported.
+    pub(crate) addressed_to: Option<String>,
     pub(crate) interaction: Option<DecisionInteraction>,
 }
 

@@ -326,6 +326,9 @@ pub(crate) fn decode_decisions(page: &ViewPage) -> Vec<DecisionItem> {
             on_expiry: str_at(row, &["on_expiry"]).unwrap_or("fail").to_owned(),
             replies,
             save_pattern: str_at(row, &["save_pattern"]).map(str::to_owned),
+            addressed_to: str_at(row, &["to"])
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             interaction,
         });
     }
@@ -1022,5 +1025,50 @@ mod tests {
         assert_eq!(items[1].machine.as_deref(), Some("firecracker/dev"));
         assert_eq!(items[1].host.as_deref(), Some("host-a"));
         assert!(items[1].stale);
+    }
+
+    #[test]
+    fn decode_decisions_parses_addressed_to_principal() {
+        let page = ViewPage {
+            name: "decisions".into(),
+            body: serde_json::json!({
+                "rows": [
+                    {
+                        "operation": "op_remote",
+                        "action": "machine.delete.v1",
+                        "subject": "machine:boat/d022-sw-verify-2",
+                        "summary": "machine.delete.v1: boat/d022-sw-verify-2.",
+                        "answer_key": "attempt-1",
+                        "asked_at": "2026-12-14T19:34:22Z",
+                        "deadline": "2026-12-14T20:34:22Z",
+                        "on_expiry": "deny",
+                        "replies": ["once", "always", "reject"],
+                        "to": "micheal-reilly@actuallymaybe-linux"
+                    },
+                    {
+                        "operation": "op_legacy",
+                        "action": "machine.start.v1",
+                        "subject": "machine:local/dev",
+                        "summary": "start?",
+                        "deadline": "2026-12-14T20:35:00Z"
+                    }
+                ]
+            })
+            .to_string(),
+            cursor: None,
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        };
+        let items = decode_decisions(&page);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].operation, "op_remote");
+        assert_eq!(
+            items[0].addressed_to.as_deref(),
+            Some("micheal-reilly@actuallymaybe-linux")
+        );
+        assert_eq!(items[1].operation, "op_legacy");
+        assert_eq!(items[1].addressed_to, None);
     }
 }

@@ -266,7 +266,8 @@ pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
 pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> El {
     let live = state.is_live();
     let sending = state.pending_decision_answers.contains(&item.operation);
-    let inline_error = state.decision_errors.get(&item.operation);
+    let error_key = (item.operation.clone(), item.attempt_key().to_owned());
+    let inline_error = state.decision_errors.get(&error_key);
     let destructive = is_destructive_capability(&item.action);
     let title = human_capability_title(&item.action);
     let (deadline_text, expired) =
@@ -324,10 +325,13 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
                 .w_full(),
         )
         .child(
-            text(format!(
-                "{deadline_text} · {expiry_effect} · {}",
-                item.operation
-            ))
+            text(match item.addressed_to.as_deref() {
+                Some(to) if !to.is_empty() => format!(
+                    "{deadline_text} · {expiry_effect} · {} · for {to}",
+                    item.operation
+                ),
+                _ => format!("{deadline_text} · {expiry_effect} · {}", item.operation),
+            })
             .font(p.k.ty.small)
             .color(if expired {
                 p.danger_colors().fg
@@ -337,6 +341,20 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
             .wrap()
             .w_full(),
         );
+
+    if state.is_addressed_to_other_principal(item)
+        && let Some(to) = item.addressed_to.as_deref()
+    {
+        box_el = box_el.child(
+            text(format!(
+                "Addressed to {to}. Answer this prompt on that host."
+            ))
+            .font(p.k.ty.small)
+            .color(p.warning_colors().fg)
+            .wrap()
+            .w_full(),
+        );
+    }
 
     if let Some(err) = inline_error {
         box_el = box_el.child(

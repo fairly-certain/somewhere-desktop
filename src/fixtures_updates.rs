@@ -138,6 +138,7 @@ impl AppState {
             on_expiry: "deny".into(),
             replies: vec!["once".into(), "reject".into()],
             save_pattern: None,
+            addressed_to: None,
             interaction: None,
         }];
         s

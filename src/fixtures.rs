@@ -486,6 +486,7 @@ impl AppState {
             on_expiry: "fail".into(),
             replies: Vec::new(),
             save_pattern: None,
+            addressed_to: None,
             interaction: Some(DecisionInteraction {
                 kind: InteractionKindView::CodeEntry,
                 place: "app".into(),
@@ -516,6 +517,7 @@ impl AppState {
             on_expiry: "deny".into(),
             replies: vec!["once".into(), "reject".into()],
             save_pattern: None,
+            addressed_to: None,
             interaction: None,
         });
         s
@@ -576,6 +578,7 @@ impl AppState {
             on_expiry: "deny".into(),
             replies: vec!["once".into(), "always".into(), "reject".into()],
             save_pattern: Some("machine.start.v1 on apple/*".into()),
+            addressed_to: None,
             interaction: None,
         }];
         s

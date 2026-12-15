@@ -291,16 +291,27 @@ pub(super) fn run_worker(
             } => {
                 let Some(core) = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 else {
+                    let op_fail = operation.clone();
+                    let att_fail = attempt.clone();
+                    let msg = "Daemon is offline; reply was not sent.".to_owned();
+                    let msg_inline = msg.clone();
+                    app.update(move |s, _tx| {
+                        record_decision_answer_failure(s, op_fail, att_fail, is_auto, msg_inline);
+                    });
+                    push_notice(&app, msg, true);
                     continue;
                 };
-                match core.answer(operation.clone(), attempt, arguments_json) {
+                match core.answer(operation.clone(), attempt.clone(), arguments_json) {
                     Ok(sub) => {
                         if sub.outcome == Outcome::Accepted {
                             let op_done = operation.clone();
+                            let att_done = attempt.clone();
                             app.update(move |s, _tx| {
                                 s.pending_decision_answers.remove(&op_done);
                                 s.auto_in_flight_ops.remove(&op_done);
-                                s.decision_errors.remove(&op_done);
+                                let key = (op_done.clone(), att_done);
+                                s.decision_errors.remove(&key);
+                                s.auto_failed_attempts.remove(&key);
                                 if is_auto {
                                     s.auto_answered_ops.insert(op_done.clone());
                                 }
@@ -313,11 +324,12 @@ pub(super) fn run_worker(
                                 .map(|r| r.message)
                                 .unwrap_or_else(|| format!("Answer outcome: {:?}", sub.outcome));
                             let op_fail = operation.clone();
+                            let att_fail = attempt.clone();
                             let msg_inline = msg.clone();
                             app.update(move |s, _tx| {
-                                s.pending_decision_answers.remove(&op_fail);
-                                s.auto_in_flight_ops.remove(&op_fail);
-                                s.decision_errors.insert(op_fail, msg_inline);
+                                record_decision_answer_failure(
+                                    s, op_fail, att_fail, is_auto, msg_inline,
+                                );
                             });
                             if let Ok(page) = views::read_full_view(&core, "decisions", None) {
                                 apply_view_page(&app, "decisions", None, page);
@@ -328,11 +340,12 @@ pub(super) fn run_worker(
                     Err(err) => {
                         let msg = format!("Reply failed: {err}");
                         let op_fail = operation.clone();
+                        let att_fail = attempt.clone();
                         let msg_inline = msg.clone();
                         app.update(move |s, _tx| {
-                            s.pending_decision_answers.remove(&op_fail);
-                            s.auto_in_flight_ops.remove(&op_fail);
-                            s.decision_errors.insert(op_fail, msg_inline);
+                            record_decision_answer_failure(
+                                s, op_fail, att_fail, is_auto, msg_inline,
+                            );
                         });
                         if let Ok(page) = views::read_full_view(&core, "decisions", None) {
                             apply_view_page(&app, "decisions", None, page);
@@ -560,6 +573,25 @@ pub(super) fn run_worker(
     }
 }
 
+/// Clears in-flight answer state on failure and suppresses auto-approve retries for the
+/// exact `(operation, attempt)` pair so a refused or errored decision cannot re-enter
+/// `Sending…` in a hot loop while allowing a future escalated attempt to be evaluated fresh.
+fn record_decision_answer_failure(
+    s: &mut AppState,
+    operation: String,
+    attempt: String,
+    is_auto: bool,
+    message: String,
+) {
+    s.pending_decision_answers.remove(&operation);
+    s.auto_in_flight_ops.remove(&operation);
+    let key = (operation, attempt);
+    if is_auto {
+        s.auto_failed_attempts.insert(key.clone());
+    }
+    s.decision_errors.insert(key, message);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::worker_helpers::reset_offline_start;
@@ -604,5 +636,81 @@ mod tests {
         assert!(!s.devices.screen_busy);
         assert!(!s.devices.screen_viewer.active);
         assert!(s.devices.screen_viewer.attempt.is_none());
+    }
+
+    #[test]
+    fn refused_auto_answer_clears_sending_stops_loop_and_resets_on_escalated_attempt() {
+        let mut s = AppState {
+            daemon_status: DaemonStatus::Connected,
+            auto_approve: crate::prefs::AutoApproveMode::All,
+            ..AppState::default()
+        };
+        let op = "op_cross_host_delete".to_owned();
+        let att1 = "attempt-1".to_owned();
+        let key1 = (op.clone(), att1.clone());
+        s.decisions = vec![crate::model::DecisionItem {
+            operation: op.clone(),
+            tree_root: op.clone(),
+            action: sw_names::MACHINE_DELETE_V1.into(),
+            subject: "machine:boat/d022-sw-verify-2".into(),
+            summary: "machine.delete.v1: boat/d022-sw-verify-2.".into(),
+            answer_key: att1.clone(),
+            asked_at: "2026-12-14T19:34:22Z".into(),
+            deadline: "2026-12-14T20:34:22Z".into(),
+            on_expiry: "deny".into(),
+            replies: vec!["once".into(), "always".into(), "reject".into()],
+            save_pattern: None,
+            addressed_to: None,
+            interaction: None,
+        }];
+        s.pending_decision_answers.insert(op.clone());
+        s.auto_in_flight_ops.insert(op.clone());
+
+        record_decision_answer_failure(
+            &mut s,
+            op.clone(),
+            att1.clone(),
+            true,
+            "micheal@micheals-macbook-pro may not deliver kernel.operation.answer.v1".into(),
+        );
+        assert!(!s.pending_decision_answers.contains(&op));
+        assert!(!s.auto_in_flight_ops.contains(&op));
+        assert!(s.auto_failed_attempts.contains(&key1));
+        assert!(s.decision_errors.contains_key(&key1));
+
+        // Subsequent refresh of attempt-1 must NOT re-trigger auto-approve or re-enter Sending.
+        super::super::prune_stale_decision_state(&mut s);
+        s.apply_desktop_auto_approve();
+        assert!(!s.pending_decision_answers.contains(&op));
+        assert!(!s.auto_in_flight_ops.contains(&op));
+        assert_eq!(s.decisions.len(), 1);
+
+        // Escalating the same operation to attempt-2 prunes attempt-1 failure and evaluates fresh.
+        s.decisions[0].answer_key = "attempt-2".into();
+        super::super::prune_stale_decision_state(&mut s);
+        assert!(s.decision_errors.is_empty());
+        assert!(s.auto_failed_attempts.is_empty());
+        s.apply_desktop_auto_approve();
+        assert!(s.auto_answered_ops.contains(&op));
+    }
+
+    #[test]
+    fn principal_differs_detects_cross_host_and_ignores_missing_local_principal() {
+        assert!(AppState::principal_differs(
+            Some("micheal-reilly@actuallymaybe-linux"),
+            Some("micheal@micheals-macbook-pro")
+        ));
+        assert!(!AppState::principal_differs(
+            Some("Micheal@Micheals-MacBook-Pro"),
+            Some("micheal@micheals-macbook-pro")
+        ));
+        assert!(!AppState::principal_differs(
+            Some("micheal@micheals-macbook-pro"),
+            None
+        ));
+        assert!(!AppState::principal_differs(
+            None,
+            Some("micheal@micheals-macbook-pro")
+        ));
     }
 }
