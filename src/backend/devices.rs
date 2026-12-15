@@ -428,7 +428,7 @@ fn run_device_loop(
                         if remote {
                             "Focus routed to remote peer".into()
                         } else {
-                            "Focus returned to local seat".into()
+                            "Keyboard and mouse returned to this computer".into()
                         },
                         false,
                     );

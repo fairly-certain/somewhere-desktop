@@ -74,21 +74,14 @@ pub(super) fn lockdown(
         move || {
             core.ok_or_else(|| NO_DAEMON.to_owned())?
                 .devices_seat_lockdown_json(locked)
-                .map_err(|e| format_core_error("Couldn't change the seat lockdown", &e).0)
+                .map_err(|e| format_core_error("Couldn't change emergency lockdown", &e).0)
         },
         move |answer| {
             let outcome = answer.and_then(|raw| LockdownOutcome::from_answer(&raw));
             app.update(move |s, _tx| match outcome {
                 Ok(outcome) => {
                     s.devices.custody.apply_lockdown(outcome);
-                    s.set_toast(if outcome.locked {
-                        format!(
-                            "Emergency lockdown: {} session(s) closed, {} lease(s) revoked",
-                            outcome.sessions_closed, outcome.leases_revoked
-                        )
-                    } else {
-                        "Seat lockdown cleared".to_owned()
-                    });
+                    s.set_toast(outcome.summary());
                 }
                 Err(err) => {
                     s.devices.custody.fail_lockdown(err.clone());
@@ -109,7 +102,7 @@ fn pair(core: Option<&Core>, app: &AppHandle<AppState>, caps_preset: &str) {
     let minted = match core {
         Some(core) => core
             .devices_seat_pair_json(pair_request_json(caps_preset))
-            .map_err(|e| format_core_error("Couldn't mint a pairing link", &e).0)
+            .map_err(|e| format_core_error("Couldn't create a pairing link", &e).0)
             .and_then(|raw| MintedPair::from_answer(&raw)),
         None => Err(NO_DAEMON.to_owned()),
     };
@@ -174,7 +167,7 @@ fn revoke(core: Option<&Core>, app: &AppHandle<AppState>, grant_id: &str) {
     let result = match core {
         Some(core) => core
             .devices_seat_revoke_json(revoke_request_json(grant_id))
-            .map_err(|e| format_core_error("Couldn't revoke the grant", &e).0),
+            .map_err(|e| format_core_error("Couldn't remove device access", &e).0),
         None => Err(NO_DAEMON.to_owned()),
     };
     let list = core.and_then(|c| c.devices_seat_list_json().ok());

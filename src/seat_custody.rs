@@ -1,5 +1,5 @@
 //! Zero-trust seat custody state for the Devices pane (ADR-006, Wave 6):
-//! - Source Mode selector (`Auto (Unattended)`, `Physical Display`, `Virtual Display`), sent as
+//! - Source Mode selector (`Automatic`, `Monitor`, `Virtual display`), sent as
 //!   `source_mode` (`auto` | `display` | `virtual`) on every screen start
 //! - Per-source readiness from `SeatDescriptor.sources` (`ready`, `display_asleep`, `locked`,
 //!   `needs_consent`, `token_persisted`) resolved with `plugged-in`'s `resolve_source_mode`
@@ -63,9 +63,9 @@ impl SourceMode {
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto (Unattended)",
-            Self::PhysicalDisplay => "Physical Display",
-            Self::VirtualDisplay => "Virtual Display",
+            Self::Auto => "Automatic",
+            Self::PhysicalDisplay => "Monitor",
+            Self::VirtualDisplay => "Virtual display",
         }
     }
 
@@ -125,18 +125,18 @@ impl ScreenOutcome {
     pub(crate) const fn reason(self) -> &'static str {
         match self {
             Self::ReportedReady => "Host reports ready",
-            Self::Unknown => "Capture unknown. Check on start.",
-            Self::SavedToken => "Saved permission unverified. Check on start.",
-            Self::Lockdown => "Clear Emergency Seat Lockdown locally.",
+            Self::Unknown => "Screen availability checked at start.",
+            Self::SavedToken => "Saved permission checked at start.",
+            Self::Lockdown => "End lockdown on this computer first.",
             Self::Busy => "Screen request in progress. Wait and retry.",
-            Self::Unreachable => "Peer unreachable. Check its connection.",
-            Self::AgentStopped => "Agent offline. Start Plugged-In on the peer.",
-            Self::NoScreenRole => "Enable screen sharing on the peer.",
-            Self::NeedsConsent => "Consent needed. Approve capture on the peer.",
-            Self::DisplayAsleep => "Display asleep. Wake the peer’s display.",
-            Self::Locked => "Screen locked. Unlock the peer.",
-            Self::NoGuiSession => "No desktop session. Sign in on the peer.",
-            Self::Unsupported => "Source unsupported. Choose another source.",
+            Self::Unreachable => "Check the other computer’s connection.",
+            Self::AgentStopped => "Start Plugged In on the other computer.",
+            Self::NoScreenRole => "Enable screen sharing on the other computer.",
+            Self::NeedsConsent => "Approve screen sharing on the other computer.",
+            Self::DisplayAsleep => "Wake the other computer’s screen.",
+            Self::Locked => "Unlock the other computer.",
+            Self::NoGuiSession => "Sign in on the other computer.",
+            Self::Unsupported => "Choose a different display.",
         }
     }
 }
@@ -248,10 +248,10 @@ impl GrantStatus {
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Unattended(LeaseScope::Personal) => "Unattended 90d sliding",
-            Self::Unattended(LeaseScope::Org) => "Unattended 30d sliding",
-            Self::Interactive => "Interactive",
-            Self::ViewOnly => "View Only",
+            Self::Unattended(LeaseScope::Personal) => "Unattended · 90 days",
+            Self::Unattended(LeaseScope::Org) => "Unattended · 30 days",
+            Self::Interactive => "Can control",
+            Self::ViewOnly => "View only",
             Self::Revoked => "Revoked",
         }
     }
@@ -429,11 +429,11 @@ impl LockdownOutcome {
     pub(crate) fn summary(self) -> String {
         if self.locked {
             format!(
-                "Closed {} session(s) and revoked {} unattended lease(s). New sessions are refused until the lockdown is cleared.",
+                "Lockdown active. Sessions closed: {}. Unattended permissions revoked: {}. New sessions are blocked.",
                 self.sessions_closed, self.leases_revoked
             )
         } else {
-            "Lockdown cleared. Seats accept granted controllers again.".into()
+            "Lockdown ended. Only devices with permission can connect.".into()
         }
     }
 }
@@ -488,8 +488,8 @@ impl SeatCustodyState {
 
     /// Fold a `GET /v1/devices/seat/list` answer: the host's grants and lockdown flag.
     pub(crate) fn apply_seat_list_json(&mut self, raw: &str) -> Result<(), String> {
-        let v: Value =
-            serde_json::from_str(raw).map_err(|e| format!("unreadable seat list: {e}"))?;
+        let v: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("Could not read device permissions: {e}"))?;
         self.grants.clear();
         if let Some(rows) = v.get("grants").and_then(Value::as_array) {
             // swd lists newest first. Show an active grant ahead of revoked history.
@@ -701,13 +701,13 @@ mod tests {
         let day = SECONDS_PER_DAY;
         let mut personal = DeviceGrant::unattended("p256:ab", LeaseScope::Personal, NOW);
         assert_eq!(personal.lease_expires_at_unix_s, Some(NOW + 90 * day));
-        assert_eq!(personal.status.label(), "Unattended 90d sliding");
+        assert_eq!(personal.status.label(), "Unattended · 90 days");
         personal.renew(NOW + 10 * day);
         assert_eq!(personal.lease_expires_at_unix_s, Some(NOW + 100 * day));
 
         let org = DeviceGrant::unattended("p256:cd", LeaseScope::Org, NOW);
         assert_eq!(org.lease_expires_at_unix_s, Some(NOW + 30 * day));
-        assert_eq!(org.status.label(), "Unattended 30d sliding");
+        assert_eq!(org.status.label(), "Unattended · 30 days");
     }
 
     #[test]
@@ -779,9 +779,9 @@ mod tests {
                 .all(|g| g.status == GrantStatus::Revoked && g.lease_expires_at_unix_s.is_none())
         );
         let summary = custody.lockdown.summary.clone().unwrap_or_default();
-        assert!(summary.contains("Closed 2 session(s)"), "{summary}");
+        assert!(summary.contains("Sessions closed: 2"), "{summary}");
         assert!(
-            summary.contains("revoked 3 unattended lease(s)"),
+            summary.contains("Unattended permissions revoked: 3"),
             "{summary}"
         );
 
