@@ -3,7 +3,6 @@
 //! - Embedded viewer card: an identity row that always ends in **Stop Viewing** (or
 //!   **Cancel**), a connection row, a grouped toolbar, four core stats and an opt-in
 //!   diagnostics panel for renderer, receiver and stress detail
-//! - **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
 
 use plugged_in_protocol::CursorShape;
 use rune::{Cx, El, SurfaceFit, Tx, col, el, row, text};
@@ -13,15 +12,14 @@ use crate::backend::BackendCommand;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_viewer::attempt::FirstFrame;
 use crate::screen_viewer::{ScreenViewerPhase, ScreenViewerState};
-use crate::seat_custody::{ScreenDecision, ScreenOutcome, SourceMode};
+
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::devices_screen_hud::{
     carrier_badge, relayed_pill, waterfall_panel, waterfall_toggle,
 };
 use crate::ui::devices_screen_input::{
-    attach_canvas_input_handlers, control_status_badge, dispatch_screen_start,
-    screen_control_header_button, should_request_interactive,
+    attach_canvas_input_handlers, control_status_badge, screen_control_header_button,
 };
 use crate::ui::panes::CONTENT_SCROLL_KEY;
 use crate::ui::shared::{card, neutral_badge, status_pill};
@@ -169,7 +167,11 @@ fn refresh_picture_button(sv: &ScreenViewerState, p: Paint) -> El {
         .help("Use this if the picture looks smeared or stops updating")
 }
 
-fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDevicePeer>) -> El {
+pub(super) fn viewer_stop_button(
+    state: &AppState,
+    p: Paint,
+    peer: Option<&FederatedDevicePeer>,
+) -> El {
     let viewer = &state.devices.screen_viewer;
     let owner = viewer.attempt.clone();
     let session_id = viewer.session_id.clone();
@@ -580,97 +582,6 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
             .child(chrome)
             .child(stage),
     )
-}
-
-/// 1-click **View Screen** / **Sidecar Display** (or **Stop Viewing**) buttons for one peer row.
-#[must_use]
-pub(crate) fn peer_screen_actions(
-    state: &AppState,
-    peer: &FederatedDevicePeer,
-    p: Paint,
-) -> Vec<El> {
-    let viewing_this = state.devices.screen_viewer.is_viewing_peer(&peer.daemon);
-    if viewing_this {
-        return vec![viewer_stop_button(state, p, Some(peer))];
-    }
-
-    let owner = state.devices.screen_viewer.attempt_id();
-    let action = |mode, title: &'static str, key: &str, label: &str| {
-        let decision = ScreenDecision::for_peer(
-            peer,
-            mode,
-            &state.devices.custody,
-            state.devices.screen_busy,
-            should_request_interactive(state, peer),
-        );
-        let peer_id = peer.daemon.clone();
-        let name = peer.display_name.clone();
-        let blocked = decision.wire_source().is_none();
-        let button = Button::new(title)
-            .variant(ButtonVariant::Neutral)
-            .disabled(blocked)
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                if s.devices.screen_viewer.attempt_id() != owner {
-                    return;
-                }
-                if let Some(source) = decision.wire_source() {
-                    dispatch_screen_start(s, &peer_id, &name, source, decision.request_input);
-                    // Snap the peer card below the newly mounted viewer so it cannot slide over
-                    // the viewer header and steal pointer clicks during layout motion.
-                    tx.instant();
-                    tx.scroll_to(CONTENT_SCROLL_KEY, 0.0, 0.0);
-                }
-            })
-            .build(p.k)
-            .key(format!("devices-peer-{key}-{}", peer.daemon))
-            .label(format!("{label} on {}", peer.display_name));
-
-        let reason = if decision.outcome == ScreenOutcome::SavedToken
-            && peer.os == "linux"
-            && decision
-                .observed
-                .is_some_and(|row| row.mode == plugged_in_protocol::SourceMode::Display)
-        {
-            "Saved permission. Linux may ask you to select the monitor and choose Share again."
-        } else {
-            decision.outcome.reason()
-        };
-        let detail = match mode {
-            SourceMode::PhysicalDisplay => format!("Monitor · {reason}"),
-            SourceMode::VirtualDisplay => format!("Extra display · {reason}"),
-            SourceMode::Auto => match decision.observed.map(|row| row.mode) {
-                Some(plugged_in_protocol::SourceMode::Virtual) => {
-                    format!("Auto (Sidecar) · {reason}")
-                }
-                Some(plugged_in_protocol::SourceMode::Display) => {
-                    format!("Auto (Monitor) · {reason}")
-                }
-                _ => format!("Auto · {reason}"),
-            },
-        };
-        super::devices::action_group(
-            button,
-            detail,
-            format!("devices-peer-{key}-reason-{}", peer.daemon),
-            &format!("{title} on {}", peer.display_name),
-            blocked,
-            p,
-        )
-    };
-    vec![
-        action(
-            state.devices.custody.source_mode,
-            "View Screen",
-            "view-screen",
-            "View Screen",
-        ),
-        action(
-            SourceMode::VirtualDisplay,
-            "Sidecar Display",
-            "sidecar",
-            "Open Sidecar Display",
-        ),
-    ]
 }
 
 #[cfg(test)]
