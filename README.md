@@ -183,7 +183,7 @@ See the [visible screen benchmark](docs/visible-screen-plan.md) for a view-only 
 ### Diagnose a screen attempt
 
 To see an existing Linux monitor from the Mac, open **Devices**, select
-**Physical Display**, set **Mode: View-Only** and choose **View Screen** on
+**Monitor**, set **View Only** and choose **View Screen** on
 the Linux peer. Sidecar creates a virtual display. If GNOME asks on Linux,
 select the monitor and choose **Share** promptly. The host waits up to 30
 seconds for approval and the viewer can time out sooner. A saved permission
@@ -211,8 +211,8 @@ includes a live `screen_attempt` snapshot. The attempt counter is process-local.
 Match the SHA-256 of the session ID across machines. Times are microseconds
 since the local start. A null stage means it was not observed.
 
-The **First frame** line in Devices shows those same milestones in milliseconds
-from start. A dash means the milestone is pending. Decoded marks the first real
+While connecting, the **First frame** line in Devices shows those same milestones in milliseconds
+from start. Once live, choose **Show Diagnostics** to see it again. A dash means the milestone is pending. Decoded marks the first real
 decoder output (`first_decoded_us`). Submitted marks the start of the first
 successful surface push (`first_submitted_us`). GPU render complete marks the
 first matched Rune completion (`first_gpu_complete_us`). Rune can skip frames,

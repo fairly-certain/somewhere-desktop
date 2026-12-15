@@ -23,6 +23,7 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
             text(state.section.label())
                 .font(p.page_title())
                 .color(p.text())
+                .role("heading")
                 .level(1),
         )
         .child(

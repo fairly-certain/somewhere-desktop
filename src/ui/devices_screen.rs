@@ -6,7 +6,7 @@
 //! - **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
 
 use plugged_in_protocol::CursorShape;
-use rune::{Cx, El, LiveRegion, SurfaceFit, Tx, col, el, row, text};
+use rune::{Cx, El, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
@@ -584,13 +584,14 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
 
 /// 1-click **View Screen** / **Sidecar Display** (or **Stop Viewing**) buttons for one peer row.
 #[must_use]
-pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -> El {
+pub(crate) fn peer_screen_actions(
+    state: &AppState,
+    peer: &FederatedDevicePeer,
+    p: Paint,
+) -> Vec<El> {
     let viewing_this = state.devices.screen_viewer.is_viewing_peer(&peer.daemon);
     if viewing_this {
-        return row()
-            .gap(METRICS.gap_xs)
-            .items_center()
-            .child(viewer_stop_button(state, p, Some(peer)));
+        return vec![viewer_stop_button(state, p, Some(peer))];
     }
 
     let owner = state.devices.screen_viewer.attempt_id();
@@ -647,42 +648,29 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
                 _ => format!("Auto · {reason}"),
             },
         };
-        col()
-            .gap(METRICS.gap_xs)
-            .min_w(160.0)
-            .max_w(230.0)
-            .child(button)
-            .child(
-                text(detail.clone())
-                    .key(format!("devices-peer-{key}-reason-{}", peer.daemon))
-                    .role("status")
-                    .live_region(LiveRegion::Polite)
-                    .label(format!("{title} on {}. {detail}", peer.display_name))
-                    .font(p.k.ty.small)
-                    .color(if blocked {
-                        p.warning_colors().fg
-                    } else {
-                        p.muted()
-                    })
-                    .wrap()
-                    .w_full(),
-            )
+        super::devices::action_group(
+            button,
+            detail,
+            format!("devices-peer-{key}-reason-{}", peer.daemon),
+            &format!("{title} on {}", peer.display_name),
+            blocked,
+            p,
+        )
     };
-    row()
-        .gap(METRICS.gap_sm)
-        .flex_wrap()
-        .child(action(
+    vec![
+        action(
             state.devices.custody.source_mode,
             "View Screen",
             "view-screen",
             "View Screen",
-        ))
-        .child(action(
+        ),
+        action(
             SourceMode::VirtualDisplay,
             "Sidecar Display",
             "sidecar",
             "Open Sidecar Display",
-        ))
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -726,7 +714,7 @@ mod tests {
         assert!(rt.find("devices-screen-waterfall-hud").is_some());
         let a11y = rt.a11y_json();
         assert!(a11y.contains("GPU confirmed"), "{a11y}");
-        assert!(a11y.contains("Hide Diagnostics"), "{a11y}");
+        assert!(a11y.contains("Hide connection diagnostics"), "{a11y}");
     }
 
     #[test]

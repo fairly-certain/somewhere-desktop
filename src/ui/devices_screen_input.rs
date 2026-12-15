@@ -110,9 +110,9 @@ pub(crate) fn dispatch_screen_start(
 pub(crate) fn screen_mode_request_toggle(state: &AppState, p: Paint) -> El {
     let interactive = state.devices.screen_interactive_requested;
     let label = if interactive {
-        "Mode: Interactive"
+        "Request Control"
     } else {
-        "Mode: View-Only"
+        "View Only"
     };
     Button::new(label)
         .variant(if interactive {
@@ -131,7 +131,9 @@ pub(crate) fn screen_mode_request_toggle(state: &AppState, p: Paint) -> El {
         })
         .build(p.k)
         .key("devices-screen-request-interactive-toggle")
-        .label("Toggle whether new screen sessions request Interactive control or View-Only")
+        .label(format!(
+            "New screens: {label}. Switch between viewing and requesting control"
+        ))
 }
 
 /// Live header button inside `screen_viewer_card` to pause/resume interactive control or upgrade
@@ -143,9 +145,9 @@ pub(crate) fn screen_control_header_button(state: &AppState, p: Paint) -> El {
     if sv.allow_input {
         let paused = sv.input_paused;
         let text_label = if paused {
-            "Control: Paused"
+            "Resume Control"
         } else {
-            "Control: On"
+            "Pause Control"
         };
         let a11y_label = if paused {
             "Control: Paused — resume remote keyboard and mouse control"

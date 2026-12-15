@@ -16,7 +16,7 @@ use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
-fn source_mode_selector(state: &AppState, p: Paint) -> El {
+pub(super) fn source_mode_selector(state: &AppState, p: Paint) -> El {
     let current = state.devices.custody.source_mode;
     let mut selector = row()
         .key("devices-source-mode")
@@ -84,6 +84,8 @@ fn device_custody_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) ->
     if let Some(g) = grant {
         line = line.child(
             text(g.controller_id.clone())
+                .min_w(0.0)
+                .wrap_anywhere()
                 .font(p.k.ty.mono)
                 .color(p.muted()),
         );
@@ -129,7 +131,7 @@ pub(crate) fn dispatch_lockdown(s: &mut AppState) {
         s.devices.active_session = None;
         s.devices.active_screen_session = None;
         s.devices.custody.finish_lockdown(format!(
-            "Preview: closed {sessions} session(s) and revoked {leases} unattended lease(s)."
+            "Preview. Sessions closed: {sessions}. Unattended permissions revoked: {leases}."
         ));
         s.set_toast("Emergency lockdown complete (preview)");
     }
@@ -189,7 +191,8 @@ fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
                 .font(p.k.ty.mono)
                 .color(p.text())
                 .grow(1.0)
-                .wrap(),
+                .min_w(0.0)
+                .wrap_anywhere(),
         )
         .child(grant_pill(Some(grant), p));
     if let Some(grant_id) = grant.grant_id.clone()
@@ -219,7 +222,7 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
     } else if custody.lockdown.busy {
         ("Locking…", p.warning_colors())
     } else {
-        ("Hardware key required", p.info_colors())
+        ("Pairing required", p.info_colors())
     };
     let header = row()
         .w_full()
@@ -285,13 +288,13 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
         .key("devices-seat-custody")
         .child(header)
         .child(
-            text("Only a paired device with a hardware-backed key can take control. Every request is signed and expires after 60 seconds, and being signed in to the same account is not enough. Unattended access lasts 90 days for personal devices or 30 days for organisation devices, and renews each time it is used.")
+            text("Pair devices before they can control this computer. Signing in to the same account is not enough. Each use renews unattended access for 90 days on personal devices or 30 days on organisation devices.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
                 .w_full(),
         )
-        .child(source_mode_selector(state, p));
+        ;
     for peer in &state.devices.federated_peers {
         body = body.child(device_custody_row(state, peer, p));
     }
@@ -311,12 +314,12 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
         let mut list = col()
             .key("devices-host-grants")
             .role("list")
-            .label("Devices that can control this computer")
+            .label("Device permissions")
             .w_full()
             .min_w(0.0)
             .gap(METRICS.gap_xs)
             .child(
-                text("Devices that can control this computer")
+                text("Device permissions")
                     .font(p.field_label())
                     .color(p.text()),
             );
@@ -588,7 +591,7 @@ mod tests {
     fn mixed_readiness_explains_monitor_and_allows_keyed_sidecar_control() {
         let mut rt = runtime(AppState::scene_devices_mixed());
         let tree = rt.a11y_json();
-        assert!(tree.contains("Approve capture on the peer."));
+        assert!(tree.contains("Approve screen sharing on the other computer."));
         assert!(tree.contains("Sidecar · Host reports ready"));
         click(
             &mut rt,
@@ -635,7 +638,7 @@ mod tests {
         );
         let summary = devices.custody.lockdown.summary.clone().unwrap_or_default();
         assert!(
-            summary.contains("revoked 2 unattended lease(s)"),
+            summary.contains("Unattended permissions revoked: 2"),
             "{summary}"
         );
         let before = rt.state.devices.screen_viewer.clone();

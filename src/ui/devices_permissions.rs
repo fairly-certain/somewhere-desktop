@@ -162,19 +162,21 @@ pub(crate) fn permissions_card(state: &AppState, p: Paint) -> El {
                         .key("devices-perms-refresh")
                         .label("Refresh permission statuses"),
                 )
-                .child(
-                    Button::new("Reveal Agent in Finder")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut AppState| {
-                            if let Some(worker) = &s.backend {
-                                worker.send(BackendCommand::DevicePermission {
-                                    kind: "reveal".into(),
-                                });
-                            }
-                        })
-                        .build(p.k)
-                        .key("devices-perms-reveal")
-                        .label("Reveal Plugged-In Agent in Finder"),
+                .children(
+                    (state.capabilities.os == crate::platform::HostOs::MacOs).then(|| {
+                        Button::new("Reveal Agent in Finder")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut AppState| {
+                                if let Some(worker) = &s.backend {
+                                    worker.send(BackendCommand::DevicePermission {
+                                        kind: "reveal".into(),
+                                    });
+                                }
+                            })
+                            .build(p.k)
+                            .key("devices-perms-reveal")
+                            .label("Reveal Plugged-In Agent in Finder")
+                    }),
                 ),
         );
 
