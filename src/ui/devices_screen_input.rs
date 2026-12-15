@@ -1,7 +1,11 @@
 //! Interactive remote-control controls and canvas event handlers for the embedded
 //! zero-copy screen viewer (`devices-screen-canvas`).
 
-use plugged_in_protocol::{InputKind, ScrollPhase};
+use plugged_in_desktop_surface::wheel::{
+    WheelEncodeOutcome, WheelGesturePhase, WheelInput, WheelRouting, WheelWireAction,
+    encode_wheel_event,
+};
+use plugged_in_protocol::{InputKind, hid};
 use rune::{
     Drag, El, GesturePhase, Mods, Phase, PhysicalInput, PhysicalKeyCode, PointerButton,
     PointerEvent, Tx, WheelEvent,
@@ -40,6 +44,12 @@ pub(crate) fn dispatch_screen_start_live(
         previous.cancel();
         send(BackendCommand::DeviceScreenCancel(previous.clone()));
     }
+    let peer_os = s
+        .devices
+        .federated_peers
+        .iter()
+        .find(|p| p.daemon == peer_id)
+        .map(|p| p.os.clone());
     s.devices.screen_busy = true;
     let attempt = s.devices.screen_viewer.begin_connecting(
         peer_id.to_owned(),
@@ -47,6 +57,9 @@ pub(crate) fn dispatch_screen_start_live(
         source_mode.to_owned(),
         allow_input,
     );
+    s.devices
+        .screen_viewer
+        .apply_default_keyboard_profile(peer_os.as_deref());
     // Warm VideoToolbox once with a local test frame while the worker requests the grant.
     #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
     plugged_in_media::prewarm_platform_decoder_async();
@@ -78,7 +91,18 @@ pub(crate) fn dispatch_screen_start(
             let _sent = worker.send(cmd);
         });
     } else if s.devices.scene_preview {
+        let peer_os = s
+            .devices
+            .federated_peers
+            .iter()
+            .find(|p| p.daemon == peer_id)
+            .map(|p| p.os.clone());
         let sv = &mut s.devices.screen_viewer;
+        let same_or_first_peer =
+            sv.peer_daemon.is_none() || sv.peer_daemon.as_deref() == Some(peer_id);
+        if !same_or_first_peer {
+            sv.keyboard_profile_override = None;
+        }
         sv.active = true;
         sv.connecting = false;
         sv.phase = ScreenViewerPhase::Live;
@@ -90,6 +114,11 @@ pub(crate) fn dispatch_screen_start(
         sv.allow_input = allow_input;
         sv.input_paused = false;
         sv.input_sink = ScreenInputSink::new();
+        sv.last_synced_abs = None;
+        sv.pointer_in_video_rect = false;
+        sv.host_takeover.reset();
+        sv.key_translator.reset();
+        sv.apply_default_keyboard_profile(peer_os.as_deref());
         sv.status_label = sv.phase.status_label();
         sv.transport_label = "Direct LAN".into();
         sv.width = 1920;
@@ -236,6 +265,10 @@ fn is_local_focus_view_shortcut(key: PhysicalKeyCode, mods: Mods) -> bool {
     local_cmd && mods.shift && !mods.alt && key == PhysicalKeyCode::KeyF
 }
 
+fn is_local_focus_view_exit_chord(key: PhysicalKeyCode, mods: Mods) -> bool {
+    mods.ctrl && mods.alt && !mods.cmd && !mods.logo && key == PhysicalKeyCode::Escape
+}
+
 fn has_any_mods(mods: Mods) -> bool {
     mods.cmd || mods.ctrl || mods.shift || mods.alt || mods.logo
 }
@@ -261,18 +294,27 @@ fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &m
             if !state.devices.screen_viewer.can_send_input() {
                 return false;
             }
-            if *pressed
+            let local_focus_target = if *pressed
                 && is_local_focus_view_shortcut(*key, *mods)
                 && state.can_screen_focus_view()
             {
+                Some(!state.is_screen_focus_view_active())
+            } else if *pressed
+                && is_local_focus_view_exit_chord(*key, *mods)
+                && state.is_screen_focus_view_active()
+            {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(next_focus) = local_focus_target {
                 let is_repeat = *repeat
                     || tx.key_repeat()
                     || state.devices.screen_viewer.swallowed_shortcut_key == Some(*key);
                 if !is_repeat {
                     state.devices.screen_viewer.swallowed_shortcut_key = Some(*key);
                     state.devices.screen_viewer.shortcut_modifier_quarantine = true;
-                    let next = !state.is_screen_focus_view_active();
-                    state.set_screen_focus_view(next, tx);
+                    state.set_screen_focus_view(next_focus, tx);
                 }
                 return true;
             }
@@ -292,17 +334,9 @@ fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &m
                 }
             }
             if let Some(hid_code) = keycode_to_hid(*key) {
-                let kind = if *pressed {
-                    InputKind::KeyDown
-                } else {
-                    InputKind::KeyUp
-                };
-                let val_a = i32::from(*pressed);
-                let _sent =
-                    state
-                        .devices
-                        .screen_viewer
-                        .send_input(kind, u16::from(hid_code), val_a, 0);
+                let sv = &mut state.devices.screen_viewer;
+                let actions = sv.key_translator.on_key(hid_code, *pressed);
+                let _emitted = sv.forward_key_actions(actions);
                 tx.live_only();
                 return true;
             }
@@ -312,6 +346,36 @@ fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &m
             if !has_any_mods(*mods) {
                 state.devices.screen_viewer.shortcut_modifier_quarantine = false;
             }
+            let sv = &mut state.devices.screen_viewer;
+            if !sv.can_send_input() {
+                return false;
+            }
+            // Reconcile dropped physical modifier KeyUp events strictly through `key_translator`
+            // using `physical_held()`, never releasing virtual translated modifiers directly.
+            let super_held = mods.logo || (cfg!(target_os = "macos") && mods.cmd);
+            let modifier_checks = [
+                (!mods.ctrl, [hid::KEY_LEFT_CTRL, hid::KEY_RIGHT_CTRL]),
+                (!mods.shift, [hid::KEY_LEFT_SHIFT, hid::KEY_RIGHT_SHIFT]),
+                (!mods.alt, [hid::KEY_LEFT_ALT, hid::KEY_RIGHT_ALT]),
+                (!super_held, [hid::KEY_LEFT_GUI, hid::KEY_RIGHT_GUI]),
+            ];
+            let mut emitted = false;
+            for (is_released, hids) in modifier_checks {
+                if !is_released {
+                    continue;
+                }
+                for mod_hid in hids {
+                    if sv.key_translator.physical_held().contains(mod_hid) {
+                        let actions = sv.key_translator.on_key(mod_hid, false);
+                        if sv.forward_key_actions(actions) {
+                            emitted = true;
+                        }
+                    }
+                }
+            }
+            if emitted {
+                tx.live_only();
+            }
             false
         }
     }
@@ -319,25 +383,33 @@ fn handle_canvas_physical_input(state: &mut AppState, ev: &PhysicalInput, tx: &m
 
 fn handle_canvas_pointer_move(s: &mut AppState, pe: PointerEvent, tx: &mut Tx) {
     let sv = &mut s.devices.screen_viewer;
-    if !sv.can_send_input() {
-        tx.live_only();
-        return;
-    }
-    if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
+    let in_rect_before = sv.pointer_in_video_rect;
+    let takeover_before = sv.host_takeover.is_takeover();
+    let mapped = local_to_stream_norm(
         pe.x,
         pe.y,
         sv.viewport_size[0],
         sv.viewport_size[1],
         sv.width,
         sv.height,
-    ) {
-        sv.predict_pointer(nx, ny, plugged_in_media::now_monotonic_us());
+    );
+    sv.pointer_in_video_rect = mapped.is_some();
+    if sv.can_send_input()
+        && let Some((nx, ny, ax, ay)) = mapped
+    {
+        let now_us = plugged_in_media::now_monotonic_us();
+        let _reclaimed = sv.host_takeover.on_local_move(nx, ny, now_us);
+        sv.last_synced_abs = Some((ax, ay));
+        sv.predict_pointer(nx, ny, now_us);
         let _sent = sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
     }
-    // Cursor position updates land through `cursor_offset` (`Live<[f32; 2]>`) in `PicrOverlay`
-    // mode and are a no-op on the UI tree in `EmbeddedInVideo` mode; glyph, visibility, owner,
-    // focus, and control state are untouched here.
-    tx.live_only();
+    // Rebuild only when entering/leaving the fitted video rect or reclaiming host takeover;
+    // normal pointer moves stay `live_only()` with zero UI rebuilds.
+    let cursor_state_flipped = sv.pointer_in_video_rect != in_rect_before
+        || sv.host_takeover.is_takeover() != takeover_before;
+    if !cursor_state_flipped {
+        tx.live_only();
+    }
 }
 
 fn handle_canvas_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
@@ -363,7 +435,11 @@ fn handle_canvas_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
                 sv.width,
                 sv.height,
             ) {
-                sv.predict_pointer(nx, ny, plugged_in_media::now_monotonic_us());
+                let now_us = plugged_in_media::now_monotonic_us();
+                sv.pointer_in_video_rect = true;
+                let _reclaimed = sv.host_takeover.on_local_move(nx, ny, now_us);
+                sv.last_synced_abs = Some((ax, ay));
+                sv.predict_pointer(nx, ny, now_us);
                 let _abs = sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
                 let _btn = sv.send_input(InputKind::MouseButton, btn_code, 1, 0);
             }
@@ -382,48 +458,81 @@ fn handle_canvas_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
     }
 }
 
-fn handle_canvas_wheel(s: &mut AppState, w: WheelEvent, tx: &mut Tx) -> bool {
-    let sv = &s.devices.screen_viewer;
-    if !sv.can_send_input() {
+fn handle_canvas_wheel(s: &mut AppState, w: WheelEvent, immersive: bool, tx: &mut Tx) -> bool {
+    if !s.devices.screen_viewer.can_send_input() {
         return false;
     }
-    tx.live_only();
-    if w.precise {
-        let phase = match w.phase {
-            GesturePhase::Began => ScrollPhase::Began as u16,
-            GesturePhase::Moved => ScrollPhase::Changed as u16,
-            GesturePhase::Ended => ScrollPhase::Ended as u16,
-        };
-        let momentum = if w.momentum {
-            ScrollPhase::Changed as u16
-        } else {
-            ScrollPhase::None as u16
-        };
-        let packed_code = phase | (momentum << 8);
-        let dx = (w.dx * 256.0)
-            .round()
-            .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        let dy = (w.dy * 256.0)
-            .round()
-            .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        let _sent = sv.send_input(InputKind::ScrollContinuous, packed_code, dx, dy);
-    } else {
-        // Discrete notched wheel: protocol v120 units (120 = 1 detent).
-        let dx = (w.dx * 120.0)
-            .round()
-            .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        let dy = (w.dy * 120.0)
-            .round()
-            .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        let _sent = sv.send_input(InputKind::ScrollDiscrete, 0, dx, dy);
+    let pass_through_letterbox = !immersive && !s.is_screen_focus_view_active();
+    let phase = match w.phase {
+        GesturePhase::Began => WheelGesturePhase::Began,
+        GesturePhase::Moved => WheelGesturePhase::Moved,
+        GesturePhase::Ended => WheelGesturePhase::Ended,
+    };
+    let sv = &mut s.devices.screen_viewer;
+    let outcome = encode_wheel_event(
+        WheelInput {
+            x: w.x,
+            y: w.y,
+            dx: w.dx,
+            dy: w.dy,
+            ticks: w.ticks,
+            precise: w.precise,
+            phase,
+            momentum: w.momentum,
+            cancelled: w.cancelled,
+            is_linux_viewer: cfg!(target_os = "linux"),
+        },
+        sv.viewport_size[0],
+        sv.viewport_size[1],
+        sv.width,
+        sv.height,
+        sv.last_synced_abs,
+        WheelRouting {
+            pass_through_letterbox,
+        },
+    );
+    match outcome {
+        WheelEncodeOutcome::Ignored => false,
+        WheelEncodeOutcome::Handled {
+            actions,
+            count,
+            synced_abs,
+        } => {
+            tx.live_only();
+            sv.last_synced_abs = synced_abs;
+            for action in actions.into_iter().take(count).flatten() {
+                match action {
+                    WheelWireAction::MouseAbs { ax, ay } => {
+                        let _sent =
+                            sv.send_input(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+                    }
+                    WheelWireAction::ScrollContinuous {
+                        packed_code,
+                        dx,
+                        dy,
+                    } => {
+                        let _sent =
+                            sv.send_input(InputKind::ScrollContinuous, packed_code, dx, dy);
+                    }
+                    WheelWireAction::ScrollDiscrete { dx, dy } => {
+                        let _sent = sv.send_input(InputKind::ScrollDiscrete, 0, dx, dy);
+                    }
+                }
+            }
+            true
+        }
     }
-    true
 }
 
 /// Attaches interactive focus, keyboard, pointer, multi-button drag, and scroll handlers to
 /// `devices-screen-canvas` when the session allows input; leaves view-only canvases inert.
 #[must_use]
-pub(crate) fn attach_canvas_input_handlers(canvas: El, sv: &ScreenViewerState, p: Paint) -> El {
+pub(crate) fn attach_canvas_input_handlers(
+    canvas: El,
+    sv: &ScreenViewerState,
+    p: Paint,
+    immersive: bool,
+) -> El {
     let border_color = if sv.can_send_input() {
         p.info_colors().border
     } else {
@@ -444,6 +553,18 @@ pub(crate) fn attach_canvas_input_handlers(canvas: El, sv: &ScreenViewerState, p
             PointerButton::Back,
             PointerButton::Forward,
         ])
+        .on_hover_change(move |s: &mut AppState, hovered, tx| {
+            if !current(s) || hovered {
+                tx.live_only();
+                return;
+            }
+            let sv = &mut s.devices.screen_viewer;
+            if sv.pointer_in_video_rect {
+                sv.pointer_in_video_rect = false;
+            } else {
+                tx.live_only();
+            }
+        })
         .on_physical_input(move |s: &mut AppState, ev, tx| {
             current(s) && handle_canvas_physical_input(s, ev, tx)
         })
@@ -461,5 +582,7 @@ pub(crate) fn attach_canvas_input_handlers(canvas: El, sv: &ScreenViewerState, p
                 tx.live_only();
             }
         })
-        .on_wheel(move |s: &mut AppState, w, tx| current(s) && handle_canvas_wheel(s, w, tx))
+        .on_wheel(move |s: &mut AppState, w, tx| {
+            current(s) && handle_canvas_wheel(s, w, immersive, tx)
+        })
 }

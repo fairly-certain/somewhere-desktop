@@ -1,4 +1,7 @@
 //! Reconcile the viewer's immediate pointer feedback with delayed host samples.
+use plugged_in_desktop_surface::cursor::{
+    CanvasCursorKind, ViewerCursorDecision, ViewerCursorInputs, resolve_viewer_cursor,
+};
 use plugged_in_protocol::{CursorShape, cursor_overlay_top_left_px};
 
 use super::ScreenViewerState;
@@ -7,14 +10,37 @@ use crate::screen_input::fit_rect;
 // Match Plugged In Desktop until cursor packets acknowledge individual inputs.
 const LOCAL_HOLD_US: u64 = 150_000;
 
+/// Maps a shared [`CanvasCursorKind`] decision onto Rune's native [`rune::Cursor`].
+#[must_use]
+pub(crate) const fn canvas_cursor_to_rune(kind: CanvasCursorKind) -> rune::Cursor {
+    match kind {
+        CanvasCursorKind::Default | CanvasCursorKind::ContextMenu => rune::Cursor::Default,
+        CanvasCursorKind::Text => rune::Cursor::Text,
+        CanvasCursorKind::Pointer => rune::Cursor::Pointer,
+        CanvasCursorKind::Grab => rune::Cursor::Grab,
+        CanvasCursorKind::Grabbing => rune::Cursor::Grabbing,
+        CanvasCursorKind::Crosshair => rune::Cursor::Crosshair,
+        CanvasCursorKind::ResizeEw => rune::Cursor::ResizeEw,
+        CanvasCursorKind::ResizeNs => rune::Cursor::ResizeNs,
+        CanvasCursorKind::ResizeNwse => rune::Cursor::ResizeNwse,
+        CanvasCursorKind::ResizeNesw => rune::Cursor::ResizeNesw,
+        CanvasCursorKind::NotAllowed => rune::Cursor::NotAllowed,
+        CanvasCursorKind::Wait => rune::Cursor::Wait,
+        CanvasCursorKind::Copy => rune::Cursor::Copy,
+        CanvasCursorKind::Alias => rune::Cursor::Alias,
+        CanvasCursorKind::Hidden => rune::Cursor::Hidden,
+    }
+}
+
 const fn fallback_hotspot(shape: CursorShape) -> (f32, f32) {
     match shape {
-        CursorShape::IBeam => (2.0, 8.0),
-        CursorShape::ResizeLeftRight => (8.0, 3.0),
-        CursorShape::ResizeUpDown => (3.0, 8.0),
-        CursorShape::Crosshair => (7.0, 7.0),
+        CursorShape::Arrow => (1.0, 1.0),
+        CursorShape::IBeam => (4.0, 9.0),
+        CursorShape::ResizeLeftRight => (9.0, 4.0),
+        CursorShape::ResizeUpDown => (4.0, 9.0),
+        CursorShape::Crosshair => (7.5, 7.5),
         CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => (5.0, 2.0),
-        _ => (6.0, 6.0),
+        _ => (7.0, 7.0),
     }
 }
 
@@ -25,14 +51,25 @@ pub(crate) struct CursorPrediction {
 }
 
 impl ScreenViewerState {
+    /// Resolves the single-cursor decision (native canvas cursor + remote overlay mount flag).
+    #[must_use]
+    pub(crate) fn viewer_cursor_decision(&self) -> ViewerCursorDecision {
+        let shape_code = u8::try_from(self.cursor_shape.as_u16()).unwrap_or(u8::MAX);
+        resolve_viewer_cursor(ViewerCursorInputs {
+            can_send_input: self.can_send_input(),
+            pointer_locked: false,
+            pointer_in_video_rect: self.pointer_in_video_rect,
+            picr_renders_overlay: self.cursor_owner.picr_renders_overlay(),
+            host_visible: self.cursor_visible,
+            host_shape_code: shape_code,
+            host_cursor_takeover: self.host_takeover.is_takeover(),
+        })
+    }
+
     /// Returns `true` when `devices-screen-cursor` should be mounted in the view tree.
     #[must_use]
     pub(crate) fn cursor_overlay_mounted(&self) -> bool {
-        if !self.cursor_visible
-            || !self.cursor_owner.picr_renders_overlay()
-            || self.cursor_shape == CursorShape::Hidden
-            || self.connecting
-        {
+        if self.connecting || !self.viewer_cursor_decision().mount_remote_overlay {
             return false;
         }
         let fitted = fit_rect(
@@ -146,9 +183,22 @@ impl ScreenViewerState {
             return false;
         }
         if now_us >= self.prediction.until_us || !self.can_send_input() {
+            let decision_before = self.viewer_cursor_decision();
             let mounted_before = self.cursor_overlay_mounted();
-            let _snapped = self.finish_prediction();
-            return self.cursor_overlay_mounted() != mounted_before;
+            let snapped = self.finish_prediction();
+            let takeover_changed = if snapped && self.can_send_input() {
+                self.host_takeover.on_host_sample(
+                    self.cursor_x,
+                    self.cursor_y,
+                    self.cursor_visible,
+                    now_us,
+                )
+            } else {
+                false
+            };
+            return takeover_changed
+                || self.cursor_overlay_mounted() != mounted_before
+                || self.viewer_cursor_decision() != decision_before;
         }
         false
     }
@@ -156,13 +206,14 @@ impl ScreenViewerState {
     // The pinned receiver already filters out-of-order datagrams before coalescing.
     /// Applies a host `PICR` cursor update, publishing position/offset changes through
     /// `cursor_offset` (`Live<[f32; 2]>`) and returning `true` only when glyph shape, visibility,
-    /// or cursor owner changed (requiring a full UI rebuild).
+    /// cursor owner, or host takeover state changed (requiring a full UI rebuild).
     #[cfg(feature = "plugged-in-live")]
     pub(crate) fn apply_host_cursor(
         &mut self,
         c: plugged_in_session::CursorUpdate,
         now_us: u64,
     ) -> bool {
+        let decision_before = self.viewer_cursor_decision();
         let visible = c.visible
             && c.owner.picr_renders_overlay()
             && c.shape != plugged_in_protocol::CursorShape::Hidden;
@@ -180,6 +231,7 @@ impl ScreenViewerState {
             || (self.cursor_hotspot_y - c.hotspot_y).abs() > 0.05
             || (self.cursor_scale - scale).abs() > 0.003
             || self.cursor_shape != c.shape;
+        let takeover_changed = self.host_takeover.on_host_sample(c.norm_x, c.norm_y, visible, now_us);
 
         let mut pos_changed = false;
         if visible && self.can_send_input() && now_us < self.prediction.until_us {
@@ -204,10 +256,10 @@ impl ScreenViewerState {
         self.cursor_hotspot_y = c.hotspot_y;
         self.cursor_scale = scale;
         self.cursor_owner = c.owner;
-        if visible && (glyph_changed || offset_params_changed || pos_changed) {
+        if visible && (glyph_changed || offset_params_changed || pos_changed || takeover_changed) {
             let _moved = self.sync_cursor_offset();
         }
-        glyph_changed
+        glyph_changed || takeover_changed || self.viewer_cursor_decision() != decision_before
     }
 }
 
@@ -215,6 +267,74 @@ impl ScreenViewerState {
 mod live_offset_tests {
     use super::*;
     use plugged_in_protocol::{CursorOwner, CursorShape};
+
+    #[test]
+    fn canvas_cursor_to_rune_maps_all_variants() {
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Default),
+            rune::Cursor::Default
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Text),
+            rune::Cursor::Text
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Pointer),
+            rune::Cursor::Pointer
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Grab),
+            rune::Cursor::Grab
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Grabbing),
+            rune::Cursor::Grabbing
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Crosshair),
+            rune::Cursor::Crosshair
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::ResizeEw),
+            rune::Cursor::ResizeEw
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::ResizeNs),
+            rune::Cursor::ResizeNs
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::ResizeNwse),
+            rune::Cursor::ResizeNwse
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::ResizeNesw),
+            rune::Cursor::ResizeNesw
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::NotAllowed),
+            rune::Cursor::NotAllowed
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Wait),
+            rune::Cursor::Wait
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Copy),
+            rune::Cursor::Copy
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Alias),
+            rune::Cursor::Alias
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::ContextMenu),
+            rune::Cursor::Default
+        );
+        assert_eq!(
+            canvas_cursor_to_rune(CanvasCursorKind::Hidden),
+            rune::Cursor::Hidden
+        );
+    }
 
     #[test]
     fn predict_pointer_and_viewport_resize_sync_live_cursor_offset() {
@@ -226,36 +346,73 @@ mod live_offset_tests {
             height: 1080,
             cursor_visible: true,
             cursor_owner: CursorOwner::PicrOverlay,
-            cursor_shape: CursorShape::Arrow,
+            cursor_shape: CursorShape::IBeam,
             cursor_x: 0.5,
             cursor_y: 0.5,
+            pointer_in_video_rect: true,
             ..ScreenViewerState::default()
         };
-        assert!(!sv.cursor_overlay_mounted());
-        assert!(
-            sv.set_viewport_size([800.0, 450.0]),
-            "transitioning from zero viewport to measured viewport mounts the cursor overlay"
-        );
-        assert!(sv.cursor_overlay_mounted());
-        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
 
+        // Single-cursor rule: active interactive control inside fit_rect uses the native OS
+        // cursor shape and never mounts the remote overlay.
+        assert!(!sv.cursor_overlay_mounted());
+        let decision = sv.viewer_cursor_decision();
+        assert_eq!(decision.canvas_cursor, CanvasCursorKind::Text);
+        assert!(!decision.mount_remote_overlay);
+        assert!(!sv.set_viewport_size([800.0, 450.0]));
+        assert!(!sv.cursor_overlay_mounted());
+
+        // Local prediction still keeps cursor_offset synced for takeover/pause transitions.
         let before = sv.cursor_offset.get();
         sv.predict_pointer(0.25, 0.75, 1_000);
         assert_ne!(sv.cursor_offset.get(), before);
         assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
 
+        // In View-Only / Control Paused mode, the remote overlay mounts once viewport_size > 0
+        // and resizes update live offset without remounting.
+        sv.viewport_size = [0.0, 0.0];
+        sv.set_input_paused(true);
+        assert!(!sv.cursor_overlay_mounted());
+        assert!(
+            sv.set_viewport_size([800.0, 450.0]),
+            "transitioning from zero viewport to measured viewport mounts the cursor overlay when paused"
+        );
+        assert!(sv.cursor_overlay_mounted());
+        assert_eq!(
+            sv.viewer_cursor_decision().canvas_cursor,
+            CanvasCursorKind::Default
+        );
+        assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
         assert!(
             !sv.set_viewport_size([1200.0, 675.0]),
             "resizing an already-mounted viewport updates live offset without remounting"
         );
         assert_eq!(sv.cursor_offset.get(), sv.cursor_overlay_origin());
 
-        // EmbeddedInVideo does not mount an overlay or move cursor_offset on local prediction.
+        // Host takeover during active interactive control hides the local cursor and mounts the
+        // remote overlay (still strictly one cursor).
+        sv.set_input_paused(false);
+        sv.pointer_in_video_rect = true;
+        assert!(!sv.cursor_overlay_mounted());
+        assert!(!sv.host_takeover.on_local_move(0.2, 0.2, 1_000));
+        assert!(sv.host_takeover.on_host_sample(0.8, 0.8, true, 200_000));
+        assert!(sv.cursor_overlay_mounted());
+        assert_eq!(
+            sv.viewer_cursor_decision().canvas_cursor,
+            CanvasCursorKind::Hidden
+        );
+
+        // EmbeddedInVideo does not mount an overlay or move cursor_offset on local prediction,
+        // and hides the local cursor inside fit_rect.
         sv.cursor_owner = CursorOwner::EmbeddedInVideo;
         sv.cursor_visible = false;
         let frozen = sv.cursor_offset.get();
         sv.predict_pointer(0.9, 0.1, 2_000);
         assert!(!sv.cursor_overlay_mounted());
+        assert_eq!(
+            sv.viewer_cursor_decision().canvas_cursor,
+            CanvasCursorKind::Hidden
+        );
         assert_eq!(sv.cursor_offset.get(), frozen);
     }
 
@@ -558,5 +715,56 @@ mod tests {
         assert!(!sv.cursor_visible);
         assert!(!sv.cursor_overlay_mounted());
         assert_eq!(attempt.cursor_reconcile_deadline_us(), None);
+    }
+
+    #[test]
+    fn host_takeover_in_apply_host_cursor_and_reconcile_idle_triggers_rebuild() {
+        let mut sv = viewer();
+        let _mounted = sv.set_viewport_size([800.0, 600.0]);
+        sv.pointer_in_video_rect = true;
+        assert!(!sv.cursor_overlay_mounted());
+        assert_eq!(
+            sv.viewer_cursor_decision().canvas_cursor,
+            CanvasCursorKind::Default
+        );
+
+        // Local move records baseline; host sample inside 150 ms hold does not trigger takeover.
+        assert!(!sv.host_takeover.on_local_move(0.2, 0.25, 1_000));
+        sv.predict_pointer(0.2, 0.25, 1_000);
+        assert!(!sv.apply_host_cursor(sample(0.8), 100_000));
+        assert!(!sv.host_takeover.is_takeover());
+        assert!(!sv.cursor_overlay_mounted());
+
+        // Expiring the idle hold reconciles the deferred sample and activates host takeover.
+        assert!(
+            sv.reconcile_idle_pointer(1_000 + LOCAL_HOLD_US),
+            "reconciling a distant deferred host cursor after idle must trigger takeover rebuild"
+        );
+        assert!(sv.host_takeover.is_takeover());
+        assert!(sv.cursor_overlay_mounted());
+        assert_eq!(
+            sv.viewer_cursor_decision().canvas_cursor,
+            CanvasCursorKind::Hidden
+        );
+
+        // Local pointer move reclaims control cleanly.
+        assert!(sv.host_takeover.on_local_move(0.5, 0.25, 300_000));
+        assert!(!sv.host_takeover.is_takeover());
+        assert!(!sv.cursor_overlay_mounted());
+
+        // Direct host sample past 150 ms idle also activates host takeover and requests rebuild.
+        assert!(sv.apply_host_cursor(sample(0.9), 500_000));
+        assert!(sv.host_takeover.is_takeover());
+        assert!(sv.cursor_overlay_mounted());
+
+        // Pausing input clears takeover and pointer_in_video_rect while preserving the paused overlay.
+        sv.set_input_paused(true);
+        assert!(!sv.host_takeover.is_takeover());
+        assert!(!sv.pointer_in_video_rect);
+        assert!(sv.cursor_overlay_mounted());
+        assert_eq!(
+            sv.viewer_cursor_decision().canvas_cursor,
+            CanvasCursorKind::Default
+        );
     }
 }

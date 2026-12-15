@@ -4,14 +4,14 @@
 //!   **Cancel**), a connection row, a grouped toolbar, four core stats and an opt-in
 //!   diagnostics panel for renderer, receiver and stress detail
 
-use plugged_in_protocol::CursorShape;
+use plugged_in_protocol::{CursorShape, KeyboardProfile};
 use rune::{Cx, El, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_viewer::attempt::FirstFrame;
-use crate::screen_viewer::{ScreenViewerPhase, ScreenViewerState};
+use crate::screen_viewer::{ScreenViewerPhase, ScreenViewerState, canvas_cursor_to_rune};
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
@@ -64,32 +64,242 @@ fn telemetry_item(label: &str, value: String, p: Paint) -> El {
         .child(text(value).font(p.k.ty.mono).color(p.text()))
 }
 
-fn cursor_overlay(sv: &ScreenViewerState, p: Paint) -> Option<El> {
-    if !sv.cursor_overlay_mounted() {
+fn cursor_overlay(sv: &ScreenViewerState, mount_remote_overlay: bool, p: Paint) -> Option<El> {
+    if !mount_remote_overlay || !sv.cursor_overlay_mounted() {
         return None;
     }
-    let (w, h, radius, accent) = match sv.cursor_shape {
-        CursorShape::IBeam => (4.0, 16.0, 2.0, p.info_colors().fg),
-        CursorShape::ResizeLeftRight => (16.0, 6.0, 3.0, p.info_colors().fg),
-        CursorShape::ResizeUpDown => (6.0, 16.0, 3.0, p.info_colors().fg),
-        CursorShape::Crosshair => (14.0, 14.0, 3.0, p.success_colors().fg),
-        CursorShape::NotAllowed => (12.0, 12.0, 6.0, p.danger_colors().fg),
-        CursorShape::Wait => (12.0, 12.0, 6.0, p.warning_colors().fg),
-        CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
-            (12.0, 12.0, 5.0, p.info_colors().fg)
+    let halo = p.bg_shell();
+    let root = el()
+        .key("devices-screen-cursor")
+        .inert()
+        .absolute(0.0, 0.0)
+        .live_offset(&sv.cursor_offset);
+    let glyph = match sv.cursor_shape {
+        CursorShape::IBeam => {
+            let fg = p.info_colors().fg;
+            root.size(8.0, 18.0)
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(8.0, 3.0)
+                        .radius(1.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(2.5, 2.0)
+                        .size(3.0, 14.0)
+                        .radius(1.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(0.0, 15.0)
+                        .size(8.0, 3.0)
+                        .radius(1.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
         }
-        _ => (12.0, 12.0, 6.0, p.success_colors().fg),
+        CursorShape::Crosshair => {
+            let fg = p.success_colors().fg;
+            root.size(15.0, 15.0)
+                .child(
+                    el().absolute(0.0, 6.0)
+                        .size(15.0, 3.0)
+                        .radius(1.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(6.0, 0.0)
+                        .size(3.0, 15.0)
+                        .radius(1.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(6.0, 6.0)
+                        .size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(halo),
+                )
+        }
+        CursorShape::ResizeLeftRight => {
+            let fg = p.info_colors().fg;
+            root.size(18.0, 8.0)
+                .child(
+                    el().absolute(0.0, 2.0)
+                        .size(18.0, 4.0)
+                        .radius(2.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(4.0, 8.0)
+                        .radius(2.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(14.0, 0.0)
+                        .size(4.0, 8.0)
+                        .radius(2.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+        }
+        CursorShape::ResizeUpDown => {
+            let fg = p.info_colors().fg;
+            root.size(8.0, 18.0)
+                .child(
+                    el().absolute(2.0, 0.0)
+                        .size(4.0, 18.0)
+                        .radius(2.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(8.0, 4.0)
+                        .radius(2.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+                .child(
+                    el().absolute(0.0, 14.0)
+                        .size(8.0, 4.0)
+                        .radius(2.0)
+                        .fill(fg)
+                        .border(1.0, halo),
+                )
+        }
+        CursorShape::ResizeDiagonalNwSe | CursorShape::ResizeDiagonalNeSw => {
+            let fg = p.info_colors().fg;
+            root.size(14.0, 14.0)
+                .radius(3.0)
+                .fill(fg)
+                .border(2.0, halo)
+                .child(
+                    el().absolute(4.0, 4.0)
+                        .size(6.0, 6.0)
+                        .radius(1.5)
+                        .fill(halo),
+                )
+        }
+        CursorShape::NotAllowed => {
+            let fg = p.danger_colors().fg;
+            root.size(14.0, 14.0)
+                .radius(7.0)
+                .fill(halo)
+                .border(2.5, fg)
+                .child(
+                    el().absolute(3.5, 5.5)
+                        .size(7.0, 3.0)
+                        .radius(1.5)
+                        .fill(fg),
+                )
+        }
+        CursorShape::Wait => {
+            let fg = p.warning_colors().fg;
+            root.size(14.0, 14.0)
+                .radius(7.0)
+                .fill(halo)
+                .border(2.5, fg)
+                .child(
+                    el().absolute(4.5, 4.5)
+                        .size(5.0, 5.0)
+                        .radius(2.5)
+                        .fill(fg),
+                )
+        }
+        CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
+            let fg = p.info_colors().fg;
+            root.size(14.0, 14.0)
+                .corners([2.5, 7.0, 7.0, 7.0])
+                .fill(fg)
+                .border(2.0, halo)
+                .child(
+                    el().absolute(4.5, 4.5)
+                        .size(4.0, 4.0)
+                        .radius(2.0)
+                        .fill(halo),
+                )
+        }
+        _ => {
+            let fg = p.success_colors().fg;
+            root.size(14.0, 14.0)
+                .corners([1.5, 7.0, 7.0, 7.0])
+                .fill(fg)
+                .border(2.0, halo)
+                .child(
+                    el().absolute(3.0, 3.0)
+                        .size(3.5, 3.5)
+                        .radius(1.75)
+                        .fill(halo),
+                )
+        }
     };
-    Some(
-        el().key("devices-screen-cursor")
-            .inert()
-            .absolute(0.0, 0.0)
-            .live_offset(&sv.cursor_offset)
-            .size(w, h)
-            .radius(radius)
-            .fill(accent)
-            .border(2.0, p.bg_shell()),
-    )
+    Some(glyph)
+}
+
+const fn keyboard_profile_label(profile: KeyboardProfile) -> &'static str {
+    match profile {
+        KeyboardProfile::MacToLinux => "Mac → Linux",
+        KeyboardProfile::MacToLinuxTerminalCopy => "Terminal ⌘C",
+        KeyboardProfile::Physical => "1:1 Gaming",
+    }
+}
+
+const fn next_keyboard_profile(profile: KeyboardProfile) -> KeyboardProfile {
+    match profile {
+        KeyboardProfile::MacToLinux => KeyboardProfile::MacToLinuxTerminalCopy,
+        KeyboardProfile::MacToLinuxTerminalCopy => KeyboardProfile::Physical,
+        KeyboardProfile::Physical => KeyboardProfile::MacToLinux,
+    }
+}
+
+fn keyboard_profile_button(sv: &ScreenViewerState, p: Paint) -> El {
+    let current = sv.key_translator.profile();
+    let next = next_keyboard_profile(current);
+    let label = keyboard_profile_label(current);
+    let next_label = keyboard_profile_label(next);
+    let owner = sv.attempt_id();
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .disabled(sv.connecting)
+        .on_press(move |s: &mut AppState| {
+            if s.devices.screen_viewer.attempt_id() != owner {
+                return;
+            }
+            s.devices.screen_viewer.set_keyboard_profile(next);
+            s.set_toast(format!("Keyboard: {next_label}"));
+        })
+        .build(p.k)
+        .key("devices-screen-keyboard-profile")
+        .label(format!(
+            "Keyboard profile: {label} — switch to {next_label}"
+        ))
+        .help("Cycle Mac → Linux shortcuts, Terminal ⌘C copy/paste, and 1:1 Gaming passthrough")
+}
+
+fn send_super_button(sv: &ScreenViewerState, p: Paint) -> El {
+    let owner = sv.attempt_id();
+    Button::new("Super")
+        .variant(ButtonVariant::Neutral)
+        .disabled(!sv.can_send_input())
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if s.devices.screen_viewer.attempt_id() != owner {
+                return;
+            }
+            if s.devices.screen_viewer.send_super_tap() {
+                tx.focus("devices-screen-canvas", false);
+            }
+        })
+        .build(p.k)
+        .key("devices-screen-send-super")
+        .label("Activities (Super) — send Super key to the remote desktop")
+        .help("Open remote Activities or launcher without triggering local OS shortcuts")
 }
 
 /// Header button toggling opaque Focus View (hides the translucent sidebar and switches the
@@ -103,10 +313,15 @@ fn focus_view_toggle(state: &AppState, p: Paint) -> El {
         "Ctrl+Shift+F"
     };
     let (title, a11y, help) = if focused {
+        let exit_shortcut = if state.devices.screen_viewer.can_send_input() {
+            format!("{shortcut} or Ctrl+Opt+Esc")
+        } else {
+            format!("{shortcut} or Esc")
+        };
         (
             "Exit Focus View",
             "Exit focus view and show the sidebar",
-            format!("Show the sidebar again ({shortcut} or Esc)"),
+            format!("Show the sidebar again ({exit_shortcut})"),
         )
     } else {
         (
@@ -285,6 +500,8 @@ pub(super) fn fullscreen_viewer(state: &AppState, p: Paint) -> Option<El> {
 }
 
 fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
+    let decision = sv.viewer_cursor_decision();
+    let radius = if immersive { 0.0 } else { p.k.radius.sm };
     let canvas = el()
         .key("devices-screen-canvas")
         .role("img")
@@ -297,7 +514,9 @@ fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
         } else {
             p.bg_shell()
         })
-        .radius(if immersive { 0.0 } else { p.k.radius.sm })
+        .radius(radius)
+        .clip_rounded(radius)
+        .cursor(canvas_cursor_to_rune(decision.canvas_cursor))
         .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
             if !s
                 .devices
@@ -307,7 +526,7 @@ fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
                 tx.live_only();
             }
         });
-    let mut canvas = attach_canvas_input_handlers(canvas, sv, p);
+    let mut canvas = attach_canvas_input_handlers(canvas, sv, p, immersive);
 
     if let Some(ref surface) = sv.surface {
         canvas = canvas.child(
@@ -350,7 +569,7 @@ fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
         );
     }
 
-    if let Some(cursor) = cursor_overlay(sv, p) {
+    if let Some(cursor) = cursor_overlay(sv, decision.mount_remote_overlay, p) {
         canvas = canvas.child(cursor);
     }
 
@@ -426,6 +645,8 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .child(
             toolbar_group("Control")
                 .child(screen_control_header_button(state, p))
+                .children(sv.allow_input.then(|| keyboard_profile_button(sv, p)))
+                .children(sv.allow_input.then(|| send_super_button(sv, p)))
                 .children(sound_button),
         )
         .child(

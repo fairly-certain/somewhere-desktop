@@ -174,7 +174,10 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
             state.toast = None;
             return true;
         }
-        if state.is_screen_focus_view_active() {
+        let is_ctrl_opt_escape = ev.mods.ctrl && ev.mods.alt && !ev.mods.cmd && !ev.mods.logo;
+        if state.is_screen_focus_view_active()
+            && (is_ctrl_opt_escape || !state.devices.screen_viewer.can_send_input())
+        {
             state.set_screen_focus_view(false, tx);
             return true;
         }
@@ -2807,7 +2810,8 @@ mod tests {
             "expected left, right, and middle down/up pairs"
         );
 
-        // Trackpad continuous scroll (256x fixed-point) + notched discrete wheel (120x v120).
+        // Trackpad continuous scroll (256x fixed-point, including momentum high-byte and cancelled)
+        // + notched discrete wheel (120 v120 units per physical detent, not 40x inflated).
         rt.state.devices.screen_viewer.input_sink.clear_recorded();
         rt.wheel_event(
             WheelEvent::new(2.0, -4.0)
@@ -2815,17 +2819,48 @@ mod tests {
                 .precise(true)
                 .phase(GesturePhase::Moved),
         );
-        rt.wheel_event(WheelEvent::new(0.0, -2.0).at(cx, cy).precise(false));
+        rt.wheel_event(
+            WheelEvent::new(0.0, -40.0)
+                .at(cx, cy)
+                .precise(false)
+                .ticks(Some(-1.0)),
+        );
+        rt.wheel_event(
+            WheelEvent::new(0.0, -80.0)
+                .at(cx, cy)
+                .precise(false)
+                .ticks(Some(-2.0)),
+        );
+        rt.wheel_event(
+            WheelEvent::new(0.0, -1.5)
+                .at(cx, cy)
+                .precise(true)
+                .phase(GesturePhase::Moved)
+                .momentum(true),
+        );
         rt.frame(0.0);
         let scroll_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
-        assert_eq!(scroll_events.len(), 2);
+        assert_eq!(scroll_events.len(), 4);
         assert_eq!(scroll_events[0].kind, InputKind::ScrollContinuous);
         assert_eq!(scroll_events[0].code, ScrollPhase::Changed as u16);
         assert_eq!(scroll_events[0].val_a, 512);
         assert_eq!(scroll_events[0].val_b, -1024);
         assert_eq!(scroll_events[1].kind, InputKind::ScrollDiscrete);
         assert_eq!(scroll_events[1].val_a, 0);
-        assert_eq!(scroll_events[1].val_b, -240);
+        assert_eq!(
+            scroll_events[1].val_b, -120,
+            "1 discrete notch must encode as -120 v120 units, not -4800"
+        );
+        assert_eq!(scroll_events[2].kind, InputKind::ScrollDiscrete);
+        assert_eq!(scroll_events[2].val_a, 0);
+        assert_eq!(scroll_events[2].val_b, -240);
+        assert_eq!(scroll_events[3].kind, InputKind::ScrollContinuous);
+        assert_eq!(
+            scroll_events[3].code,
+            (ScrollPhase::Changed as u16) << 8,
+            "momentum phase must pack into the high byte"
+        );
+        assert_eq!(scroll_events[3].val_b, -384);
 
         // Physical key down/up + FocusLost while canvas is focused.
         rt.state.devices.screen_viewer.input_sink.clear_recorded();
@@ -2975,7 +3010,8 @@ mod tests {
 
     #[test]
     fn pointer_move_and_drag_move_avoid_full_ui_rebuilds_while_preserving_focus_and_a11y() {
-        use plugged_in_protocol::{CursorOwner, InputKind};
+        use plugged_in_protocol::{CursorOwner, CursorShape, InputKind};
+        use rune::Cursor;
 
         let mut rt = Runtime::new(
             AppState::scene_devices_screen(),
@@ -2987,14 +3023,16 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
 
-        // All keyed screen-viewer fixtures and A11y elements remain mounted.
+        // All keyed screen-viewer fixtures and A11y elements remain mounted; single-cursor rule
+        // keeps devices-screen-cursor unmounted during active interactive control without takeover.
         for key in [
             "devices-screen-viewer-card",
             "devices-screen-telemetry",
             "devices-screen-canvas",
-            "devices-screen-cursor",
             "devices-screen-control-status",
             "devices-screen-toggle-control",
+            "devices-screen-keyboard-profile",
+            "devices-screen-send-super",
             "devices-screen-force-keyframe",
             "devices-screen-stop-viewing",
             "devices-screen-carrier-tier",
@@ -3002,27 +3040,37 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "expected keyed fixture {key:?}");
         }
+        assert!(
+            rt.find("devices-screen-cursor").is_none(),
+            "active interactive mode without host takeover must not mount a second cursor overlay"
+        );
         let a11y = rt.a11y_json();
         assert!(a11y.contains("Remote screen from maybe"));
         assert!(a11y.contains("Screen viewer status: Live"));
 
         let (cx, cy) = rt.find("devices-screen-canvas").expect("canvas center");
-        let cursor_before = rt.find("devices-screen-cursor").expect("cursor overlay");
-        let rebuilds_before_move = rt.stats.rebuilds;
 
-        // Pointer moves in PicrOverlay mode update Live cursor_offset without rebuilding the view.
+        // Entering the fitted video rect flips pointer_in_video_rect -> true (1 rebuild) and binds
+        // the native OS cursor shape directly on the canvas with zero remote overlay.
+        rt.update(|s, _| s.devices.screen_viewer.cursor_shape = CursorShape::IBeam);
+        rt.frame(1.5 / 60.0);
         rt.pointer_move(cx - 80.0, cy - 40.0);
         rt.frame(2.0 / 60.0);
+        assert!(rt.state.devices.screen_viewer.pointer_in_video_rect);
+        assert!(rt.find("devices-screen-cursor").is_none());
+        assert_eq!(
+            rt.cursor(),
+            Cursor::Text,
+            "interactive hover inside fit_rect must bind native OS cursor shape"
+        );
+
+        // Subsequent pointer moves inside fit_rect trigger zero UI rebuilds.
+        let rebuilds_after_enter = rt.stats.rebuilds;
         rt.pointer_move(cx + 90.0, cy + 50.0);
         rt.frame(3.0 / 60.0);
         assert_eq!(
-            rt.stats.rebuilds, rebuilds_before_move,
-            "pointer moves in PicrOverlay mode must not trigger a full UI rebuild"
-        );
-        let cursor_after = rt.find("devices-screen-cursor").expect("cursor overlay");
-        assert_ne!(
-            cursor_after, cursor_before,
-            "live_offset must visibly move devices-screen-cursor without a view rebuild"
+            rt.stats.rebuilds, rebuilds_after_enter,
+            "pointer moves inside fit_rect must not trigger a full UI rebuild"
         );
         assert_eq!(
             rt.state
@@ -3063,7 +3111,7 @@ mod tests {
         assert!(drag_kinds.contains(&InputKind::MouseAbs));
 
         // Verify Rune's debug stale-view check finds zero stale-view warnings on live_only moves
-        // in PicrOverlay mode (with devices-screen-cursor mounted via live_offset).
+        // during active interactive hover.
         rt.check_live_only(true);
         rt.pointer_move(cx - 25.0, cy + 15.0);
         rt.frame(0.5);
@@ -3074,19 +3122,44 @@ mod tests {
         );
         rt.check_live_only(false);
 
-        // EmbeddedInVideo mode also triggers zero rebuilds on pointer move and drag move/up.
+        // Pausing control mounts devices-screen-cursor (ViewOnly/Paused policy) and restores
+        // Cursor::Default on the canvas so the local pointer stays free for chrome.
+        click(&mut rt, "devices-screen-toggle-control");
+        assert!(rt.state.devices.screen_viewer.input_paused);
+        assert!(
+            rt.find("devices-screen-cursor").is_some(),
+            "paused session must mount the remote cursor overlay"
+        );
+        rt.pointer_move(cx, cy);
+        rt.frame(0.51);
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        // Resuming control + moving inside fit_rect returns to single native cursor.
+        click(&mut rt, "devices-screen-toggle-control");
+        rt.pointer_move(cx, cy);
+        rt.frame(0.52);
+        assert!(rt.find("devices-screen-cursor").is_none());
+        assert_eq!(rt.cursor(), Cursor::Text);
+
+        // EmbeddedInVideo hides native cursor inside fit_rect, never mounts an overlay, and
+        // triggers zero rebuilds on pointer moves.
         rt.update(|s, _| {
             s.devices.screen_viewer.cursor_owner = CursorOwner::EmbeddedInVideo;
             s.devices.screen_viewer.cursor_visible = false;
         });
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.54);
         assert!(
             rt.find("devices-screen-cursor").is_none(),
             "EmbeddedInVideo hides the local cursor overlay"
         );
+        assert_eq!(
+            rt.cursor(),
+            Cursor::Hidden,
+            "EmbeddedInVideo must hide native cursor inside fit_rect to prevent double cursors"
+        );
         let rebuilds_embedded = rt.stats.rebuilds;
         rt.pointer_move(cx - 30.0, cy - 20.0);
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.56);
         assert_eq!(
             rt.stats.rebuilds, rebuilds_embedded,
             "pointer move in EmbeddedInVideo mode must not trigger a full UI rebuild"
@@ -3095,7 +3168,7 @@ mod tests {
         // Verify zero live_only stale-view warnings in EmbeddedInVideo mode as well.
         rt.check_live_only(true);
         rt.pointer_move(cx + 20.0, cy + 10.0);
-        rt.frame(0.5);
+        rt.frame(1.0);
         assert!(
             rt.live_only_warnings().is_empty(),
             "expected no Rune live_only stale-view warnings in EmbeddedInVideo mode, got: {:?}",
@@ -3108,6 +3181,7 @@ mod tests {
     fn host_picr_move_uses_live_offset_without_rebuild_while_glyph_visibility_owner_rebuild() {
         use plugged_in_protocol::{CursorOwner, CursorShape};
         use plugged_in_session::CursorUpdate;
+        use rune::Cursor;
 
         let mut rt = Runtime::new(
             AppState::scene_devices_screen(),
@@ -3119,10 +3193,61 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
 
+        let (cx, cy) = rt.find("devices-screen-canvas").expect("canvas center");
+
+        // 1. Active interactive hover inside fit_rect: single-cursor rule binds native Cursor::*
+        //    with devices-screen-cursor unmounted; shape changes rebuild, position updates do not.
+        rt.pointer_move(cx, cy);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find("devices-screen-cursor").is_none());
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        rt.update_if(|s, _| {
+            s.devices.screen_viewer.apply_host_cursor(
+                CursorUpdate {
+                    visible: true,
+                    owner: CursorOwner::PicrOverlay,
+                    shape: CursorShape::PointingHand,
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                    ..CursorUpdate::default()
+                },
+                1_000,
+            )
+        });
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("devices-screen-cursor").is_none());
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+
+        // Host physical mouse takeover past 150 ms idle hides native cursor and mounts overlay.
+        let last_local_us = rt.state.devices.screen_viewer.host_takeover.last_local_move_us();
+        rt.update_if(|s, _| {
+            s.devices.screen_viewer.apply_host_cursor(
+                CursorUpdate {
+                    visible: true,
+                    owner: CursorOwner::PicrOverlay,
+                    shape: CursorShape::Arrow,
+                    norm_x: 0.15,
+                    norm_y: 0.20,
+                    ..CursorUpdate::default()
+                },
+                last_local_us.saturating_add(250_000),
+            )
+        });
+        rt.frame(4.0 / 60.0);
+        assert!(
+            rt.state.devices.screen_viewer.host_takeover.is_takeover(),
+            "distant host PICR sample past idle hold must trigger takeover"
+        );
+        assert_eq!(
+            rt.cursor(),
+            Cursor::Hidden,
+            "host takeover inside fit_rect must hide native cursor to prevent double cursors"
+        );
         let before_pos = rt.find("devices-screen-cursor").expect("cursor mounted");
         let rebuilds = rt.stats.rebuilds;
 
-        // Position-only host PICR update: 0 view rebuilds, cursor visibly moves via Live offset.
+        // 2. Position-only host PICR update during takeover: 0 view rebuilds, cursor moves via Live offset.
         rt.update_if(|s, _| {
             s.devices.screen_viewer.apply_host_cursor(
                 CursorUpdate {
@@ -3133,10 +3258,10 @@ mod tests {
                     norm_y: 0.80,
                     ..CursorUpdate::default()
                 },
-                1_000,
+                last_local_us.saturating_add(300_000),
             )
         });
-        rt.frame(2.0 / 60.0);
+        rt.frame(5.0 / 60.0);
         assert_eq!(
             rt.stats.rebuilds, rebuilds,
             "position-only host PICR update must not trigger a full UI rebuild"
@@ -3158,10 +3283,10 @@ mod tests {
                     norm_y: 0.80,
                     ..CursorUpdate::default()
                 },
-                2_000,
+                last_local_us.saturating_add(350_000),
             )
         });
-        rt.frame(3.0 / 60.0);
+        rt.frame(6.0 / 60.0);
         assert!(
             rt.stats.rebuilds > rebuilds,
             "host cursor glyph change must trigger a full UI rebuild"
@@ -3172,9 +3297,9 @@ mod tests {
         rt.update_if(|s, _| {
             s.devices
                 .screen_viewer
-                .apply_host_cursor(CursorUpdate::embedded_in_video(0), 3_000)
+                .apply_host_cursor(CursorUpdate::embedded_in_video(0), last_local_us.saturating_add(400_000))
         });
-        rt.frame(4.0 / 60.0);
+        rt.frame(7.0 / 60.0);
         assert!(
             rt.stats.rebuilds > rebuilds_after_glyph,
             "host cursor owner change must trigger a full UI rebuild"
@@ -3249,6 +3374,62 @@ mod tests {
             .expect("Escape forwarded to host");
         assert_eq!(esc_ev.kind, InputKind::KeyDown);
         assert_eq!(esc_ev.code, u16::from(hid::KEY_ESCAPE));
+
+        // 2b. Plain Key::Escape through global shortcut must NOT exit Focus View while an
+        //     interactive session is live, but Ctrl+Opt+Escape DOES exit cleanly.
+        rt.key(esc.clone());
+        rt.frame(0.0);
+        assert!(
+            rt.state.is_screen_focus_view_active(),
+            "plain Key::Escape must not exit Focus View while interactive session is live"
+        );
+        let ctrl_opt_esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        };
+        rt.key(ctrl_opt_esc);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.is_screen_focus_view_active(),
+            "Ctrl+Opt+Escape must exit Focus View while interactive"
+        );
+        assert!(rt.state.window_transparent);
+        // Re-enter Focus View and verify Ctrl+Opt+Escape via physical input while canvas is focused
+        // exits Focus View without leaking KEY_ESCAPE to the host.
+        click(&mut rt, "devices-screen-focus-toggle");
+        assert!(rt.state.is_screen_focus_view_active());
+        click(&mut rt, "devices-screen-canvas");
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::Escape,
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.is_screen_focus_view_active());
+        assert!(
+            !rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .recorded_events()
+                .iter()
+                .any(|e| e.code == u16::from(hid::KEY_ESCAPE)),
+            "Ctrl+Opt+Escape must not leak KEY_ESCAPE to the remote host"
+        );
+        click(&mut rt, "devices-screen-focus-toggle");
+        assert!(rt.state.is_screen_focus_view_active());
 
         // 3. When remote input is paused, first Escape dismisses the pause toast and second
         //    Escape exits Focus View and restores transparency.
@@ -3765,6 +3946,239 @@ mod tests {
                 .input_sink
                 .release_all_count(),
             0
+        );
+    }
+
+    #[test]
+    fn wheel_letterbox_passthrough_and_first_wheel_mouse_abs_sync() {
+        use plugged_in_protocol::InputKind;
+        use rune::{GesturePhase, WheelEvent};
+
+        let mut state = AppState::scene_devices_screen();
+        state.devices.active_screen_session = None;
+        // Use a square 1000x1000 stream inside a wide 1440x560 window so pillarbox bars exist.
+        state.devices.screen_viewer.width = 1000;
+        state.devices.screen_viewer.height = 1000;
+        let mut rt = Runtime::new(state, view, (1440.0, 560.0), Env::new(true, 2.0));
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+
+        let ([cx, cy, cw, ch], _) = rt
+            .presented("devices-screen-canvas")
+            .expect("devices-screen-canvas rect");
+        let fitted = crate::screen_input::fit_rect(cw, ch, 1000, 1000);
+        assert!(
+            fitted.x > 20.0,
+            "expected left pillarbox bar > 20 pt, got fitted={fitted:?} in canvas={cw}x{ch}"
+        );
+
+        // 1. Embedded card mode: wheel on left pillarbox bar returns false (passes through to scroll pane).
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.wheel_event(
+            WheelEvent::new(0.0, -40.0)
+                .at(cx + 5.0, cy + ch * 0.5)
+                .precise(false)
+                .ticks(Some(-1.0)),
+        );
+        // Advance clock past Rune's scroll-burst lock so the next wheel starts a fresh gesture.
+        rt.frame(1.0);
+        assert!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .recorded_events()
+                .is_empty(),
+            "embedded letterbox/pillarbox wheel must pass through without forwarding"
+        );
+
+        // 2. First wheel inside fit_rect with no prior pointer move prepends MouseAbs sync.
+        let ([cx2, cy2, cw2, ch2], _) = rt
+            .presented("devices-screen-canvas")
+            .expect("devices-screen-canvas rect after scroll");
+        let fitted2 = crate::screen_input::fit_rect(cw2, ch2, 1000, 1000);
+        assert_eq!(rt.state.devices.screen_viewer.last_synced_abs, None);
+        rt.wheel_event(
+            WheelEvent::new(0.0, -40.0)
+                .at(
+                    cx2 + fitted2.x + fitted2.w * 0.5,
+                    cy2 + fitted2.y + fitted2.h * 0.5,
+                )
+                .precise(false)
+                .ticks(Some(-1.0)),
+        );
+        rt.frame(0.0);
+        let events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert_eq!(
+            events.len(),
+            2,
+            "expected MouseAbs + ScrollDiscrete, got {events:?} (viewport={:?}, canvas={cx2},{cy2} {cw2}x{ch2})",
+            rt.state.devices.screen_viewer.viewport_size
+        );
+        assert_eq!(events[0].kind, InputKind::MouseAbs);
+        assert_eq!(events[1].kind, InputKind::ScrollDiscrete);
+        assert_eq!(events[1].val_b, -120);
+        assert!(rt.state.devices.screen_viewer.last_synced_abs.is_some());
+
+        // 3. In Focus View, wheel on pillarbox bars stays captured and forwards ScrollContinuous.
+        click(&mut rt, "devices-screen-focus-toggle");
+        assert!(rt.state.is_screen_focus_view_active());
+        rt.frame(0.0);
+        let ([fx, fy, _fw, fh], _) = rt
+            .presented("devices-screen-canvas")
+            .expect("focus-view canvas rect");
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.wheel_event(
+            WheelEvent::new(0.0, -10.0)
+                .at(fx + 5.0, fy + fh * 0.5)
+                .precise(true)
+                .phase(GesturePhase::Moved),
+        );
+        rt.frame(0.0);
+        let focus_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert_eq!(focus_events.len(), 1);
+        assert_eq!(focus_events[0].kind, InputKind::ScrollContinuous);
+    }
+
+    #[test]
+    fn keyboard_translator_toolbar_profile_switcher_super_button_and_modifier_reconcile() {
+        use plugged_in_protocol::{InputKind, KeyboardProfile, hid};
+        use rune::{PhysicalInput, PhysicalKeyCode};
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Start in MacToLinux explicitly so the test is deterministic on both macOS and Linux CI.
+        rt.update(|s, _| {
+            s.devices
+                .screen_viewer
+                .set_keyboard_profile(KeyboardProfile::MacToLinux);
+        });
+        rt.frame(0.0);
+        assert!(rt.a11y_json().contains("Mac → Linux"));
+
+        // 1. In MacToLinux, Cmd+C translates to LeftCtrl+C, and PhysicalInput::Modifiers
+        //    never releases virtual LeftCtrl while physical Cmd is still held, then releases
+        //    virtual LeftCtrl cleanly when physical Cmd drops.
+        click(&mut rt, "devices-screen-canvas");
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        let cmd_mods = Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        };
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::SuperLeft,
+            mods: cmd_mods,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyC,
+            mods: cmd_mods,
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        let down_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert_eq!(
+            down_events
+                .iter()
+                .map(|e| (e.kind, e.code))
+                .collect::<Vec<_>>(),
+            vec![
+                (InputKind::KeyDown, u16::from(hid::KEY_LEFT_CTRL)),
+                (InputKind::KeyDown, u16::from(hid::KEY_C)),
+            ]
+        );
+
+        // OS reports mods with logo=true, ctrl=false -> must NOT release virtual LeftCtrl!
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Modifiers(cmd_mods));
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .recorded_events()
+                .is_empty(),
+            "Modifiers(cmd/logo held, ctrl=false) must never release virtual LeftCtrl"
+        );
+
+        // Release C, then drop Cmd via Modifiers(empty) (simulating missed KeyUp from macOS):
+        // must reconcile physical KEY_LEFT_GUI through key_translator and release virtual LeftCtrl.
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyC,
+            mods: cmd_mods,
+            pressed: false,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(0.0);
+        let up_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert_eq!(
+            up_events
+                .iter()
+                .map(|e| (e.kind, e.code))
+                .collect::<Vec<_>>(),
+            vec![
+                (InputKind::KeyUp, u16::from(hid::KEY_C)),
+                (InputKind::KeyUp, u16::from(hid::KEY_LEFT_CTRL)),
+            ]
+        );
+        assert!(
+            rt.state
+                .devices
+                .screen_viewer
+                .key_translator
+                .virtual_held()
+                .is_empty()
+        );
+
+        // 2. Toolbar profile switcher cycles Mac -> Linux -> Terminal ⌘C -> 1:1 Gaming -> Mac -> Linux.
+        click(&mut rt, "devices-screen-keyboard-profile");
+        assert_eq!(
+            rt.state.devices.screen_viewer.key_translator.profile(),
+            KeyboardProfile::MacToLinuxTerminalCopy
+        );
+        click(&mut rt, "devices-screen-keyboard-profile");
+        assert_eq!(
+            rt.state.devices.screen_viewer.key_translator.profile(),
+            KeyboardProfile::Physical
+        );
+        click(&mut rt, "devices-screen-keyboard-profile");
+        assert_eq!(
+            rt.state.devices.screen_viewer.key_translator.profile(),
+            KeyboardProfile::MacToLinux
+        );
+
+        // 3. Activities (Super) toolbar button sends LeftGui KeyDown + KeyUp.
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        click(&mut rt, "devices-screen-send-super");
+        let super_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert_eq!(
+            super_events
+                .iter()
+                .map(|e| (e.kind, e.code))
+                .collect::<Vec<_>>(),
+            vec![
+                (InputKind::KeyDown, u16::from(hid::KEY_LEFT_GUI)),
+                (InputKind::KeyUp, u16::from(hid::KEY_LEFT_GUI)),
+            ]
         );
     }
 }

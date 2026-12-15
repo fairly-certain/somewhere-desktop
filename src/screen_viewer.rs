@@ -8,6 +8,7 @@
 
 pub(crate) mod attempt;
 mod cursor;
+pub(crate) use cursor::canvas_cursor_to_rune;
 mod lifecycle;
 #[cfg(any(test, feature = "plugged-in-live"))]
 mod notices;
@@ -49,13 +50,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "plugged-in-live")]
 use arc_swap::ArcSwapOption;
+use plugged_in_desktop_surface::cursor::HostTakeoverDetector;
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_desktop_surface::RuneVideoBridge;
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::ScreenDialDirection;
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_protocol::StressDirective;
-use plugged_in_protocol::{CursorOwner, CursorShape, InputKind};
+use plugged_in_protocol::{
+    CursorOwner, CursorShape, InputKind, KeyAction, KeyTranslator, KeyboardProfile,
+};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::{
     PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, ReplacementPairProvider,
@@ -122,6 +126,17 @@ pub(crate) struct ScreenViewerState {
     /// with `El::live_offset` so pointer moves and 120 Hz `PICR` updates redraw without running
     /// the view.
     pub(crate) cursor_offset: Live<[f32; 2]>,
+    /// Last absolute pointer position (`0..=65535`) synced to the remote host, used to prepend
+    /// `MouseAbs` before scroll gestures when needed.
+    pub(crate) last_synced_abs: Option<(u16, u16)>,
+    /// True while the local viewer pointer is inside the fitted video rectangle (`fit_rect`).
+    pub(crate) pointer_in_video_rect: bool,
+    /// Detects when a physical mouse on the remote host takes over while the viewer pointer is idle.
+    pub(crate) host_takeover: HostTakeoverDetector,
+    /// Stateful client-side Mac-to-Linux / terminal / 1:1 physical keyboard shortcut translator.
+    pub(crate) key_translator: KeyTranslator,
+    /// Explicit user keyboard profile override; when `None`, auto-selects by remote peer OS.
+    pub(crate) keyboard_profile_override: Option<KeyboardProfile>,
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) telemetry_digest: Option<TelemetryDigest>,
     pub(crate) waiting_hint: Option<String>,
@@ -178,6 +193,11 @@ impl Default for ScreenViewerState {
             cursor_scale: 1.0,
             cursor_owner: CursorOwner::EmbeddedInVideo,
             cursor_offset: Live::new([0.0, 0.0]),
+            last_synced_abs: None,
+            pointer_in_video_rect: false,
+            host_takeover: HostTakeoverDetector::new(),
+            key_translator: KeyTranslator::new(default_keyboard_profile_for_peer_os(None)),
+            keyboard_profile_override: None,
             #[cfg(any(test, feature = "plugged-in-live"))]
             telemetry_digest: None,
             waiting_hint: None,
@@ -248,6 +268,10 @@ impl ScreenViewerState {
         self.input_paused = paused;
         if paused {
             self.finish_prediction();
+            self.last_synced_abs = None;
+            self.pointer_in_video_rect = false;
+            self.host_takeover.reset();
+            self.key_translator.reset();
         }
         if !was_paused && paused && self.active && self.allow_input {
             self.input_sink.release_all_now();
@@ -263,9 +287,53 @@ impl ScreenViewerState {
         true
     }
 
+    /// Forwards a sequence of translated [`KeyAction`] transitions when `can_send_input()` holds.
+    pub(crate) fn forward_key_actions(&self, actions: impl IntoIterator<Item = KeyAction>) -> bool {
+        let mut emitted = false;
+        for action in actions {
+            let kind = if action.pressed {
+                InputKind::KeyDown
+            } else {
+                InputKind::KeyUp
+            };
+            if self.send_input(kind, u16::from(action.hid), i32::from(action.pressed), 0) {
+                emitted = true;
+            }
+        }
+        emitted
+    }
+
+    /// Switches the active [`KeyboardProfile`], flushing any held virtual keys cleanly.
+    pub(crate) fn set_keyboard_profile(&mut self, next: KeyboardProfile) {
+        self.keyboard_profile_override = Some(next);
+        let releases = self.key_translator.set_profile(next);
+        let _emitted = self.forward_key_actions(releases);
+    }
+
+    /// Selects the OS-appropriate default keyboard profile unless the user explicitly overrode it.
+    pub(crate) fn apply_default_keyboard_profile(&mut self, peer_os: Option<&str>) {
+        if self.keyboard_profile_override.is_none() {
+            let profile = default_keyboard_profile_for_peer_os(peer_os);
+            let releases = self.key_translator.set_profile(profile);
+            let _emitted = self.forward_key_actions(releases);
+            self.key_translator.reset();
+        }
+    }
+
+    /// Emits a single `Super` (`LeftGui`) tap through `key_translator` when interactive.
+    pub(crate) fn send_super_tap(&mut self) -> bool {
+        if !self.can_send_input() {
+            return false;
+        }
+        let actions = self.key_translator.send_super_tap();
+        self.forward_key_actions(actions)
+    }
+
     /// Ungated `ReleaseAll` burst for `FocusLost` safety (fires even if `input_paused` was just
     /// toggled, while staying a no-op for view-only or inactive sessions).
-    pub(crate) fn release_all_ungated(&self) {
+    pub(crate) fn release_all_ungated(&mut self) {
+        self.key_translator.reset();
+        self.last_synced_abs = None;
         if self.active && self.allow_input {
             self.input_sink.release_all_now();
         }
@@ -290,6 +358,14 @@ impl ScreenViewerState {
         if self.surface.is_some() {
             self.surface = Some(NativeSurface::new());
         }
+        let same_or_first_peer =
+            self.peer_daemon.is_none() || self.peer_daemon.as_deref() == Some(peer_daemon.as_str());
+        if !same_or_first_peer {
+            self.keyboard_profile_override = None;
+        }
+        let profile = self
+            .keyboard_profile_override
+            .unwrap_or_else(|| default_keyboard_profile_for_peer_os(None));
         let attempt = Arc::new(Attempt::new(source_mode.clone(), allow_input));
         self.attempt = Some(Arc::clone(&attempt));
         self.active = true;
@@ -316,6 +392,10 @@ impl ScreenViewerState {
         self.cursor_visible = false;
         self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
+        self.last_synced_abs = None;
+        self.pointer_in_video_rect = false;
+        self.host_takeover.reset();
+        self.key_translator = KeyTranslator::new(profile);
         self.sync_cursor_offset();
         #[cfg(any(test, feature = "plugged-in-live"))]
         {
@@ -354,6 +434,10 @@ impl ScreenViewerState {
         self.status_label = self.phase.status_label();
         self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
+        self.last_synced_abs = None;
+        self.pointer_in_video_rect = false;
+        self.host_takeover.reset();
+        self.key_translator.reset();
         self.sync_cursor_offset();
         #[cfg(any(test, feature = "plugged-in-live"))]
         {
@@ -361,6 +445,22 @@ impl ScreenViewerState {
         }
         self.waiting_hint = None;
         self.error = None;
+    }
+}
+
+/// Default client-side keyboard translation profile based on local viewer OS and remote peer OS.
+///
+/// On macOS, defaults to [`KeyboardProfile::MacToLinux`] for Linux/unknown peers and
+/// [`KeyboardProfile::Physical`] for macOS peers; on non-macOS viewers, always defaults to
+/// [`KeyboardProfile::Physical`].
+#[must_use]
+pub(crate) fn default_keyboard_profile_for_peer_os(peer_os: Option<&str>) -> KeyboardProfile {
+    if !cfg!(target_os = "macos") {
+        return KeyboardProfile::Physical;
+    }
+    match peer_os.map(|os| os.trim().to_ascii_lowercase()).as_deref() {
+        Some("macos" | "darwin" | "osx" | "mac") => KeyboardProfile::Physical,
+        _ => KeyboardProfile::MacToLinux,
     }
 }
 
@@ -919,5 +1019,88 @@ mod tests {
             sv.should_rebuild_telemetry(Some(health), true),
             "open waterfall HUD must rebuild when a new waterfall bin is recorded"
         );
+    }
+
+    #[test]
+    fn keyboard_profile_defaults_by_peer_os_flushes_on_switch_and_resets_with_input_state() {
+        use plugged_in_protocol::hid;
+
+        let expected_linux = if cfg!(target_os = "macos") {
+            KeyboardProfile::MacToLinux
+        } else {
+            KeyboardProfile::Physical
+        };
+        assert_eq!(
+            default_keyboard_profile_for_peer_os(Some("linux")),
+            expected_linux
+        );
+        assert_eq!(default_keyboard_profile_for_peer_os(None), expected_linux);
+        assert_eq!(
+            default_keyboard_profile_for_peer_os(Some("macos")),
+            KeyboardProfile::Physical
+        );
+        assert_eq!(
+            default_keyboard_profile_for_peer_os(Some("darwin")),
+            KeyboardProfile::Physical
+        );
+
+        let mut sv = ScreenViewerState {
+            active: true,
+            allow_input: true,
+            frames_rendered: 1,
+            width: 1920,
+            height: 1080,
+            ..ScreenViewerState::default()
+        };
+        sv.apply_default_keyboard_profile(Some("macos"));
+        assert_eq!(sv.key_translator.profile(), KeyboardProfile::Physical);
+        sv.apply_default_keyboard_profile(Some("linux"));
+        assert_eq!(sv.key_translator.profile(), expected_linux);
+
+        // Switching profile while Cmd+C is held flushes KeyUp(C) and KeyUp(LeftCtrl).
+        sv.set_keyboard_profile(KeyboardProfile::MacToLinux);
+        let actions_cmd = sv.key_translator.on_key(hid::KEY_LEFT_GUI, true);
+        let _ = sv.forward_key_actions(actions_cmd);
+        let actions_c = sv.key_translator.on_key(hid::KEY_C, true);
+        let _ = sv.forward_key_actions(actions_c);
+        sv.input_sink.clear_recorded();
+        sv.set_keyboard_profile(KeyboardProfile::Physical);
+        let flushed = sv.input_sink.recorded_events();
+        assert!(
+            flushed
+                .iter()
+                .any(|e| e.kind == InputKind::KeyUp && e.code == u16::from(hid::KEY_C)),
+            "live profile switch must release held KEY_C"
+        );
+        assert!(
+            flushed
+                .iter()
+                .any(|e| e.kind == InputKind::KeyUp && e.code == u16::from(hid::KEY_LEFT_CTRL)),
+            "live profile switch must release held virtual LeftCtrl"
+        );
+        assert!(sv.key_translator.virtual_held().is_empty());
+
+        // Explicit override survives reconnecting to the same peer, and clears on peer switch.
+        sv.peer_daemon = Some("peer-linux".into());
+        let _a1 = sv.begin_connecting("peer-linux".into(), "maybe".into(), "display".into(), true);
+        sv.apply_default_keyboard_profile(Some("linux"));
+        assert_eq!(sv.key_translator.profile(), KeyboardProfile::Physical);
+
+        let _a2 = sv.begin_connecting("peer-other".into(), "other".into(), "display".into(), true);
+        sv.apply_default_keyboard_profile(Some("linux"));
+        assert_eq!(sv.key_translator.profile(), expected_linux);
+
+        // Pausing and reset clear pointer_in_video_rect, last_synced_abs, host_takeover, and key state.
+        sv.last_synced_abs = Some((1000, 2000));
+        sv.pointer_in_video_rect = true;
+        let _ = sv.host_takeover.on_local_move(0.1, 0.1, 100);
+        assert!(sv.host_takeover.on_host_sample(0.9, 0.9, true, 300_000));
+        let _ = sv.key_translator.on_key(hid::KEY_A, true);
+        sv.set_input_paused(true);
+        assert_eq!(sv.last_synced_abs, None);
+        assert!(!sv.pointer_in_video_rect);
+        assert!(!sv.host_takeover.is_takeover());
+        assert!(sv.key_translator.physical_held().is_empty());
+        assert!(sv.key_translator.virtual_held().is_empty());
     }
 }
