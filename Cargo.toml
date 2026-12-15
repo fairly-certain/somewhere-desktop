@@ -64,7 +64,7 @@ plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git"
 plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cc459db0823d93d4af11f85544dd19530241e5bb" }
 plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cc459db0823d93d4af11f85544dd19530241e5bb", optional = true }
 plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cc459db0823d93d4af11f85544dd19530241e5bb", optional = true }
-plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "a48621b22186a49b1d6f6d904e9c95bf99e626d2" }
+plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "6f63e5db238ce987a704e0953c45ad463a57de3b" }
 arc-swap = "1"
 getrandom = "0.3"
 # Release builds must honour fixture commands instead of opening a window.
