@@ -231,7 +231,9 @@ impl ScreenViewerState {
             || (self.cursor_hotspot_y - c.hotspot_y).abs() > 0.05
             || (self.cursor_scale - scale).abs() > 0.003
             || self.cursor_shape != c.shape;
-        let takeover_changed = self.host_takeover.on_host_sample(c.norm_x, c.norm_y, visible, now_us);
+        let takeover_changed = self
+            .host_takeover
+            .on_host_sample(c.norm_x, c.norm_y, visible, now_us);
 
         let mut pos_changed = false;
         if visible && self.can_send_input() && now_us < self.prediction.until_us {

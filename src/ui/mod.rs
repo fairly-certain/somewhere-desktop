@@ -3220,7 +3220,12 @@ mod tests {
         assert_eq!(rt.cursor(), Cursor::Pointer);
 
         // Host physical mouse takeover past 150 ms idle hides native cursor and mounts overlay.
-        let last_local_us = rt.state.devices.screen_viewer.host_takeover.last_local_move_us();
+        let last_local_us = rt
+            .state
+            .devices
+            .screen_viewer
+            .host_takeover
+            .last_local_move_us();
         rt.update_if(|s, _| {
             s.devices.screen_viewer.apply_host_cursor(
                 CursorUpdate {
@@ -3295,9 +3300,10 @@ mod tests {
 
         // Owner switch to EmbeddedInVideo triggers a UI rebuild and unmounts cursor overlay.
         rt.update_if(|s, _| {
-            s.devices
-                .screen_viewer
-                .apply_host_cursor(CursorUpdate::embedded_in_video(0), last_local_us.saturating_add(400_000))
+            s.devices.screen_viewer.apply_host_cursor(
+                CursorUpdate::embedded_in_video(0),
+                last_local_us.saturating_add(400_000),
+            )
         });
         rt.frame(7.0 / 60.0);
         assert!(

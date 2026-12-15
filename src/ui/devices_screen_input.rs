@@ -511,8 +511,7 @@ fn handle_canvas_wheel(s: &mut AppState, w: WheelEvent, immersive: bool, tx: &mu
                         dx,
                         dy,
                     } => {
-                        let _sent =
-                            sv.send_input(InputKind::ScrollContinuous, packed_code, dx, dy);
+                        let _sent = sv.send_input(InputKind::ScrollContinuous, packed_code, dx, dy);
                     }
                     WheelWireAction::ScrollDiscrete { dx, dy } => {
                         let _sent = sv.send_input(InputKind::ScrollDiscrete, 0, dx, dy);
