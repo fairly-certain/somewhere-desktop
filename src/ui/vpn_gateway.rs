@@ -65,7 +65,7 @@ pub(crate) fn drift_banner(state: &AppState, p: Paint) -> Option<El> {
                         .grow(1.0),
                 )
                 .child(status_pill(
-                    &format!("{} issue(s)", gw.findings.len()),
+                    &crate::format::format_count(gw.findings.len() as u64, "issue", "issues"),
                     colors,
                     p,
                 )),
@@ -231,9 +231,11 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Share Work Domains over Tailscale (optional)")
+                            text("Share work domains over Tailscale (optional)")
                                 .font(p.card_title())
-                                .color(p.text()),
+                                .color(p.text())
+                                .role("heading")
+                                .level(2),
                         )
                         .child(
                             text(summary_text)
@@ -251,7 +253,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
             field_group(
                 "Where should the split-tunnel gateway run?",
                 SegmentedControl::new(&labels, current_idx)
-                    .label("Tailscale Split-Tunnel Gateway placement")
+                    .label("Split-tunnel gateway placement")
                     .width(None)
                     .on_pick(move |s: &mut AppState, idx: usize, _tx: &mut Tx| {
                         let placement = slugs.get(idx).copied().unwrap_or("off");
@@ -277,7 +279,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         ) {
             (Some(ip), true) => format!("{ip} (online)"),
             (Some(ip), false) => format!("{ip} (offline)"),
-            (None, _) => "Auto-detected when gateway joins Tailscale".into(),
+            (None, _) => "Shown once the gateway joins Tailscale".into(),
         };
         box_el = box_el.child(kv_row("Gateway IP", &active_ip_label, p));
     }
@@ -287,7 +289,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         box_el = box_el.child(
             Callout::info()
                 .description(
-                    "First-time setup: sign the split-tunnel gateway node into Tailscale, then click Reconcile Split DNS.",
+                    "First-time setup: sign the split-tunnel gateway into Tailscale, then choose Reconcile Split DNS.",
                 )
                 .action(
                     Button::new("Sign in gateway to Tailscale ↗")
@@ -296,7 +298,8 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                             open_console_url(s, tx, &url_open);
                         })
                         .build(p.k)
-                        .key("vpn-gateway-bridge-auth-open"),
+                        .key("vpn-gateway-bridge-auth-open")
+                        .label("Sign in gateway to Tailscale (opens in your browser)"),
                 )
                 .build(p.k)
                 .key("vpn-gateway-bridge-auth")

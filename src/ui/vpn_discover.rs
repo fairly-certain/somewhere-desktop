@@ -74,7 +74,7 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
 
     if disc.items.is_empty() {
         panel = panel.child(
-            text("No existing VPN configs were found in common Viscosity, Tunnelblick, OpenVPN, WireGuard, or Downloads folders. Use Import / Add VPN to enter a custom file path or paste config text.")
+            text("No VPN configs found in the usual Viscosity, Tunnelblick, OpenVPN, WireGuard or Downloads folders. Choose Add VPN to pick a file or paste a config.")
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()

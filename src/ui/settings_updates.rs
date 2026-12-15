@@ -8,7 +8,8 @@ use rune_kit::{Button, ButtonVariant};
 use crate::backend::{BackendCommand, UpdateCommand};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::shared::{card, copy_button, kv_row, neutral_badge, status_pill, warning_banner};
+use crate::ui::settings::card_heading;
+use crate::ui::shared::{card, copy_button, kv_row, status_pill, warning_banner};
 use crate::updates::{Presence, current_desktop_version, host_target_key};
 
 /// The card, or `None` until the `updates` View has loaded.
@@ -55,7 +56,7 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
 
     let platform = host_target_key().unwrap_or("unknown platform");
     let host = match (u.host_version(), u.host_update_available()) {
-        (Some(cur), Some(next)) => format!("{cur} (→ {next} available)"),
+        (Some(cur), Some(next)) => format!("{cur}, {next} available"),
         (Some(cur), None) => cur.to_owned(),
         (None, _) => "Not reported".to_owned(),
     };
@@ -66,23 +67,26 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
                 .w_full()
                 .min_w(0.0)
                 .items_center()
-                .gap(METRICS.gap_md)
-                .child(
-                    text("Software updates")
-                        .font(p.card_title())
-                        .color(p.text())
-                        .grow(1.0),
-                )
-                .child(badge)
-                .child(check)
-                .child(open),
+                .gap(METRICS.gap_sm)
+                .child(card_heading("Software updates", p).grow(1.0))
+                .child(badge),
         )
         .child(kv_row(
             "This desktop",
             &format!("{} · {platform}", current_desktop_version()),
             p,
         ))
-        .child(kv_row("Host (swd)", &host, p));
+        .child(kv_row("Host daemon (swd)", &host, p))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(check)
+                .child(open),
+        );
 
     if let Some(err) = &check_error {
         out = out.child(warning_banner(
@@ -94,7 +98,7 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
     if u.incompatible_with_daemon() {
         out = out.child(warning_banner(
             "settings-updates-incompatible",
-            "This desktop and the host's swd speak different contract versions. Update whichever is older.",
+            "This desktop and the host daemon use different contract versions. Update whichever is older.",
             p,
         ));
     }
@@ -125,10 +129,15 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
             )));
     }
     if u.presence == Presence::Unsupported {
-        out = out.child(neutral_badge(
-            "This host's swd doesn't track desktop presence yet",
-            p,
-        ));
+        out = out.child(
+            text(
+                "This host's daemon can't see which desktops are open yet. Updating it adds this.",
+            )
+            .font(p.k.ty.small)
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+        );
     }
     Some(out)
 }

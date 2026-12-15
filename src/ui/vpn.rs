@@ -25,7 +25,10 @@ fn drift_message_for(domain: &str, gw: &VpnGatewaySplitDnsState) -> Option<Strin
             .is_some_and(|d| d.eq_ignore_ascii_case(domain))
     }) {
         if finding.message.is_empty() {
-            return Some(format!("{} — reconcile Split DNS", finding.reason));
+            return Some(format!(
+                "{}. Reconcile Split DNS to fix it.",
+                finding.reason
+            ));
         }
         return Some(finding.message.clone());
     }
@@ -34,7 +37,7 @@ fn drift_message_for(domain: &str, gw: &VpnGatewaySplitDnsState) -> Option<Strin
         .iter()
         .any(|d| d.eq_ignore_ascii_case(domain))
     {
-        return Some("Stale Tailscale Split-DNS target — reconcile to update.".into());
+        return Some("Tailscale Split DNS points at an old target. Reconcile to update it.".into());
     }
     None
 }
@@ -124,7 +127,7 @@ fn collect_managed_routes(state: &AppState) -> Vec<ManagedRouteEntry> {
             continue;
         }
         let detail = drift_message_for(&domain, gw)
-            .unwrap_or_else(|| "Stale Tailscale Split-DNS entry".into());
+            .unwrap_or_else(|| "Old Tailscale Split DNS entry".into());
         entries.push(ManagedRouteEntry {
             badge: "stale DNS",
             target: domain,
@@ -149,6 +152,7 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             col()
@@ -156,12 +160,14 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text("Managed Domains & Routes")
+                    text("Managed domains and routes")
                         .font(p.card_title())
-                        .color(p.text()),
+                        .color(p.text())
+                        .role("heading")
+                        .level(2),
                 )
                 .child(
-                    text("Aggregated from your VPN profiles, enrolled packs, and Tailscale Split-DNS audit.")
+                    text("Collected from your VPN profiles, enrolled packs and the Tailscale Split DNS check.")
                         .font(p.k.ty.small)
                         .color(p.muted())
                         .wrap()
@@ -170,15 +176,19 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
         );
     if drifted_count > 0 {
         header = header.child(status_pill(
-            &format!("{drifted_count} drifted"),
+            &format!("{drifted_count} out of sync"),
             p.warning_colors(),
             p,
         ));
     }
     header = header.child(
-        text(format!("{} entries", entries.len()))
-            .font(p.k.ty.mono)
-            .color(p.muted()),
+        text(crate::format::format_count(
+            entries.len() as u64,
+            "entry",
+            "entries",
+        ))
+        .font(p.k.ty.mono)
+        .color(p.muted()),
     );
 
     let mut action_bar = row()
@@ -188,7 +198,7 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
         .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
-            Button::new("Edit Profiles →")
+            Button::new("Edit VPN profiles")
                 .variant(ButtonVariant::Outline)
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.set_section(Section::Vpn, tx);
@@ -221,12 +231,10 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
     }
 
     let filter_bar = field_group(
-        "Filter domains & routes",
+        "Filter domains and routes",
         TextInput::new(&state.rule_filter_input)
-            .label("Filter domains & routes")
-            .placeholder(
-                "Search domains, CIDR routes, profiles, or packs (e.g. corp.example, 10.0.0.0/8)…",
-            )
+            .label("Filter domains and routes")
+            .placeholder("Domain, CIDR route, profile or pack, e.g. corp.example or 10.0.0.0/8")
             .width(None)
             .on_edit(|s: &mut AppState| &mut s.rule_filter_input)
             .build(p.k)
@@ -256,7 +264,7 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
 
     if entries.is_empty() {
         box_el = box_el.child(
-            text("No managed domains or CIDR routes yet. Add domains or routes to a VPN profile in VPN.")
+            text("No managed domains or routes yet. Add them to a VPN profile under VPN.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
@@ -267,7 +275,7 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
 
     if matching.is_empty() {
         box_el = box_el.child(
-            text("No managed domains or routes match the current filter.")
+            text("Nothing matches this filter.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()
@@ -313,7 +321,7 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
             r = r.child(neutral_badge("Disabled", p));
         }
         if entry.drifted {
-            r = r.child(status_pill("Drift", p.warning_colors(), p));
+            r = r.child(status_pill("Out of sync", p.warning_colors(), p));
         }
         r = r.child(neutral_badge(&entry.source, p));
         box_el = box_el.child(r);
@@ -349,13 +357,14 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
-                Button::new("Tailscale Split-Tunnel & Managed Routes →")
+                Button::new("Open Routing & DNS")
                     .variant(ButtonVariant::Outline)
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.set_section(Section::Routing, tx);
                     })
                     .build(p.k)
-                    .key("vpn-open-routing"),
+                    .key("vpn-open-routing")
+                    .label("Open Routing & DNS for split tunnelling and managed routes"),
             ),
     );
 

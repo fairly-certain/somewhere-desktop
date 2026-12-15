@@ -20,7 +20,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     if !state.updates.loaded {
         out = out.child(
             card(p).key("updates-unavailable").child(
-                text("This host's swd hasn't published update status yet. Check again once it is updated or reconnected.")
+                text("The host daemon (swd) hasn't reported update status yet. Check again after it is updated or reconnected.")
                     .font(p.k.ty.ui)
                     .color(p.muted())
                     .wrap()
@@ -51,7 +51,15 @@ fn card_header(title: &str, badge: Option<El>, p: Paint) -> El {
         .min_w(0.0)
         .items_center()
         .gap(METRICS.gap_md)
-        .child(text(title).font(p.card_title()).color(p.text()).grow(1.0));
+        .flex_wrap()
+        .child(
+            text(title)
+                .font(p.card_title())
+                .color(p.text())
+                .role("heading")
+                .level(2)
+                .grow(1.0),
+        );
     if let Some(b) = badge {
         r = r.child(b);
     }

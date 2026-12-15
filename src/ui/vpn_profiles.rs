@@ -44,6 +44,8 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         text("VPN connections")
             .font(p.card_title())
             .color(p.text())
+            .role("heading")
+            .level(2)
             .grow(1.0),
     );
     if !state.vpn_profiles.is_empty() {
@@ -65,8 +67,12 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
-            Button::new("Import / Add VPN")
-                .variant(ButtonVariant::Contrast)
+            Button::new("Add VPN")
+                .variant(if state.vpn_profiles.is_empty() {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
                 .icon(&icons::PLUS)
                 .disabled(!live)
                 .on_press(|s: &mut AppState| s.open_new_vpn_profile_form())
@@ -74,7 +80,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                 .key("vpn-profile-add-open"),
         )
         .child(
-            Button::new("Scan existing VPNs")
+            Button::new("Find VPNs on this computer")
                 .variant(ButtonVariant::Neutral)
                 .icon(&icons::REFRESH)
                 .disabled(!live || state.vpn_discover.scanning)
@@ -89,7 +95,8 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                 .disabled(!live)
                 .on_press(|s: &mut AppState| s.submit_vpn_profiles_observe())
                 .build(p.k)
-                .key("vpn-profiles-refresh"),
+                .key("vpn-profiles-refresh")
+                .label("Refresh VPN connections"),
         );
 
     let mut box_el = card(p)
@@ -103,7 +110,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
 
     if state.vpn_profiles.is_empty() {
         return box_el.child(
-            text("No VPN connections configured yet. Click Scan existing VPNs to import Viscosity, Tunnelblick, OpenVPN, or WireGuard configs, or Import / Add VPN to add one manually.")
+            text("No VPN connections yet. Choose Find VPNs on this computer to import Viscosity, Tunnelblick, OpenVPN or WireGuard configs, or Add VPN to set one up yourself.")
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()
@@ -113,7 +120,9 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
 
     for (idx, prof) in state.vpn_profiles.iter().enumerate() {
         let mut badges = row()
+            .min_w(0.0)
             .items_center()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(text(&prof.id).font(p.k.ty.mono).color(p.text()))
             .child(neutral_badge(prof.driver_label(), p))
@@ -138,7 +147,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             badges = badges.child(neutral_badge("2FA", p));
         }
         if let Some(pw) = &prof.password_binding {
-            badges = badges.child(neutral_badge(&format!("Pass: {pw}"), p));
+            badges = badges.child(neutral_badge(&format!("Password: {pw}"), p));
         }
 
         let mut meta_parts: Vec<String> = Vec::new();
@@ -161,7 +170,7 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             let cred = prof
                 .username
                 .as_deref()
-                .map_or_else(|| "creds saved".into(), |u| format!("user: {u}"));
+                .map_or_else(|| "credentials saved".into(), |u| format!("user: {u}"));
             meta_parts.push(cred);
         }
         let subtitle = if meta_parts.is_empty() {
@@ -184,14 +193,16 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                 .on_press(move |s: &mut AppState| s.submit_vpn_profile_disconnect(&id_disconnect))
                 .build(p.k)
                 .key(format!("vpn-profile-disconnect-{idx}"))
+                .label(format!("Disconnect {}", prof.id))
         } else {
             Button::new("Connect")
-                .variant(ButtonVariant::Contrast)
+                .variant(ButtonVariant::Neutral)
                 .icon(&icons::PLAY)
                 .disabled(!live)
                 .on_press(move |s: &mut AppState| s.submit_vpn_profile_connect(&id_connect))
                 .build(p.k)
                 .key(format!("vpn-profile-connect-{idx}"))
+                .label(format!("Connect {}", prof.id))
         };
 
         let mut actions = row()
@@ -211,7 +222,8 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                         s.submit_vpn_profile_switch_default(&id_default);
                     })
                     .build(p.k)
-                    .key(format!("vpn-profile-default-{idx}")),
+                    .key(format!("vpn-profile-default-{idx}"))
+                    .label(format!("Make {} the default VPN", prof.id)),
             );
         }
 
@@ -224,7 +236,8 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                         s.open_edit_vpn_profile_form(&prof_for_edit);
                     })
                     .build(p.k)
-                    .key(format!("vpn-profile-edit-{idx}")),
+                    .key(format!("vpn-profile-edit-{idx}"))
+                    .label(format!("Edit {}", prof.id)),
             )
             .child(
                 Button::new("Delete")
@@ -235,7 +248,8 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
                         s.confirm_action = Some(ConfirmAction::DeleteVpnProfile(id_delete.clone()));
                     })
                     .build(p.k)
-                    .key(format!("vpn-profile-delete-{idx}")),
+                    .key(format!("vpn-profile-delete-{idx}"))
+                    .label(format!("Delete {}", prof.id)),
             );
 
         let mut item_col = col()

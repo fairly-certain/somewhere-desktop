@@ -44,7 +44,14 @@ fn title(t: &str, badge: Option<El>, p: Paint) -> El {
         .min_w(0.0)
         .items_center()
         .gap(METRICS.gap_md)
-        .child(text(t).font(p.card_title()).color(p.text()).grow(1.0));
+        .child(
+            text(t)
+                .font(p.card_title())
+                .color(p.text())
+                .role("heading")
+                .level(2)
+                .grow(1.0),
+        );
     if let Some(b) = badge {
         r = r.child(b);
     }
@@ -331,7 +338,7 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
     .on_press(|s: &mut AppState| s.check_local_host_dry_run())
     .build(p.k)
     .key("fleet-dry-run");
-    let converge = Button::new("Converge Fleet")
+    let converge = Button::new("Converge fleet")
         .variant(ButtonVariant::Danger)
         .disabled(!live || plan.is_err())
         .on_press(|s: &mut AppState| s.confirm_fleet_converge())

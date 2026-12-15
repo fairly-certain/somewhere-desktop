@@ -11,7 +11,20 @@ use crate::state::{AppState, ConfirmAction, SettingsPane};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::onboarding;
-use crate::ui::shared::{card, kv_row, neutral_badge, readiness_card, status_pill};
+use crate::ui::shared::{
+    card, kv_row, labelled_switch, neutral_badge, readiness_card, status_pill,
+};
+
+/// Card title exposed to assistive technology as a level-2 heading (the pane itself is the
+/// labelled `main` region), so screen-reader users can jump between Settings cards.
+#[must_use]
+pub(crate) fn card_heading(label: &str, p: Paint) -> El {
+    text(label)
+        .font(p.card_title())
+        .color(p.text())
+        .role("heading")
+        .level(2)
+}
 
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
@@ -21,38 +34,36 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         ColorScheme::Dark => 2,
     };
 
-    let appearance = card(p)
-        .child(text("Appearance").font(p.card_title()).color(p.text()))
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .gap(METRICS.gap_md)
-                .child(
-                    text("Choose light, dark, or match your operating system automatically.")
-                        .font(p.k.ty.ui)
-                        .color(p.muted())
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    SegmentedControl::new(&["System", "Light", "Dark"], Some(selected_theme))
-                        .label("Appearance")
-                        .on_pick(|s: &mut AppState, idx: usize, tx: &mut Tx| {
-                            let scheme = match idx {
-                                1 => ColorScheme::Light,
-                                2 => ColorScheme::Dark,
-                                _ => ColorScheme::System,
-                            };
-                            s.set_appearance(scheme);
-                            tx.set_color_scheme(scheme);
-                        })
-                        .build(p.k)
-                        .key("settings-appearance"),
-                ),
-        );
+    let appearance = card(p).child(card_heading("Appearance", p)).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .gap(METRICS.gap_md)
+            .child(
+                text("Use a light or dark theme, or follow your system setting.")
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                SegmentedControl::new(&["System", "Light", "Dark"], Some(selected_theme))
+                    .label("Appearance")
+                    .on_pick(|s: &mut AppState, idx: usize, tx: &mut Tx| {
+                        let scheme = match idx {
+                            1 => ColorScheme::Light,
+                            2 => ColorScheme::Dark,
+                            _ => ColorScheme::System,
+                        };
+                        s.set_appearance(scheme);
+                        tx.set_color_scheme(scheme);
+                    })
+                    .build(p.k)
+                    .key("settings-appearance"),
+            ),
+    );
 
     let auto_badge = match state.auto_approve {
         AutoApproveMode::Off => neutral_badge("Off", p),
@@ -68,12 +79,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .items_center()
                 .gap(METRICS.gap_sm)
-                .child(
-                    text("Desktop auto-approval")
-                        .font(p.card_title())
-                        .color(p.text())
-                        .grow(1.0),
-                )
+                .child(card_heading("Desktop auto-approval", p).grow(1.0))
                 .child(auto_badge),
         )
         .child(Divider::horizontal().build(p.k))
@@ -107,60 +113,45 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .wrap()
                 .w_full(),
         )
+        .child(Divider::horizontal().build(p.k))
+        .child(labelled_switch(
+            "settings-auto-approve-save-always",
+            "Remember auto-approvals as permanent rules",
+            state.auto_approve_save_always,
+            state.auto_approve == AutoApproveMode::Off,
+            |s: &mut AppState| {
+                let next = !s.auto_approve_save_always;
+                s.set_auto_approve_save_always(next);
+                s.set_toast(if next {
+                    "Auto-approval will save rules permanently in swd"
+                } else {
+                    "Auto-approval will approve once per operation"
+                });
+            },
+            p,
+        ))
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .gap(METRICS.gap_sm)
-                .child(
-                    text("When auto-approving, send 'always' so swd remembers the rule permanently across Desktop and CLI.")
-                        .font(p.k.ty.small)
-                        .color(p.muted())
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    Button::new(if state.auto_approve_save_always {
-                        "Reply: Always save"
-                    } else {
-                        "Reply: Approve once"
-                    })
-                    .variant(if state.auto_approve_save_always {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .disabled(state.auto_approve == AutoApproveMode::Off)
-                    .on_press(|s: &mut AppState| {
-                        let next = !s.auto_approve_save_always;
-                        s.set_auto_approve_save_always(next);
-                        s.set_toast(if next {
-                            "Auto-approval will save rules permanently in swd"
-                        } else {
-                            "Auto-approval will approve once per operation"
-                        });
-                    })
-                    .build(p.k)
-                    .key("settings-auto-approve-save-always"),
-                ),
+            text(if state.auto_approve == AutoApproveMode::Off {
+                "Turn on auto-approval to choose whether its approvals are remembered."
+            } else {
+                "On: each auto-approval becomes a saved rule that also applies to the CLI. Off: each prompt is approved once."
+            })
+            .font(p.k.ty.small)
+            .color(p.muted())
+            .wrap()
+            .w_full(),
         );
 
     let providers_card = if state.providers.is_empty() && live && !state.initial_load_pending {
         onboarding::zero_provider_bootstrap_card(state, "settings", p)
     } else {
         let mut pc = card(p)
-            .child(
-                text("Compute providers")
-                    .font(p.card_title())
-                    .color(p.text()),
-            )
+            .child(card_heading("Compute providers", p))
             .child(Divider::horizontal().build(p.k));
 
         if state.providers.is_empty() {
             pc = pc.child(
-                text("No compute providers reported yet.")
+                text("The daemon has not reported any compute providers yet.")
                     .font(p.k.ty.ui)
                     .color(p.muted())
                     .wrap()
@@ -174,7 +165,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 let health_pill = if !reachable {
                     status_pill("Unreachable", p.danger_colors(), p)
                 } else if prov.is_healthy() {
-                    status_pill("OK", p.success_colors(), p)
+                    status_pill("Healthy", p.success_colors(), p)
                 } else {
                     status_pill(&format_status_pill(&prov.health), p.warning_colors(), p)
                 };
@@ -241,12 +232,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .items_center()
                 .gap(METRICS.gap_sm)
-                .child(
-                    text("Daemon & diagnostics")
-                        .font(p.card_title())
-                        .color(p.text())
-                        .grow(1.0),
-                )
+                .child(card_heading("Daemon connection", p).grow(1.0))
                 .child(status_pill(
                     state.daemon_status.short_label(),
                     pill_colors,
@@ -256,7 +242,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .items_center()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
                     Button::new("Start / Repair daemon")
@@ -309,7 +297,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(kv_row("Daemon ID", daemon_id, p))
         .child(kv_row("Build", build_str, p))
         .child(kv_row("Contract", &contract_str, p))
-        .child(kv_row("Socket endpoint", &state.socket_path, p));
+        .child(kv_row("Socket", &state.socket_path, p));
 
     let daemon_ready = readiness_card(
         "Daemon readiness",
@@ -332,19 +320,18 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     let caps = state.capabilities;
     let mut cap_card = card(p)
-        .child(
-            text(format!("Platform capabilities ({})", caps.os.label()))
-                .font(p.card_title())
-                .color(p.text()),
-        )
+        .child(card_heading(
+            &format!("What this computer supports ({})", caps.os.label()),
+            p,
+        ))
         .child(Divider::horizontal().build(p.k))
         .child(kv_row("Service manager", caps.service_manager, p))
         .child(kv_row(
-            "Local hypervisor",
+            "Local machines",
             if caps.local_hypervisor {
                 "Supported"
             } else {
-                "Remote only"
+                "Remote machines only"
             },
             p,
         ))
@@ -387,6 +374,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     let pane_tabs = row()
         .key("settings-pane-bar")
+        .role("tablist")
+        .label("Settings sections")
         .w_full()
         .min_w(0.0)
         .items_center()
@@ -403,6 +392,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .on_press(move |s: &mut AppState| s.settings_pane = pane)
                 .build(p.k)
                 .key(pane.key())
+                .role("tab")
+                .checked(active)
         }));
 
     let body = match state.settings_pane {
@@ -411,8 +402,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .min_w(0.0)
             .gap(METRICS.gap_md)
             .child(appearance)
-            .child(super::network_setup::offer(state, false, p))
             .children(crate::ui::settings_updates::updates_card(state, p))
+            .child(super::network_setup::offer(state, false, p))
             .child(cap_card),
         SettingsPane::Approvals => col()
             .w_full()

@@ -88,7 +88,7 @@ pub(crate) fn gateway_status_summary(state: &AppState) -> (String, SummaryTone) 
     if !gw.findings.is_empty() {
         return (
             format!(
-                "Configured for {}, but Tailscale Split DNS is out of sync ({} issue(s)). Click Reconcile Split DNS to update your tailnet DNS.",
+                "Configured for {}, but Tailscale Split DNS is out of sync ({} issue(s)). Choose Reconcile Split DNS to update your tailnet DNS.",
                 gw.placement_label(),
                 gw.findings.len()
             ),
@@ -325,12 +325,14 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                 .gap(METRICS.gap_sm)
                 .child(
                     text(if step == 0 {
-                        "Tailscale Setup — Step 1 of 2: Allow gateway tag in ACLs"
+                        "Tailscale setup, step 1 of 2: allow the gateway tag in your policy"
                     } else {
-                        "Tailscale Setup — Step 2 of 2: Paste OAuth client secret"
+                        "Tailscale setup, step 2 of 2: paste the OAuth client secret"
                     })
                     .font(p.k.ty.ui_medium)
                     .color(p.text())
+                    .role("heading")
+                    .level(3)
                     .grow(1.0)
                     .min_w(0.0),
                 )
@@ -375,16 +377,17 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                             .key("vpn-wizard-copy-acl"),
                     )
                     .child(
-                        Button::new("Open Tailscale Tags ↗")
+                        Button::new("Open Tailscale tags ↗")
                             .variant(ButtonVariant::Outline)
                             .on_press(|s: &mut AppState, tx: &mut Tx| {
                                 open_url(s, tx, TAILSCALE_TAGS_CONSOLE_URL);
                             })
                             .build(p.k)
-                            .key("vpn-wizard-open-tags"),
+                            .key("vpn-wizard-open-tags")
+                            .label("Open Tailscale tags (opens in your browser)"),
                     )
                     .child(
-                        Button::new("Next: Paste OAuth Secret →")
+                        Button::new("Next: paste OAuth secret")
                             .variant(ButtonVariant::Contrast)
                             .on_press(|s: &mut AppState| s.vpn_gateway.setup.wizard_step = 1)
                             .build(p.k)
@@ -398,13 +401,13 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
         }
         box_el = box_el
             .child(muted_wrap(
-                "Create one OAuth client in Tailscale Admin → Trust credentials with these 4 scopes, then paste its `tskey-client-...` secret below (stored directly in your local keyring, never in logs):",
+                "In the Tailscale admin console, open Trust credentials and create one OAuth client with these 4 scopes. Paste its tskey-client secret below. It is stored in your local keyring and never written to logs.",
                 p,
             ))
             .child(scopes)
             .child(
                 field_group(
-                    "Tailscale OAuth client secret (`tskey-client-...`)",
+                    "OAuth client secret (tskey-client-…)",
                     TextInput::new(&setup.oauth_paste_input)
                         .label("Tailscale OAuth client secret")
                         .secure()
@@ -437,7 +440,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
         box_el = box_el.child(
             wrap_row(METRICS.gap_sm)
                 .child(
-                    Button::new("Save & Verify")
+                    Button::new("Save and verify")
                         .variant(ButtonVariant::Contrast)
                         .disabled(!live)
                         .on_press(|s: &mut AppState| s.submit_oauth_paste_and_store())
@@ -451,10 +454,11 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                             open_url(s, tx, TAILSCALE_OAUTH_URL);
                         })
                         .build(p.k)
-                        .key("vpn-wizard-open-oauth"),
+                        .key("vpn-wizard-open-oauth")
+                        .label("Open Tailscale OAuth console (opens in your browser)"),
                 )
                 .child(
-                    Button::new("← Back to Step 1")
+                    Button::new("Back to step 1")
                         .variant(ButtonVariant::Outline)
                         .on_press(|s: &mut AppState| s.vpn_gateway.setup.wizard_step = 0)
                         .build(p.k)
@@ -504,9 +508,11 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Live Gateway Verification")
+                    text("Gateway check")
                         .font(p.k.ty.ui_medium)
                         .color(p.text())
+                        .role("heading")
+                        .level(3)
                         .grow(1.0),
                 )
                 .child(status_pill(header_pill_label, header_pill_colors, p)),
@@ -519,7 +525,7 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
                 } else {
                     verdict_pill("Setup", &report.setup_verdict, p)
                 })
-                .child(verdict_pill("Local App", &report.local_reachability, p))
+                .child(verdict_pill("Local app", &report.local_reachability, p))
                 .child(verdict_pill("Peer", &report.peer_reachability, p)),
         );
 
