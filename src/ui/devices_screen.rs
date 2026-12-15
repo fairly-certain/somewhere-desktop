@@ -187,7 +187,10 @@ pub(super) fn viewer_stop_button(
         (true, Some(peer)) => (
             "Cancel",
             format!("devices-peer-screen-cancel-{}", peer.daemon),
-            format!("Cancel screen start on {}", peer.display_name),
+            format!(
+                "Cancel screen start on {} from the device list",
+                peer.display_name
+            ),
         ),
         (false, None) => (
             "Stop Viewing",
@@ -197,7 +200,7 @@ pub(super) fn viewer_stop_button(
         (false, Some(peer)) => (
             "Stop Viewing",
             format!("devices-peer-screen-stop-{}", peer.daemon),
-            format!("Stop viewing {}", peer.display_name),
+            format!("Stop viewing {} from the device list", peer.display_name),
         ),
     };
     Button::new(title)
@@ -609,6 +612,16 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "missing {key}");
         }
+        let tree = rt.accessibility_tree();
+        let stop_buttons = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Stop viewing maybe"))
+            .count();
+        assert_eq!(
+            stop_buttons, 1,
+            "the viewer exit needs a unique accessible name"
+        );
         let (_, stop_y) = rt.find("devices-screen-stop-viewing").expect("exit");
         let (_, toolbar_y) = rt.find("devices-screen-toolbar").expect("toolbar");
         assert!(stop_y < toolbar_y, "exit must sit above the toolbar");
