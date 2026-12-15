@@ -1,7 +1,9 @@
-//! Phase 3C screen-sharing UI components for the Devices pane:
-//! - Prominent Host "Being Viewed By" banner with instant Stop Sharing Screen button
-//! - Embedded zero-copy GPU `NativeSurface` live viewer card with telemetry & cursor overlay
-//! - 1-click **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
+//! Screen-sharing UI for the Devices pane:
+//! - Host banner while someone views this machine, with **Stop Sharing Screen**
+//! - Embedded viewer card: an identity row that always ends in **Stop Viewing** (or
+//!   **Cancel**), a connection row, a grouped toolbar, four core stats and an opt-in
+//!   diagnostics panel for renderer, receiver and stress detail
+//! - **View Screen** / **Sidecar Display** / **Stop Viewing** controls on peer cards
 
 use plugged_in_protocol::CursorShape;
 use rune::{Cx, El, LiveRegion, SurfaceFit, Tx, col, el, row, text};
@@ -105,14 +107,14 @@ fn focus_view_toggle(state: &AppState, p: Paint) -> El {
     let (title, a11y, help) = if focused {
         (
             "Exit Focus View",
-            "Exit focus view and restore sidebar",
-            format!("Restore sidebar and window vibrancy ({shortcut} or Esc)"),
+            "Exit focus view and show the sidebar",
+            format!("Show the sidebar again ({shortcut} or Esc)"),
         )
     } else {
         (
             "Focus View",
-            "Enter opaque focus view and hide sidebar",
-            format!("Hide sidebar for opaque low-latency compositing ({shortcut})"),
+            "Enter focus view and hide the sidebar",
+            format!("Hide the sidebar to give the remote screen more room ({shortcut})"),
         )
     };
     Button::new(title)
@@ -129,6 +131,42 @@ fn focus_view_toggle(state: &AppState, p: Paint) -> El {
         .label(a11y)
         .shortcut_hint(shortcut)
         .help(help)
+}
+
+/// One labelled cluster of viewer toolbar buttons. Clusters wrap as units first.
+fn toolbar_group(name: &'static str) -> El {
+    row()
+        .key(format!(
+            "devices-screen-toolbar-{}",
+            name.to_ascii_lowercase()
+        ))
+        .role("group")
+        .label(name)
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_xs)
+}
+
+/// Asks the host for a fresh full video frame (a keyframe) to clear a smeared or frozen
+/// picture.
+fn refresh_picture_button(sv: &ScreenViewerState, p: Paint) -> El {
+    Button::new("Refresh Picture")
+        .variant(ButtonVariant::Neutral)
+        .disabled(sv.connecting)
+        .on_press(|s: &mut AppState| {
+            if let Some(worker) = &s.backend {
+                worker.send(BackendCommand::DeviceScreenForceKeyframe);
+                s.set_toast("Asked the host for a fresh picture...");
+            } else if s.devices.scene_preview {
+                s.devices.screen_viewer.frames_rendered += 1;
+                s.set_toast("Picture refreshed (preview)");
+            }
+        })
+        .build(p.k)
+        .key("devices-screen-force-keyframe")
+        .label("Refresh picture: ask the host for a fresh full video frame")
+        .help("Use this if the picture looks smeared or stops updating")
 }
 
 fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDevicePeer>) -> El {
@@ -157,7 +195,7 @@ fn viewer_stop_button(state: &AppState, p: Paint, peer: Option<&FederatedDeviceP
         (false, Some(peer)) => (
             "Stop Viewing",
             format!("devices-peer-screen-stop-{}", peer.daemon),
-            format!("Stop Viewing {}", peer.display_name),
+            format!("Stop viewing {}", peer.display_name),
         ),
     };
     Button::new(title)
@@ -333,48 +371,64 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
     let (sound_button, sound_hint) = sound::sound_controls(state, p).unwrap_or_default();
     #[cfg(not(all(target_os = "macos", feature = "plugged-in-live")))]
     let (sound_button, sound_hint) = (None::<El>, None::<El>);
-    let header = row()
+    // Row 1: who you are viewing, how it is going, and the way out. The exit never wraps
+    // behind optional controls.
+    let identity = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(
+            text(format!("Viewing {peer_title}"))
+                .font(p.card_title())
+                .color(p.text())
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            status_pill(&sv.status_label, status_colors, p)
+                .role("status")
+                .label(format!("Screen viewer status: {}", sv.status_label)),
+        )
+        .child(viewer_stop_button(state, p, None));
+
+    // Row 2: what is shared, over which link, and whether you can control it.
+    let connection = row()
+        .key("devices-screen-connection")
+        .role("group")
+        .label("Connection")
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_xs)
+        .child(neutral_badge(sv.source_badge_label(), p))
+        .child(carrier_badge(sv, p))
+        .children(relayed_pill(sv.route, p))
+        .child(control_status_badge(sv, p));
+
+    // Row 3: actions, grouped so each cluster wraps as a unit on narrow windows.
+    let toolbar = row()
+        .key("devices-screen-toolbar")
+        .role("toolbar")
+        .label("Screen viewer controls")
         .w_full()
         .min_w(0.0)
         .items_center()
         .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
-            text(format!("Viewing {peer_title}"))
-                .font(p.card_title())
-                .color(p.text())
-                .grow(1.0),
+            toolbar_group("Control")
+                .child(screen_control_header_button(state, p))
+                .children(sound_button),
         )
-        .child(neutral_badge(sv.source_badge_label(), p))
         .child(
-            status_pill(&sv.status_label, status_colors, p)
-                .role("status")
-                .label(format!("Screen viewer status: {}", sv.status_label)),
+            toolbar_group("View")
+                .child(focus_view_toggle(state, p))
+                .child(refresh_picture_button(sv, p)),
         )
-        .child(carrier_badge(sv, p))
-        .children(relayed_pill(sv.route, p))
-        .children(sound_button)
-        .child(waterfall_toggle(sv, p))
-        .child(screen_control_header_button(state, p))
-        .child(
-            Button::new("Refresh Keyframe")
-                .variant(ButtonVariant::Neutral)
-                .disabled(sv.connecting)
-                .on_press(|s: &mut AppState| {
-                    if let Some(worker) = &s.backend {
-                        worker.send(BackendCommand::DeviceScreenForceKeyframe);
-                        s.set_toast("Requested fresh video keyframe...");
-                    } else if s.devices.scene_preview {
-                        s.devices.screen_viewer.frames_rendered += 1;
-                        s.set_toast("Keyframe refreshed (preview)");
-                    }
-                })
-                .build(p.k)
-                .key("devices-screen-force-keyframe")
-                .label("Refresh video keyframe"),
-        )
-        .child(focus_view_toggle(state, p))
-        .child(viewer_stop_button(state, p, None));
+        .child(toolbar_group("Diagnostics").child(waterfall_toggle(sv, p)));
 
     let res_value = if sv.width > 0 && sv.height > 0 {
         format!("{}x{}", sv.width, sv.height)
@@ -415,30 +469,44 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         neutral_badge("GPU Upload", p)
     };
 
+    // Core stats stay visible. Renderer and receiver counters only matter when diagnosing,
+    // so they open with the diagnostics panel.
     let telemetry_strip = row()
         .key("devices-screen-telemetry")
+        .role("group")
+        .label("Stream stats")
         .w_full()
         .min_w(0.0)
         .items_center()
         .flex_wrap()
         .gap(METRICS.gap_xs)
-        .child(telemetry_item("Resolution", res_value.clone(), p))
-        .child(telemetry_item("Session FPS", fps_value.clone(), p))
+        .child(telemetry_item("Resolution", res_value, p))
+        .child(telemetry_item("Session FPS", fps_value, p))
         .child(telemetry_item("Bitrate", bitrate_value, p))
         .child(telemetry_item("Control RTT", rtt_value, p))
-        .child(telemetry_item(
-            "GPU confirmed",
-            confirmed.map_or_else(|| "—".into(), |n| n.to_string()),
-            p,
-        ))
-        .children(receiver.map(|h| telemetry_item("Drop events", h.drops.total.to_string(), p)))
         .children(
             receiver
                 .filter(|h| h.needs_keyframe == Some(true))
                 .map(|_| status_pill("Waiting for keyframe", p.warning_colors(), p)),
-        )
-        .child(zero_copy_badge)
-        .child(control_status_badge(sv, p));
+        );
+    let diagnostics_strip = sv.waterfall.visible.then(|| {
+        row()
+            .key("devices-screen-telemetry-detail")
+            .role("group")
+            .label("Renderer stats")
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .flex_wrap()
+            .gap(METRICS.gap_xs)
+            .child(telemetry_item(
+                "GPU confirmed",
+                confirmed.map_or_else(|| "—".into(), |n| n.to_string()),
+                p,
+            ))
+            .children(receiver.map(|h| telemetry_item("Drop events", h.drops.total.to_string(), p)))
+            .child(zero_copy_badge)
+    });
 
     let canvas = viewer_canvas(sv, p, false);
     let aspect_ratio = if sv.width == 0 || sv.height == 0 {
@@ -466,41 +534,45 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         stage = stage.child(overlay);
     }
 
+    // Start-up milestones help while waiting for the first frame. Once live they are
+    // diagnostics, so they move behind the toggle.
+    let show_first_frame = sv.frames_rendered == 0 || sv.waterfall.visible;
+    let first_frame = first.filter(|_| show_first_frame).map(|timing| {
+        text(first_frame_line(timing))
+            .key("devices-screen-first-frame")
+            .font(p.k.ty.mono)
+            .color(p.muted())
+            .wrap()
+            .w_full()
+    });
+
+    // Problems first, then status, then detail.
     let mut chrome = col()
         .key(VIEWER_CHROME_KEY)
         .w_full()
         .min_w(0.0)
         .gap(METRICS.gap_sm)
-        .child(header)
-        .children(sound_hint)
-        .child(telemetry_strip)
-        .children(first.map(|timing| {
-            text(first_frame_line(timing))
-                .key("devices-screen-first-frame")
-                .font(p.k.ty.mono)
-                .color(p.text())
-                .wrap()
-                .w_full()
-        }));
-    if let Some(banner) = reconnecting_banner(sv, p) {
-        chrome = chrome.child(banner);
-    }
-    if let Some(banner) = relay_cap_banner(sv, p) {
-        chrome = chrome.child(banner);
-    }
-    if let Some(hud) = waterfall_panel(sv, receiver, p) {
-        chrome = chrome.child(hud);
-    }
-
+        .child(identity)
+        .child(connection);
     if let Some(ref err) = sv.error {
         chrome = chrome.child(
             text(err)
+                .role("alert")
                 .font(p.k.ty.small)
                 .color(p.danger_colors().fg)
                 .wrap()
                 .w_full(),
         );
     }
+    chrome = chrome
+        .children(reconnecting_banner(sv, p))
+        .children(relay_cap_banner(sv, p))
+        .child(toolbar)
+        .children(sound_hint)
+        .child(telemetry_strip)
+        .children(first_frame)
+        .children(diagnostics_strip)
+        .children(waterfall_panel(sv, receiver, p));
 
     Some(
         card(p)
@@ -615,7 +687,47 @@ pub(crate) fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, 
 
 #[cfg(test)]
 mod tests {
+    use rune::{Env, Runtime};
+
     use super::*;
+
+    #[test]
+    fn viewer_keeps_exit_on_top_and_discloses_diagnostics_on_demand() {
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            crate::ui::view,
+            (METRICS.window_w, 1600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        for key in [
+            "devices-screen-connection",
+            "devices-screen-toolbar",
+            "devices-screen-toolbar-control",
+            "devices-screen-toolbar-view",
+            "devices-screen-toolbar-diagnostics",
+            "devices-screen-telemetry",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        let (_, stop_y) = rt.find("devices-screen-stop-viewing").expect("exit");
+        let (_, toolbar_y) = rt.find("devices-screen-toolbar").expect("toolbar");
+        assert!(stop_y < toolbar_y, "exit must sit above the toolbar");
+        assert!(rt.find("devices-screen-telemetry-detail").is_none());
+        assert!(!rt.a11y_json().contains("GPU confirmed"));
+
+        let (x, y) = rt
+            .find("devices-screen-waterfall-toggle")
+            .expect("diagnostics toggle");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("devices-screen-telemetry-detail").is_some());
+        assert!(rt.find("devices-screen-waterfall-hud").is_some());
+        let a11y = rt.a11y_json();
+        assert!(a11y.contains("GPU confirmed"), "{a11y}");
+        assert!(a11y.contains("Hide Diagnostics"), "{a11y}");
+    }
 
     #[test]
     fn first_frame_times_preserve_microseconds_and_distinguish_zero_from_pending() {

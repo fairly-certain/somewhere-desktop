@@ -48,7 +48,7 @@ pub(super) fn waiting_overlay(
     let (title, hint) = if matches!(sv.phase, ScreenViewerPhase::Reconnecting { .. }) {
         (
             format!("Reconnecting to {peer_title}…"),
-            "Remote input is paused while recovery is in flight. Choose Cancel to stop waiting."
+            "Remote control is paused while reconnecting. Choose Cancel to stop waiting."
                 .to_owned(),
         )
     } else if first.is_some_and(|f| f.submitted_us.is_some()) {
@@ -136,8 +136,8 @@ pub(super) fn reconnecting_banner(sv: &ScreenViewerState, p: Paint) -> Option<El
         format!("Reconnecting · {}", parts.join(" · "))
     };
     let detail = match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(msg) => format!("{msg} · Remote input is paused until the stream resumes."),
-        None => "Remote input is paused until the stream resumes.".to_owned(),
+        Some(msg) => format!("{msg} · Remote control is paused until the picture returns."),
+        None => "Remote control is paused until the picture returns.".to_owned(),
     };
     Some(
         row()
@@ -186,7 +186,7 @@ pub(super) fn relay_cap_banner(sv: &ScreenViewerState, p: Paint) -> Option<El> {
     }
     let warn = p.warning_colors();
     let message = format!(
-        "Relayed via {} — capped at {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps / {CAPPED_RECOVERY_MAX_FPS:.0} fps with clipboard paused until the direct link stays stable for 5 s.",
+        "Connected through {}. Video is limited to {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps / {CAPPED_RECOVERY_MAX_FPS:.0} fps and the clipboard paused until a direct link holds for 5 s.",
         sv.route.label()
     );
     Some(
@@ -416,22 +416,22 @@ pub(crate) fn last_attempt_card(state: &AppState, p: Paint) -> Option<El> {
         StopConfirmation::Confirmed => (
             "Stop confirmed",
             p.success_colors(),
-            "Exact screen attempt ended and host cleanup was confirmed.",
+            "The session ended and the host confirmed it stopped sharing.",
         ),
         StopConfirmation::NoMatchingSession => (
             "No active session",
             p.info_colors(),
-            "Host reported no matching active session for this attempt.",
+            "The host had no matching session left to stop.",
         ),
         StopConfirmation::Failed(_) => (
             "Stop unconfirmed",
             p.warning_colors(),
-            "Host cleanup failed or timed out. Copy the redacted summary or verify on the host.",
+            "Stopping on the host failed or timed out. Check the host, or copy the summary.",
         ),
         StopConfirmation::Unknown => (
             "Stop pending",
             p.info_colors(),
-            "Cleanup confirmation has not been observed yet for this attempt.",
+            "Waiting for the host to confirm it stopped sharing.",
         ),
     };
     let copy_attempt = attempt.clone();

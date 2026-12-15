@@ -66,14 +66,14 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
     };
     let mbps = f64::from(sess.bitrate_kbps) / 1000.0;
     let input_scope = if sess.allow_input {
-        "remote input"
+        "remote control"
     } else {
         "view-only"
     };
     let status_verb = if sess.connected {
         "Your screen is being viewed by"
     } else {
-        "Screen sharing armed for"
+        "Ready to share your screen with"
     };
     let headline_text = format!(
         "{status_verb} {} ({} · {})",
