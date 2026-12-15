@@ -59,6 +59,8 @@ pub(crate) struct GrantedSummary {
 /// Typed monotonic attempt milestones and recovery state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AttemptMilestones {
+    pub(crate) backend_us: Option<u64>,
+    pub(crate) queued_us: Option<u64>,
     pub(crate) worker_us: Option<u64>,
     pub(crate) request_us: Option<u64>,
     pub(crate) grant_us: Option<u64>,
@@ -82,6 +84,8 @@ pub(crate) struct Attempt {
     grant: OnceLock<Value>,
     granted_summary: OnceLock<GrantedSummary>,
     rollback: OnceLock<bool>,
+    backend: OnceLock<u64>,
+    queued: OnceLock<u64>,
     worker: OnceLock<u64>,
     request: OnceLock<u64>,
     connected: OnceLock<u64>,
@@ -117,6 +121,8 @@ impl Attempt {
             grant: OnceLock::new(),
             granted_summary: OnceLock::new(),
             rollback: OnceLock::new(),
+            backend: OnceLock::new(),
+            queued: OnceLock::new(),
             worker: OnceLock::new(),
             request: OnceLock::new(),
             connected: OnceLock::new(),
@@ -184,6 +190,14 @@ impl Attempt {
             "synthetic" => "synthetic",
             _ => "unknown",
         }
+    }
+
+    pub(crate) fn backend_received(&self) {
+        self.backend.get_or_init(|| self.elapsed());
+    }
+
+    pub(crate) fn device_queued(&self) {
+        self.queued.get_or_init(|| self.elapsed());
     }
 
     pub(crate) fn worker_started(&self) {
@@ -509,6 +523,8 @@ impl Attempt {
             "source_requested": Self::source_label(&self.source),
             "input_requested": self.request_input,
             "grant": self.grant.get(),
+            "backend_us": self.backend.get(),
+            "queued_us": self.queued.get(),
             "worker_us": self.worker.get(),
             "request_us": self.request.get(),
             "connected_us": self.connected.get(),
@@ -543,6 +559,8 @@ impl Attempt {
             grant_us: self.grant.get().and_then(|v| v.get("at_us")?.as_u64()),
             request_us: self.request.get().copied(),
             worker_us: self.worker.get().copied(),
+            queued_us: self.queued.get().copied(),
+            backend_us: self.backend.get().copied(),
             first_media_us: self.first_media.get().copied(),
             decoded_us: first.decoded_us,
             submitted_us: first.submitted_us,
@@ -661,6 +679,24 @@ mod tests {
             a.first_frame().decoded_us
         );
         assert!(Attempt::new("auto".into(), false).snapshot()["first_gpu_complete_us"].is_null());
+    }
+
+    #[test]
+    fn screen_start_distinguishes_backend_wait_from_device_queue() {
+        let a = Attempt::new("auto".into(), false);
+        assert!(a.milestones().backend_us.is_none());
+        a.backend_received();
+        let initial = a.milestones().backend_us.unwrap();
+        assert!(a.milestones().queued_us.is_none());
+        a.device_queued();
+        assert!(a.milestones().worker_us.is_none());
+        a.worker_started();
+        a.backend_received();
+        let snap = a.milestones();
+        assert_eq!(snap.backend_us, Some(initial));
+        assert!(initial <= snap.queued_us.unwrap());
+        assert!(snap.queued_us.unwrap() <= snap.worker_us.unwrap());
+        assert_eq!(a.snapshot()["queued_us"], snap.queued_us.unwrap());
     }
 
     #[test]

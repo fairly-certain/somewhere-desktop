@@ -193,6 +193,7 @@ impl DeviceWorker {
         peer_label: String,
         attempt: Arc<Attempt>,
     ) {
+        attempt.device_queued();
         if self
             .tx
             .send(DeviceTask::ScreenStart {

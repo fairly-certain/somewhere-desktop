@@ -499,6 +499,7 @@ pub(super) fn run_worker(
                 peer_label,
                 attempt,
             } => {
+                attempt.backend_received();
                 if let Some(core) =
                     ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
                 {

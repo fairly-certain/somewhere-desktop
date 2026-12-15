@@ -4186,7 +4186,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-surface"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=616ae26ab90aa1a67eadd651ecf7ad892f3795bb#616ae26ab90aa1a67eadd651ecf7ad892f3795bb"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=60b24d6c6e05290cdfccc297863624cff34f3101#60b24d6c6e05290cdfccc297863624cff34f3101"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",

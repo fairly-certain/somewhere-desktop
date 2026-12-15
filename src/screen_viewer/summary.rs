@@ -396,7 +396,7 @@ pub(crate) fn format_attempt_summary(
          Input: requested={} granted={input_granted}\n\
          Carrier: live={media_carrier} simulated={simulated_carrier}\n\
          Occluded: {}\n\
-         Milestones (ms): worker={} request={} grant={} connected={} first_media={} decoded={} submitted={} gpu_complete={}\n\
+         Milestones (ms): backend={} queued={} worker={} request={} grant={} connected={} first_media={} decoded={} submitted={} gpu_complete={}\n\
          Receiver counters: gpu_confirmed={gpu_confirmed} drops_total={drops_total} fec_recovered={fec_recovered}\n\
          Viewer sound state: {} (remote_consent=unknown, local_trusted_sound_config={})",
         ctx.os_label,
@@ -411,6 +411,8 @@ pub(crate) fn format_attempt_summary(
         attempt.source_requested(),
         attempt.request_input,
         m.occluded,
+        format_ms_opt(m.backend_us),
+        format_ms_opt(m.queued_us),
         format_ms_opt(m.worker_us),
         format_ms_opt(m.request_us),
         format_ms_opt(m.grant_us),
@@ -456,7 +458,19 @@ impl crate::state::AppState {
                 .active_or_last_attempt()
                 .map(std::sync::Arc::as_ref)
         });
-        let viewer_sound_state = self.viewer_sound_state_label();
+        // An older attempt's copy button must never report a replacement's sound.
+        let current = attempt.is_some_and(|a| {
+            self.devices
+                .screen_viewer
+                .attempt
+                .as_deref()
+                .is_some_and(|live| std::ptr::eq(a, live))
+        });
+        let viewer_sound_state = if current {
+            self.viewer_sound_state_label()
+        } else {
+            "unknown"
+        };
         let ctx = AttemptSummaryContext {
             os_label: self.capabilities.os.label(),
             runtime,
@@ -464,7 +478,21 @@ impl crate::state::AppState {
             viewer_sound_state,
             local_trusted_sound_config: local_trusted_sound_config_presence(),
         };
-        format_attempt_summary(attempt, &ctx)
+        let summary = format_attempt_summary(attempt, &ctx);
+        #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+        if current
+            && let Some(audio) = self
+                .devices
+                .screen_viewer
+                .input_sink
+                .sound_handle()
+                .and_then(|handle| handle.audio_telemetry())
+        {
+            let mut summary = summary;
+            plugged_in_desktop_surface::audio_summary::append(&mut summary, &audio);
+            return summary;
+        }
+        summary
     }
 
     #[must_use]
