@@ -47,6 +47,9 @@ pub(crate) fn dispatch_screen_start_live(
         source_mode.to_owned(),
         allow_input,
     );
+    // Warm VideoToolbox once with a local test frame while the worker requests the grant.
+    #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+    plugged_in_media::prewarm_platform_decoder_async();
     send(BackendCommand::DeviceScreenStart {
         peer: peer_id.to_owned(),
         peer_label: peer_name.to_owned(),
