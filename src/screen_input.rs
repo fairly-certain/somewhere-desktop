@@ -12,7 +12,28 @@ use plugged_in_media::now_monotonic_us;
 use plugged_in_protocol::{InputEvent, InputKind, hid};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::PinnedViewerHandle;
-use rune::PhysicalKeyCode;
+use rune::{PhysicalKeyCode, PointerButton};
+
+/// Maps a Rune [`PointerButton`] onto the wire `InputKind::MouseButton` code (`0=left, 1=right,
+/// 2=middle, 3=back, 4=forward, 5..=15=extra`).
+#[must_use]
+pub(crate) const fn pointer_button_code(button: PointerButton) -> u16 {
+    match button {
+        PointerButton::Primary => 0,
+        PointerButton::Secondary => 1,
+        PointerButton::Middle => 2,
+        PointerButton::Back => 3,
+        PointerButton::Forward => 4,
+        PointerButton::Other(n) => {
+            if n > 15 {
+                15
+            } else {
+                n
+            }
+        }
+        _ => 0,
+    }
+}
 
 /// Maps a physical `rune::PhysicalKeyCode` (layout-independent scancode) to its
 /// USB HID Usage Page `0x07` usage ID for `InputEvent` (`InputKind::KeyDown` / `KeyUp`).

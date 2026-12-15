@@ -47,10 +47,34 @@ mod vpn_profile_form;
 mod vpn_profiles;
 mod workspace_scope;
 
+use plugged_in_media::now_monotonic_us;
 use rune::{Anim, ColorScheme, Curve, Cx, Easing, El, Key, KeyEvent, Tx, col, row};
 
+use crate::screen_viewer::capture::{is_ctrl_opt_chord, matches_release_chord};
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
+
+fn is_ctrl_opt_letter(ev: &KeyEvent, tx: &Tx, letter: char) -> bool {
+    if !is_ctrl_opt_chord(ev.mods) {
+        return false;
+    }
+    if tx
+        .key_base()
+        .is_some_and(|c| c.eq_ignore_ascii_case(&letter))
+    {
+        return true;
+    }
+    match &ev.key {
+        Key::Command(c) => c.eq_ignore_ascii_case(&letter),
+        Key::Text(s) => {
+            s.len() == 1
+                && s.chars()
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&letter))
+        }
+        _ => false,
+    }
+}
 
 /// Resolves whether the current frame should render in dark mode.
 #[must_use]
@@ -64,6 +88,42 @@ fn is_dark(state: &AppState, cx: &Cx<AppState>) -> bool {
 
 /// Global keyboard shortcuts (Cmd on macOS, Ctrl elsewhere) and Escape dismissal.
 pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Universal release chord (`⌃⌥Esc` / `⌃⌥⇧Esc`) always runs first.
+    if matches_release_chord(ev.mods, ev.key == Key::Escape)
+        && (state.devices.screen_viewer.capture.is_captured()
+            || state.is_screen_focus_view_active())
+    {
+        if !tx.key_repeat() {
+            let _ = state.handle_universal_release_chord(tx, now_monotonic_us());
+        }
+        return true;
+    }
+    // Tier 2 (`⌃⌥K`) and Tier 3 (`⌃⌥M`) local capture toggles when interactive.
+    if state.devices.screen_viewer.can_send_input() {
+        if is_ctrl_opt_letter(ev, tx, 'k') {
+            if !tx.key_repeat() {
+                let _ = state
+                    .devices
+                    .screen_viewer
+                    .toggle_keyboard_capture(tx, now_monotonic_us());
+            }
+            return true;
+        }
+        if is_ctrl_opt_letter(ev, tx, 'm') {
+            if !tx.key_repeat() {
+                let _ = state
+                    .devices
+                    .screen_viewer
+                    .toggle_pointer_lock(tx, now_monotonic_us());
+            }
+            return true;
+        }
+    }
+    // While captured (Tier 2 or Tier 3), suppress ALL local app shortcuts so every chord
+    // (`Cmd+1..9`, `Cmd+,`, `Cmd+R`, `Cmd+K`, `Cmd+Shift+F`, plain `Escape`) reaches the host.
+    if state.devices.screen_viewer.capture.is_captured() {
+        return false;
+    }
     if ev.is_command('1') {
         state.set_section(Section::Overview, tx);
         return true;
@@ -240,6 +300,7 @@ fn viewer_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
     if !focused {
         s.handle_window_focus_lost(tx);
     } else {
+        let _ = s.devices.screen_viewer.set_window_focused(true, tx);
         tx.live_only();
     }
 }
@@ -3382,7 +3443,13 @@ mod tests {
         assert_eq!(esc_ev.code, u16::from(hid::KEY_ESCAPE));
 
         // 2b. Plain Key::Escape through global shortcut must NOT exit Focus View while an
-        //     interactive session is live, but Ctrl+Opt+Escape DOES exit cleanly.
+        //     interactive session is live. Because Focus View auto-entered Tier 2 KeyboardCaptured,
+        //     first Ctrl+Opt+Escape releases capture to Tier 1, and second Ctrl+Opt+Escape exits
+        //     Focus View cleanly.
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            plugged_in_desktop_surface::capture::CaptureTier::KeyboardCaptured
+        );
         rt.key(esc.clone());
         rt.frame(0.0);
         assert!(
@@ -3397,31 +3464,57 @@ mod tests {
                 ..Mods::default()
             },
         };
+        rt.key(ctrl_opt_esc.clone());
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            plugged_in_desktop_surface::capture::CaptureTier::Uncaptured,
+            "first Ctrl+Opt+Escape must release Tier 2 keyboard capture"
+        );
+        assert!(
+            rt.state.is_screen_focus_view_active(),
+            "first Ctrl+Opt+Escape keeps Focus View active while releasing capture"
+        );
         rt.key(ctrl_opt_esc);
         rt.frame(0.0);
         assert!(
             !rt.state.is_screen_focus_view_active(),
-            "Ctrl+Opt+Escape must exit Focus View while interactive"
+            "second Ctrl+Opt+Escape (when already uncaptured) must exit Focus View"
         );
         assert!(rt.state.window_transparent);
-        // Re-enter Focus View and verify Ctrl+Opt+Escape via physical input while canvas is focused
-        // exits Focus View without leaking KEY_ESCAPE to the host.
+        // Re-enter Focus View (auto-entering Tier 2) and verify physical Ctrl+Opt+Escape while
+        // canvas is focused releases capture first, then exits Focus View on the next chord,
+        // without ever leaking KEY_ESCAPE to the host.
         click(&mut rt, "devices-screen-focus-toggle");
         assert!(rt.state.is_screen_focus_view_active());
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            plugged_in_desktop_surface::capture::CaptureTier::KeyboardCaptured
+        );
         click(&mut rt, "devices-screen-canvas");
         rt.state.devices.screen_viewer.input_sink.clear_recorded();
-        rt.physical_input(PhysicalInput::Key {
+        let phys_ctrl_opt_esc = |pressed| PhysicalInput::Key {
             key: PhysicalKeyCode::Escape,
             mods: Mods {
                 ctrl: true,
                 alt: true,
                 ..Mods::default()
             },
-            pressed: true,
+            pressed,
             repeat: false,
             text: None,
             consumed_mods: Mods::default(),
-        });
+        };
+        rt.physical_input(phys_ctrl_opt_esc(true));
+        rt.physical_input(phys_ctrl_opt_esc(false));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            plugged_in_desktop_surface::capture::CaptureTier::Uncaptured
+        );
+        assert!(rt.state.is_screen_focus_view_active());
+        rt.physical_input(phys_ctrl_opt_esc(true));
+        rt.physical_input(phys_ctrl_opt_esc(false));
         rt.frame(0.0);
         assert!(!rt.state.is_screen_focus_view_active());
         assert!(
@@ -3848,7 +3941,49 @@ mod tests {
             "ordinary key forwarding must resume after modifiers clear"
         );
 
-        // 2. Intercepted global shortcut (Cmd/Ctrl+R) while on Devices flushes ReleaseAll.
+        // 2. While Tier 2 KeyboardCaptured (entered via Focus View), Cmd/Ctrl+R is suppressed
+        //    locally; after releasing capture via Ctrl+Opt+Escape, local Cmd/Ctrl+R runs and
+        //    flushes ReleaseAll.
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            plugged_in_desktop_surface::capture::CaptureTier::KeyboardCaptured
+        );
+        let rel_while_captured = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .release_all_count();
+        rt.key(KeyEvent {
+            key: Key::Command('r'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .input_sink
+                .release_all_count(),
+            rel_while_captured,
+            "Cmd/Ctrl+R must be suppressed locally while Tier 2 KeyboardCaptured is active"
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            plugged_in_desktop_surface::capture::CaptureTier::Uncaptured
+        );
         let rel_before_cmd_r = rt
             .state
             .devices
@@ -3870,7 +4005,7 @@ mod tests {
                 .input_sink
                 .release_all_count(),
             rel_before_cmd_r + 1,
-            "intercepted Cmd/Ctrl+R must flush ReleaseAll"
+            "intercepted Cmd/Ctrl+R when uncaptured must flush ReleaseAll"
         );
         assert_eq!(
             rt.state
@@ -4185,6 +4320,360 @@ mod tests {
                 (InputKind::KeyDown, u16::from(hid::KEY_LEFT_GUI)),
                 (InputKind::KeyUp, u16::from(hid::KEY_LEFT_GUI)),
             ]
+        );
+    }
+
+    #[test]
+    fn tier2_capture_suppresses_local_shortcuts_and_ctrl_opt_esc_releases_cleanly() {
+        use plugged_in_desktop_surface::capture::CaptureTier;
+        use plugged_in_protocol::{InputKind, hid};
+        use rune::{PhysicalInput, PhysicalKeyCode};
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt.poll = Some(AppState::poll_screen_viewer_capture);
+        rt.on_key = Some(handle_global_shortcut);
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Toolbar capture buttons exist in interactive session.
+        assert!(rt.find("devices-screen-capture-keyboard").is_some());
+        assert!(rt.find("devices-screen-pointer-lock").is_some());
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::Uncaptured
+        );
+
+        // Enter Tier 2 via Ctrl+Opt+K -> mounts capture HUD pill and suppresses all local shortcuts.
+        rt.key(KeyEvent {
+            key: Key::Text("k".into()),
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::KeyboardCaptured
+        );
+        assert!(rt.find("devices-screen-capture-hud-pill").is_some());
+
+        // Suppress Cmd+1..9, Cmd+,, Cmd+R, Cmd+K, Cmd+Shift+F, plain Escape locally.
+        for ev in [
+            KeyEvent {
+                key: Key::Command('1'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Command('2'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Command(','),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Command('r'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Command('k'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Command('f'),
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+            KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+        ] {
+            rt.key(ev);
+            rt.frame(0.0);
+            assert_eq!(rt.state.section, Section::Devices);
+            assert!(!rt.state.is_screen_focus_view_active());
+            assert_eq!(
+                rt.state.devices.screen_viewer.capture.tier(),
+                CaptureTier::KeyboardCaptured
+            );
+        }
+
+        // Ctrl+Opt+Shift+Escape alias releases Tier 2 -> Uncaptured with ReleaseAll and HUD pill;
+        // while remote cursor stays hidden, auto-lock stays suppressed across subsequent poll frames.
+        rt.state.devices.screen_viewer.cursor_visible = false;
+        rt.state.devices.screen_viewer.cursor_shape = plugged_in_protocol::CursorShape::Hidden;
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::Escape,
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::Uncaptured
+        );
+        assert!(
+            rt.state
+                .devices
+                .screen_viewer
+                .capture
+                .auto_lock
+                .is_suppressed()
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .capture
+                .hud_message(plugged_in_media::now_monotonic_us()),
+            Some(crate::screen_viewer::capture::HUD_INPUT_RELEASED)
+        );
+        let events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert!(events.iter().any(|e| e.kind == InputKind::ReleaseAll));
+        assert!(
+            !events.iter().any(|e| e.code == u16::from(hid::KEY_ESCAPE)),
+            "⌃⌥⇧Esc release chord must never forward KEY_ESCAPE to remote"
+        );
+    }
+
+    #[test]
+    fn tier3_pointer_lock_passes_plain_escape_switches_physical_profile_and_restores_on_release() {
+        use plugged_in_desktop_surface::capture::{CaptureTier, HUD_POINTER_LOCKED};
+        use plugged_in_desktop_surface::cursor::CanvasCursorKind;
+        use plugged_in_protocol::{InputKind, KeyboardProfile, hid};
+        use rune::{PhysicalInput, PhysicalKeyCode};
+
+        let mut rt = Runtime::new(
+            AppState::scene_devices_screen(),
+            view,
+            (METRICS.window_w, 1200.0),
+            Env::new(true, 2.0),
+        );
+        rt.poll = Some(AppState::poll_screen_viewer_capture);
+        rt.on_key = Some(handle_global_shortcut);
+        rt.update(|s, _tx| {
+            s.devices
+                .screen_viewer
+                .set_keyboard_profile(KeyboardProfile::MacToLinux);
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Hold Cmd+A in MacToLinux before entering Tier 3 so we verify clean profile flush.
+        click(&mut rt, "devices-screen-canvas");
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::SuperLeft,
+            mods: Mods {
+                cmd: true,
+                logo: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::KeyA,
+            mods: Mods {
+                cmd: true,
+                logo: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+
+        // Enter Tier 3 FPS Pointer Lock via toolbar button.
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        click(&mut rt, "devices-screen-pointer-lock");
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::PointerLocked
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.key_translator.profile(),
+            KeyboardProfile::Physical,
+            "entering Tier 3 with auto_physical_keys_on_lock must switch to Physical"
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .capture
+                .saved_profile_before_lock,
+            Some(KeyboardProfile::MacToLinux)
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .viewer_cursor_decision()
+                .canvas_cursor,
+            CanvasCursorKind::Hidden
+        );
+        assert!(
+            !rt.state
+                .devices
+                .screen_viewer
+                .viewer_cursor_decision()
+                .mount_remote_overlay
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .capture
+                .hud_message(plugged_in_media::now_monotonic_us()),
+            Some(HUD_POINTER_LOCKED)
+        );
+
+        // Plain Escape passes straight through to the remote game without exiting Tier 3!
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::Escape,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::Escape,
+            mods: Mods::default(),
+            pressed: false,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::PointerLocked,
+            "plain Escape must NOT release Tier 3 FPS pointer lock"
+        );
+        let esc_events: Vec<_> = rt
+            .state
+            .devices
+            .screen_viewer
+            .input_sink
+            .recorded_events()
+            .into_iter()
+            .filter(|e| e.code == u16::from(hid::KEY_ESCAPE))
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(esc_events, vec![InputKind::KeyDown, InputKind::KeyUp]);
+
+        // Ctrl+Opt+Escape releases Tier 3 -> Uncaptured and restores MacToLinux profile!
+        rt.state.devices.screen_viewer.input_sink.clear_recorded();
+        rt.physical_input(PhysicalInput::Key {
+            key: PhysicalKeyCode::Escape,
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::Uncaptured
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.key_translator.profile(),
+            KeyboardProfile::MacToLinux,
+            "exiting Tier 3 must restore the pre-lock keyboard profile"
+        );
+        assert_eq!(
+            rt.state
+                .devices
+                .screen_viewer
+                .capture
+                .saved_profile_before_lock,
+            None
+        );
+        let release_events = rt.state.devices.screen_viewer.input_sink.recorded_events();
+        assert!(
+            release_events
+                .iter()
+                .any(|e| e.kind == InputKind::ReleaseAll)
+        );
+        assert!(
+            !release_events
+                .iter()
+                .any(|e| e.code == u16::from(hid::KEY_ESCAPE))
+        );
+
+        // Re-enter Tier 3 via Ctrl+Opt+M, then window blur must forcibly release capture & restore profile.
+        rt.key(KeyEvent {
+            key: Key::Text("m".into()),
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::PointerLocked
+        );
+        assert_eq!(
+            rt.state.devices.screen_viewer.key_translator.profile(),
+            KeyboardProfile::Physical
+        );
+        rt.window_focus(false);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.devices.screen_viewer.capture.tier(),
+            CaptureTier::Uncaptured
+        );
+        assert!(!rt.state.devices.screen_viewer.capture.window_is_focused);
+        assert_eq!(
+            rt.state.devices.screen_viewer.key_translator.profile(),
+            KeyboardProfile::MacToLinux
         );
     }
 }

@@ -1,6 +1,8 @@
-use super::{
-    Arc, PinnedViewerConfig, PinnedViewerHandle, SomewhereScreenHost, spawn_pinned_viewer,
-};
+use std::sync::Arc;
+
+use plugged_in_session::{PinnedViewerConfig, PinnedViewerHandle, spawn_pinned_viewer};
+
+use crate::screen_viewer_host::SomewhereScreenHost;
 
 pub(super) fn spawn(
     cfg: PinnedViewerConfig,

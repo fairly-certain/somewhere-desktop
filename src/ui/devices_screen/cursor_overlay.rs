@@ -1,8 +1,11 @@
-//! Draw the remote pointer above the viewer canvas.
-use crate::screen_viewer::ScreenViewerState;
-use crate::theme::Paint;
+//! Remote `PICR` fallback cursor glyph overlay rendered only in `ViewOnly`, `Control Paused`,
+//! or remote physical-mouse takeover states (strictly single-cursor invariant).
+
 use plugged_in_protocol::CursorShape;
 use rune::{El, el};
+
+use crate::screen_viewer::ScreenViewerState;
+use crate::theme::Paint;
 
 pub(super) fn cursor_overlay(
     sv: &ScreenViewerState,

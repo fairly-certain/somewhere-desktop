@@ -141,13 +141,10 @@ impl ScreenViewerState {
         next_retry_ms: Option<u64>,
     ) {
         let entering = !matches!(self.phase, ScreenViewerPhase::Reconnecting { .. });
-        self.release_all_ungated();
-        let _reconciled = self.finish_prediction();
+        let _ = self.exit_capture_forced(super::capture::ForcedCaptureExit::Disconnect, None);
         if entering && let Some(attempt) = &self.attempt {
             let _epoch = attempt.begin_recovery();
         }
-        self.swallowed_shortcut_key = None;
-        self.shortcut_modifier_quarantine = false;
         self.active = true;
         self.connecting = true;
         self.phase = ScreenViewerPhase::Reconnecting {
@@ -226,6 +223,8 @@ impl ScreenViewerState {
         error: Option<String>,
         last_reconnect_target: Option<ReconnectTarget>,
     ) {
+        let _ = self.exit_capture_forced(super::capture::ForcedCaptureExit::Disconnect, None);
+        self.capture.shutdown_tap();
         if let Some(prev) = &self.attempt {
             prev.clear_cursor_reconcile();
         }
@@ -241,6 +240,9 @@ impl ScreenViewerState {
         let surface = self.surface.as_ref().map(|_| NativeSurface::new());
         let viewport_size = self.viewport_size;
         let waterfall_visible = self.waterfall.visible;
+        let window_is_focused = self.capture.window_is_focused;
+        #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+        let mac_tap = self.capture.mac_tap.clone();
         let status_label = phase.status_label();
         *self = Self {
             last_attempt,
@@ -253,6 +255,11 @@ impl ScreenViewerState {
             ..Self::default()
         };
         self.waterfall.visible = waterfall_visible;
+        self.capture.window_is_focused = window_is_focused;
+        #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+        {
+            self.capture.mac_tap = mac_tap;
+        }
     }
 }
 

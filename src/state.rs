@@ -363,32 +363,30 @@ impl AppState {
         interactive
     }
 
-    /// Handles native window deactivation/blur by unconditionally flushing any active remote
-    /// screen input without triggering a full UI rebuild.
+    /// Handles native window deactivation/blur by unconditionally exiting capture, disabling the
+    /// macOS tap, freeing pointer mode, and flushing held remote input.
     pub(crate) fn handle_window_focus_lost(&mut self, tx: &mut rune::Tx) {
-        let _flushed = self.flush_screen_viewer_input();
-        tx.live_only();
-    }
-
-    /// Enters or exits opaque Focus View for the embedded screen viewer, flushing any held remote
-    /// input before changing window transparency or chrome layout.
-    pub(crate) fn set_screen_focus_view(&mut self, enabled: bool, tx: &mut rune::Tx) {
-        let next = enabled && self.can_screen_focus_view();
-        if self.devices.screen_viewer.focus_view != next {
-            let _flushed = self.flush_screen_viewer_input();
+        if !self.devices.screen_viewer.set_window_focused(false, tx) {
+            tx.live_only();
         }
-        self.devices.screen_viewer.focus_view = next;
-        self.sync_screen_window_transparency(tx);
     }
 
-    /// Navigates to `section`, flushing any held remote screen input (`ReleaseAll` +
-    /// `finish_prediction`) when leaving `Section::Devices` and guaranteeing native window
-    /// transparency is restored if leaving Focus View.
+    /// Enters or exits opaque Focus View for the embedded screen viewer, auto-entering Tier 2
+    /// keyboard capture when interactive and exiting capture cleanly when leaving Focus View.
+    pub(crate) fn set_screen_focus_view(&mut self, enabled: bool, tx: &mut rune::Tx) {
+        self.apply_screen_focus_view(enabled, tx);
+    }
+
+    /// Navigates to `section`, exiting capture and flushing any held remote screen input when
+    /// leaving `Section::Devices` and restoring native window transparency.
     pub(crate) fn set_section(&mut self, section: Section, tx: &mut rune::Tx) {
         let leaving_screen = section != Section::Devices
             && (self.section == Section::Devices || self.devices.screen_viewer.focus_view);
         if leaving_screen {
-            let _flushed = self.flush_screen_viewer_input();
+            let _ = self.devices.screen_viewer.exit_capture_forced(
+                crate::screen_viewer::capture::ForcedCaptureExit::FocusLost,
+                Some(tx),
+            );
         }
         self.section = section;
         self.check_emulator();

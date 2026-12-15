@@ -280,6 +280,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                     }
                 });
                 let _flushed = s.flush_screen_viewer_input();
+                tx.set_pointer_mode(rune::PointerMode::FREE);
                 s.devices.screen_busy = false;
                 s.devices.screen_viewer.reset(Some(reason.clone()));
                 s.sync_screen_window_transparency(tx);
@@ -298,13 +299,14 @@ impl ScreenShareHost for SomewhereScreenHost {
             return;
         }
         let owner = Arc::clone(&self.attempt);
-        self.app.update(move |s, _tx| {
+        self.app.update(move |s, tx| {
             let sv = &mut s.devices.screen_viewer;
             if !sv.owns(&owner) {
                 return;
             }
             match status.phase {
                 plugged_in_session::RecoveryPhase::Reconnecting => {
+                    tx.set_pointer_mode(rune::PointerMode::FREE);
                     sv.mark_reconnecting(
                         status.attempt,
                         status.max_attempts,
@@ -313,6 +315,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                     );
                 }
                 plugged_in_session::RecoveryPhase::AwaitingFirstFrame => {
+                    tx.set_pointer_mode(rune::PointerMode::FREE);
                     sv.mark_reconnecting(
                         status.attempt,
                         status.max_attempts,
@@ -493,7 +496,7 @@ impl ScreenShareHost for SomewhereScreenHost {
             let pending = Arc::clone(&self.pending_cursor);
             let scheduled = Arc::clone(&self.cursor_update_scheduled);
             let owner = Arc::clone(&self.attempt);
-            self.app.update_if(move |s, _tx| {
+            self.app.update_if(move |s, tx| {
                 scheduled.store(false, Ordering::Release);
                 let latest = pending
                     .lock()
@@ -502,11 +505,13 @@ impl ScreenShareHost for SomewhereScreenHost {
                 let Some(c) = latest else {
                     return false;
                 };
-                let sv = &mut s.devices.screen_viewer;
-                if !sv.owns(&owner) {
+                if !s.devices.screen_viewer.owns(&owner) {
                     return false;
                 }
-                sv.apply_host_cursor(c, now_monotonic_us())
+                let now_us = now_monotonic_us();
+                let cursor_rebuilt = s.devices.screen_viewer.apply_host_cursor(c, now_us);
+                let lock_changed = s.evaluate_auto_pointer_lock(tx, now_us);
+                cursor_rebuilt || lock_changed
             });
         }
     }

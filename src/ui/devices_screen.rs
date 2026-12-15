@@ -4,13 +4,15 @@
 //!   **Cancel**), a connection row, a grouped toolbar, four core stats and an opt-in
 //!   diagnostics panel for renderer, receiver and stress detail
 
-use plugged_in_protocol::KeyboardProfile;
-use rune::{Cx, El, SurfaceFit, Tx, col, el, row, text};
+use plugged_in_desktop_surface::capture::CaptureTier;
+use plugged_in_media::now_monotonic_us;
+use rune::{Cx, El, PointerMode, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::BackendCommand;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::screen_viewer::attempt::FirstFrame;
+use crate::screen_viewer::capture::ForcedCaptureExit;
 use crate::screen_viewer::{ScreenViewerPhase, ScreenViewerState, canvas_cursor_to_rune};
 
 use crate::state::AppState;
@@ -28,12 +30,18 @@ const MIN_VIEWER_CANVAS_H: f32 = 192.0;
 const VIEWER_CHROME_KEY: &str = "devices-screen-chrome";
 
 mod banners;
-mod cursor;
-use cursor::cursor_overlay;
+mod cursor_overlay;
 mod host;
+mod toolbar;
 pub(crate) use banners::{last_attempt_card, terminal_reconnect_card};
 use banners::{reconnecting_banner, relay_cap_banner, viewer_status_colors, waiting_overlay};
+use cursor_overlay::cursor_overlay;
 pub(crate) use host::host_screen_banner;
+use toolbar::{
+    capture_hud_pill, capture_keyboard_button, focus_view_toggle, grant_accessibility_button,
+    keyboard_profile_button, pointer_lock_button, refresh_picture_button, send_super_button,
+    toolbar_group,
+};
 
 #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
 mod sound;
@@ -64,145 +72,6 @@ fn telemetry_item(label: &str, value: String, p: Paint) -> El {
         .border(1.0, p.border())
         .child(text(label).font(p.k.ty.small).color(p.muted()))
         .child(text(value).font(p.k.ty.mono).color(p.text()))
-}
-
-const fn keyboard_profile_label(profile: KeyboardProfile) -> &'static str {
-    match profile {
-        KeyboardProfile::MacToLinux => "Mac → Linux",
-        KeyboardProfile::MacToLinuxTerminalCopy => "Terminal ⌘C",
-        KeyboardProfile::Physical => "1:1 Gaming",
-    }
-}
-
-const fn next_keyboard_profile(profile: KeyboardProfile) -> KeyboardProfile {
-    match profile {
-        KeyboardProfile::MacToLinux => KeyboardProfile::MacToLinuxTerminalCopy,
-        KeyboardProfile::MacToLinuxTerminalCopy => KeyboardProfile::Physical,
-        KeyboardProfile::Physical => KeyboardProfile::MacToLinux,
-    }
-}
-
-fn keyboard_profile_button(sv: &ScreenViewerState, p: Paint) -> El {
-    let current = sv.key_translator.profile();
-    let next = next_keyboard_profile(current);
-    let label = keyboard_profile_label(current);
-    let next_label = keyboard_profile_label(next);
-    let owner = sv.attempt_id();
-    Button::new(label)
-        .variant(ButtonVariant::Neutral)
-        .disabled(sv.connecting)
-        .on_press(move |s: &mut AppState| {
-            if s.devices.screen_viewer.attempt_id() != owner {
-                return;
-            }
-            s.devices.screen_viewer.set_keyboard_profile(next);
-            s.set_toast(format!("Keyboard: {next_label}"));
-        })
-        .build(p.k)
-        .key("devices-screen-keyboard-profile")
-        .label(format!(
-            "Keyboard profile: {label} — switch to {next_label}"
-        ))
-        .help("Cycle Mac → Linux shortcuts, Terminal ⌘C copy/paste, and 1:1 Gaming passthrough")
-}
-
-fn send_super_button(sv: &ScreenViewerState, p: Paint) -> El {
-    let owner = sv.attempt_id();
-    Button::new("Super")
-        .variant(ButtonVariant::Neutral)
-        .disabled(!sv.can_send_input())
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            if s.devices.screen_viewer.attempt_id() != owner {
-                return;
-            }
-            if s.devices.screen_viewer.send_super_tap() {
-                tx.focus("devices-screen-canvas", false);
-            }
-        })
-        .build(p.k)
-        .key("devices-screen-send-super")
-        .label("Activities (Super) — send Super key to the remote desktop")
-        .help("Open remote Activities or launcher without triggering local OS shortcuts")
-}
-
-/// Header button toggling opaque Focus View (hides the translucent sidebar and switches the
-/// native window to opaque compositing via `Tx::set_window_transparent(false)`).
-#[must_use]
-fn focus_view_toggle(state: &AppState, p: Paint) -> El {
-    let focused = state.is_screen_focus_view_active();
-    let shortcut = if cfg!(target_os = "macos") {
-        "Cmd+Shift+F"
-    } else {
-        "Ctrl+Shift+F"
-    };
-    let (title, a11y, help) = if focused {
-        let exit_shortcut = if state.devices.screen_viewer.can_send_input() {
-            format!("{shortcut} or Ctrl+Opt+Esc")
-        } else {
-            format!("{shortcut} or Esc")
-        };
-        (
-            "Exit Focus View",
-            "Exit focus view and show the sidebar",
-            format!("Show the sidebar again ({exit_shortcut})"),
-        )
-    } else {
-        (
-            "Focus View",
-            "Enter focus view and hide the sidebar",
-            format!("Hide the sidebar to give the remote screen more room ({shortcut})"),
-        )
-    };
-    Button::new(title)
-        .variant(if focused {
-            ButtonVariant::Contrast
-        } else {
-            ButtonVariant::Neutral
-        })
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.set_screen_focus_view(!focused, tx);
-        })
-        .build(p.k)
-        .key("devices-screen-focus-toggle")
-        .label(a11y)
-        .shortcut_hint(shortcut)
-        .help(help)
-}
-
-/// One labelled cluster of viewer toolbar buttons. Clusters wrap as units first.
-fn toolbar_group(name: &'static str) -> El {
-    row()
-        .key(format!(
-            "devices-screen-toolbar-{}",
-            name.to_ascii_lowercase()
-        ))
-        .role("group")
-        .label(name)
-        .min_w(0.0)
-        .items_center()
-        .flex_wrap()
-        .gap(METRICS.gap_xs)
-}
-
-/// Asks the host for a fresh full video frame (a keyframe) to clear a smeared or frozen
-/// picture.
-fn refresh_picture_button(sv: &ScreenViewerState, p: Paint) -> El {
-    Button::new("Refresh Picture")
-        .variant(ButtonVariant::Neutral)
-        .disabled(sv.connecting)
-        .on_press(|s: &mut AppState| {
-            if let Some(worker) = &s.backend {
-                worker.send(BackendCommand::DeviceScreenForceKeyframe);
-                s.set_toast("Asked the host for a fresh picture...");
-            } else if s.devices.scene_preview {
-                s.devices.screen_viewer.frames_rendered += 1;
-                s.set_toast("Picture refreshed (preview)");
-            }
-        })
-        .build(p.k)
-        .key("devices-screen-force-keyframe")
-        .label("Refresh picture: ask the host for a fresh full video frame")
-        .help("Use this if the picture looks smeared or stops updating")
 }
 
 pub(super) fn viewer_stop_button(
@@ -255,7 +124,10 @@ pub(super) fn viewer_stop_button(
                 if let Some(attempt) = &owner {
                     attempt.cancel();
                 }
-                let _flushed = s.flush_screen_viewer_input();
+                let _ = s
+                    .devices
+                    .screen_viewer
+                    .exit_capture_forced(ForcedCaptureExit::Disconnect, Some(tx));
                 s.devices.screen_viewer.reset(None);
                 s.sync_screen_window_transparency(tx);
                 tx.instant();
@@ -274,7 +146,10 @@ pub(super) fn viewer_stop_button(
                 if session_id.is_none() || s.devices.screen_viewer.session_id != session_id {
                     return;
                 }
-                let _flushed = s.flush_screen_viewer_input();
+                let _ = s
+                    .devices
+                    .screen_viewer
+                    .exit_capture_forced(ForcedCaptureExit::Disconnect, Some(tx));
                 s.devices.screen_viewer.input_paused = true;
                 s.devices.screen_viewer.focus_view = false;
                 s.devices.screen_viewer.error = None;
@@ -289,9 +164,13 @@ pub(super) fn viewer_stop_button(
                 s.sync_screen_window_transparency(tx);
                 s.set_toast("Stopping screen viewer...");
             } else if s.devices.scene_preview {
-                let _flushed = s.flush_screen_viewer_input();
+                let _ = s
+                    .devices
+                    .screen_viewer
+                    .exit_capture_forced(ForcedCaptureExit::Disconnect, Some(tx));
                 s.devices.screen_viewer.reset(None);
                 s.sync_screen_window_transparency(tx);
+                tx.set_pointer_mode(PointerMode::FREE);
                 tx.instant();
                 s.set_toast("Stopped viewing screen (preview)");
             }
@@ -340,12 +219,21 @@ fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
         .radius(radius)
         .clip_rounded(radius)
         .cursor(canvas_cursor_to_rune(decision.canvas_cursor))
-        .on_layout_tx(|s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
-            if !s
-                .devices
-                .screen_viewer
-                .set_viewport_size([rect[2], rect[3]])
+        .on_layout_tx(move |s: &mut AppState, rect: [f32; 4], tx: &mut Tx| {
+            let sv = &mut s.devices.screen_viewer;
+            let mut rebuild = sv.set_viewport_size([rect[2], rect[3]]);
+            let was_fullscreen = sv.capture.in_native_fullscreen;
+            sv.capture.in_native_fullscreen = immersive;
+            if immersive
+                && !was_fullscreen
+                && sv.can_send_input()
+                && sv.capture.tier() == CaptureTier::Uncaptured
+                && !sv.capture.auto_lock.is_suppressed()
+                && sv.enter_keyboard_capture(tx, now_monotonic_us())
             {
+                rebuild = true;
+            }
+            if !rebuild {
                 tx.live_only();
             }
         });
@@ -394,6 +282,9 @@ fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
 
     if let Some(cursor) = cursor_overlay(sv, decision.mount_remote_overlay, p) {
         canvas = canvas.child(cursor);
+    }
+    if let Some(hud_pill) = capture_hud_pill(sv, p) {
+        canvas = canvas.child(hud_pill);
     }
 
     canvas
@@ -468,8 +359,11 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .child(
             toolbar_group("Control")
                 .child(screen_control_header_button(state, p))
+                .children(sv.allow_input.then(|| capture_keyboard_button(sv, p)))
+                .children(sv.allow_input.then(|| pointer_lock_button(sv, p)))
                 .children(sv.allow_input.then(|| keyboard_profile_button(sv, p)))
                 .children(sv.allow_input.then(|| send_super_button(sv, p)))
+                .children(grant_accessibility_button(sv, p))
                 .children(sound_button),
         )
         .child(

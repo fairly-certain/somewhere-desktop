@@ -68,8 +68,10 @@ fn main() {
         ui::view,
     );
     spec.min_size = Some((860.0, 560.0));
+    spec.poll = Some(AppState::poll_screen_viewer_capture);
     spec.on_key = Some(ui::handle_global_shortcut);
     spec.setup = Some(|s, waker| {
+        s.devices.screen_viewer.capture.set_waker(waker.clone());
         if let Some(ref surface) = s.devices.screen_viewer.surface {
             surface.set_waker(waker);
         }
@@ -177,15 +179,23 @@ fn main() {
     let worker = backend::spawn(cfg, handle, Some(screen_surface.clone()));
 
     app.init(move || AppState::live(socket_path, prefs_path, worker, Some(screen_surface)))
-        .on_close(|s, _tx| {
-            let _flushed = s.flush_screen_viewer_input();
+        .on_close(|s, tx| {
+            let _ = s.devices.screen_viewer.exit_capture_forced(
+                crate::screen_viewer::capture::ForcedCaptureExit::Disconnect,
+                Some(tx),
+            );
+            s.devices.screen_viewer.capture.shutdown_tap();
             s.close_emulator();
             if let Some(worker) = s.backend.take() {
                 worker.shutdown_bounded();
             }
         })
-        .on_quit(|s, _tx| {
-            let _flushed = s.flush_screen_viewer_input();
+        .on_quit(|s, tx| {
+            let _ = s.devices.screen_viewer.exit_capture_forced(
+                crate::screen_viewer::capture::ForcedCaptureExit::Disconnect,
+                Some(tx),
+            );
+            s.devices.screen_viewer.capture.shutdown_tap();
             s.close_emulator();
             if let Some(worker) = s.backend.take() {
                 worker.shutdown_bounded();

@@ -57,7 +57,7 @@ impl ScreenViewerState {
         let shape_code = u8::try_from(self.cursor_shape.as_u16()).unwrap_or(u8::MAX);
         resolve_viewer_cursor(ViewerCursorInputs {
             can_send_input: self.can_send_input(),
-            pointer_locked: false,
+            pointer_locked: self.capture.is_pointer_locked(),
             pointer_in_video_rect: self.pointer_in_video_rect,
             picr_renders_overlay: self.cursor_owner.picr_renders_overlay(),
             host_visible: self.cursor_visible,
