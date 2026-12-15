@@ -19,9 +19,10 @@
 # staging.json names. This script holds the lock while it changes the layout, and names the
 # new version in staging.json before recording it, so a running desktop never prunes it.
 #
-# Usage: install-linux.sh [--binary PATH] [--version VERSION] [--no-desktop-integration]
+# Usage: install-linux.sh [--binary PATH] [--version VERSION] [--no-desktop-integration] [--no-deps]
 #   --binary PATH   install this executable instead of building one with cargo
 #   --version V     the release version (default: Cargo.toml's)
+#   --no-deps       skip installing Linux build dependencies before building from source
 #   PROFILE=dev     build a debug binary (ignored with --binary)
 
 set -euo pipefail
@@ -40,10 +41,85 @@ EXE_NAME="somewhere-desktop"
 binary=""
 version=""
 desktop_integration=1
+install_deps=1
 
 die() {
   echo "install-linux: $*" >&2
   exit 1
+}
+
+ensure_linux_build_deps() {
+  if command -v pkg-config >/dev/null 2>&1 &&
+    pkg-config --atleast-version=0.3.40 libpipewire-0.3 2>/dev/null &&
+    pkg-config --exists xkbcommon wayland-client x11 2>/dev/null; then
+    return 0
+  fi
+
+  local pm="" hint=""
+  if command -v apt-get >/dev/null 2>&1; then
+    pm="apt"
+    hint="sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev"
+  elif command -v dnf >/dev/null 2>&1; then
+    pm="dnf"
+    hint="sudo dnf install -y pipewire-devel pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel"
+  elif command -v pacman >/dev/null 2>&1; then
+    pm="pacman"
+    hint="sudo pacman -S --needed --noconfirm pipewire pkgconf libxkbcommon wayland libx11"
+  elif command -v zypper >/dev/null 2>&1; then
+    pm="zypper"
+    hint="sudo zypper install -y pipewire-devel pkg-config libxkbcommon-devel wayland-devel libX11-devel"
+  else
+    echo "Warning: missing Linux build libraries (libpipewire-0.3 >= 0.3.40, pkg-config, xkbcommon, wayland, x11)." >&2
+    echo "Install your distro's development packages for native remote cursor shapes and display support." >&2
+    return 0
+  fi
+
+  local can_elevate=0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    can_elevate=1
+  elif command -v sudo >/dev/null 2>&1 && (sudo -n true 2>/dev/null || [[ -t 0 ]]); then
+    can_elevate=1
+  fi
+
+  if [[ "$can_elevate" -ne 1 ]]; then
+    echo "Warning: Linux build dependencies (including libpipewire-0.3 >= 0.3.40) are missing." >&2
+    echo "Run: $hint" >&2
+    return 0
+  fi
+
+  run_root() {
+    if [[ "$(id -u)" -eq 0 ]]; then
+      "$@"
+    else
+      sudo "$@"
+    fi
+  }
+
+  echo "Installing Linux build dependencies (including libpipewire-0.3-dev for native remote cursor shapes)..."
+  local ok=0
+  case "$pm" in
+    apt)
+      run_root apt-get update &&
+        run_root apt-get install -y libpipewire-0.3-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev &&
+        ok=1 || true
+      ;;
+    dnf)
+      run_root dnf install -y pipewire-devel pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel &&
+        ok=1 || true
+      ;;
+    pacman)
+      run_root pacman -S --needed --noconfirm pipewire pkgconf libxkbcommon wayland libx11 &&
+        ok=1 || true
+      ;;
+    zypper)
+      run_root zypper install -y pipewire-devel pkg-config libxkbcommon-devel wayland-devel libX11-devel &&
+        ok=1 || true
+      ;;
+  esac
+
+  if [[ "$ok" -ne 1 ]]; then
+    echo "Warning: could not install Linux build dependencies automatically ($hint)." >&2
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -62,8 +138,12 @@ while [[ $# -gt 0 ]]; do
       desktop_integration=0
       shift
       ;;
+    --no-deps)
+      install_deps=0
+      shift
+      ;;
     -h | --help)
-      sed -n '2,25p' "${BASH_SOURCE[0]}"
+      sed -n '2,26p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *) die "unknown argument: $1" ;;
@@ -79,15 +159,19 @@ if [[ ! "$version" =~ ^[0-9A-Za-z.+-]+$ || "$version" == .* || ${#version} -gt 6
 fi
 
 if [[ -z "$binary" ]]; then
+  if [[ "$install_deps" == 1 ]]; then
+    ensure_linux_build_deps
+  fi
   CARGO_FLAGS=(--release)
   TARGET_SUBDIR="release"
   if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
     CARGO_FLAGS=()
     TARGET_SUBDIR="debug"
   fi
+  TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/target}"
   echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
   cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
-  binary="$DESKTOP_DIR/target/$TARGET_SUBDIR/$EXE_NAME"
+  binary="$TARGET_DIR/$TARGET_SUBDIR/$EXE_NAME"
 fi
 [[ -f "$binary" ]] || die "$binary is not a file"
 

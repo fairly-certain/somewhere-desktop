@@ -27,8 +27,10 @@ November 2026.
 - **Rust toolchain:** `1.100.0` (selected automatically by the repository's
   [`rust-toolchain.toml`](rust-toolchain.toml)).
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`); renders on Metal via `wgpu`.
-- **Linux:** Wayland or X11 development libraries plus Vulkan/Mesa (`libxkbcommon`, `libwayland`
-  or `libx11`, and Vulkan ICD; on GPU-less Linux CI set
+- **Linux:** Wayland or X11 development libraries, PipeWire development headers (`libpipewire-0.3-dev`
+  and `pkg-config` for native remote cursor shapes), plus Vulkan/Mesa (`libxkbcommon`, `libwayland`
+  or `libx11`, and Vulkan ICD; `scripts/install-linux.sh` checks and installs missing dev packages
+  automatically when building from source; on GPU-less Linux CI set
   `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` for headless `--snap`).
 - **Windows:** MSVC toolchain (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) with Visual
   Studio C++ Build Tools; renders on DX12 via `wgpu`.
