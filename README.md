@@ -1,5 +1,8 @@
 # Somewhere Desktop
 
+> [!NOTE]
+> **Very early alpha software.** Somewhere Desktop is in active development and is heavily tailored to the author's own setup and workflows while being made more general. Expect rough edges, breaking changes, and parts that assume a specific environment. Feedback, questions, and issues are very welcome.
+
 Native, GPU-rendered cross-platform desktop app for **Somewhere** (FairlyCertain) on **macOS,
 Linux, and Windows**, built with [Rune](https://github.com/anomalyco/rune) (`rune`, `rune-kit`,
 `rune-theme-opencode`).
