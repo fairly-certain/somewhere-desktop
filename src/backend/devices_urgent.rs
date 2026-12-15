@@ -291,7 +291,9 @@ pub(super) struct Slots {
     stopped_before_install: Option<u64>,
     pub(super) active: Option<ActiveView>,
     retired_sid: Option<String>,
-    retryable_attempt: Option<(String, Arc<Attempt>)>,
+    // Keep diagnostics for recent failed exact stops across a reopen.
+    // The daemon owns durable cleanup. This queue never schedules a retry.
+    retryable_attempts: std::collections::VecDeque<(String, Arc<Attempt>)>,
     draining: Vec<mpsc::Receiver<()>>,
 }
 
@@ -382,7 +384,6 @@ impl Urgent {
             }
             return;
         }
-        slots.retryable_attempt = None;
         let old = slots.active.replace(view);
         drop(slots);
         if let Some(old) = old {
@@ -510,13 +511,17 @@ impl Urgent {
                         .retired_sid
                         .take_if(|sid| Some(&*sid) == requested_sid.as_ref());
                     if let (Some(sid), Some(attempt)) = (requested_sid.as_ref(), failed_owner) {
-                        slots.retryable_attempt = Some((sid.clone(), attempt));
+                        slots.retryable_attempts.retain(|(saved, _)| saved != sid);
+                        if slots.retryable_attempts.len() == MAX_URGENT_IN_FLIGHT {
+                            slots.retryable_attempts.pop_front();
+                        }
+                        slots.retryable_attempts.push_back((sid.clone(), attempt));
                     }
                     drop(slots);
                     push_notice(&app, err, true);
                 } else if let Some(sid) = requested_sid.as_ref() {
                     let mut slots = control.lock().unwrap_or_else(|e| e.into_inner());
-                    slots.retryable_attempt.take_if(|(saved, _)| saved == sid);
+                    slots.retryable_attempts.retain(|(saved, _)| saved != sid);
                 }
                 app.update(move |s, _| {
                     Self::finish_stop(s, &control);
@@ -589,9 +594,10 @@ impl Urgent {
         }
         let retry_owner = if view.is_none() && pending.is_none() {
             slots
-                .retryable_attempt
-                .take_if(|(saved, _)| Some(&*saved) == sid.as_ref())
-                .map(|(_, a)| a)
+                .retryable_attempts
+                .iter()
+                .find(|(saved, _)| Some(saved) == sid.as_ref())
+                .map(|(_, a)| Arc::clone(a))
         } else {
             None
         };

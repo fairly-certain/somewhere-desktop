@@ -1691,6 +1691,52 @@ mod tests {
     }
 
     #[test]
+    fn exact_retries_survive_reopen_and_never_cancel_the_successor() {
+        let (backend, _queue) = test_backend();
+        let urgent = &backend._owner.urgent;
+        let mut failed = Vec::new();
+        for sid in ["old-a", "old-b"] {
+            let (attempt, _) = fake_view(urgent, sid);
+            urgent.stop(Some("peer".into()), Some(sid.into()));
+            urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+            assert_eq!(attempt.cleanup_state().attempts, 1);
+            failed.push((sid, attempt));
+        }
+        let (next, _input) = fake_view(urgent, "current");
+        for (sid, old) in failed {
+            urgent.stop(Some("peer".into()), Some(sid.into()));
+            urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+            assert_eq!(old.cleanup_state().attempts, 2);
+            assert!(!next.cancelled());
+            assert_eq!(next.cleanup_state().attempts, 0);
+        }
+    }
+
+    #[test]
+    fn failed_stop_owner_history_is_bounded() {
+        let (backend, _queue) = test_backend();
+        let urgent = &backend._owner.urgent;
+        let mut owners = Vec::new();
+        for index in 0..=MAX_URGENT_IN_FLIGHT {
+            let sid = format!("failed-{index}");
+            let (attempt, _) = fake_view(urgent, &sid);
+            urgent.stop(Some("peer".into()), Some(sid));
+            urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+            owners.push(attempt);
+        }
+        // UI callbacks can also hold Arc references. Check the actual owner
+        // selected by a retry, independent of when Rune drains its queue.
+        for index in [0, 1, MAX_URGENT_IN_FLIGHT] {
+            urgent.stop(Some("peer".into()), Some(format!("failed-{index}")));
+            urgent.drain_until(now_monotonic() + Duration::from_secs(3));
+            assert_eq!(
+                owners[index].cleanup_state().attempts,
+                if index == 0 { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
     fn failed_stop_retains_attempt_owner_for_subsequent_exact_session_retry() {
         let (backend, _queue) = test_backend();
         let urgent = &backend._owner.urgent;
