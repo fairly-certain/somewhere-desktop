@@ -41,13 +41,13 @@ fn section_icon(section: Section) -> &'static Icon {
     }
 }
 
-fn section_group_label(group: NavGroup, p: Paint) -> El {
+fn section_group_label(group: NavGroup, compact: bool, p: Paint) -> El {
     let label = group.label();
     row()
         .w_full()
         .px(METRICS.gap_sm)
-        .pt(METRICS.gap_sm)
-        .pb(2.0)
+        .pt(if compact { 2.0 } else { METRICS.gap_sm })
+        .pb(if compact { 0.0 } else { 2.0 })
         .child(
             text(label)
                 .role("heading")
@@ -186,7 +186,13 @@ fn nav_badge(state: &AppState, section: Section) -> Option<NavBadge> {
     }
 }
 
-fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint) -> El {
+fn nav_item(
+    section: Section,
+    selected: bool,
+    badge: Option<&NavBadge>,
+    compact: bool,
+    p: Paint,
+) -> El {
     let fill = if selected {
         p.bg_panel()
     } else {
@@ -220,7 +226,7 @@ fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint
         .focus_selected(selected)
         .focus_ring(2.0, 1.0, p.focus_ring())
         .w_full()
-        .min_h(METRICS.nav_row_h)
+        .min_h(if compact { 27.0 } else { METRICS.nav_row_h })
         .px(METRICS.gap_sm)
         .gap(METRICS.gap_sm)
         .items_center()
@@ -260,13 +266,15 @@ fn nav_item(section: Section, selected: bool, badge: Option<&NavBadge>, p: Paint
 /// Everything the primary nav draws: its region rebuilds only when this changes.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NavModel {
+    compact: bool,
     dark: bool,
     section: Section,
     badges: Vec<Option<NavBadge>>,
 }
 
-fn nav_model(state: &AppState, p: Paint) -> NavModel {
+fn nav_model(state: &AppState, compact: bool, p: Paint) -> NavModel {
     NavModel {
+        compact,
         dark: p.dark,
         section: state.section,
         badges: Section::PRIMARY
@@ -282,7 +290,7 @@ fn primary_nav(model: &NavModel, p: Paint) -> El {
         .label("Primary navigation")
         .scroll(rune::ScrollSpec::default())
         .w_full()
-        .gap(METRICS.gap_xs)
+        .gap(if model.compact { 1.0 } else { METRICS.gap_xs })
         .grow(1.0)
         .min_h(0.0);
     let mut current: Option<NavGroup> = None;
@@ -291,10 +299,16 @@ fn primary_nav(model: &NavModel, p: Paint) -> El {
         if group != current
             && let Some(g) = group
         {
-            nav = nav.child(section_group_label(g, p));
+            nav = nav.child(section_group_label(g, model.compact, p));
         }
         current = group;
-        nav = nav.child(nav_item(section, model.section == section, b.as_ref(), p));
+        nav = nav.child(nav_item(
+            section,
+            model.section == section,
+            b.as_ref(),
+            model.compact,
+            p,
+        ));
     }
     nav
 }
@@ -334,12 +348,12 @@ pub(crate) const SIDEBAR_HEADER_REGION: &str = "sidebar-header";
 const NAV_SPRING: Spring = Spring::smooth(0.18, 0.0);
 pub(crate) const SIDEBAR_NAV_REGION: &str = "sidebar-nav";
 
-pub(crate) fn view(state: &AppState, p: Paint) -> El {
+pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
     // Memoised: the brand header and primary nav rebuild only when their fingerprinted inputs
     // change (theme, OS, context, section, badges), not on log, toast or detail-tab updates.
     let header_inputs = (p.dark, state.capabilities.os, state.context_name.as_str());
     let header = rune::region_with(SIDEBAR_HEADER_REGION, header_inputs, || header(state, p));
-    let model = nav_model(state, p);
+    let model = nav_model(state, compact, p);
     let nav = rune::region_with(SIDEBAR_NAV_REGION, &model, || primary_nav(&model, p));
 
     let mut footer = col()
@@ -422,6 +436,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         Section::Settings,
         state.section == Section::Settings,
         None,
+        compact,
         p,
     ));
 

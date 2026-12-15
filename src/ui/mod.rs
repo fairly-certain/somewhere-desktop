@@ -226,7 +226,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         // switches the native window to opaque (`Tx::set_window_transparent(false)`).
         shell = shell.fill(p.bg_shell());
     } else {
-        shell = shell.child(sidebar::view(state, p));
+        shell = shell.child(sidebar::view(state, cx.visible_viewport()[3] < 660.0, p));
     }
     let shell = shell.child(content_shell);
 
