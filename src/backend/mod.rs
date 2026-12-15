@@ -14,6 +14,7 @@ mod listeners;
 mod network;
 mod operations;
 pub(crate) mod repair;
+mod retirement;
 pub(crate) mod updates;
 mod updates_actions;
 mod updates_coupled;
