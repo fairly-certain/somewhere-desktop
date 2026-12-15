@@ -23,6 +23,8 @@ pub(crate) fn window_focus(event: &rune::WindowFocusEvent) {
 #[derive(Default, Debug)]
 pub(crate) struct Measurements {
     pub(crate) hub: OnceLock<Arc<TelemetryHub>>,
+    pub(crate) cancel_us: OnceLock<u64>,
+    pub(crate) terminal_details: OnceLock<Value>,
     pub(crate) finished: OnceLock<(&'static str, Option<bool>)>,
 }
 
@@ -253,12 +255,12 @@ fn rejoin(
         let snap = owner.snapshot();
         let terminal = owner.benchmark.finished.get();
         if !emit(
-            json!({"after_ms":delay,"terminal":terminal,"backend_us":snap["backend_us"],"queued_us":snap["queued_us"],"worker_us":snap["worker_us"],"request_us":snap["request_us"],"grant_us":snap["grant"]["at_us"],"first_media_us":snap["first_media_us"],"decoded_us":snap["first_decoded_us"],"submitted_us":snap["first_submitted_us"],"occluded":snap["occluded"],"gpu_us":snap["first_gpu_complete_us"],"connected_us":snap["connected_us"]}),
+            json!({"after_ms":delay,"cancel_us":owner.benchmark.cancel_us.get(),"cleanup":owner.benchmark.terminal_details.get(),"terminal":terminal,"backend_us":snap["backend_us"],"queued_us":snap["queued_us"],"worker_us":snap["worker_us"],"request_us":snap["request_us"],"grant_us":snap["grant"]["at_us"],"first_media_us":snap["first_media_us"],"decoded_us":snap["first_decoded_us"],"submitted_us":snap["first_submitted_us"],"occluded":snap["occluded"],"gpu_us":snap["first_gpu_complete_us"],"connected_us":snap["connected_us"]}),
         ) || interrupted
         {
             return Err("aborted");
         }
-        if !matches!(terminal, Some(("cancelled", None | Some(true)))) {
+        if !clean_stop(terminal.copied(), !snap["grant"]["at_us"].is_null()) {
             return Err("cancel_failed");
         }
         if delay >= 2500 && !owner.has_presented() {
@@ -268,4 +270,53 @@ fn rejoin(
     }
     emit(json!({"rejoin":"passed"}));
     Ok(())
+}
+
+// A cancellation before the grant may have no session to stop. After a
+// grant, an unknown answer must not turn a failed cleanup into a pass.
+fn clean_stop(terminal: Option<(&str, Option<bool>)>, granted: bool) -> bool {
+    match terminal {
+        Some(("cancelled", Some(true))) => true,
+        Some(("cancelled", None)) => !granted,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen_viewer::attempt::{StopConfirmation, StopFailureKind};
+
+    #[test]
+    fn rejoin_requires_confirmation_after_grant() {
+        let unknown = Some(("cancelled", None));
+        assert!(clean_stop(unknown, false));
+        assert!(!clean_stop(unknown, true));
+        assert!(!clean_stop(None, false));
+        assert!(!clean_stop(Some(("cancelled", Some(false))), true));
+        assert!(clean_stop(Some(("cancelled", Some(true))), true));
+    }
+
+    #[test]
+    fn first_stop_failure_survives_late_confirmation() {
+        let owner = Attempt::new("display".into(), false);
+        owner.cancel();
+        let first = owner.benchmark.cancel_us.get().copied().unwrap();
+        owner.cancel();
+        owner.finish_with_stop(
+            "cancelled",
+            Some(StopConfirmation::Failed(StopFailureKind::Timeout)),
+        );
+        owner.finish_with_stop("cancelled", Some(StopConfirmation::Confirmed));
+        let details = owner.benchmark.terminal_details.get().unwrap();
+        assert_eq!(owner.benchmark.cancel_us.get(), Some(&first));
+        assert_eq!(details["stop_error"], "timeout");
+        assert_eq!(details["stop_attempts"], 1);
+        assert!(details["finished_us"].as_u64().unwrap() >= first);
+        assert_eq!(
+            owner.benchmark.finished.get(),
+            Some(&("cancelled", Some(false)))
+        );
+        assert_eq!(owner.cleanup_state().stop, StopConfirmation::Confirmed);
+    }
 }

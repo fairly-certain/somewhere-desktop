@@ -146,6 +146,8 @@ impl Attempt {
     }
 
     pub(crate) fn cancel(&self) {
+        #[cfg(feature = "screen-benchmark")]
+        self.benchmark.cancel_us.get_or_init(|| self.elapsed());
         self.cancelled.store(true, Ordering::Release);
         self.cursor_reconcile_at_us.store(0, Ordering::Release);
         self.cancel_hook.wake();
@@ -612,9 +614,16 @@ impl Attempt {
             .is_acknowledged()
             .or_else(|| self.rollback.get().copied());
         #[cfg(feature = "screen-benchmark")]
-        self.benchmark
-            .finished
-            .get_or_init(|| (outcome, effective_stop_ack));
+        self.benchmark.finished.get_or_init(|| {
+            self.benchmark.terminal_details.get_or_init(|| {
+                json!({
+                    "finished_us": self.elapsed(),
+                    "stop_attempts": cleanup.attempts,
+                    "stop_error": cleanup.stop.failure_kind().map(StopFailureKind::as_str),
+                })
+            });
+            (outcome, effective_stop_ack)
+        });
         if std::env::var("SW_SCREEN_TRACE").as_deref() == Ok("1") {
             let mut record = self.snapshot();
             record["outcome"] = json!(outcome);
