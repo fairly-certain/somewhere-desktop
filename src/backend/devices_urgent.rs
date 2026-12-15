@@ -293,7 +293,7 @@ pub(super) struct Slots {
     retired_sid: Option<String>,
     // Keep diagnostics for recent failed exact stops across a reopen.
     // The daemon owns durable cleanup. This queue never schedules a retry.
-    retryable_attempts: std::collections::VecDeque<(String, Arc<Attempt>)>,
+    stop_history: std::collections::VecDeque<(String, Arc<Attempt>)>,
     draining: Vec<mpsc::Receiver<()>>,
 }
 
@@ -442,6 +442,7 @@ impl Urgent {
         let stop_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let owner_for_accept = owner.as_ref().map(|(a, _)| Arc::clone(a));
         let seq_for_accept = Arc::clone(&stop_seq);
+        let late_app = app.clone();
         let owner_for_call = owner.as_ref().map(|(a, _)| Arc::clone(a));
         let seq_for_call = Arc::clone(&stop_seq);
         let seq_for_complete = Arc::clone(&stop_seq);
@@ -475,11 +476,18 @@ impl Urgent {
                 if let Some(attempt) = &owner_for_call
                     && seq != 0
                 {
-                    attempt.record_stop_result_for(
-                        seq,
-                        crate::screen_viewer::attempt::StopConfirmation::from_core_result(&res),
-                        true,
-                    );
+                    let result =
+                        crate::screen_viewer::attempt::StopConfirmation::from_core_result(&res);
+                    attempt.record_stop_result_for(seq, result, true);
+                    // The deadline may already have consumed the only callback.
+                    // Refresh seat status without resetting a newer viewer.
+                    if attempt.outcome().is_some() && result.is_acknowledged() == Some(true) {
+                        late_app.update(|s, _| {
+                            if let Some(worker) = &s.backend {
+                                worker.send(super::BackendCommand::RefreshDeviceSeats);
+                            }
+                        });
+                    }
                 }
                 res.map(|_| String::new())
                     .map_err(|e| format_core_error("Couldn't stop screen sharing", &e).0)
@@ -503,7 +511,11 @@ impl Urgent {
                     }
                     attempt.finish_with_stop(reason, None);
                 }
-                if let Err(err) = answer {
+                if let Err(err) = answer
+                    && !failed_owner
+                        .as_ref()
+                        .is_some_and(|a| a.cleanup_state().stop.is_acknowledged() == Some(true))
+                {
                     // A failed host stop must remain retryable after the socket returns, and a
                     // subsequent retry must still locate this exact Attempt owner.
                     let mut slots = control.lock().unwrap_or_else(|e| e.into_inner());
@@ -511,17 +523,17 @@ impl Urgent {
                         .retired_sid
                         .take_if(|sid| Some(&*sid) == requested_sid.as_ref());
                     if let (Some(sid), Some(attempt)) = (requested_sid.as_ref(), failed_owner) {
-                        slots.retryable_attempts.retain(|(saved, _)| saved != sid);
-                        if slots.retryable_attempts.len() == MAX_URGENT_IN_FLIGHT {
-                            slots.retryable_attempts.pop_front();
+                        slots.stop_history.retain(|(saved, _)| saved != sid);
+                        if slots.stop_history.len() == MAX_URGENT_IN_FLIGHT {
+                            slots.stop_history.pop_front();
                         }
-                        slots.retryable_attempts.push_back((sid.clone(), attempt));
+                        slots.stop_history.push_back((sid.clone(), attempt));
                     }
                     drop(slots);
                     push_notice(&app, err, true);
                 } else if let Some(sid) = requested_sid.as_ref() {
                     let mut slots = control.lock().unwrap_or_else(|e| e.into_inner());
-                    slots.retryable_attempts.retain(|(saved, _)| saved != sid);
+                    slots.stop_history.retain(|(saved, _)| saved != sid);
                 }
                 app.update(move |s, _| {
                     Self::finish_stop(s, &control);
@@ -585,22 +597,27 @@ impl Urgent {
             peer.as_ref().is_none_or(|target| target == &v.peer)
                 && sid.as_ref().is_none_or(|target| target == &v.sid)
         });
-        let duplicate = sid.is_some() && sid == slots.retired_sid;
-        if sid.is_some() {
-            slots.retired_sid.clone_from(&sid);
-        }
-        if let Some(view) = &view {
-            slots.retired_sid = Some(view.sid.clone());
-        }
         let retry_owner = if view.is_none() && pending.is_none() {
             slots
-                .retryable_attempts
+                .stop_history
                 .iter()
                 .find(|(saved, _)| Some(saved) == sid.as_ref())
                 .map(|(_, a)| Arc::clone(a))
         } else {
             None
         };
+        // A timeout leaves the worker running. Its eventual acknowledgement
+        // belongs only to this session, even after another view is installed.
+        let confirmed = retry_owner
+            .as_ref()
+            .is_some_and(|a| a.cleanup_state().stop.is_acknowledged() == Some(true));
+        let duplicate = confirmed || (sid.is_some() && sid == slots.retired_sid);
+        if sid.is_some() && !duplicate {
+            slots.retired_sid.clone_from(&sid);
+        }
+        if let Some(view) = &view {
+            slots.retired_sid = Some(view.sid.clone());
+        }
         let owner = view.as_ref().map(|v| v.attempt.clone());
         drop(slots);
         if let Some(view) = view {

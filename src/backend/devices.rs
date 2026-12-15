@@ -1690,6 +1690,51 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn late_stop_success_disarms_retry_after_timeout_and_reopen() {
+        use crate::screen_viewer::attempt::StopConfirmation;
+        use std::io::Write as _;
+        let (_dir, listener, backend) = hung_backend();
+        let urgent = &backend._owner.urgent;
+        let (old, _) = fake_view(urgent, "slow-stop");
+        let stop = || urgent.stop(Some("peer".into()), Some("slow-stop".into()));
+        let key = Request::Screen(Some("slow-stop".into()));
+        stop();
+        let (mut socket, line) = request(&listener, now_monotonic() + Duration::from_secs(2));
+        assert!(line.starts_with("POST /v1/devices/screen/stop "));
+        urgent
+            .pool
+            .flights
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .deadline = now_monotonic();
+        let _wake = urgent.pool.wake.try_send(());
+        urgent.drain_until(now_monotonic() + Duration::from_secs(2));
+        assert_eq!(old.cleanup_state().stop.is_acknowledged(), Some(false));
+        let (new, _) = fake_view(urgent, "new-session");
+        let body = serde_json::json!({"contract_version":sw_client_core::session::CONTRACT_VERSION, "message":"Screen sharing stopped cleanly"}).to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(socket);
+        let deadline = now_monotonic() + Duration::from_secs(2);
+        while urgent.pool.flights.lock().unwrap().contains_key(&key) {
+            assert!(now_monotonic() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(old.cleanup_state().stop, StopConfirmation::Confirmed);
+        stop();
+        assert_eq!(old.cleanup_state().attempts, 1);
+        assert!(!urgent.pool.flights.lock().unwrap().contains_key(&key));
+        assert!(!new.cancelled());
+    }
+
     #[test]
     fn exact_retries_survive_reopen_and_never_cancel_the_successor() {
         let (backend, _queue) = test_backend();
