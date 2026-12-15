@@ -55,6 +55,8 @@ pub(crate) fn create_machine_drawer(state: &AppState, p: Paint) -> El {
                     text("Create machine")
                         .font(p.card_title())
                         .color(p.text())
+                        .role("heading")
+                        .level(3)
                         .grow(1.0),
                 )
                 .child(neutral_badge(
@@ -228,6 +230,7 @@ pub(crate) fn selected_machine_header(
                     text(&m.name)
                         .font(p.detail_title())
                         .color(p.text())
+                        .role("heading")
                         .level(2),
                 )
                 .child(
@@ -419,7 +422,9 @@ pub(crate) fn controls_tab(
         .child(
             text("Lifecycle controls")
                 .font(p.card_title())
-                .color(p.text()),
+                .color(p.text())
+                .role("heading")
+                .level(3),
         )
         .child(Divider::horizontal().build(p.k));
 
@@ -478,7 +483,13 @@ pub(crate) fn controls_tab(
     }
 
     let mut details_card = card(p)
-        .child(text("Machine details").font(p.card_title()).color(p.text()))
+        .child(
+            text("Machine details")
+                .font(p.card_title())
+                .color(p.text())
+                .role("heading")
+                .level(3),
+        )
         .child(Divider::horizontal().build(p.k))
         .child(kv_row("Target", &m.machine, p))
         .child(kv_row(

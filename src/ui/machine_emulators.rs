@@ -41,7 +41,13 @@ pub(super) fn section(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .role("group")
         .label("Emulators")
         .key("machine-emulators")
-        .child(text("Emulators").font(p.card_title()).color(p.text()));
+        .child(
+            text("Emulators")
+                .font(p.card_title())
+                .color(p.text())
+                .role("heading")
+                .level(3),
+        );
     for (index, device) in m.emulators.iter().enumerate() {
         let colors = match device.state.as_str() {
             "ready" => p.success_colors(),

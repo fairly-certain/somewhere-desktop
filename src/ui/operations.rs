@@ -92,7 +92,8 @@ fn operation_row(op: &OperationItem, show_context: bool, live: bool, p: Paint) -
             .disabled(!live || op.cancel_requested)
             .on_press(move |s: &mut AppState| s.cancel_operation(&cancel_id))
             .build(p.k)
-            .key(format!("op-cancel-{}", op.id)),
+            .key(format!("op-cancel-{}", op.id))
+            .label(format!("Cancel {}", op.summary)),
         );
     } else if op.state == "succeeded" && is_undoable_capability(&op.capability) {
         let undo_id = op.id.clone();
@@ -102,7 +103,8 @@ fn operation_row(op: &OperationItem, show_context: bool, live: bool, p: Paint) -
                 .disabled(!live)
                 .on_press(move |s: &mut AppState| s.undo_operation(&undo_id))
                 .build(p.k)
-                .key(format!("op-undo-{}", op.id)),
+                .key(format!("op-undo-{}", op.id))
+                .label(format!("Undo {}", op.summary)),
         );
     }
 
@@ -186,7 +188,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         root = root.child(
             text(format!("Action required ({})", state.decisions.len()))
                 .font(p.card_title())
-                .color(p.text()),
+                .color(p.text())
+                .role("heading")
+                .level(2),
         );
         for item in &state.decisions {
             root = root.child(decisions::decision_card(state, item, p));
@@ -201,11 +205,16 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let mut ops_card = card(p).child(
         row()
             .w_full()
+            .min_w(0.0)
             .items_center()
+            .flex_wrap()
+            .gap(METRICS.gap_sm)
             .child(
                 text("Recent activity")
                     .font(p.card_title())
                     .color(p.text())
+                    .role("heading")
+                    .level(2)
                     .grow(1.0),
             )
             .child(text(count_label).font(p.k.ty.mono).color(p.muted())),
@@ -228,13 +237,17 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         ops_card = ops_card.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .items_center()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
                     text(format!("No recent activity in {ws}."))
                         .font(p.k.ty.ui)
                         .color(p.muted())
-                        .grow(1.0),
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     Button::new("Show all workspaces")

@@ -152,7 +152,15 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         .gap(METRICS.gap_sm)
         .child(body);
     if !actions.is_empty() {
-        r = r.child(row().items_center().gap(METRICS.gap_xs).children(actions));
+        // Wraps so two actions stack instead of squeezing the issue text on narrow windows.
+        r = r.child(
+            row()
+                .items_center()
+                .justify_end()
+                .flex_wrap()
+                .gap(METRICS.gap_xs)
+                .children(actions),
+        );
     }
     r
 }
@@ -181,6 +189,8 @@ pub(crate) fn attention_card(state: &AppState, p: Paint) -> Option<El> {
                     text("Needs attention")
                         .font(p.card_title())
                         .color(p.text())
+                        .role("heading")
+                        .level(2)
                         .grow(1.0),
                 )
                 .child(status_pill(
@@ -201,7 +211,9 @@ pub(crate) fn attention_card(state: &AppState, p: Paint) -> Option<El> {
                 issues.len()
             ))
             .font(p.k.ty.small)
-            .color(p.muted()),
+            .color(p.muted())
+            .wrap()
+            .w_full(),
         );
     }
     Some(box_el)

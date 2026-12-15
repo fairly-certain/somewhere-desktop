@@ -87,6 +87,8 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                 text("Open a port in browser")
                     .font(p.card_title())
                     .color(p.text())
+                    .role("heading")
+                    .level(3)
                     .grow(1.0),
             )
             .child(
@@ -336,7 +338,9 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
                     .child(
                         text("Advanced: Local TCP port forwarding")
                             .font(p.card_title())
-                            .color(p.text()),
+                            .color(p.text())
+                            .role("heading")
+                            .level(3),
                     )
                     .child(
                         text("Bind a guest port to 127.0.0.1 on this computer for non-HTTP tools (databases, Redis, SSH).")

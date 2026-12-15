@@ -227,6 +227,8 @@ pub(crate) fn logs_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
             text("Live output")
                 .font(p.card_title())
                 .color(p.text())
+                .role("heading")
+                .level(3)
                 .grow(1.0),
         )
         .child(text(note).font(p.k.ty.small).color(p.muted()));

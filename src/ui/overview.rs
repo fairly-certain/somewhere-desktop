@@ -12,6 +12,11 @@ use crate::ui::overview_attention::attention_card;
 use crate::ui::shared::{card, neutral_badge, status_pill};
 use crate::ui::{decisions, icons, onboarding};
 
+/// Narrowest the VPN and activity cards get before they stack.
+const OVERVIEW_CARD_MIN_W: f32 = 320.0;
+/// Width a machine's name column claims before its status and actions wrap below it.
+const QUICK_ROW_INFO_BASIS: f32 = 200.0;
+
 fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) -> El {
     let activity = state.machine_activity(m);
     let busy = activity.is_some();
@@ -124,14 +129,19 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
         subtitle.push_str(" · ");
         subtitle.push_str(&act.detail);
     }
-    let mut row_el = row()
+    let row_el = row()
+        .role("group")
+        .label(format!("{} on {host_label}", m.name))
         .w_full()
         .min_w(0.0)
         .min_h(METRICS.row_h)
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
+            // A fixed basis, not the text's full width, decides when actions wrap below.
             col()
+                .w(QUICK_ROW_INFO_BASIS)
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
@@ -143,19 +153,29 @@ fn machine_quick_row(state: &AppState, m: &MachineInfo, live: bool, p: Paint) ->
                         .truncate(),
                 ),
         );
+    // Status and actions stay together and drop below the name when the row is narrow.
+    let mut trailing = row()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_sm);
     if state.workspace_filter.is_none() {
-        row_el = row_el.child(neutral_badge(m.context_label(), p));
+        trailing = trailing.child(neutral_badge(m.context_label(), p));
     }
-    row_el.child(pill).child(quick_btn).child(
-        Button::new("Manage")
-            .variant(ButtonVariant::Outline)
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.selected_machine = Some(target_open.clone());
-                s.machine_tab = MachineDetailTab::Controls;
-                s.set_section(Section::Machines, tx);
-            })
-            .build(p.k)
-            .key(format!("overview-machine-manage-{unique_key}")),
+    let manage_label = format!("Manage {}", m.name);
+    row_el.child(
+        trailing.child(pill).child(quick_btn).child(
+            Button::new("Manage")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.selected_machine = Some(target_open.clone());
+                    s.machine_tab = MachineDetailTab::Controls;
+                    s.set_section(Section::Machines, tx);
+                })
+                .build(p.k)
+                .key(format!("overview-machine-manage-{unique_key}"))
+                .label(manage_label),
+        ),
     )
 }
 
@@ -202,13 +222,19 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let mut machines_card = card(p).child(
         row()
             .w_full()
+            .min_w(0.0)
             .items_center()
+            .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
                 text(machines_title)
                     .font(p.card_title())
                     .color(p.text())
-                    .grow(1.0),
+                    .role("heading")
+                    .level(2)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
             .child(
                 Button::new(if state.refreshing {
@@ -303,7 +329,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     shortlist.len()
                 ))
                 .font(p.k.ty.small)
-                .color(p.muted()),
+                .color(p.muted())
+                .wrap()
+                .w_full(),
             );
         }
     }
@@ -388,7 +416,14 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .w_full()
                 .items_center()
                 .gap(METRICS.gap_sm)
-                .child(text("VPN").font(p.card_title()).color(p.text()).grow(1.0))
+                .child(
+                    text("VPN")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .role("heading")
+                        .level(2)
+                        .grow(1.0),
+                )
                 .child(vpn_pill),
         )
         .child(Divider::horizontal().build(p.k))
@@ -402,7 +437,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .items_center()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(vpn_action_btn)
                 .child(
@@ -436,12 +473,22 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             "active port forwards"
         ),
     );
-    let mut activity_header = row().w_full().items_center().gap(METRICS.gap_sm).child(
-        text("Activity & approvals")
-            .font(p.card_title())
-            .color(p.text())
-            .grow(1.0),
-    );
+    let mut activity_header = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_sm)
+        .child(
+            text("Activity & approvals")
+                .font(p.card_title())
+                .color(p.text())
+                .role("heading")
+                .level(2)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     if !live {
         activity_header = activity_header.child(neutral_badge("Cached", p));
     }
@@ -466,7 +513,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .items_center()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
                     text(format!(
@@ -475,7 +524,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     ))
                     .font(p.k.ty.small)
                     .color(p.muted())
-                    .grow(1.0),
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(
                     Button::new("Settings")
@@ -488,12 +539,15 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 ),
         );
 
-    let lower_row = row()
+    // Side by side when there is room; stacked near the minimum window width.
+    let lower_row = col()
+        .key("overview-lower")
         .w_full()
         .min_w(0.0)
+        .auto_fit_columns(OVERVIEW_CARD_MIN_W)
         .gap(METRICS.gap_md)
-        .child(vpn_card.grow(1.0).min_w(0.0))
-        .child(activity_card.grow(1.0).min_w(0.0));
+        .child(vpn_card.min_w(0.0))
+        .child(activity_card.min_w(0.0));
 
     root.child(machines_card).child(lower_row)
 }

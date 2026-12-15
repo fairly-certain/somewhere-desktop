@@ -81,11 +81,17 @@ pub(crate) fn zero_provider_bootstrap_card(state: &AppState, key_prefix: &str, p
                 .w_full()
                 .min_w(0.0)
                 .items_center()
+                .flex_wrap()
                 .gap(METRICS.gap_sm)
                 .child(
+                    // Level 3: both hosts (Overview's Machines card, the Machines pane) title
+                    // their own area with a level-2 heading above this card.
                     text(headline)
                         .font(p.card_title())
                         .color(p.text())
+                        .role("heading")
+                        .level(3)
+                        .wrap()
                         .grow(1.0)
                         .min_w(0.0),
                 )

@@ -225,6 +225,7 @@ pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
             .padding(METRICS.gap_sm)
             .gap(METRICS.gap_sm)
             .items_center()
+            .flex_wrap()
             .radius(p.k.radius.md)
             .fill(colors.bg)
             .border(1.0, colors.border)
@@ -233,6 +234,7 @@ pub(crate) fn urgent_banner(state: &AppState, p: Paint) -> Option<El> {
                     .font(p.k.ty.ui_medium)
                     .color(colors.fg)
                     .wrap()
+                    .w(240.0)
                     .grow(1.0)
                     .min_w(0.0),
             )
@@ -291,6 +293,9 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
                     text(title)
                         .font(p.card_title())
                         .color(p.text())
+                        .role("heading")
+                        .level(3)
+                        .wrap()
                         .grow(1.0)
                         .min_w(0.0),
                 )

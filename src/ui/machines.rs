@@ -158,13 +158,19 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
 
     let toolbar = row()
         .w_full()
+        .min_w(0.0)
         .items_center()
+        .flex_wrap()
         .gap(METRICS.gap_sm)
         .child(
             text(toolbar_title)
                 .font(p.card_title())
                 .color(p.text())
-                .grow(1.0),
+                .role("heading")
+                .level(2)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
         )
         .child(
             Button::new(if state.show_create_machine {
@@ -332,7 +338,13 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 header_row.child(
                     text(format!("{} · {}", ws.to_ascii_uppercase(), group.len()))
                         .font(p.k.ty.small_medium)
-                        .color(p.muted()),
+                        .color(p.muted())
+                        .role("heading")
+                        .level(3)
+                        .label(format!(
+                            "{ws}, {}",
+                            crate::format::format_count(group.len() as u64, "machine", "machines")
+                        )),
                 ),
             );
             for m in group {

@@ -279,12 +279,20 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let default_service = first_ep.map(|ep| ep.service.clone());
     let default_port = first_ep.map(|ep| ep.port);
 
-    let mut header = row().w_full().items_center().gap(METRICS.gap_sm).child(
-        text("Mobile & HTTPS shares")
-            .font(p.card_title())
-            .color(p.text())
-            .grow(1.0),
-    );
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_sm)
+        .child(
+            text("Mobile & HTTPS shares")
+                .font(p.card_title())
+                .color(p.text())
+                .role("heading")
+                .level(3)
+                .grow(1.0),
+        );
 
     if !shares.is_empty() {
         header = header.child(status_pill(
@@ -434,12 +442,20 @@ pub(crate) fn persona_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let is_local = m.is_local_owner(state.self_daemon_id());
     let active = state.active_persona_for(m);
 
-    let mut header = row().w_full().items_center().gap(METRICS.gap_sm).child(
-        text("Dev SSO persona")
-            .font(p.card_title())
-            .color(p.text())
-            .grow(1.0),
-    );
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_sm)
+        .child(
+            text("Dev SSO persona")
+                .font(p.card_title())
+                .color(p.text())
+                .role("heading")
+                .level(3)
+                .grow(1.0),
+        );
 
     if let Some(binding) = active {
         let colors = if binding.stale {
@@ -562,6 +578,8 @@ pub(crate) fn grants_card(state: &AppState, m: &MachineInfo, p: Paint) -> Option
                     text("Scoped agent browser grants")
                         .font(p.card_title())
                         .color(p.text())
+                        .role("heading")
+                        .level(3)
                         .grow(1.0),
                 )
                 .child(status_pill(
