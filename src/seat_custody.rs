@@ -174,7 +174,11 @@ impl ScreenDecision {
         } else if !peer.reachable {
             ScreenOutcome::Unreachable
         } else if !peer.agent_running {
-            ScreenOutcome::AgentStopped
+            if peer.readiness == "no_gui_session" {
+                ScreenOutcome::NoGuiSession
+            } else {
+                ScreenOutcome::AgentStopped
+            }
         } else if !peer.roles.is_empty() && !peer.supports_screen_source() {
             ScreenOutcome::NoScreenRole
         } else {
@@ -666,6 +670,9 @@ mod tests {
             assert_eq!(decide(&p, mode).outcome, ScreenOutcome::NoScreenRole);
             p.agent_running = false;
             assert_eq!(decide(&p, mode).outcome, ScreenOutcome::AgentStopped);
+            p.readiness = "no_gui_session".into();
+            assert_eq!(decide(&p, mode).outcome, ScreenOutcome::NoGuiSession);
+            p.readiness = "ready".into();
             p.reachable = false;
             assert_eq!(decide(&p, mode).outcome, ScreenOutcome::Unreachable);
             let d = ScreenDecision::for_peer(&p, mode, &SeatCustodyState::default(), true, false);

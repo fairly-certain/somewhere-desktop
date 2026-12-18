@@ -64,12 +64,49 @@ fn share_block_reason(state: &AppState, peer: &FederatedDevicePeer) -> Option<&'
         Some("Start Plugged-In Agent on this computer first")
     } else if !peer.reachable {
         Some("Computer is offline")
+    } else if !peer.agent_running {
+        if peer.readiness == "no_gui_session" {
+            Some("Sign in on the other computer")
+        } else {
+            Some("Start Plugged-In Agent on the other computer")
+        }
     } else if peer.readiness == "needs_consent" {
         Some("Permission needed on the other computer")
+    } else if peer.readiness == "no_gui_session" {
+        Some("Sign in on the other computer")
     } else if peer.readiness != "ready" {
         Some("Computer is not ready yet")
     } else {
         None
+    }
+}
+
+/// Human status pill label and tone for one peer row.
+fn peer_pill_label(
+    state: &AppState,
+    peer: &FederatedDevicePeer,
+    is_active_peer: bool,
+) -> &'static str {
+    if is_active_peer && state.devices.is_connected() {
+        "Sharing"
+    } else if is_active_peer {
+        "Connecting"
+    } else if !peer.reachable {
+        "Offline"
+    } else if !peer.agent_running {
+        if peer.readiness == "no_gui_session" {
+            "Signed Out"
+        } else {
+            "Agent Stopped"
+        }
+    } else if peer.readiness == "ready" {
+        "Ready"
+    } else if peer.readiness == "needs_consent" {
+        "Needs Permission"
+    } else if peer.readiness == "no_gui_session" {
+        "Signed Out"
+    } else {
+        "Not Ready"
     }
 }
 
@@ -81,16 +118,11 @@ pub(super) fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -
     } else {
         None
     };
-    let (pill_label, pill_colors) = if is_active_peer && state.devices.is_connected() {
-        ("Sharing", p.success_colors())
-    } else if is_active_peer {
-        ("Connecting", p.warning_colors())
-    } else if peer.reachable && peer.readiness == "ready" {
-        ("Ready", p.success_colors())
-    } else if peer.reachable && peer.readiness == "needs_consent" {
-        ("Needs Permission", p.warning_colors())
+    let pill_label = peer_pill_label(state, peer, is_active_peer);
+    let pill_colors = if matches!(pill_label, "Sharing" | "Ready") {
+        p.success_colors()
     } else {
-        ("Offline", p.warning_colors())
+        p.warning_colors()
     };
 
     let mut edge_row = row().gap(METRICS.gap_xs).items_center().flex_wrap();
@@ -368,4 +400,60 @@ fn peer_screen_actions(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -
             "Open Sidecar Display",
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugged_in::PeerNetworkPath;
+
+    fn sample_peer(reachable: bool, agent_running: bool, readiness: &str) -> FederatedDevicePeer {
+        FederatedDevicePeer {
+            daemon: "dmn_linux".into(),
+            display_name: "actuallymaybe-linux".into(),
+            reachable,
+            agent_running,
+            readiness: readiness.into(),
+            os: "linux".into(),
+            form_factor: "desktop".into(),
+            roles: Vec::new(),
+            remembered_edge: Edge::Left,
+            error: None,
+            draining: false,
+            network_path: PeerNetworkPath::TailscaleDirect,
+            remediation_hints: Vec::new(),
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn peer_status_distinguishes_offline_signed_out_and_agent_stopped() {
+        let mut state = AppState::default();
+        state.devices.local_agent_running = true;
+
+        let offline = sample_peer(false, false, "unavailable");
+        assert_eq!(peer_pill_label(&state, &offline, false), "Offline");
+        assert_eq!(
+            share_block_reason(&state, &offline),
+            Some("Computer is offline")
+        );
+
+        let signed_out = sample_peer(true, false, "no_gui_session");
+        assert_eq!(peer_pill_label(&state, &signed_out, false), "Signed Out");
+        assert_eq!(
+            share_block_reason(&state, &signed_out),
+            Some("Sign in on the other computer")
+        );
+
+        let stopped = sample_peer(true, false, "unavailable");
+        assert_eq!(peer_pill_label(&state, &stopped, false), "Agent Stopped");
+        assert_eq!(
+            share_block_reason(&state, &stopped),
+            Some("Start Plugged-In Agent on the other computer")
+        );
+
+        let ready = sample_peer(true, true, "ready");
+        assert_eq!(peer_pill_label(&state, &ready, false), "Ready");
+        assert_eq!(share_block_reason(&state, &ready), None);
+    }
 }

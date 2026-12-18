@@ -218,6 +218,17 @@ impl FederatedDevicePeer {
         if let Some(readiness) = row.get("readiness").and_then(Value::as_str) {
             self.readiness = readiness.to_owned();
         }
+        if let Some(os) = row.get("os").and_then(Value::as_str)
+            && !os.is_empty()
+            && os != "unknown"
+        {
+            self.os = os.to_owned();
+        }
+        if let Some(err) = row.get("error").and_then(Value::as_str) {
+            self.error = Some(err.to_owned());
+        } else if row.get("reachable").is_some() {
+            self.error = None;
+        }
         if let Some(draining) = row.get("draining").and_then(Value::as_bool) {
             self.draining = draining;
         }

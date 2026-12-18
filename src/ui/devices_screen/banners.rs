@@ -242,7 +242,11 @@ fn target_peer_unavailable_reason(state: &AppState, target: &ReconnectTarget) ->
     if !peer.reachable {
         Some(format!("{peer_title} is currently offline or unreachable."))
     } else if !peer.agent_running {
-        Some(format!("The agent on {peer_title} is not running."))
+        if peer.readiness == "no_gui_session" {
+            Some(format!("Sign in on {peer_title} to reconnect."))
+        } else {
+            Some(format!("The agent on {peer_title} is not running."))
+        }
     } else if !peer.roles.is_empty() && !peer.supports_screen_source() {
         Some(format!(
             "{peer_title} does not currently advertise screen sharing."
