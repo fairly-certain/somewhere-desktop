@@ -226,7 +226,7 @@ def run_fresh_host_phase(cua: CuaSession, checks: dict[str, bool]) -> list[dict[
         s_new = cua.snapshot(proc.pid, screenshot_out=str(OUT / "live_01_machines_new_single.png"))
         new_labels = labels_of(s_new)
         docker_btns = sum(1 for lbl in new_labels if "Enable local Docker" in lbl)
-        checks["single_onboarding_card"] = docker_btns <= 1
+        checks["single_onboarding_card"] = docker_btns == 1
         steps.append(
             {
                 "step": "machines_new_single",
@@ -310,14 +310,17 @@ def run_fresh_host_phase(cua: CuaSession, checks: dict[str, bool]) -> list[dict[
         s_app = cua.snapshot(proc.pid, screenshot_out=str(OUT / "live_08_settings_approvals_dark.png"))
         click_el_xdo(win_id, s_app, "All non-MFA", contains=False)
         s_mfa = cua.snapshot(proc.pid, screenshot_out=str(OUT / "live_09_all_nonmfa_modal_dark.png"))
+        mfa_labels = labels_of(s_mfa)
+        modal_opened = has_label(mfa_labels, "Enable All non-MFA")
         xdo("windowactivate", "--sync", win_id, "key", "--clearmodifiers", "Escape", settle=0.5)
         s_mfa_esc = cua.snapshot(proc.pid)
         still_open = has_label(labels_of(s_mfa_esc), "Enable All non-MFA")
-        checks["all_nonmfa_closed_by_esc"] = not still_open
+        checks["all_nonmfa_closed_by_esc"] = modal_opened and (not still_open)
         steps.append(
             {
                 "step": "all_nonmfa_esc",
-                "modal_labels": labels_of(s_mfa),
+                "modal_opened": modal_opened,
+                "modal_labels": mfa_labels,
                 "after_esc_has_confirm": still_open,
             }
         )
@@ -443,7 +446,10 @@ def run_create_form_phase(cua: CuaSession, checks: dict[str, bool]) -> list[dict
                 app_proc.pid, screenshot_out=str(OUT / "create_form_02_submit.png")
             )
             submit_labels = labels_of(s_submit)
-            checks["create_form_submit_handled"] = r_submit["found"] and len(submit_labels) > 0
+            checks["create_form_submit_handled"] = r_submit["found"] and (
+                has_label(submit_labels, "Allow once")
+                or has_label(submit_labels, "Dismiss notification")
+            )
             steps.append(
                 {
                     "step": "create_form_valid_submit",
@@ -516,34 +522,42 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     checks: dict[str, bool] = {}
     report: dict[str, Any] = {
+        "run_id": os.environ.get("QA_RUN_ID"),
         "passed": False,
         "checks": checks,
+        "failed_checks": [],
         "scenes": [],
         "live": [],
         "create_form": [],
         "offline": [],
     }
 
-    # 1. Headless fixture scenes
-    for scene, theme, fn in SCENE_JOBS:
-        report["scenes"].append(run_scene(scene, theme, fn))
-    checks["all_scenes_ok"] = all(s["rc"] == 0 and s["exists"] for s in report["scenes"])
-
-    cua = CuaSession(DRIVER, session="sw-smoke")
-    cua.start()
     try:
-        # 2. Fresh-host live swd onboarding & modal checks
-        report["live"] = run_fresh_host_phase(cua, checks)
-        # 3. Isolated provider-backed swd phase for real machine creation form
-        report["create_form"] = run_create_form_phase(cua, checks)
-        # 4. Offline 900x600 suppression check
-        report["offline"] = run_offline_phase(cua, checks)
-    finally:
-        cua.end()
+        # 1. Headless fixture scenes
+        for scene, theme, fn in SCENE_JOBS:
+            report["scenes"].append(run_scene(scene, theme, fn))
+        checks["all_scenes_ok"] = all(s["rc"] == 0 and s["exists"] for s in report["scenes"])
 
-    report["passed"] = bool(checks) and all(checks.values())
-    (OUT / "report.json").write_text(json.dumps(report, indent=2))
-    print(json.dumps({"passed": report["passed"], "failed_checks": [k for k, v in checks.items() if not v]}))
+        cua = CuaSession(DRIVER, session="sw-smoke")
+        cua.start()
+        try:
+            # 2. Fresh-host live swd onboarding & modal checks
+            report["live"] = run_fresh_host_phase(cua, checks)
+            # 3. Isolated provider-backed swd phase for real machine creation form
+            report["create_form"] = run_create_form_phase(cua, checks)
+            # 4. Offline 900x600 suppression check
+            report["offline"] = run_offline_phase(cua, checks)
+        finally:
+            cua.end()
+    except Exception as exc:  # noqa: BLE001
+        report["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        failed = [k for k, v in checks.items() if not v]
+        report["failed_checks"] = failed
+        report["passed"] = ("error" not in report) and bool(checks) and not failed
+        (OUT / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps({"passed": report["passed"], "failed_checks": report["failed_checks"]}))
     return 0 if report["passed"] else 1
 
 
