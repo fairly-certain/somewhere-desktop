@@ -254,6 +254,7 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
                         .label("Target version")
                         .placeholder(placeholder)
                         .width(Some(180.0))
+                        .disabled(!live)
                         .on_edit(|s: &mut AppState| &mut s.fleet.form.target_version)
                         .build(p.k)
                         .key("fleet-target-version"),
@@ -261,33 +262,53 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
                 ))
                 .child(field_group(
                     "Channel",
-                    SegmentedControl::new(&CHANNELS, Some(form.channel_idx))
-                        .label("Release channel")
-                        .width(Some(320.0))
-                        .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| s.fleet.form.channel_idx = idx)
-                        .build(p.k)
-                        .key("fleet-channel"),
+                    {
+                        let mut seg = SegmentedControl::new(&CHANNELS, Some(form.channel_idx))
+                            .label("Release channel")
+                            .width(Some(320.0))
+                            .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                                s.fleet.form.channel_idx = idx;
+                            });
+                        if !live {
+                            for i in 0..CHANNELS.len() {
+                                seg = seg.segment_state(i, rune_kit::State::Disabled);
+                            }
+                        }
+                        seg.build(p.k).key("fleet-channel")
+                    },
                     p,
                 ))
                 .child(batch_size_field(state, p)),
         )
         .child(field_group(
             "Canary host",
-            SegmentedControl::new(&canary_refs, Some(canary_idx))
-                .label("Canary host")
-                .width(None)
-                .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                    s.fleet.form.canary = s.fleet.peers.iter().take(4).nth(idx)
-                        .map_or(CanaryPick::Skip, |p| CanaryPick::Host(p.daemon.clone()));
-                })
-                .build(p.k)
-                .key("fleet-canary"),
+            {
+                let mut seg = SegmentedControl::new(&canary_refs, Some(canary_idx))
+                    .label("Canary host")
+                    .width(None)
+                    .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                        s.fleet.form.canary = s
+                            .fleet
+                            .peers
+                            .iter()
+                            .take(4)
+                            .nth(idx)
+                            .map_or(CanaryPick::Skip, |p| CanaryPick::Host(p.daemon.clone()));
+                    });
+                if !live {
+                    for i in 0..canary_refs.len() {
+                        seg = seg.segment_state(i, rune_kit::State::Disabled);
+                    }
+                }
+                seg.build(p.k).key("fleet-canary")
+            },
             p,
         ));
     if state.fleet.canary().is_none() {
         c = c.child(
             Checkbox::new(form.skip_canary_ack)
                 .label("Roll out with no canary: Wave 1 is skipped and no host proves the release first")
+                .disabled(!live)
                 .on_toggle(|s: &mut AppState| s.fleet.form.skip_canary_ack = !s.fleet.form.skip_canary_ack)
                 .build(p.k)
                 .key("fleet-skip-canary-ack"),
@@ -319,7 +340,7 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
         "fleet-defer-offline",
         "Defer offline hosts until they reconnect",
         form.defer_offline,
-        false,
+        !live,
         |s: &mut AppState| s.fleet.form.defer_offline = !s.fleet.form.defer_offline,
         p,
     );

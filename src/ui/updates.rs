@@ -3,7 +3,7 @@
 //! ([`super::updates_fleet`]).
 
 use rune::{El, Icon, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune_kit::{Button, ButtonVariant, Callout};
 
 use crate::state::{AppState, ConfirmAction};
 use crate::theme::{METRICS, Paint};
@@ -326,20 +326,27 @@ fn host_card(state: &AppState, p: Paint) -> El {
         } else {
             format!(": {}", reload.reason)
         };
-        c = c.child(warning_banner(
-            "updates-reload",
-            &format!("The host asked this desktop to reload{why}."),
-            p,
-        ));
+        c = c.child(
+            Callout::info()
+                .description(format!("The host asked this desktop to reload{why}."))
+                .role("status")
+                .build(p.k)
+                .key("updates-reload")
+                .min_w(0.0),
+        );
     }
     if let Some(cmd) = &u.pending_privileged {
-        c = c
-            .child(warning_banner(
-                "updates-privileged",
-                &format!("The host update needs one privileged step. Run: {cmd}"),
-                p,
-            ))
-            .child(row().child(copy_button(state, "updates-privileged-cmd", cmd.clone(), p)));
+        c = c.child(
+            Callout::warning()
+                .description(format!(
+                    "The host update needs one privileged step. Run: {cmd}"
+                ))
+                .role("status")
+                .action(copy_button(state, "updates-privileged-cmd", cmd.clone(), p))
+                .build(p.k)
+                .key("updates-privileged")
+                .min_w(0.0),
+        );
     }
     let mut actions = row()
         .w_full()

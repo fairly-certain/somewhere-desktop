@@ -43,25 +43,26 @@ pub(crate) fn saved_approvals_card(state: &AppState, p: Paint) -> El {
         p,
     );
 
+    let live = state.is_live();
+    let allow_all_saved = hc.saved_approvals.iter().any(|r| r.action.trim() == "*");
+    let mut allow_all_btn = Button::new("Allow everything (*)")
+        .variant(ButtonVariant::Neutral)
+        .disabled(!live || hc.saving)
+        .on_press(|s: &mut AppState| s.add_saved_approval_rule("*"));
+    if allow_all_saved {
+        allow_all_btn = allow_all_btn.icon(&icons::CHECK);
+    }
     let presets = row()
         .w_full()
         .min_w(0.0)
         .items_center()
         .flex_wrap()
         .gap(METRICS.gap_sm)
-        .child(
-            Button::new("Allow everything (*)")
-                .variant(ButtonVariant::Neutral)
-                .icon(&icons::CHECK)
-                .disabled(hc.saving)
-                .on_press(|s: &mut AppState| s.add_saved_approval_rule("*"))
-                .build(p.k)
-                .key("settings-approval-preset-all"),
-        )
+        .child(allow_all_btn.build(p.k).key("settings-approval-preset-all"))
         .child(
             Button::new("Allow VPN actions (vpn.*)")
                 .variant(ButtonVariant::Outline)
-                .disabled(hc.saving)
+                .disabled(!live || hc.saving)
                 .on_press(|s: &mut AppState| s.add_saved_approval_rule("vpn.*"))
                 .build(p.k)
                 .key("settings-approval-preset-vpn"),
@@ -69,7 +70,7 @@ pub(crate) fn saved_approvals_card(state: &AppState, p: Paint) -> El {
         .child(
             Button::new("Allow sharing actions (ingress.*)")
                 .variant(ButtonVariant::Outline)
-                .disabled(hc.saving)
+                .disabled(!live || hc.saving)
                 .on_press(|s: &mut AppState| s.add_saved_approval_rule("ingress.*"))
                 .build(p.k)
                 .key("settings-approval-preset-ingress"),
@@ -87,7 +88,7 @@ pub(crate) fn saved_approvals_card(state: &AppState, p: Paint) -> El {
                     .label("Approval capability pattern")
                     .placeholder("e.g. vpn.*, machine.*, ingress.*, or *")
                     .width(None)
-                    .disabled(hc.saving)
+                    .disabled(!live || hc.saving)
                     .on_edit(|s: &mut AppState| &mut s.host_config.new_approval_action)
                     .on_submit(|s: &mut AppState, _tx: &mut Tx| {
                         let pat = s.host_config.new_approval_action.text.trim().to_owned();
@@ -110,7 +111,7 @@ pub(crate) fn saved_approvals_card(state: &AppState, p: Paint) -> El {
                     ButtonVariant::Contrast
                 })
                 .icon(&icons::PLUS)
-                .disabled(hc.saving)
+                .disabled(!live || hc.saving)
                 .on_press(|s: &mut AppState| {
                     let pat = s.host_config.new_approval_action.text.trim().to_owned();
                     if pat.is_empty() {

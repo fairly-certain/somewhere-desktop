@@ -3,7 +3,7 @@
 //! older daemons without it see no change. The full Updates & Fleet surface is `Section::Updates`; this card links to it.
 
 use rune::{El, Tx, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune_kit::{Button, ButtonVariant, Callout};
 
 use crate::backend::{BackendCommand, UpdateCommand};
 use crate::state::AppState;
@@ -108,25 +108,34 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
         } else {
             format!(": {}", reload.reason)
         };
-        out = out.child(warning_banner(
-            "settings-updates-reload",
-            &format!("The host asked this desktop to reload{why}. Restart Somewhere Desktop when you're ready."),
-            p,
-        ));
+        out = out.child(
+            Callout::info()
+                .description(format!(
+                    "The host asked this desktop to reload{why}. Restart Somewhere Desktop when you're ready."
+                ))
+                .role("status")
+                .build(p.k)
+                .key("settings-updates-reload")
+                .min_w(0.0),
+        );
     }
     if let Some(cmd) = &u.pending_privileged {
-        out = out
-            .child(warning_banner(
-                "settings-updates-privileged",
-                &format!("The host update needs one privileged step. Run: {cmd}"),
-                p,
-            ))
-            .child(row().child(copy_button(
-                state,
-                "settings-updates-privileged-cmd",
-                cmd.clone(),
-                p,
-            )));
+        out = out.child(
+            Callout::warning()
+                .description(format!(
+                    "The host update needs one privileged step. Run: {cmd}"
+                ))
+                .role("status")
+                .action(copy_button(
+                    state,
+                    "settings-updates-privileged-cmd",
+                    cmd.clone(),
+                    p,
+                ))
+                .build(p.k)
+                .key("settings-updates-privileged")
+                .min_w(0.0),
+        );
     }
     if u.presence == Presence::Unsupported {
         out = out.child(

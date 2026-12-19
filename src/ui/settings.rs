@@ -15,6 +15,8 @@ use crate::ui::shared::{
     card, kv_row, labelled_switch, neutral_badge, readiness_card, status_pill,
 };
 
+pub(crate) const DAEMON_READINESS_ARGS: &str = r#"{"subject":"daemon"}"#;
+
 /// Card title exposed to assistive technology as a level-2 heading (the pane itself is the
 /// labelled `main` region), so screen-reader users can jump between Settings cards.
 #[must_use]
@@ -72,6 +74,29 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         AutoApproveMode::All => status_pill("All non-MFA", p.warning_colors(), p),
     };
 
+    let auto_labels = ["Off", "My actions", "Safe actions", "All non-MFA"];
+    let mut auto_seg = SegmentedControl::new(&auto_labels, Some(state.auto_approve.index()))
+        .label("Desktop auto-approval")
+        .width(None)
+        .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
+            let mode = AutoApproveMode::from_index(idx);
+            if mode == AutoApproveMode::All && s.auto_approve != AutoApproveMode::All {
+                s.confirm_action = Some(ConfirmAction::EnableAllAutoApprove);
+            } else {
+                s.set_auto_approve(mode);
+                s.set_toast(format!(
+                    "Desktop auto-approval set to {} (future prompts)",
+                    mode.badge_label()
+                ));
+            }
+        });
+    if !live {
+        for i in 0..auto_labels.len() {
+            auto_seg = auto_seg.segment_state(i, rune_kit::State::Disabled);
+        }
+    }
+    let auto_seg = auto_seg.build(p.k).key("settings-auto-approve").w_full();
+
     let auto_approval = card(p)
         .key("settings-auto-approval-card")
         .child(
@@ -83,29 +108,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .child(auto_badge),
         )
         .child(Divider::horizontal().build(p.k))
-        .child(
-            SegmentedControl::new(
-                &["Off", "My actions", "Safe actions", "All non-MFA"],
-                Some(state.auto_approve.index()),
-            )
-            .label("Desktop auto-approval")
-            .width(None)
-            .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                let mode = AutoApproveMode::from_index(idx);
-                if mode == AutoApproveMode::All && s.auto_approve != AutoApproveMode::All {
-                    s.confirm_action = Some(ConfirmAction::EnableAllAutoApprove);
-                } else {
-                    s.set_auto_approve(mode);
-                    s.set_toast(format!(
-                        "Desktop auto-approval set to {} (future prompts)",
-                        mode.badge_label()
-                    ));
-                }
-            })
-            .build(p.k)
-            .key("settings-auto-approve")
-            .w_full(),
-        )
+        .child(auto_seg)
         .child(
             text(state.auto_approve.description())
                 .font(p.k.ty.ui)
@@ -118,7 +121,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             "settings-auto-approve-save-always",
             "Remember auto-approvals as permanent rules",
             state.auto_approve_save_always,
-            state.auto_approve == AutoApproveMode::Off,
+            !live || state.auto_approve == AutoApproveMode::Off,
             |s: &mut AppState| {
                 let next = !s.auto_approve_save_always;
                 s.set_auto_approve_save_always(next);
@@ -307,7 +310,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         |s: &mut AppState| {
             s.submit_intent(
                 sw_names::READINESS_CHECK_DAEMON_V1,
-                "{}".into(),
+                DAEMON_READINESS_ARGS.into(),
                 "Check daemon readiness",
                 None,
                 None,
