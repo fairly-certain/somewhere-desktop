@@ -1,6 +1,6 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check fmt clippy test pins tokens path-deps codesign mobile snap snap-all qa-remote install install-dev open clean
+.PHONY: run build check fmt clippy clippy-live test pins tokens path-deps codesign mobile hooks snap snap-all qa-remote install install-dev open clean
 
 CARGO ?= cargo
 SCENE ?= overview
@@ -22,6 +22,9 @@ fmt:
 clippy:
 	$(CARGO) clippy --all-targets -- -D warnings
 
+clippy-live:
+	$(CARGO) clippy --features plugged-in-live --all-targets -- -D warnings
+
 test:
 	$(CARGO) test
 
@@ -42,7 +45,10 @@ codesign:
 mobile:
 	python3 mobile/scripts/check-mobile-shells.py
 
-check: pins tokens path-deps codesign mobile fmt clippy test
+check: pins tokens path-deps codesign mobile fmt clippy clippy-live test
+
+hooks:
+	git config core.hooksPath .githooks
 
 snap:
 	$(CARGO) run -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"

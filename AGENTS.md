@@ -6,7 +6,8 @@
 
 ## Screen-Share & 120 Hz Viewer Invariants
 - Never strip or clamp `max_fps` below the negotiated receiver ceiling on live screen-share paths.
-- Run `cargo clippy --all-targets -- -D warnings` and `cargo test` before pushing to `main` (and verify `--features plugged-in-live` builds cleanly).
+- Run `make check` before pushing to `main` (includes `clippy-live` with `--features plugged-in-live --all-targets -- -D warnings`, plus `pins`, `tokens`, `path-deps`, `codesign`, `mobile`, `fmt`, `clippy`, and `test`).
+- Run `make hooks` to install `.githooks` (`core.hooksPath=.githooks`) for fast pre-commit checks on pins, tokens, path deps, codesign, and `rustfmt` when `.rs` files are staged.
 
 ## Local Rust Builds (Ohm)
 - Use `cargo +ohm` (or `CARGO="cargo +ohm" make check` / `RUSTUP_TOOLCHAIN=ohm make check`) for local development `check`, `clippy`, `fmt`, and `test` loops (`kache` has been removed globally; `CARGO_BUILD_BUILD_DIR=~/.cache/ohm-build-dir` is shared across checkouts).

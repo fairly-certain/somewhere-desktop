@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+python3 scripts/check-rune-pins.py
+python3 scripts/check-plugged-in-pins.py
+python3 scripts/check-design-tokens.py
+python3 scripts/check-path-deps.py
+python3 scripts/check-codesign.py
+
+if git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | grep -q .; then
+  cargo fmt --all -- --check
+fi
