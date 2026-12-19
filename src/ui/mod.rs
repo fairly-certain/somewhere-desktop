@@ -192,16 +192,31 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
         if state.confirm_action.is_some() {
             let _flushed = state.flush_screen_viewer_input();
             state.confirm_action = None;
+            state.clear_error();
             return true;
         }
-        if state.show_create_machine {
+        if state.devices.custody.pairing.open {
             let _flushed = state.flush_screen_viewer_input();
-            state.show_create_machine = false;
+            state.devices.custody.pairing.open = false;
+            state.clear_error();
             return true;
         }
         if state.secrets.discovery.open {
             let _flushed = state.flush_screen_viewer_input();
             state.secrets.discovery.open = false;
+            state.clear_error();
+            return true;
+        }
+        if state.secrets.provider_form.open {
+            let _flushed = state.flush_screen_viewer_input();
+            state.secrets.provider_form.open = false;
+            state.clear_error();
+            return true;
+        }
+        if state.secrets.binding_form.open {
+            let _flushed = state.flush_screen_viewer_input();
+            state.secrets.binding_form.open = false;
+            state.clear_error();
             return true;
         }
         if state.vpn_profile_form.open {
@@ -214,19 +229,15 @@ pub(crate) fn handle_global_shortcut(state: &mut AppState, ev: &KeyEvent, tx: &m
             state.close_vpn_discover_panel();
             return true;
         }
-        if state.secrets.provider_form.open {
+        if state.show_create_machine {
             let _flushed = state.flush_screen_viewer_input();
-            state.secrets.provider_form.open = false;
+            state.show_create_machine = false;
+            state.clear_error();
             return true;
         }
-        if state.secrets.binding_form.open {
+        if state.last_error.is_some() || state.last_error_detail.is_some() {
             let _flushed = state.flush_screen_viewer_input();
-            state.secrets.binding_form.open = false;
-            return true;
-        }
-        if state.last_error.is_some() {
-            let _flushed = state.flush_screen_viewer_input();
-            state.last_error = None;
+            state.clear_error();
             return true;
         }
         if state.toast.is_some() {
@@ -282,8 +293,7 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("shell")
         .w_full()
         .h_full()
-        .hover_motion_within(hover_anim, hover_anim)
-        .on_key_preview(handle_global_shortcut);
+        .hover_motion_within(hover_anim, hover_anim);
     if focus_view {
         // Fill the root shell opaquely so no translucent surface remains when Focus View
         // switches the native window to opaque (`Tx::set_window_transparent(false)`).
@@ -293,7 +303,11 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     let shell = shell.child(content_shell);
 
-    rune_kit::root(shell, layer).on_window_focus(viewer_focus)
+    // Attach global shortcut / Escape preview above both `shell` and modal `layer` so Escape
+    // dismisses open dialogs even when an input inside the modal holds focus.
+    rune_kit::root(shell, layer)
+        .on_key_preview(handle_global_shortcut)
+        .on_window_focus(viewer_focus)
 }
 
 fn viewer_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
@@ -1503,10 +1517,11 @@ mod tests {
                 .is_some()
         );
 
-        // Resolved cloud preview URL exposes both Copy and Open buttons and opens directly.
-        assert!(rt.find("machine-resolved-preview-copy").is_some());
-        assert!(rt.find("machine-resolved-preview-open").is_some());
-        click(&mut rt, "machine-resolved-preview-open");
+        // Duplicate `Last resolved (:5173)` row is suppressed when `vite (:5173)` already shows the exact same URL.
+        assert!(rt.find("machine-resolved-preview-copy").is_none());
+        assert!(rt.find("machine-url-copy-0").is_some());
+        assert!(rt.find("machine-url-open-0").is_some());
+        click(&mut rt, "machine-url-open-0");
         assert_eq!(
             rt.take_url_requests(),
             vec!["http://eu-sandbox.sw.localhost:5173/".to_owned()]
@@ -4678,5 +4693,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod qa_fixes_tests;
 #[cfg(test)]
 mod rune_adoption_tests;
