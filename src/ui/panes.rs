@@ -3,6 +3,7 @@
 
 use rune::{Cx, El, col, row, text};
 
+use crate::model::DaemonStatus;
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
 use crate::ui::notice::{is_daemon_unreachable_error, notice_banner, overlay_toast_region};
@@ -111,7 +112,11 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
     }
 
     // Offline is a persistent state — render it cleanly in-flow rather than floating over content.
-    if !state.is_live() {
+    // Suppress during initial cold-start while the first connection attempt is still in flight so
+    // "Daemon unreachable" never flashes above "Loading machines from daemon…".
+    let initial_connecting =
+        state.initial_load_pending && matches!(state.daemon_status, DaemonStatus::Reconnecting);
+    if !state.is_live() && !initial_connecting {
         panel = panel.child(offline_banner(state.cached_age_ms(), p));
     }
 
