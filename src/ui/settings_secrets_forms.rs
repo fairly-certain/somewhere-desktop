@@ -43,7 +43,18 @@ fn kind_guidance(kind: &str, os: HostOs) -> &'static str {
 pub(crate) fn provider_form_body(state: &AppState, p: Paint) -> El {
     let live = state.is_live();
     let form = &state.secrets.provider_form;
-    let kind_labels: Vec<&str> = SECRET_PROVIDER_KINDS.iter().map(|(_, l)| *l).collect();
+    let is_macos = state.capabilities.os == HostOs::MacOs;
+    let visible_kinds: Vec<(usize, &str, &str)> = SECRET_PROVIDER_KINDS
+        .iter()
+        .enumerate()
+        .filter(|(_, (slug, _))| is_macos || *slug != "keychain")
+        .map(|(i, (slug, label))| (i, *slug, *label))
+        .collect();
+    let kind_labels: Vec<&str> = visible_kinds.iter().map(|(_, _, l)| *l).collect();
+    let visible_kind_idx = visible_kinds
+        .iter()
+        .position(|(orig_i, _, _)| *orig_i == form.kind_idx);
+    let kind_indices: Vec<usize> = visible_kinds.iter().map(|(i, _, _)| *i).collect();
     let kind_slug = SECRET_PROVIDER_KINDS
         .get(form.kind_idx)
         .map_or("1password", |(s, _)| *s);
@@ -66,11 +77,13 @@ pub(crate) fn provider_form_body(state: &AppState, p: Paint) -> El {
         .child(
             field_group(
                 "Password manager / keyring",
-                SegmentedControl::new(&kind_labels, Some(form.kind_idx))
+                SegmentedControl::new(&kind_labels, visible_kind_idx)
                     .label("Secret provider kind")
                     .width(None)
-                    .on_pick(|s: &mut AppState, idx: usize, _tx: &mut Tx| {
-                        s.select_secret_provider_kind(idx);
+                    .on_pick(move |s: &mut AppState, idx: usize, _tx: &mut Tx| {
+                        if let Some(&orig) = kind_indices.get(idx) {
+                            s.select_secret_provider_kind(orig);
+                        }
                     })
                     .build(p.k)
                     .key("secrets-provider-form-kind"),
@@ -201,7 +214,10 @@ pub(crate) fn provider_form_body(state: &AppState, p: Paint) -> El {
             .child(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| s.secrets.provider_form.open = false)
+                    .on_press(|s: &mut AppState| {
+                        s.secrets.provider_form.open = false;
+                        s.clear_error();
+                    })
                     .build(p.k)
                     .key("secrets-provider-form-cancel"),
             )
@@ -281,7 +297,10 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
                 row().w_full().justify_end().child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| s.secrets.binding_form.open = false)
+                        .on_press(|s: &mut AppState| {
+                            s.secrets.binding_form.open = false;
+                            s.clear_error();
+                        })
                         .build(p.k)
                         .key("secrets-binding-form-cancel"),
                 ),
@@ -537,7 +556,10 @@ pub(crate) fn binding_form_body(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| s.secrets.binding_form.open = false)
+                        .on_press(|s: &mut AppState| {
+                            s.secrets.binding_form.open = false;
+                            s.clear_error();
+                        })
                         .build(p.k)
                         .key("secrets-binding-form-cancel"),
                 )

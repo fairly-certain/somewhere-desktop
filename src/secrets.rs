@@ -23,7 +23,7 @@ pub(crate) const SECRET_PROVIDER_KINDS: &[(&str, &str)] = &[
     ("1password", "1Password"),
     ("bitwarden", "Bitwarden"),
     ("keychain", "Keychain"),
-    ("secret-service", "Secret Service"),
+    ("secret-service", "Keyring"),
     ("env-file", "Env file"),
 ];
 
@@ -34,10 +34,10 @@ pub(crate) const SECRET_AUTH_MODES: &[(&str, &str)] = &[
 ];
 
 pub(crate) const SECRET_BINDING_KINDS: &[(&str, &str)] = &[
-    ("secret", "Secret / Token"),
+    ("secret", "Secret"),
     ("otp", "2FA / OTP"),
     ("username_password", "Login"),
-    ("ssh_key", "SSH key"),
+    ("ssh_key", "SSH"),
     ("cert_bundle", "Cert"),
 ];
 

@@ -424,18 +424,16 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
     if let Some(ic) = confirm_icon {
         confirm_btn = confirm_btn.icon(ic);
     }
-    let mut footer = row()
-        .key("confirm-bar")
-        .w_full()
-        .justify_end()
-        .gap(METRICS.gap_sm)
-        .child(
-            Button::new(if blocked_by_refs { "Close" } else { "Cancel" })
-                .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut AppState| s.confirm_action = None)
-                .build(p.k)
-                .key("confirm-cancel"),
-        );
+    let mut footer = row().key("confirm-bar").gap(METRICS.gap_sm).child(
+        Button::new(if blocked_by_refs { "Close" } else { "Cancel" })
+            .variant(ButtonVariant::Neutral)
+            .on_press(|s: &mut AppState| {
+                s.confirm_action = None;
+                s.clear_error();
+            })
+            .build(p.k)
+            .key("confirm-cancel"),
+    );
     if !blocked_by_refs {
         footer = footer.child(confirm_btn.build(p.k).key("confirm-execute"));
     }
@@ -445,8 +443,11 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
         .fit()
         .width(440.0)
         .description(description)
-        .child(footer)
-        .on_close(|s: &mut AppState| s.confirm_action = None)
+        .footer(footer)
+        .on_close(|s: &mut AppState| {
+            s.confirm_action = None;
+            s.clear_error();
+        })
         .build(p.k, layer);
 }
 

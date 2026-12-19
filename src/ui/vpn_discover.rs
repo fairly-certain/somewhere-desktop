@@ -31,23 +31,15 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
         header = header.child(neutral_badge(&format!("{} found", disc.items.len()), p));
     }
 
-    header = header
-        .child(
-            Button::new("Rescan")
-                .variant(ButtonVariant::Outline)
-                .icon(&icons::REFRESH)
-                .disabled(!live || disc.scanning)
-                .on_press(|s: &mut AppState| s.submit_vpn_profiles_discover())
-                .build(p.k)
-                .key("vpn-discover-rescan"),
-        )
-        .child(
-            Button::new("Close")
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| s.close_vpn_discover_panel())
-                .build(p.k)
-                .key("vpn-discover-close"),
-        );
+    header = header.child(
+        Button::new("Rescan")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::REFRESH)
+            .disabled(!live || disc.scanning)
+            .on_press(|s: &mut AppState| s.submit_vpn_profiles_discover())
+            .build(p.k)
+            .key("vpn-discover-rescan"),
+    );
 
     let mut panel = col()
         .key("vpn-discover-panel")
@@ -92,8 +84,13 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
                     .font(p.k.ty.ui_medium)
                     .color(p.text()),
             )
-            .child(status_pill(item.source_label(), p.info_colors(), p))
-            .child(neutral_badge(item.driver_label(), p));
+            .child(status_pill(item.source_label(), p.info_colors(), p));
+        if !item
+            .driver_label()
+            .eq_ignore_ascii_case(item.source_label())
+        {
+            badges = badges.child(neutral_badge(item.driver_label(), p));
+        }
 
         if item.mfa_mode == "static_challenge" || item.mfa_mode == "otp_prompt" {
             badges = badges.child(neutral_badge("2FA", p));
@@ -166,6 +163,7 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
         }
 
         let item_row = col()
+            .key(format!("vpn-discover-item-{idx}"))
             .w_full()
             .min_w(0.0)
             .py(METRICS.gap_xs)
@@ -214,8 +212,6 @@ pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) 
             "Import or add VPN".to_owned()
         };
         let footer = row()
-            .w_full()
-            .justify_end()
             .gap(METRICS.gap_sm)
             .child(
                 Button::new("Cancel")
@@ -241,10 +237,11 @@ pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) 
                     .build(p.k)
                     .key("vpn-form-save-connect"),
             );
-        let body = col()
-            .w_full()
-            .min_w(0.0)
-            .gap(METRICS.gap_sm)
+        rune_kit::Dialog::new("vpn-profile-dialog", title)
+            .open(true)
+            .height(560.0)
+            .width(560.0)
+            .body_padded(true)
             .child(
                 crate::ui::shared::scroll_pane(
                     "vpn-modal-scroll",
@@ -252,30 +249,19 @@ pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) 
                     crate::ui::vpn_profile_form::profile_form_section(state, p),
                     p,
                 )
-                .h(460.0),
+                .grow(1.0)
+                .min_h(0.0),
             )
-            .child(Divider::horizontal().build(p.k))
-            .child(footer);
-        rune_kit::Dialog::new("vpn-profile-dialog", title)
-            .open(true)
-            .fit()
-            .width(560.0)
-            .child(body)
+            .footer(footer)
             .on_close(|s: &mut AppState| s.close_vpn_profile_form())
             .build(p.k, layer);
     } else if let Some(disc_panel) = discovered_panel(state, p) {
-        let body = crate::ui::shared::scroll_pane(
-            "vpn-discover-scroll",
-            "vpn-discover-scroll",
-            disc_panel,
-            p,
-        )
-        .h(360.0);
         rune_kit::Dialog::new("vpn-discover-dialog", "Import existing VPNs")
             .open(true)
             .fit()
             .width(560.0)
-            .child(body)
+            .body_padded(true)
+            .child(disc_panel)
             .on_close(|s: &mut AppState| s.close_vpn_discover_panel())
             .build(p.k, layer);
     }

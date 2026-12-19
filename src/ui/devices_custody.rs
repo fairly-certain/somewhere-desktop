@@ -217,12 +217,26 @@ fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
 #[must_use]
 pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
     let custody = &state.devices.custody;
+    let paired_count = custody
+        .grants
+        .values()
+        .filter(|g| g.status != GrantStatus::Revoked)
+        .count();
     let (status_label, status_colors) = if custody.lockdown.locked {
-        ("Locked", p.danger_colors())
+        ("Locked".to_owned(), p.danger_colors())
     } else if custody.lockdown.busy {
-        ("Locking…", p.warning_colors())
+        ("Locking…".to_owned(), p.warning_colors())
+    } else if paired_count > 0 {
+        (
+            if paired_count == 1 {
+                "Paired".to_owned()
+            } else {
+                format!("{paired_count} paired")
+            },
+            p.success_colors(),
+        )
     } else {
-        ("Pairing required", p.info_colors())
+        ("Pairing required".to_owned(), p.info_colors())
     };
     let header = row()
         .w_full()
@@ -235,7 +249,7 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
                 .grow(1.0),
         )
         .child(
-            status_pill(status_label, status_colors, p)
+            status_pill(&status_label, status_colors, p)
                 .role("status")
                 .label(format!("Remote control status: {status_label}")),
         );
@@ -450,6 +464,7 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
         };
         body = body.child(
             text(format!("Verified host {} · {pin} · {route}", uri.daemon))
+                .key("devices-pairing-verified")
                 .font(p.k.ty.small)
                 .color(p.success_colors().fg)
                 .wrap()
@@ -480,11 +495,13 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
     let ssh_host = pairing.ssh_host.as_deref().unwrap_or("<host>");
     body.child(
         text("Or create a link on that computer over SSH:")
+            .key("devices-pairing-ssh-label")
             .font(p.field_label())
             .color(p.text()),
     )
     .child(
         text(ssh_pair_command(ssh_host))
+            .key("devices-pairing-ssh-command")
             .font(p.k.ty.mono)
             .color(p.text())
             .wrap()
@@ -492,13 +509,17 @@ fn pairing_body(state: &AppState, p: Paint) -> El {
     )
     .child(
         row()
+            .key("devices-pairing-actions")
             .w_full()
             .justify_end()
             .gap(METRICS.gap_sm)
             .child(
                 Button::new("Close")
                     .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| s.devices.custody.pairing.open = false)
+                    .on_press(|s: &mut AppState| {
+                        s.devices.custody.pairing.open = false;
+                        s.clear_error();
+                    })
                     .build(p.k)
                     .key("devices-pairing-close"),
             )
@@ -532,8 +553,12 @@ pub(crate) fn mount_pairing_modal(state: &AppState, p: Paint, layer: &mut Vec<El
         .open(true)
         .fit()
         .width(540.0)
+        .body_padded(true)
         .child(pairing_body(state, p))
-        .on_close(|s: &mut AppState| s.devices.custody.pairing.open = false)
+        .on_close(|s: &mut AppState| {
+            s.devices.custody.pairing.open = false;
+            s.clear_error();
+        })
         .build(p.k, layer);
 }
 

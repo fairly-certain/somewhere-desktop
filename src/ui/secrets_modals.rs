@@ -6,58 +6,58 @@ use rune_kit::{Button, ButtonVariant, Dialog, Divider, Loader, TextInput};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::settings_secrets_forms::{binding_form_body, provider_form_body};
-use crate::ui::shared::{neutral_badge, scroll_pane, status_pill};
+use crate::ui::shared::{neutral_badge, status_pill};
 
 /// Mounts the active Secrets modal Dialog (Browse items, Add/Edit Vault, or Save a Secret).
 pub(crate) fn mount_secret_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) {
     if state.secrets.discovery.open {
-        let body = col()
-            .w_full()
-            .min_w(0.0)
-            .gap(METRICS.gap_sm)
-            .child(
-                scroll_pane(
-                    "secrets-browse-scroll",
-                    "secrets-browse-scroll",
-                    discovery_body(state, p),
-                    p,
-                )
-                .h(380.0),
-            )
-            .child(
-                row().w_full().justify_end().child(
-                    Button::new("Close")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| s.secrets.discovery.open = false)
-                        .build(p.k)
-                        .key("secrets-discovery-close"),
-                ),
-            );
+        let footer = Button::new("Close")
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut AppState| {
+                s.secrets.discovery.open = false;
+                s.clear_error();
+            })
+            .build(p.k)
+            .key("secrets-discovery-close");
         Dialog::new(
             "secrets-discovery-dialog",
             format!("Browse items in {}", state.secrets.discovery.provider),
         )
         .open(true)
-        .fit()
+        .height(480.0)
         .width(540.0)
-        .child(body)
-        .on_close(|s: &mut AppState| s.secrets.discovery.open = false)
+        .body_padded(true)
+        .body_scrollable(true)
+        .child(discovery_body(state, p))
+        .footer(footer)
+        .on_close(|s: &mut AppState| {
+            s.secrets.discovery.open = false;
+            s.clear_error();
+        })
         .build(p.k, layer);
     } else if state.secrets.provider_form.open {
         Dialog::new("secrets-provider-dialog", "Connect a vault")
             .open(true)
             .fit()
             .width(520.0)
+            .body_padded(true)
             .child(provider_form_body(state, p))
-            .on_close(|s: &mut AppState| s.secrets.provider_form.open = false)
+            .on_close(|s: &mut AppState| {
+                s.secrets.provider_form.open = false;
+                s.clear_error();
+            })
             .build(p.k, layer);
     } else if state.secrets.binding_form.open {
         Dialog::new("secrets-binding-dialog", "Save a secret pointer")
             .open(true)
             .fit()
             .width(540.0)
+            .body_padded(true)
             .child(binding_form_body(state, p))
-            .on_close(|s: &mut AppState| s.secrets.binding_form.open = false)
+            .on_close(|s: &mut AppState| {
+                s.secrets.binding_form.open = false;
+                s.clear_error();
+            })
             .build(p.k, layer);
     }
 }
