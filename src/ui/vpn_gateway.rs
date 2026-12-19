@@ -325,7 +325,18 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         .filter(|b| b.kind != "otp")
         .collect();
     if !has_oauth || gw.setup.wizard_open {
-        box_el = box_el.child(oauth_setup_wizard(state, p));
+        if gw.placement == "off" && !live {
+            box_el = box_el.child(
+                text("Reconnect to the daemon to enable the gateway and run Tailscale setup.")
+                    .key("vpn-gateway-oauth-wizard-offline")
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            );
+        } else {
+            box_el = box_el.child(oauth_setup_wizard(state, p));
+        }
     }
     if has_oauth {
         let mut chips = row()

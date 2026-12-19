@@ -389,6 +389,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                     .child(
                         Button::new("Next: paste OAuth secret")
                             .variant(ButtonVariant::Contrast)
+                            .disabled(!live)
                             .on_press(|s: &mut AppState| s.vpn_gateway.setup.wizard_step = 1)
                             .build(p.k)
                             .key("vpn-wizard-next-step"),
@@ -460,6 +461,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
                 .child(
                     Button::new("Back to step 1")
                         .variant(ButtonVariant::Outline)
+                        .disabled(!live)
                         .on_press(|s: &mut AppState| s.vpn_gateway.setup.wizard_step = 0)
                         .build(p.k)
                         .key("vpn-wizard-prev-step"),
