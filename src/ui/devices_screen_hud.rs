@@ -3,7 +3,7 @@
 //! exports). The badges appear once, in the viewer's connection row. The panel never repeats
 //! them, so their keys stay unique.
 
-use rune::{El, LiveRegion, Tx, col, el, row, text};
+use rune::{El, LiveRegion, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
 
 use plugged_in_protocol::StressPreset;
@@ -308,6 +308,8 @@ pub(crate) fn waterfall_panel(
             .role("region")
             .label("Connection diagnostics")
             .w_full()
+            .max_h(220.0)
+            .scroll(ScrollSpec::default())
             .min_w(0.0)
             .gap(METRICS.gap_xs)
             .padding(METRICS.gap_sm)
@@ -316,7 +318,7 @@ pub(crate) fn waterfall_panel(
             .border(1.0, p.border())
             .child(header)
             .child(
-                text(receiver_line(receiver))
+                text(receiver_line(receiver, summary.samples))
                     .key("devices-screen-receiver-health")
                     .font(p.k.ty.mono)
                     .color(p.text())
@@ -380,9 +382,13 @@ fn duration(ms: Option<f64>) -> String {
     ms.map_or_else(|| "—".into(), |value| format!("{value:.3} ms"))
 }
 
-fn receiver_line(receiver: Option<ReceiverHealth>) -> String {
+fn receiver_line(receiver: Option<ReceiverHealth>, sample_count: usize) -> String {
     let Some(h) = receiver else {
-        return "Receiver statistics unavailable".into();
+        return if sample_count > 0 {
+            "Receiver counters pending (session samples shown below)".into()
+        } else {
+            "Receiver statistics unavailable".into()
+        };
     };
     let keyframe = match h.needs_keyframe {
         Some(true) => "waiting",
@@ -427,7 +433,7 @@ mod tests {
         let attempt = start(&mut sv);
         assert!(attempt.snapshot()["receiver"].is_null());
         attempt.receiver().health = Some(ReceiverHealth::default());
-        let line = receiver_line(attempt.receiver().snapshot());
+        let line = receiver_line(attempt.receiver().snapshot(), 0);
         assert!(line.contains("GPU confirmed 0 · FEC recovered — · Keyframe —"));
         assert!(line.contains("Drop events 0"));
         let t = Instant::now();
@@ -454,7 +460,7 @@ mod tests {
         assert!(!sv.can_send_input());
         assert_eq!(attempt.receiver().frames.complete(7, t, t), Some(100));
         assert_eq!(attempt.receiver().frames.complete(7, t, t), None);
-        let line = receiver_line(attempt.receiver().snapshot());
+        let line = receiver_line(attempt.receiver().snapshot(), 0);
         let export = &attempt.snapshot()["receiver"];
         assert!(line.contains(
             "Submitted (last sample) 5 · GPU confirmed 1 · FEC recovered 0 · Keyframe waiting"

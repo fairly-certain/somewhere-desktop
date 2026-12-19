@@ -65,7 +65,7 @@ impl Paint {
     #[must_use]
     pub(crate) fn new(dark: bool) -> Self {
         Self {
-            k: rune_theme_opencode::kit(dark),
+            k: themed_kit(dark),
             dark,
         }
     }
@@ -200,9 +200,42 @@ impl Paint {
     }
 }
 
+fn themed_kit(dark: bool) -> &'static Kit {
+    static DARK: std::sync::LazyLock<Kit> = std::sync::LazyLock::new(|| build_kit(true));
+    static LIGHT: std::sync::LazyLock<Kit> = std::sync::LazyLock::new(|| build_kit(false));
+    if dark { &DARK } else { &LIGHT }
+}
+
+fn build_kit(dark: bool) -> Kit {
+    use rune::theme::hex;
+    let mut k = rune_theme_opencode::kit(dark).clone();
+    if dark {
+        // Override muted dark-mode defaults: upstream opencode uses `#5c5c5c` for `bg_contrast`,
+        // `#ffffff0f` for neutral/danger buttons, and `#282828` for unchecked checkbox borders.
+        k.c.bg_contrast = hex("#f2f2f4").unwrap_or(Color::WHITE);
+        k.c.text_contrast = hex("#141416").unwrap_or(Color::BLACK);
+        k.c.icon_contrast = hex("#141416").unwrap_or(Color::BLACK);
+        k.c.contrast_hover = Color::BLACK.alpha(0.09);
+        k.c.contrast_pressed = Color::BLACK.alpha(0.17);
+        k.c.bg_button_neutral = hex("#2c2c32").unwrap_or(k.c.bg_button_neutral);
+        k.c.danger.fg = hex("#ff8a86").unwrap_or(k.c.danger.fg);
+        k.c.border_weak = hex("#8a8a92").unwrap_or(k.c.text_muted);
+    } else {
+        // Ensure unchecked checkboxes remain clearly outlined (>= 3:1) on light card surfaces.
+        k.c.border_weak = hex("#74747c").unwrap_or(k.c.text_muted);
+    }
+    k
+}
+
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f32 {
+        let l1 = fg.luminance();
+        let l2 = bg.luminance();
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
 
     #[test]
     fn status_text_has_contrast_on_cards_and_tinted_badges() {
@@ -215,15 +248,39 @@ mod status_tests {
                 p.info_colors(),
             ] {
                 for base in [p.bg_panel(), p.bg_subtle()] {
-                    let bg = base.mix(colors.bg, colors.bg.a).luminance();
-                    let fg = colors.fg.luminance();
-                    let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                    let bg = base.mix(colors.bg, colors.bg.a);
+                    let ratio = contrast_ratio(colors.fg, bg);
                     assert!(
                         ratio >= 4.5,
                         "dark={dark}, ink={}, contrast={ratio}",
                         colors.fg.hex()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn buttons_and_unchecked_checkboxes_meet_contrast_in_both_themes() {
+        for dark in [false, true] {
+            let p = Paint::new(dark);
+            let primary = contrast_ratio(p.k.c.text_contrast, p.k.c.bg_contrast);
+            assert!(
+                primary >= 7.0,
+                "dark={dark}: primary button contrast too low ({primary:.2})"
+            );
+            for base in [p.bg_panel(), p.bg_subtle()] {
+                let neutral_bg = base.mix(p.k.c.bg_button_neutral, p.k.c.bg_button_neutral.a);
+                let danger = contrast_ratio(p.k.c.danger.fg, neutral_bg);
+                assert!(
+                    danger >= 4.5,
+                    "dark={dark}: danger button contrast too low ({danger:.2})"
+                );
+                let checkbox_edge = contrast_ratio(p.k.c.border_weak, base);
+                assert!(
+                    checkbox_edge >= 3.0,
+                    "dark={dark}: unchecked checkbox border contrast too low ({checkbox_edge:.2})"
+                );
             }
         }
     }

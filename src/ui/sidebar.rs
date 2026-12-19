@@ -44,12 +44,18 @@ fn section_icon(section: Section) -> &'static Icon {
 fn section_group_label(group: NavGroup, compact: bool, p: Paint) -> El {
     let label = group.label();
     row()
+        .key(format!("nav-group-{}", label.to_ascii_lowercase()))
         .w_full()
         .px(METRICS.gap_sm)
-        .pt(if compact { 2.0 } else { METRICS.gap_sm })
-        .pb(if compact { 0.0 } else { 2.0 })
+        .pt(if compact {
+            METRICS.gap_sm
+        } else {
+            METRICS.gap_md
+        })
+        .pb(2.0)
         .child(
             text(label)
+                .key(format!("nav-group-label-{}", label.to_ascii_lowercase()))
                 .role("heading")
                 .level(2)
                 .font(p.k.ty.small_medium)
@@ -226,7 +232,7 @@ fn nav_item(
         .focus_selected(selected)
         .focus_ring(2.0, 1.0, p.focus_ring())
         .w_full()
-        .min_h(if compact { 27.0 } else { METRICS.nav_row_h })
+        .min_h(if compact { 26.0 } else { METRICS.nav_row_h })
         .px(METRICS.gap_sm)
         .gap(METRICS.gap_sm)
         .items_center()

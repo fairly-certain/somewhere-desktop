@@ -125,7 +125,11 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
         .child(kv_row("Sharing with", &active_summary, p))
         .child(kv_row(
             "Shortcuts",
-            "Ctrl+Opt+Shift+S to switch · Ctrl+Opt+Shift+Esc to return",
+            if cfg!(target_os = "macos") {
+                "Ctrl+Opt+Shift+S to switch · Ctrl+Opt+Shift+Esc to return"
+            } else {
+                "Ctrl+Alt+Shift+S to switch · Ctrl+Alt+Shift+Esc to return"
+            },
             p,
         ));
 
@@ -240,7 +244,14 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
                     .key("devices-refresh-peers")
                     .label("Refresh devices"),
             );
-        if state.devices.active_session.is_some() {
+        let peer_shows_stop = state.devices.active_session.as_ref().is_some_and(|sess| {
+            state
+                .devices
+                .federated_peers
+                .iter()
+                .any(|p| sess.peer_daemon_id.as_deref() == Some(p.daemon.as_str()))
+        });
+        if state.devices.active_session.is_some() && !peer_shows_stop {
             action_row = action_row.child(
                 Button::new("Stop Sharing")
                     .variant(ButtonVariant::Neutral)

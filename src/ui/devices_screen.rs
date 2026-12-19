@@ -369,9 +369,9 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .child(
             toolbar_group("View")
                 .child(focus_view_toggle(state, p))
-                .child(refresh_picture_button(sv, p)),
-        )
-        .child(toolbar_group("Diagnostics").child(waterfall_toggle(sv, p)));
+                .child(refresh_picture_button(sv, p))
+                .child(waterfall_toggle(sv, p)),
+        );
 
     let res_value = if sv.width > 0 && sv.height > 0 {
         format!("{}x{}", sv.width, sv.height)
@@ -545,7 +545,7 @@ mod tests {
             "devices-screen-toolbar",
             "devices-screen-toolbar-control",
             "devices-screen-toolbar-view",
-            "devices-screen-toolbar-diagnostics",
+            "devices-screen-waterfall-toggle",
             "devices-screen-telemetry",
         ] {
             assert!(rt.find(key).is_some(), "missing {key}");
