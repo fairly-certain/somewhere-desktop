@@ -22,6 +22,6 @@
 
 ## Remote Desktop UI QA (Any `sw` Provider)
 - After non-trivial UI, modal, toast, theme, or daemon-interaction changes, verify visually in an isolated Linux sandbox (Xvfb + openbox + lavapipe + live `swd --foreground` + MIT `cua-driver`) without touching the host display or daemon:
-  - `make qa-remote` takes ~3–5 min cold; run it asynchronously / in background (override `SOMEWHERE_DIR=/path/to/somewhere` from worktrees, `QA_INSTANCE=<provider>`, or `QA_OUT=<dir>` when needed; leaving `QA_OUT` unset avoids a fixed shared path in the Makefile; check `sw provider list` for Debian/Ubuntu providers such as `boat`, `daytona`, `modal`, or `local`).
+  - `make qa-remote` takes ~3–5 min cold; run it asynchronously / in background (defaults to `boat` `included_pool`; check `sw provider list` before overriding `QA_INSTANCE=<provider>` since `daytona` (15m TTL) and `modal` are `payg`; set `SOMEWHERE_DIR=/path/to/somewhere` from linked worktrees; leave `QA_OUT` unset for a unique per-run temp dir; pass `--swd-bin` to `boat-desktop-qa.py` if testing an uninstalled local `swd` build).
   - Always inspect the pulled screenshots in the output directory alongside `report.json` to catch visual clipping, overlap, or contrast bugs that unit tests miss.
   - Keep physical hardware for GPU zero-copy / 120 Hz streaming, Wayland portals, and macOS `Somewhere.app` checks.
