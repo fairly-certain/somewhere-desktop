@@ -223,7 +223,7 @@ pub(crate) fn profile_form_section(state: &AppState, p: Paint) -> El {
                 )
                 .child(
                     field_group(
-                        "Password (stored 0600, cleared on save)",
+                        "Password (optional, saved securely)",
                         TextInput::new(&form.password_input)
                             .label("VPN password")
                             .secure()

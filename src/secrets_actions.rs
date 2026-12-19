@@ -233,7 +233,7 @@ impl AppState {
             let path = self.secrets.provider_form.path_input.text.trim();
             if path.is_empty() {
                 self.set_error(
-                    "Enter the path to your 0600 .env file (e.g. ~/.config/somewhere/dev.env).",
+                    "Enter the path to your 0600 .env file (e.g. ~/.config/somewhere/secrets.env).",
                 );
                 return;
             }

@@ -217,10 +217,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         DaemonStatus::Reconnecting => p.warning_colors(),
         DaemonStatus::Offline => p.danger_colors(),
     };
-    let build_str = state
-        .daemon_info
-        .as_ref()
-        .map_or("Connecting…", |d| d.build.as_str());
+    let build_str = state.daemon_info.as_ref().map_or_else(
+        || "Connecting…".into(),
+        |d| crate::format::format_daemon_build_display(&d.build),
+    );
     let contract_str = state
         .daemon_info
         .as_ref()
@@ -298,7 +298,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(Divider::horizontal().build(p.k))
         .child(kv_row("Status", state.daemon_status.label(), p))
         .child(kv_row("Daemon ID", daemon_id, p))
-        .child(kv_row("Build", build_str, p))
+        .child(kv_row("Build", &build_str, p))
         .child(kv_row("Contract", &contract_str, p))
         .child(kv_row("Socket", &state.socket_path, p));
 

@@ -26,6 +26,7 @@ use sw_client_core::seat_auth::parse_seat_pair_uri;
 use crate::plugged_in::FederatedDevicePeer;
 
 /// `swd` endpoint that tears down every seat and revokes every unattended lease in `< 1 s`.
+#[cfg(test)]
 pub(crate) const LOCKDOWN_ENDPOINT: &str = "/v1/devices/seat/lockdown";
 /// Sliding unattended lease window for personal hosts.
 pub(crate) const PERSONAL_LEASE_DAYS: u64 = 90;
@@ -460,6 +461,16 @@ pub(crate) struct SeatCustodyState {
     pub(crate) lockdown: LockdownState,
 }
 
+/// Formats a seat-custody pairing validation error without leaking internal crate prefixes.
+#[must_use]
+pub(crate) fn format_pairing_validation_error(err: &str) -> String {
+    let trimmed = err.trim();
+    let detail = trimmed
+        .strip_prefix("invalid seat custody input: ")
+        .unwrap_or(trimmed);
+    format!("Not a valid pairing link: {detail}")
+}
+
 impl SeatCustodyState {
     #[must_use]
     pub(crate) fn grant_for(&self, principal: &str) -> Option<&DeviceGrant> {
@@ -476,7 +487,7 @@ impl SeatCustodyState {
             }
             Err(err) => {
                 self.pairing.verified = None;
-                self.pairing.error = Some(format!("Not a valid pairing link: {err}"));
+                self.pairing.error = Some(format_pairing_validation_error(&err.to_string()));
                 false
             }
         }
@@ -817,6 +828,7 @@ mod tests {
         assert_eq!(uri.relays, vec!["https://relay.example.org".to_owned()]);
 
         for bad in [
+            "".to_owned(),
             "nope".to_owned(),
             "sw://pair?host=01HOST&code=ABCD2345&exp=1&fp=deadbeef".to_owned(),
             "sw://pair?daemon=dmn_01HOST".to_owned(),
@@ -824,9 +836,17 @@ mod tests {
         ] {
             custody.pairing.uri_input = TextEdit::new(bad.clone());
             assert!(!custody.verify_pairing_input(), "accepted {bad}");
-            assert!(custody.pairing.error.is_some());
+            let err = custody.pairing.error.as_deref().expect("error");
+            assert!(
+                !err.contains("invalid seat custody input:"),
+                "leaked internal prefix for {bad:?}: {err}"
+            );
             assert!(custody.pairing.verified.is_none());
         }
+        assert_eq!(
+            format_pairing_validation_error("invalid seat custody input: pairing link is empty"),
+            "Not a valid pairing link: pairing link is empty"
+        );
         assert_eq!(ssh_pair_command("maybe"), "ssh maybe sw admin seat pair");
     }
 

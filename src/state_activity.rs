@@ -402,9 +402,9 @@ impl AppState {
                 short_pill.into()
             };
             let trail = if op.stages.is_empty() {
-                op.state.clone()
+                crate::format::format_operation_stage(&op.state).unwrap_or_else(|| op.state.clone())
             } else {
-                op.stages.join(" → ")
+                crate::format::format_operation_stages(&op.stages)
             };
             let owner_ctx = op.context.as_deref().unwrap_or_else(|| m.context_label());
             let owner_host = if is_local {

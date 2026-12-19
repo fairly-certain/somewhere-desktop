@@ -10,7 +10,7 @@ use crate::backend::{BackendCommand, SeatCommand};
 use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
 use crate::seat_custody::{
-    DeviceGrant, GrantStatus, LOCKDOWN_ENDPOINT, LockdownOutcome, SourceMode, ssh_pair_command,
+    DeviceGrant, GrantStatus, LockdownOutcome, SourceMode, ssh_pair_command,
 };
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
@@ -284,9 +284,9 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
                 })
                 .build(p.k)
                 .key("devices-seat-lockdown")
-                .label(format!(
-                    "Emergency lockdown: end every remote session and revoke all unattended access ({LOCKDOWN_ENDPOINT})"
-                )),
+                .label(
+                    "Emergency lockdown: end every remote session and revoke all unattended access",
+                ),
         )
         .children(custody.lockdown.locked.then(|| {
             Button::new("End lockdown")

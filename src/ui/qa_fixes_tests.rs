@@ -255,3 +255,108 @@ fn compact_sidebar_keeps_group_heading_spacing() {
         net_y - (dev_y + dev_h)
     );
 }
+
+#[test]
+fn initial_cold_start_hides_offline_banner_until_probe_fails() {
+    use crate::model::DaemonStatus;
+
+    let state = AppState {
+        daemon_status: DaemonStatus::Reconnecting,
+        initial_load_pending: true,
+        ..AppState::default()
+    };
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (METRICS.window_w, METRICS.window_h),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("offline-banner").is_none(),
+        "initial cold-start connect must not flash Daemon unreachable above Loading machines"
+    );
+
+    // Once the first probe fails (Offline), offline-banner must appear immediately.
+    rt.update(|s, _tx| {
+        s.daemon_status = DaemonStatus::Offline;
+        s.initial_load_pending = false;
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.find("offline-banner").is_some(),
+        "offline banner must appear once daemon probe reports Offline"
+    );
+}
+
+#[test]
+fn tailscale_wizard_is_gated_when_off_and_offline() {
+    use crate::model::DaemonStatus;
+
+    let mut state = AppState::scene_vpn();
+    state.daemon_status = DaemonStatus::Offline;
+    state.section = Section::Routing;
+    state.vpn_gateway.placement = "off".into();
+    state.secrets.bindings.clear();
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (METRICS.window_w, METRICS.window_h),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.find("vpn-gateway-oauth-wizard").is_none(),
+        "interactive Tailscale wizard must not render when placement is Off while offline"
+    );
+    assert!(
+        rt.find("vpn-gateway-oauth-wizard-offline").is_some(),
+        "offline gating notice should explain why setup is paused"
+    );
+}
+
+#[test]
+fn internal_labels_and_copy_polish_are_clean() {
+    // Lockdown accessible label omits raw HTTP endpoint path.
+    let rt_dev = {
+        let mut rt = Runtime::new(
+            AppState::scene_devices(),
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt
+    };
+    let dev_a11y = rt_dev.a11y_json();
+    assert!(
+        !dev_a11y.contains("/v1/devices/seat/lockdown"),
+        "lockdown accessible label must not expose internal endpoint path"
+    );
+
+    // .env empty-path validation matches placeholder (secrets.env).
+    let mut state = AppState::scene_vpn();
+    let env_idx = crate::secrets::SECRET_PROVIDER_KINDS
+        .iter()
+        .position(|(slug, _)| *slug == "env-file")
+        .expect("env-file kind");
+    state.secrets.provider_form.open = true;
+    state.secrets.provider_form.kind_idx = env_idx;
+    state.secrets.provider_form.id_input.text = "local-env".into();
+    state.secrets.provider_form.path_input.text.clear();
+    state.submit_secret_provider_upsert();
+    let err = state.last_error.as_deref().expect("empty env path error");
+    assert!(err.contains("secrets.env"), "expected secrets.env: {err}");
+    assert!(!err.contains("dev.env"), "unexpected dev.env: {err}");
+}
+
+#[test]
+fn vpn_password_label_is_user_friendly() {
+    let mut state = AppState::scene_vpn();
+    state.vpn_profile_form.open = true;
+    let mut rt = Runtime::new(state, view, (METRICS.window_w, 1280.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let a11y = rt.a11y_json();
+    assert!(a11y.contains("Password (optional, saved securely)"));
+    assert!(!a11y.contains("stored 0600, cleared on save"));
+}

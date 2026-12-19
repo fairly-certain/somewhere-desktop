@@ -7,7 +7,7 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider, Loader};
 
-use crate::format::{format_status_pill, is_undoable_capability};
+use crate::format::{format_operation_stages, format_status_pill, is_undoable_capability};
 use crate::model::OperationItem;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
@@ -113,9 +113,10 @@ fn operation_row(op: &OperationItem, show_context: bool, live: bool, p: Paint) -
         meta.push_str(" · ");
         meta.push_str(&op.capability);
     }
-    if !op.stages.is_empty() {
+    let stage_trail = format_operation_stages(&op.stages);
+    if !stage_trail.is_empty() {
         meta.push_str(" · ");
-        meta.push_str(&op.stages.join(" → "));
+        meta.push_str(&stage_trail);
     }
 
     let mut top = row().w_full().min_w(0.0).items_center().gap(METRICS.gap_sm);

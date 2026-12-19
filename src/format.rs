@@ -222,6 +222,84 @@ pub(crate) fn format_deadline_label(
     (format!("Deadline {deadline}"), false)
 }
 
+/// Formats a daemon build stamp for display, removing a trailing duplicate short commit hash
+/// when the version already ends with `-<commit>` (e.g.
+/// `swd dev-20261218T235130Z-37fd0e26 37fd0e26` -> `swd dev-20261218T235130Z-37fd0e26`).
+#[must_use]
+pub(crate) fn format_daemon_build_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 3 {
+        let (bin, version, commit) = (parts[0], parts[1], parts[2]);
+        if !commit.is_empty() && version.ends_with(&format!("-{commit}")) {
+            return format!("{bin} {version}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Maps a single raw operation lifecycle stage to a concise human-readable label.
+#[must_use]
+pub(crate) fn format_operation_stage(raw: &str) -> Option<String> {
+    let label = match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "note" | "resnapshot" => return None,
+        "accepted" => "Accepted",
+        "intent" | "queued" => "Queued",
+        "waiting" => "Awaiting approval",
+        "admitted" => "Scheduled",
+        "effect_begun" | "running" => "Running",
+        "completing" => "Finishing",
+        "receipt" => "Confirmed",
+        "result" => "Result ready",
+        "published" => "Published",
+        "settled" => "Done",
+        "succeeded" => "Succeeded",
+        "failed" => "Failed",
+        "faulted" => "Faulted",
+        "cancelled" => "Cancelled",
+        "outcome_unknown" => "Unknown outcome",
+        other => {
+            let clean = other.replace('_', " ");
+            let mut chars = clean.chars();
+            return chars
+                .next()
+                .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()));
+        }
+    };
+    Some(label.into())
+}
+
+/// Formats an operation's lifecycle stages for Activity display, hiding internal journal
+/// plumbing (`admitted`, `receipt`, `result`, `published`, `note`, `resnapshot`) whenever
+/// user-facing stages are present, and deduplicating consecutive identical labels.
+#[must_use]
+pub(crate) fn format_operation_stages(stages: &[String]) -> String {
+    let has_user_stage = stages.iter().any(|s| {
+        !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "" | "admitted" | "receipt" | "result" | "published" | "note" | "resnapshot"
+        )
+    });
+    let mut out: Vec<String> = Vec::new();
+    for raw in stages {
+        let lower = raw.trim().to_ascii_lowercase();
+        if has_user_stage
+            && matches!(
+                lower.as_str(),
+                "admitted" | "receipt" | "result" | "published"
+            )
+        {
+            continue;
+        }
+        if let Some(label) = format_operation_stage(raw)
+            && out.last() != Some(&label)
+        {
+            out.push(label);
+        }
+    }
+    out.join(" → ")
+}
+
 #[must_use]
 fn format_duration_secs(secs: u64) -> String {
     if secs < 60 {
@@ -263,4 +341,52 @@ fn parse_iso8601_utc(raw: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_daemon_build_display, format_operation_stages};
+
+    #[test]
+    fn daemon_build_display_deduplicates_matching_commit_suffix() {
+        assert_eq!(
+            format_daemon_build_display("swd dev-20261218T235130Z-37fd0e26 37fd0e26"),
+            "swd dev-20261218T235130Z-37fd0e26"
+        );
+        assert_eq!(
+            format_daemon_build_display("swd 0.1.0 abc1234"),
+            "swd 0.1.0 abc1234"
+        );
+        assert_eq!(format_daemon_build_display("unknown"), "unknown");
+    }
+
+    #[test]
+    fn operation_stages_hide_internal_journal_plumbing_and_deduplicate() {
+        let raw: Vec<String> = [
+            "waiting",
+            "admitted",
+            "effect_begun",
+            "receipt",
+            "result",
+            "published",
+            "settled",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            format_operation_stages(&raw),
+            "Awaiting approval → Running → Done"
+        );
+
+        let only_internal = vec!["admitted".to_owned()];
+        assert_eq!(format_operation_stages(&only_internal), "Scheduled");
+
+        let repeated = vec![
+            "accepted".to_owned(),
+            "running".to_owned(),
+            "effect_begun".to_owned(),
+        ];
+        assert_eq!(format_operation_stages(&repeated), "Accepted → Running");
+    }
 }
