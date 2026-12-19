@@ -31,6 +31,11 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libpipewire-0.3-dev pkg-config
+      - name: Ensure rust-toolchain.toml toolchain is installed
+        run: rustc -vV
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          save-on-workflow-dispatch: true
       - name: Fetch locked dependencies
         shell: bash
         env:
@@ -38,7 +43,7 @@ jobs:
           PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
           PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
         run: bash scripts/fetch-locked.sh
-      - run: cargo clippy --locked --offline --all-targets -- -D warnings
-      - run: cargo test --locked --offline
-      - run: cargo clippy --locked --offline --all-targets --features plugged-in-live -- -D warnings
-      - run: cargo test --locked --offline --features plugged-in-live
+      - run: mbx clippy --locked --offline --all-targets -- -D warnings
+      - run: mbx test --locked --offline
+      - run: mbx clippy --locked --offline --all-targets --features plugged-in-live -- -D warnings
+      - run: mbx test --locked --offline --features plugged-in-live
