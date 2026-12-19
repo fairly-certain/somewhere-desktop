@@ -63,6 +63,19 @@ pub(crate) fn global_approval_tray(state: &AppState, p: Paint) -> Option<El> {
     if first.is_code_entry() && state.section == Section::Vpn && count == 1 {
         return None;
     }
+    // On Machines, skip the top tray when the selected machine already renders the exact same
+    // approval card inline below.
+    if state.section == Section::Machines
+        && count == 1
+        && state.current_machine().is_some_and(|m| {
+            state
+                .decisions_for_machine(m)
+                .iter()
+                .any(|d| d.operation == first.operation)
+        })
+    {
+        return None;
+    }
     let live = state.is_live();
     let sending = state.pending_decision_answers.contains(&first.operation);
     let colors = p.warning_colors();
@@ -545,9 +558,9 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
             continue;
         }
         let label = match reply.as_str() {
-            "once" => "Approve once",
-            "always" => "Always approve",
-            "reject" => "Reject",
+            "once" => "Allow once",
+            "always" => "Always allow",
+            "reject" => "Deny",
             other => other,
         };
         let variant = match reply.as_str() {
@@ -577,7 +590,7 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
         && !pattern.trim().is_empty()
     {
         box_el = box_el.child(
-            text(format!("Always approve saves rule: {pattern}"))
+            text(format!("Always allow saves rule: {pattern}"))
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()

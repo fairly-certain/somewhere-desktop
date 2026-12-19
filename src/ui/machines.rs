@@ -179,7 +179,11 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 "New machine"
             })
             .variant(ButtonVariant::Neutral)
-            .icon(&icons::PLUS)
+            .icon(if state.show_create_machine {
+                &icons::CLOSE
+            } else {
+                &icons::PLUS
+            })
             .disabled(!live)
             .on_press(|s: &mut AppState| s.show_create_machine = !s.show_create_machine)
             .build(p.k)
@@ -276,7 +280,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                             .w_full(),
                     )
                     .child(
-                        Button::new("Create machine")
+                        Button::new("New machine")
                             .variant(ButtonVariant::Contrast)
                             .icon(&icons::PLUS)
                             .disabled(!live)
@@ -499,22 +503,34 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             p,
         ))
     } else if state.providers.is_empty() && live && !state.initial_load_pending {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .child(onboarding::zero_provider_bootstrap_card(
-                state, "machines", p,
-            ))
+        if state.show_create_machine {
+            // `create_machine_drawer` already renders the bootstrap card above the split view.
+            col().grow(1.0).min_w(0.0)
+        } else {
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(onboarding::zero_provider_bootstrap_card(
+                    state, "machines", p,
+                ))
+        }
     } else {
+        let empty_detail = if state.machines.is_empty() {
+            if live {
+                "Create a machine to inspect controls, URLs, logs, and readiness."
+            } else {
+                "Connect to the daemon to view or create machines."
+            }
+        } else {
+            "Select a machine on the left to inspect controls, URLs, logs, and readiness."
+        };
         col().grow(1.0).min_w(0.0).child(
             card(p).child(
-                text(
-                    "Select a machine on the left to inspect controls, URLs, logs, and readiness.",
-                )
-                .font(p.k.ty.ui)
-                .color(p.muted())
-                .wrap()
-                .w_full(),
+                text(empty_detail)
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
             ),
         )
     };

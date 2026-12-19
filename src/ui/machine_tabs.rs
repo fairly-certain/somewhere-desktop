@@ -188,12 +188,20 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         && (res.machine_key == unique_key
             || (is_local && !res.machine_key.contains(':') && res.machine == m.machine))
     {
-        url_card = url_card.child(machine_ingress::resolved_preview_row(
-            state,
-            res,
-            live && !ambiguous,
-            p,
-        ));
+        let self_id = state.self_daemon_id();
+        let shown_in_endpoints = ingress_eps.iter().any(|ep| {
+            ep.preferred_browser_url(self_id, &state.peer_labels, &state.ingress_runtime)
+                .as_deref()
+                == Some(res.url.as_str())
+        }) || legacy_endpoints.iter().any(|ep| ep.url == res.url);
+        if !shown_in_endpoints {
+            url_card = url_card.child(machine_ingress::resolved_preview_row(
+                state,
+                res,
+                live && !ambiguous,
+                p,
+            ));
+        }
     }
 
     if !has_any_endpoints {

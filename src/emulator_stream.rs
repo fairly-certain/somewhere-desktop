@@ -188,16 +188,98 @@ impl AppState {
                 viewer.controller = "agent".into();
             }
             let mut bridge = plugged_in_desktop_surface::RuneVideoBridge::without_wgpu();
-            match bridge.push_test_card(&request.surface, 360, 720, 42) {
+            let frame = portrait_preview_frame(360, 720, 42);
+            match bridge.push_frame(&request.surface, &frame) {
                 Ok(_) => {
                     viewer.frames_rendered = 42;
                     viewer.fps = 30.0;
                     viewer.status_label = "Preview";
                 }
-                Err(e) => viewer.fail(format!("Cannot display the test card: {e}")),
+                Err(e) => viewer.fail(format!("Cannot display the preview frame: {e}")),
             }
         }
         self.embedded_emulator = Some(viewer);
+    }
+}
+
+/// Builds a clean 1:2 portrait NV12 preview frame for offline fixture scenes so embedded
+/// mobile viewers never display a cropped 16:9 bitmap or mismatched `1920X1080` caption.
+fn portrait_preview_frame(width: u32, height: u32, frame_id: u32) -> plugged_in_media::VideoFrame {
+    use plugged_in_media::{ColorMatrix, FrameBacking, Nv12Buffer, PixelFormat, VideoFrame};
+
+    let mut nv12 = Nv12Buffer::new(width, height, ColorMatrix::Bt709Full);
+    let fill_rect = |buf: &mut Nv12Buffer,
+                     x0: u32,
+                     y0: u32,
+                     x1: u32,
+                     y1: u32,
+                     y_val: u8,
+                     u_val: u8,
+                     v_val: u8| {
+        let x0 = x0.min(buf.width);
+        let x1 = x1.min(buf.width);
+        let y0 = y0.min(buf.height);
+        let y1 = y1.min(buf.height);
+        for y in y0..y1 {
+            let row = y as usize * buf.y_stride;
+            for x in x0..x1 {
+                buf.y_plane[row + x as usize] = y_val;
+            }
+        }
+        for y in (y0 / 2)..(y1 / 2) {
+            let row = y as usize * buf.uv_stride;
+            for x in (x0 / 2)..(x1 / 2) {
+                buf.uv_plane[row + x as usize * 2] = u_val;
+                buf.uv_plane[row + x as usize * 2 + 1] = v_val;
+            }
+        }
+    };
+
+    // Dark slate screen background.
+    fill_rect(&mut nv12, 0, 0, width, height, 28, 130, 126);
+    // Subtle status bar strip + notch/pill indicator.
+    fill_rect(&mut nv12, 0, 0, width, 44, 42, 130, 126);
+    fill_rect(
+        &mut nv12,
+        width / 2 - 44,
+        14,
+        width / 2 + 44,
+        30,
+        16,
+        128,
+        128,
+    );
+    // App header card.
+    fill_rect(&mut nv12, 24, 68, width - 24, 164, 52, 148, 110);
+    // Accent stripe across header (blue/teal in BT.709 YUV).
+    fill_rect(&mut nv12, 24, 68, width - 24, 76, 132, 182, 86);
+    // Two content placeholder cards.
+    fill_rect(&mut nv12, 24, 188, width - 24, 340, 44, 132, 124);
+    fill_rect(&mut nv12, 24, 364, width - 24, 516, 44, 132, 124);
+    // Primary action pill near bottom.
+    fill_rect(&mut nv12, 48, 560, width - 48, 616, 128, 186, 84);
+    // Bottom home gesture bar.
+    fill_rect(
+        &mut nv12,
+        width / 2 - 64,
+        height - 22,
+        width / 2 + 64,
+        height - 14,
+        200,
+        128,
+        128,
+    );
+
+    VideoFrame {
+        frame_id,
+        width,
+        height,
+        pixel_format: PixelFormat::Nv12,
+        matrix: ColorMatrix::Bt709Full,
+        is_keyframe: true,
+        capture_ts_us: 0,
+        decode_done_us: 0,
+        backing: FrameBacking::CpuNv12(nv12),
     }
 }
 
