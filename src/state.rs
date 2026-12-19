@@ -389,6 +389,7 @@ impl AppState {
             );
         }
         self.section = section;
+        self.clear_error();
         self.check_emulator();
         self.sync_screen_window_transparency(tx);
     }
@@ -455,6 +456,12 @@ impl AppState {
         self.machines_coverage_warnings
             .iter()
             .find(|w| w.source == m.owner || w.source == m.source)
+    }
+
+    /// Clears any displayed error banner and its raw diagnostic copy payload.
+    pub(crate) fn clear_error(&mut self) {
+        self.last_error = None;
+        self.last_error_detail = None;
     }
 
     /// Shows an error toast, clearing any older status toast so dismissing never reveals stale state.

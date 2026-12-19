@@ -1,7 +1,8 @@
-//! Floating top-right notification & error alert overlay (`notice_banner` and `overlay_toast_region`).
+//! Floating bottom-right notification & error alert overlay (`notice_banner` and `overlay_toast_region`).
 //!
-//! Uses an explicit `.shrink()` column + `.wrap_anywhere().max_lines(4)` so arbitrarily long
-//! daemon refusal strings, hex IDs, or UUIDs never overflow past the card or viewport bounds.
+//! Uses an explicit bounded card width + `.shrink()` column + `.wrap_anywhere().max_lines(4)` so
+//! info toasts never collapse to zero width and arbitrarily long daemon refusal strings, hex IDs,
+//! or UUIDs never overflow past the card or viewport bounds.
 
 use rune::{El, LiveRegion, Spring, SpringPair, Transition, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
@@ -31,8 +32,19 @@ fn split_notice_title_body(message: &str, is_error: bool) -> (Option<&str>, &str
     }
 }
 
-/// Floating top-right overlay container pinned on both left and right edges so cards stay
-/// bounded inside narrow viewports (`pin` signature is `left, top, right, bottom`).
+/// Returns true when an error message only restates that `swd` is unreachable/offline.
+#[must_use]
+pub(crate) fn is_daemon_unreachable_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("swd is not answering")
+        || lower.contains("daemon unreachable")
+        || lower.contains("daemon is offline")
+        || lower.contains("local daemon is offline")
+}
+
+/// Floating bottom-right overlay container pinned on left, right, and bottom edges so cards
+/// stay bounded inside narrow viewports and never cover page headers, banners, or tab bars
+/// (`pin` signature is `left, top, right, bottom`).
 #[must_use]
 pub(crate) fn overlay_toast_region(items: Vec<El>) -> El {
     col()
@@ -41,16 +53,16 @@ pub(crate) fn overlay_toast_region(items: Vec<El>) -> El {
         .label("Notifications")
         .pin(
             Some(METRICS.notice_inset),
-            Some(METRICS.notice_inset),
-            Some(20.0),
             None,
+            Some(20.0),
+            Some(METRICS.notice_inset),
         )
         .items_end()
         .gap(METRICS.gap_xs)
         .children(items)
 }
 
-/// Elevated top-right notification or error alert card.
+/// Elevated bottom-right notification or error alert card.
 #[must_use]
 pub(crate) fn notice_banner(state: &AppState, message: &str, is_error: bool, p: Paint) -> El {
     let colors = if is_error {
@@ -105,7 +117,8 @@ pub(crate) fn notice_banner(state: &AppState, message: &str, is_error: bool, p: 
         .gap(METRICS.gap_sm)
         .items_start()
         .child(
-            el().w(METRICS.accent_bar_w)
+            el().key("notice-accent")
+                .w(METRICS.accent_bar_w)
                 .self_stretch()
                 .min_h(16.0)
                 .radius(2.0)
@@ -133,18 +146,21 @@ pub(crate) fn notice_banner(state: &AppState, message: &str, is_error: bool, p: 
         .radius(p.k.radius.md)
         .fill(p.bg_elevated())
         .border(1.0, colors.border)
-        // Drops in from just above on a short spring when a click raises it. Rune lands it at
+        .clip_rounded(p.k.radius.md)
+        // Rises in subtly on a short spring when a click raises it. Rune lands it at
         // once under Reduce Motion and for commits no input caused (polls, headless snaps).
         .transition(
-            Transition::offset(0.0, -8.0)
+            Transition::offset(0.0, 8.0)
                 .combined(Transition::opacity())
                 .springs(SpringPair::new(NOTICE_SPRING, NOTICE_SPRING)),
         );
 
+    // Use a bounded full width (not `w_fit()`) so `text_col`'s `grow(1).shrink().min_w(0)`
+    // never collapses to ~0 px in Rune flex layout.
     card = if is_error {
         card.w_full().max_w(METRICS.notice_error_w)
     } else {
-        card.w_fit().max_w(METRICS.notice_info_w)
+        card.w_full().max_w(METRICS.notice_info_w)
     };
     card = card.child(top_row);
 

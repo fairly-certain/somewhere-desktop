@@ -157,6 +157,7 @@ impl AppState {
     pub(crate) fn close_vpn_discover_panel(&mut self) {
         self.vpn_discover.open = false;
         self.vpn_discover.scanning = false;
+        self.clear_error();
     }
 
     /// Imports one discovered VPN directly (if no credentials required and `edit_first == false`)

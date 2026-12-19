@@ -328,6 +328,7 @@ impl AppState {
         self.vpn_profile_form.clear_secrets();
         self.vpn_profile_form.open = false;
         self.vpn_profile_form.editing_id = None;
+        self.clear_error();
     }
 
     pub(crate) fn submit_vpn_profile_upsert(&mut self, connect_after: bool) {

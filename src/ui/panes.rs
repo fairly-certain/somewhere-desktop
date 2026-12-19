@@ -5,7 +5,7 @@ use rune::{Cx, El, col, row, text};
 
 use crate::state::{AppState, Section};
 use crate::theme::{METRICS, Paint};
-use crate::ui::notice::{notice_banner, overlay_toast_region};
+use crate::ui::notice::{is_daemon_unreachable_error, notice_banner, overlay_toast_region};
 use crate::ui::shared::{mount_confirm_dialog, offline_banner, scroll_pane};
 use crate::ui::{
     decisions, devices, devices_custody, machines, operations, overview, routing, secrets_modals,
@@ -44,8 +44,8 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
         header = header.child(scope);
     }
 
-    // Mount transient notices and errors in the ACTUAL top-right header corner (clear of the
-    // sidebar brand and bottom-right form actions, and always beneath modal dialogs).
+    // Mount transient notices and errors in the bottom-right corner (clear of page headers,
+    // subtitles, offline banners, and tab bars, and always beneath modal dialogs).
     let any_modal_open = state.confirm_action.is_some()
         || state.vpn_profile_form.open
         || state.vpn_discover.open
@@ -55,7 +55,10 @@ pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Ve
         || state.devices.custody.pairing.open;
     let mut overlays = Vec::new();
     if let Some(err) = &state.last_error {
-        overlays.push(notice_banner(state, err, true, p));
+        let redundant_offline = !state.is_live() && is_daemon_unreachable_error(err);
+        if !redundant_offline {
+            overlays.push(notice_banner(state, err, true, p));
+        }
     } else if !any_modal_open && let Some(toast) = &state.toast {
         overlays.push(notice_banner(state, toast, false, p));
     }
