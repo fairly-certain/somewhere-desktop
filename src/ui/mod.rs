@@ -6,6 +6,7 @@ mod devices_custody;
 mod devices_diagnostics;
 mod devices_permissions;
 mod devices_screen;
+mod devices_screen_drop;
 mod devices_screen_hud;
 mod devices_screen_input;
 #[cfg(feature = "screen-benchmark")]

@@ -17,6 +17,9 @@ use crate::screen_viewer::{ScreenViewerPhase, ScreenViewerState, canvas_cursor_t
 
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+use crate::ui::devices_screen_drop::{
+    attach_canvas_file_drop_handlers, file_drop_overlay, file_drop_status,
+};
 use crate::ui::devices_screen_hud::{
     carrier_badge, relayed_pill, waterfall_panel, waterfall_toggle,
 };
@@ -198,7 +201,13 @@ pub(super) fn fullscreen_viewer(state: &AppState, p: Paint) -> Option<El> {
     {
         return None;
     }
-    Some(viewer_canvas(sv, p, true))
+    Some(
+        el().w_full()
+            .h_full()
+            .absolute(0.0, 0.0)
+            .child(viewer_canvas(sv, p, true))
+            .children(file_drop_status(sv)),
+    )
 }
 
 fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
@@ -238,6 +247,7 @@ fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
             }
         });
     let mut canvas = attach_canvas_input_handlers(canvas, sv, p, immersive);
+    canvas = attach_canvas_file_drop_handlers(canvas, sv);
 
     if let Some(ref surface) = sv.surface {
         canvas = canvas.child(
@@ -285,6 +295,9 @@ fn viewer_canvas(sv: &ScreenViewerState, p: Paint, immersive: bool) -> El {
     }
     if let Some(hud_pill) = capture_hud_pill(sv, p) {
         canvas = canvas.child(hud_pill);
+    }
+    if let Some(drop_overlay) = file_drop_overlay(sv, p) {
+        canvas = canvas.child(drop_overlay);
     }
 
     canvas
@@ -472,7 +485,8 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .aspect_ratio(aspect_ratio)
         .min_h(MIN_VIEWER_CANVAS_H)
         .max_h(available_height)
-        .child(canvas);
+        .child(canvas)
+        .children(file_drop_status(sv));
     if let Some(overlay) = waiting_overlay(state, sv, peer_title, first, p) {
         stage = stage.child(overlay);
     }

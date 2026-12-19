@@ -382,6 +382,7 @@ impl ScreenViewerState {
         self.restore_saved_keyboard_profile();
         self.swallowed_shortcut_key = None;
         self.shortcut_modifier_quarantine = false;
+        let _cleared_drop = self.file_drop.clear_hover();
         self.release_all_ungated();
         let _reconciled = self.finish_prediction();
         tr.tier_changed || hud_was_visible

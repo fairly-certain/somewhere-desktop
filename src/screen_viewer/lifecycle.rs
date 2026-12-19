@@ -237,6 +237,7 @@ impl ScreenViewerState {
         });
         #[cfg(feature = "plugged-in-live")]
         self.input_sink.detach_live();
+        self.file_drop.reset_and_detach();
         let surface = self.surface.as_ref().map(|_| NativeSurface::new());
         let viewport_size = self.viewport_size;
         let waterfall_visible = self.waterfall.visible;

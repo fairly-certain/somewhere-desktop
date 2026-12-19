@@ -2,8 +2,8 @@
 //! and `DirectLan`-first candidate ordering for `Somewhere.app`.
 
 use plugged_in_protocol::{
-    CandidateAddr, CandidateKind, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
-    ScreenShareAnswer, ViewerSessionGrant, is_valid_session_binding_token,
+    CandidateAddr, CandidateKind, PifsCapabilities, SEAT_PROTOCOL_VERSION, ScreenDialDirection,
+    ScreenPermission, ScreenShareAnswer, ViewerSessionGrant, is_valid_session_binding_token,
 };
 use serde_json::Value;
 
@@ -43,6 +43,9 @@ pub(crate) struct ParsedScreenStart {
     pub(crate) source_mode: String,
     pub(crate) allow_input: bool,
     pub(crate) viewer_grant: ViewerSessionGrant,
+    /// Optional negotiated `PIFS` v1 capabilities from `ScreenShareAnswer`.
+    /// `None` preserves default-allowed behaviour on direct/unnegotiated sessions.
+    pub(crate) pifs_capabilities: Option<PifsCapabilities>,
 }
 
 /// Parses and validates `{ session_id, peer, peer_label, answer, viewer_grant }` from
@@ -229,6 +232,7 @@ pub(crate) fn parse_screen_start_response(
         source_mode: answer.source_mode,
         allow_input: effective_interactive,
         viewer_grant: grant,
+        pifs_capabilities: answer.pifs_capabilities,
     })
 }
 
@@ -311,6 +315,7 @@ mod tests {
         assert_eq!(parsed.source_mode, "virtual");
         assert!(!parsed.allow_input);
         assert_eq!(parsed.viewer_grant.permissions, ScreenPermission::ViewOnly);
+        assert_eq!(parsed.pifs_capabilities, None);
         assert_eq!(
             parsed.viewer_grant.control_candidates[0].addr,
             "192.168.0.65:51000".parse::<SocketAddr>().unwrap()
@@ -380,6 +385,35 @@ mod tests {
         assert!(reason.contains("iroh"));
         raw["answer"]["session_id"] = Value::String("another-attempt".into());
         assert!(parse(&raw).unwrap_err().2.contains("session_id mismatch"));
+    }
+
+    #[test]
+    fn parse_screen_start_propagates_optional_pifs_capabilities() {
+        let ctrl = serde_json::json!([
+            { "addr": "192.168.0.65:51000", "kind": "direct_lan" }
+        ]);
+        let media = serde_json::json!([
+            { "addr": "192.168.0.65:51001", "kind": "direct_lan" }
+        ]);
+        let mut raw: Value =
+            serde_json::from_str(&sample_v2_response(2, true, ctrl, media)).unwrap();
+        let none_parsed = parse_screen_start_response(&raw.to_string(), "peer", "maybe", true)
+            .expect("parse without pifs_capabilities");
+        assert_eq!(none_parsed.pifs_capabilities, None);
+
+        raw["answer"]["pifs_capabilities"] = serde_json::json!({
+            "eager": true,
+            "lazy_mount": false
+        });
+        let some_parsed = parse_screen_start_response(&raw.to_string(), "peer", "maybe", true)
+            .expect("parse with pifs_capabilities");
+        assert_eq!(
+            some_parsed.pifs_capabilities,
+            Some(PifsCapabilities {
+                eager: true,
+                lazy_mount: false,
+            })
+        );
     }
 
     #[test]

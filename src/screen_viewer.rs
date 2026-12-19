@@ -14,6 +14,8 @@ pub(crate) mod attempt;
 pub(crate) mod capture;
 mod cursor;
 pub(crate) use cursor::canvas_cursor_to_rune;
+pub(crate) mod file_drop;
+pub(crate) mod file_drop_dispatch;
 mod keyboard;
 pub(crate) use keyboard::default_keyboard_profile_for_peer_os;
 mod lifecycle;
@@ -132,6 +134,8 @@ pub(crate) struct ScreenViewerState {
     /// Tier 2 keyboard capture, Tier 3 FPS pointer lock, auto-lock detector, HUD pill, and
     /// optional macOS `MacViewerInputTap` state.
     pub(crate) capture: capture::ScreenCaptureController,
+    /// Fail-closed OS file drag-and-drop hover state and pending `PIFS` offers.
+    pub(crate) file_drop: file_drop::ScreenFileDropState,
 }
 
 impl Default for ScreenViewerState {
@@ -186,6 +190,7 @@ impl Default for ScreenViewerState {
             swallowed_shortcut_key: None,
             shortcut_modifier_quarantine: false,
             capture: capture::ScreenCaptureController::default(),
+            file_drop: file_drop::ScreenFileDropState::default(),
         }
     }
 }
@@ -257,6 +262,7 @@ impl ScreenViewerState {
             }
             self.pointer_in_video_rect = false;
             self.host_takeover.reset();
+            let _cleared = self.file_drop.clear_hover();
         }
     }
 
@@ -346,11 +352,16 @@ impl ScreenViewerState {
         self.focus_view = false;
         self.swallowed_shortcut_key = None;
         self.shortcut_modifier_quarantine = false;
+        self.file_drop.reset_and_detach();
         attempt
     }
 
     /// Records the negotiated session identity and host-authoritative mode/input flags.
     #[cfg(feature = "plugged-in-live")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "negotiated session identity, peer flags, input sink, and weak PIFS drop sink"
+    )]
     pub(crate) fn mark_negotiated(
         &mut self,
         session_id: String,
@@ -359,6 +370,7 @@ impl ScreenViewerState {
         source_mode: String,
         allow_input: bool,
         input_sink: ScreenInputSink,
+        drop_sink: file_drop_dispatch::ScreenFileDropSink,
     ) {
         if !allow_input {
             let _ = self.exit_capture_forced(capture::ForcedCaptureExit::ViewOnlyOrPaused, None);
@@ -388,6 +400,7 @@ impl ScreenViewerState {
         }
         self.waiting_hint = None;
         self.error = None;
+        self.file_drop.reset_with_sink(drop_sink);
     }
 }
 

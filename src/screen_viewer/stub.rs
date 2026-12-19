@@ -1,5 +1,6 @@
 //! Stub [`ActivePinnedViewer`] compiled when `plugged-in-live` is disabled.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use plugged_in_protocol::StressDirective;
@@ -45,6 +46,18 @@ impl ActivePinnedViewer {
     }
 
     pub(crate) fn force_keyframe(&self) {}
+
+    #[allow(dead_code)]
+    pub(crate) fn send_file_drop(
+        &self,
+        _attempt_id: u64,
+        _paths: Vec<PathBuf>,
+        _x_norm: u16,
+        _y_norm: u16,
+        _app: AppHandle<AppState>,
+    ) {
+        match self.0 {}
+    }
 
     pub(crate) fn send_stress(&self, _directive: StressDirective) -> bool {
         match self.0 {}

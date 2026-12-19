@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +35,7 @@ pub(crate) struct ActivePinnedViewer {
     /// The host adapter's handle slot, cleared on shutdown so no handle outlives the session.
     viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>>,
     input_sink: ScreenInputSink,
+    drop_sink: super::file_drop_dispatch::ScreenFileDropSink,
     session_id: String,
     peer_daemon: String,
     intentional_shutdown: Arc<AtomicBool>,
@@ -154,6 +156,8 @@ impl ActivePinnedViewer {
 
         let input_sink = ScreenInputSink::new();
         let sink_ui = input_sink.clone();
+        let drop_sink = super::file_drop_dispatch::ScreenFileDropSink::new();
+        let drop_sink_ui = drop_sink.clone();
         let target = surface.clone();
         let sid_ui = parsed.session_id.clone();
         let peer_ui = parsed.peer_daemon.clone();
@@ -204,9 +208,15 @@ impl ActivePinnedViewer {
                 return;
             }
             s.devices.screen_viewer.surface = Some(target);
-            s.devices
-                .screen_viewer
-                .mark_negotiated(sid_ui, peer_ui, label_ui, mode_ui, allow_ui, sink_ui);
+            s.devices.screen_viewer.mark_negotiated(
+                sid_ui,
+                peer_ui,
+                label_ui,
+                mode_ui,
+                allow_ui,
+                sink_ui,
+                drop_sink_ui,
+            );
         });
 
         attempt.receiver().health = Some(receiver::ReceiverHealth::default());
@@ -221,14 +231,19 @@ impl ActivePinnedViewer {
         #[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
         let handle = spawn_pinned_viewer(cfg, host);
         let handle = Arc::new(handle);
+        if let Some(caps) = parsed.pifs_capabilities {
+            handle.set_pifs_capabilities(caps);
+        }
         viewer_slot.store(Some(handle.clone()));
         input_sink.attach_live(handle.clone());
+        drop_sink.attach_live(&handle, app.clone());
 
         Ok(Self {
             handle,
             recorder,
             viewer_slot,
             input_sink,
+            drop_sink,
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
             intentional_shutdown,
@@ -250,6 +265,27 @@ impl ActivePinnedViewer {
     /// Requests an immediate IDR recovery keyframe from the remote host.
     pub(crate) fn force_keyframe(&self) {
         self.handle.force_keyframe();
+    }
+
+    /// Dispatches a gate-verified OS file drop over `PIFS` and reports async lifecycle events
+    /// back to `app`, strictly fenced by `attempt_id`.
+    #[allow(dead_code)]
+    pub(crate) fn send_file_drop(
+        &self,
+        attempt_id: u64,
+        paths: Vec<PathBuf>,
+        x_norm: u16,
+        y_norm: u16,
+        app: AppHandle<AppState>,
+    ) {
+        super::file_drop_dispatch::dispatch_file_drop_to_handle(
+            &self.handle,
+            attempt_id,
+            paths,
+            x_norm,
+            y_norm,
+            app,
+        );
     }
 
     /// Applies `directive` to the local stress controller and sends it to the host as an `STRS`
@@ -295,6 +331,7 @@ impl ActivePinnedViewer {
             },
             || self.input_sink.detach_live(),
         );
+        self.drop_sink.detach_live();
         self.clear_viewer_slot();
         self.handle.shutdown();
     }
@@ -313,6 +350,7 @@ impl Drop for ActivePinnedViewer {
         self.replacement_provider.cancel();
         self.intentional_shutdown.store(true, Ordering::Release);
         self.input_sink.detach_live();
+        self.drop_sink.detach_live();
         self.clear_viewer_slot();
     }
 }
