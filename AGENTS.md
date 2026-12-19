@@ -15,3 +15,10 @@
 ## Platform Installs & Signing
 - **Linux:** Always install via `./scripts/install-linux.sh`. Never overwrite `~/.local/bin/somewhere-desktop` directly with `install` or `mv` because it is a managed symlink into `~/.local/share/somewhere-desktop/current/somewhere-desktop`.
 - **macOS:** Install `/Applications/Somewhere.app` via `./scripts/install-macos.sh --profile release --dir /Applications` with `CODESIGN_IDENTITY="Apple Development: ratmreilly@gmail.com (9769Q2AJ9M)"` (Team `T28GRFP54C`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Somewhere.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.
+
+## Remote Desktop UI QA (Any `sw` Provider)
+- After non-trivial UI, modal, toast, theme, or daemon-interaction changes, verify visually in an isolated Linux sandbox (Xvfb + openbox + lavapipe + live `swd --foreground` + MIT `cua-driver`) without touching the host display or daemon:
+  - One-shot smoke check (provisions, syncs local edits, runs `scripts/boat-qa-smoke.py`, pulls screenshots + `report.json` even on failure, and destroys the sandbox automatically):
+    `make qa-remote` (override provider or output dir with `QA_INSTANCE=<provider> QA_OUT=/tmp/sw-qa make qa-remote`; check `sw provider list` for available Debian/Ubuntu providers such as `boat`, `daytona`, `modal`, or `local`).
+  - Always inspect the pulled screenshots in `QA_OUT` alongside `report.json` to catch visual clipping, overlap, or contrast bugs that unit tests miss.
+  - Keep physical hardware for GPU zero-copy / 120 Hz streaming, Wayland portals, and macOS `Somewhere.app` checks.

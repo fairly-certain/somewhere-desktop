@@ -1,11 +1,13 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check fmt clippy test pins tokens path-deps codesign mobile snap snap-all install install-dev open clean
+.PHONY: run build check fmt clippy test pins tokens path-deps codesign mobile snap snap-all qa-remote install install-dev open clean
 
 CARGO ?= cargo
 SCENE ?= overview
 THEME ?= dark
 SNAP_OUT ?= /tmp/somewhere-desktop-$(SCENE)-$(THEME).png
+QA_INSTANCE ?= boat
+QA_OUT ?= /tmp/somewhere-desktop-qa
 INSTALL_DIR ?= /Applications
 
 run:
@@ -53,6 +55,10 @@ snap-all:
 		done; \
 	done
 	@echo "Rendered scenes to /tmp/somewhere-desktop-snaps/"
+
+qa-remote:
+	uv run --no-project --python 3.14 ../somewhere/tools/scripts/boat-desktop-qa.py smoke \
+		--app somewhere-desktop --instance "$(QA_INSTANCE)" --local-src . --out "$(QA_OUT)"
 
 install:
 	bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)" --open
