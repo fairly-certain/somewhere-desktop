@@ -20,6 +20,7 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::devices_screen_drop::{
     attach_canvas_file_drop_handlers, file_drop_overlay, file_drop_status,
 };
+use crate::ui::devices_screen_drop_controls::file_drop_controls;
 use crate::ui::devices_screen_hud::{
     carrier_badge, relayed_pill, waterfall_panel, waterfall_toggle,
 };
@@ -206,6 +207,7 @@ pub(super) fn fullscreen_viewer(state: &AppState, p: Paint) -> Option<El> {
             .h_full()
             .absolute(0.0, 0.0)
             .child(viewer_canvas(sv, p, true))
+            .children(file_drop_controls(sv, p))
             .children(file_drop_status(sv)),
     )
 }
@@ -485,6 +487,7 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
         .min_h(MIN_VIEWER_CANVAS_H)
         .max_h(available_height)
         .child(canvas)
+        .children(file_drop_controls(sv, p))
         .children(file_drop_status(sv));
     if let Some(overlay) = waiting_overlay(state, sv, peer_title, first, p) {
         stage = stage.child(overlay);

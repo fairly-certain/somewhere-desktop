@@ -12,8 +12,8 @@ use plugged_in_protocol::{ScreenDialDirection, StressDirective};
 #[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
 use plugged_in_session::spawn_pinned_viewer;
 use plugged_in_session::{
-    PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport, ReplacementPairProvider,
-    SessionFlightRecorder, StressController,
+    HostPifsManagerConfig, PifsReceiverManager, PinnedViewerConfig, PinnedViewerHandle,
+    PinnedViewerTransport, ReplacementPairProvider, SessionFlightRecorder, StressController,
 };
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::Core;
@@ -36,6 +36,7 @@ pub(crate) struct ActivePinnedViewer {
     viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>>,
     input_sink: ScreenInputSink,
     drop_sink: super::file_drop_dispatch::ScreenFileDropSink,
+    incoming_pifs: Mutex<Option<Arc<PifsReceiverManager>>>,
     session_id: String,
     peer_daemon: String,
     intentional_shutdown: Arc<AtomicBool>,
@@ -234,6 +235,35 @@ impl ActivePinnedViewer {
         if let Some(caps) = parsed.pifs_capabilities {
             handle.set_pifs_capabilities(caps);
         }
+        let incoming_pifs = if parsed.allow_input
+            && handle
+                .pifs_capabilities()
+                .is_none_or(|c| c.eager || c.lazy_mount)
+        {
+            let manager = Arc::new(PifsReceiverManager::new_viewer_receiver(
+                HostPifsManagerConfig {
+                    allowed_capabilities: handle.pifs_capabilities(),
+                    ..HostPifsManagerConfig::default()
+                },
+            ));
+            let event_app = app.clone();
+            let event_attempt_id = attempt.id;
+            manager.set_event_callback(Arc::new(move |incoming_event| {
+                let event = super::file_drop::ScreenFileDropEvent {
+                    attempt_id: event_attempt_id,
+                    kind: super::file_drop::ScreenFileDropEventKind::IncomingHostDrop(
+                        super::file_drop_dispatch::map_incoming_pifs_event(incoming_event),
+                    ),
+                };
+                event_app.update_if(move |s, _tx| {
+                    super::file_drop::apply_screen_file_drop_event(s, event)
+                });
+            }));
+            handle.set_incoming_pifs_manager(&manager, false);
+            Some(manager)
+        } else {
+            None
+        };
         viewer_slot.store(Some(handle.clone()));
         input_sink.attach_live(handle.clone());
         drop_sink.attach_live(&handle, app.clone());
@@ -244,6 +274,7 @@ impl ActivePinnedViewer {
             viewer_slot,
             input_sink,
             drop_sink,
+            incoming_pifs: Mutex::new(incoming_pifs),
             session_id: parsed.session_id,
             peer_daemon: parsed.peer_daemon,
             intentional_shutdown,
@@ -332,12 +363,38 @@ impl ActivePinnedViewer {
             || self.input_sink.detach_live(),
         );
         self.drop_sink.detach_live();
+        self.teardown_incoming_pifs();
         self.clear_viewer_slot();
         self.handle.shutdown();
     }
 
     pub(crate) fn handle_idle(&self) -> bool {
         Arc::strong_count(&self.handle) == 1
+    }
+
+    fn teardown_incoming_pifs(&self) {
+        let manager = self
+            .incoming_pifs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.handle.clear_incoming_pifs_manager();
+        let Some(manager) = manager else {
+            return;
+        };
+        manager.clear_event_callback();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "debt(spawn): off-UI teardown for incoming PIFS receiver mounts without blocking shutdown or retaining cycles"
+        )]
+        let spawned = std::thread::Builder::new()
+            .name("somewhere-pifs-teardown".into())
+            .spawn(move || {
+                manager.teardown();
+            });
+        if let Err(err) = spawned {
+            eprintln!("[somewhere-desktop] failed to spawn PIFS receiver teardown: {err}");
+        }
     }
 
     fn clear_viewer_slot(&self) {
@@ -351,6 +408,7 @@ impl Drop for ActivePinnedViewer {
         self.intentional_shutdown.store(true, Ordering::Release);
         self.input_sink.detach_live();
         self.drop_sink.detach_live();
+        self.teardown_incoming_pifs();
         self.clear_viewer_slot();
     }
 }

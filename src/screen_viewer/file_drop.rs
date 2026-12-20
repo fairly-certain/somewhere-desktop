@@ -1,6 +1,7 @@
 //! Fail-closed viewer-side OS file drag-and-drop state, custody gate evaluation,
 //! and attempt-fenced async `PIFS` status handling.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::file_drop_dispatch::ScreenFileDropSink;
@@ -34,10 +35,61 @@ pub(crate) enum ScreenFileDropDecision {
     Blocked(&'static str),
 }
 
-/// Async lifecycle event emitted for an in-flight `PIFS` file drop.
+/// Live throttled progress snapshot for an active outgoing `PIFS` transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InflightScreenTransfer {
+    pub(crate) transfer_id: u64,
+    pub(crate) files_completed: u32,
+    pub(crate) total_files: u32,
+    pub(crate) bytes_transferred: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) bytes_per_sec: u64,
+}
+
+/// Active outgoing Rung 2 on-demand `PIFS` lazy mount surfaced in the mount-manager popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveScreenLazyMount {
+    pub(crate) transfer_id: u64,
+    pub(crate) total_entries: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) mount_confirmed: bool,
+    pub(crate) mount_label: Option<String>,
+}
+
+/// Summary of an incoming host-to-viewer `PIFS` event surfaced in status/toast text.
+#[cfg(any(test, feature = "plugged-in-live"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IncomingScreenDropSummary {
+    EagerReceived {
+        transfer_id: u64,
+        total_entries: usize,
+        total_bytes: u64,
+    },
+    LazyMounted {
+        transfer_id: u64,
+        mount_label: String,
+    },
+    LazyUnmounted {
+        transfer_id: u64,
+    },
+    Failed {
+        transfer_id: u64,
+        error: String,
+    },
+}
+
+/// Async lifecycle event emitted for an in-flight `PIFS` file drop or incoming host drop.
 #[cfg(any(test, feature = "plugged-in-live"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScreenFileDropEventKind {
+    Progress {
+        transfer_id: u64,
+        files_completed: u32,
+        total_files: u32,
+        bytes_transferred: u64,
+        total_bytes: u64,
+        bytes_per_sec: u64,
+    },
     EagerCompleted {
         transfer_id: u64,
         total_entries: usize,
@@ -55,10 +107,30 @@ pub(crate) enum ScreenFileDropEventKind {
         reason: String,
     },
     Rejected {
+        transfer_id: u64,
         reason: String,
     },
-    Unsupported(String),
-    Failed(String),
+    Unsupported {
+        transfer_id: u64,
+        message: String,
+    },
+    Failed {
+        transfer_id: u64,
+        error: String,
+    },
+    IncomingHostDrop(IncomingScreenDropSummary),
+}
+
+/// Result of applying an attempt-fenced [`ScreenFileDropEvent`].
+#[cfg(any(test, feature = "plugged-in-live"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DropEventApplyResult {
+    /// Attempt ID was missing or stale; state was untouched.
+    Ignored,
+    /// State updated silently (e.g. throttled progress tick without toast spam).
+    UpdatedSilent,
+    /// State updated with a human-facing status and toast message.
+    UpdatedToast(String),
 }
 
 /// Attempt-fenced wrapper around [`ScreenFileDropEventKind`].
@@ -69,16 +141,17 @@ pub(crate) struct ScreenFileDropEvent {
     pub(crate) kind: ScreenFileDropEventKind,
 }
 
-/// UI hover state, live weak dispatch sink, and async `PIFS` transfer status owned by
-/// [`ScreenViewerState`].
+/// UI hover state, live weak dispatch sink, active transfers, lazy mounts, and async `PIFS`
+/// transfer status owned by [`ScreenViewerState`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScreenFileDropState {
     pub(crate) hover_active: bool,
     pub(crate) hover_blocked_reason: Option<&'static str>,
     pub(crate) hover_file_count: usize,
     pub(crate) sink: ScreenFileDropSink,
-    #[cfg(any(test, feature = "plugged-in-live"))]
-    pub(crate) active_lazy_mounts: usize,
+    pub(crate) inflight_transfers: BTreeMap<u64, InflightScreenTransfer>,
+    pub(crate) active_mounts: BTreeMap<u64, ActiveScreenLazyMount>,
+    pub(crate) mount_popover_open: bool,
     pub(crate) last_status: Option<String>,
 }
 
@@ -141,36 +214,106 @@ impl ScreenFileDropState {
         self.last_status = Some(message);
     }
 
+    /// Requests cancellation of an in-flight outgoing transfer via the live sink.
+    /// Removes the transfer locally once the sink confirms cancellation.
+    pub(crate) fn cancel_transfer(&mut self, transfer_id: u64) -> bool {
+        let cancelled = self.sink.cancel_transfer(transfer_id);
+        if cancelled {
+            let _ = self.inflight_transfers.remove(&transfer_id);
+            self.last_status = Some("Cancelling file transfer...".into());
+        }
+        cancelled
+    }
+
+    /// Requests unmount/revocation of an active outgoing lazy mount via the live sink.
+    /// Removes the mount locally and closes the popover when empty once confirmed.
+    pub(crate) fn unmount_lazy_mount(&mut self, transfer_id: u64) -> bool {
+        let unmounted = self.sink.unmount_lazy_mount(transfer_id);
+        if unmounted {
+            let _ = self.active_mounts.remove(&transfer_id);
+            if self.active_mounts.is_empty() {
+                self.mount_popover_open = false;
+            }
+            self.last_status = Some("Unmounting shared files...".into());
+        }
+        unmounted
+    }
+
+    /// Toggles the active lazy-mount manager popover (always closed when empty).
+    pub(crate) fn toggle_mount_popover(&mut self) {
+        if self.active_mounts.is_empty() {
+            self.mount_popover_open = false;
+        } else {
+            self.mount_popover_open = !self.mount_popover_open;
+        }
+    }
+
     /// Applies an async `PIFS` event strictly when `event.attempt_id` matches
-    /// `current_attempt_id`. Returns the human-facing status text when applied.
+    /// `current_attempt_id`.
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) fn apply_event(
         &mut self,
         current_attempt_id: Option<u64>,
         event: ScreenFileDropEvent,
-    ) -> Option<String> {
-        let current = current_attempt_id?;
+    ) -> DropEventApplyResult {
+        let Some(current) = current_attempt_id else {
+            return DropEventApplyResult::Ignored;
+        };
         if current != event.attempt_id {
-            return None;
+            return DropEventApplyResult::Ignored;
         }
         let message = match event.kind {
+            ScreenFileDropEventKind::Progress {
+                transfer_id,
+                files_completed,
+                total_files,
+                bytes_transferred,
+                total_bytes,
+                bytes_per_sec,
+            } => {
+                self.inflight_transfers.insert(
+                    transfer_id,
+                    InflightScreenTransfer {
+                        transfer_id,
+                        files_completed,
+                        total_files,
+                        bytes_transferred,
+                        total_bytes,
+                        bytes_per_sec,
+                    },
+                );
+                return DropEventApplyResult::UpdatedSilent;
+            }
             ScreenFileDropEventKind::EagerCompleted {
+                transfer_id,
                 total_entries,
                 total_bytes,
-                ..
-            } => format!(
-                "Sent {} ({})",
-                file_count_phrase(total_entries),
-                format_byte_count(total_bytes)
-            ),
+            } => {
+                let _ = self.inflight_transfers.remove(&transfer_id);
+                format!(
+                    "Sent {} ({})",
+                    file_count_phrase(total_entries),
+                    format_byte_count(total_bytes)
+                )
+            }
             ScreenFileDropEventKind::LazyMountActive {
+                transfer_id,
                 total_entries,
                 total_bytes,
                 mount_confirmed,
                 mount_label,
-                ..
             } => {
-                self.active_lazy_mounts = self.active_lazy_mounts.saturating_add(1);
+                let _ = self.inflight_transfers.remove(&transfer_id);
+                self.active_mounts.insert(
+                    transfer_id,
+                    ActiveScreenLazyMount {
+                        transfer_id,
+                        total_entries,
+                        total_bytes,
+                        mount_confirmed,
+                        mount_label: mount_label.clone(),
+                    },
+                );
                 let entries = file_count_phrase(total_entries);
                 let bytes = format_byte_count(total_bytes);
                 if mount_confirmed {
@@ -186,42 +329,84 @@ impl ScreenFileDropState {
                     format!("Sharing {entries} on demand ({bytes})")
                 }
             }
-            ScreenFileDropEventKind::LazyMountClosed { reason, .. } => {
-                self.active_lazy_mounts = self.active_lazy_mounts.saturating_sub(1);
+            ScreenFileDropEventKind::LazyMountClosed {
+                transfer_id,
+                reason,
+            } => {
+                let _ = self.active_mounts.remove(&transfer_id);
+                if self.active_mounts.is_empty() {
+                    self.mount_popover_open = false;
+                }
                 format!("On-demand share closed ({reason})")
             }
-            ScreenFileDropEventKind::Rejected { reason } => {
+            ScreenFileDropEventKind::Rejected {
+                transfer_id,
+                reason,
+            } => {
+                let _ = self.inflight_transfers.remove(&transfer_id);
                 format!("File drop rejected: {reason}")
             }
-            ScreenFileDropEventKind::Unsupported(msg) => {
-                format!("File transfer unsupported: {msg}")
+            ScreenFileDropEventKind::Unsupported {
+                transfer_id,
+                message,
+            } => {
+                let _ = self.inflight_transfers.remove(&transfer_id);
+                format!("File transfer unsupported: {message}")
             }
-            ScreenFileDropEventKind::Failed(err) => {
-                format!("File drop failed: {err}")
+            ScreenFileDropEventKind::Failed { transfer_id, error } => {
+                let _ = self.inflight_transfers.remove(&transfer_id);
+                format!("File drop failed: {error}")
             }
+            ScreenFileDropEventKind::IncomingHostDrop(summary) => match summary {
+                IncomingScreenDropSummary::EagerReceived {
+                    total_entries,
+                    total_bytes,
+                    ..
+                } => format!(
+                    "Received {} ({}) from remote",
+                    file_count_phrase(total_entries),
+                    format_byte_count(total_bytes)
+                ),
+                IncomingScreenDropSummary::LazyMounted { mount_label, .. } => {
+                    let trimmed = mount_label.trim();
+                    if trimmed.is_empty() {
+                        "Mounted remote share".into()
+                    } else {
+                        format!("Mounted remote share ({trimmed})")
+                    }
+                }
+                IncomingScreenDropSummary::LazyUnmounted { .. } => "Remote share closed".into(),
+                IncomingScreenDropSummary::Failed { error, .. } => {
+                    format!("Incoming file drop failed: {error}")
+                }
+            },
         };
         self.last_status = Some(message.clone());
-        Some(message)
+        DropEventApplyResult::UpdatedToast(message)
     }
 }
 
 /// Applies an async `PIFS` status event to [`AppState`] if its `attempt_id` is still current.
+/// Returns `true` when state changed (including silent progress updates).
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) fn apply_screen_file_drop_event(
     state: &mut AppState,
     event: ScreenFileDropEvent,
 ) -> bool {
     let current = state.devices.screen_viewer.attempt_id();
-    let Some(message) = state
+    match state
         .devices
         .screen_viewer
         .file_drop
         .apply_event(current, event)
-    else {
-        return false;
-    };
-    state.set_toast(message);
-    true
+    {
+        DropEventApplyResult::Ignored => false,
+        DropEventApplyResult::UpdatedSilent => true,
+        DropEventApplyResult::UpdatedToast(message) => {
+            state.set_toast(message);
+            true
+        }
+    }
 }
 
 /// Evaluates all fail-closed custody, session, relay, path, and spatial gates for a file drag.
@@ -310,7 +495,7 @@ fn session_input_block_reason(sv: &ScreenViewerState) -> Option<&'static str> {
     )
 }
 
-fn file_count_phrase(count: usize) -> String {
+pub(crate) fn file_count_phrase(count: usize) -> String {
     if count == 1 {
         "1 file".into()
     } else {
@@ -318,8 +503,7 @@ fn file_count_phrase(count: usize) -> String {
     }
 }
 
-/// Formats a byte count cleanly for status and toast text.
-#[cfg(any(test, feature = "plugged-in-live"))]
+/// Formats a byte count cleanly for status, popover, and toast text.
 #[must_use]
 pub(crate) fn format_byte_count(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -334,6 +518,12 @@ pub(crate) fn format_byte_count(bytes: u64) -> String {
     } else {
         format!("{:.1} GB", bytes as f64 / GB)
     }
+}
+
+/// Formats a transfer throughput value for the live progress pill.
+#[must_use]
+pub(crate) fn format_transfer_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_byte_count(bytes_per_sec))
 }
 
 /// Concise human-facing summary for an in-flight file-drop dispatch toast.
@@ -495,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_event_fences_stale_attempts_and_tracks_lazy_mount_lifecycle() {
+    fn apply_event_fences_stale_attempts_and_tracks_progress_and_mounts() {
         let mut ds = ScreenFileDropState::default();
         assert_eq!(
             ds.apply_event(
@@ -509,18 +699,42 @@ mod tests {
                     },
                 },
             ),
-            None
+            DropEventApplyResult::Ignored
         );
         assert_eq!(
             ds.apply_event(
                 None,
                 ScreenFileDropEvent {
                     attempt_id: 0,
-                    kind: ScreenFileDropEventKind::Failed("boom".into()),
+                    kind: ScreenFileDropEventKind::Failed {
+                        transfer_id: 1,
+                        error: "boom".into(),
+                    },
                 },
             ),
-            None
+            DropEventApplyResult::Ignored
         );
+
+        assert_eq!(
+            ds.apply_event(
+                Some(10),
+                ScreenFileDropEvent {
+                    attempt_id: 10,
+                    kind: ScreenFileDropEventKind::Progress {
+                        transfer_id: 1,
+                        files_completed: 1,
+                        total_files: 2,
+                        bytes_transferred: 1024,
+                        total_bytes: 2048,
+                        bytes_per_sec: 4096,
+                    },
+                },
+            ),
+            DropEventApplyResult::UpdatedSilent
+        );
+        assert_eq!(ds.inflight_transfers.len(), 1);
+        assert_eq!(ds.last_status, None);
+
         let eager = ds.apply_event(
             Some(10),
             ScreenFileDropEvent {
@@ -532,7 +746,11 @@ mod tests {
                 },
             },
         );
-        assert_eq!(eager.as_deref(), Some("Sent 2 files (2.0 KB)"));
+        assert_eq!(
+            eager,
+            DropEventApplyResult::UpdatedToast("Sent 2 files (2.0 KB)".into())
+        );
+        assert!(ds.inflight_transfers.is_empty());
 
         let lazy = ds.apply_event(
             Some(10),
@@ -547,8 +765,11 @@ mod tests {
                 },
             },
         );
-        assert_eq!(lazy.as_deref(), Some("Sharing 1 file on demand (512 B)"));
-        assert_eq!(ds.active_lazy_mounts, 1);
+        assert_eq!(
+            lazy,
+            DropEventApplyResult::UpdatedToast("Sharing 1 file on demand (512 B)".into())
+        );
+        assert_eq!(ds.active_mounts.len(), 1);
 
         let mounted_default = ds.apply_event(
             Some(10),
@@ -563,8 +784,11 @@ mod tests {
                 },
             },
         );
-        assert_eq!(mounted_default.as_deref(), Some("Mounted 2 files (2.0 KB)"));
-        assert_eq!(ds.active_lazy_mounts, 2);
+        assert_eq!(
+            mounted_default,
+            DropEventApplyResult::UpdatedToast("Mounted 2 files (2.0 KB)".into())
+        );
+        assert_eq!(ds.active_mounts.len(), 2);
 
         let mounted_empty = ds.apply_event(
             Some(10),
@@ -579,8 +803,11 @@ mod tests {
                 },
             },
         );
-        assert_eq!(mounted_empty.as_deref(), Some("Mounted 1 file (1.0 KB)"));
-        assert_eq!(ds.active_lazy_mounts, 3);
+        assert_eq!(
+            mounted_empty,
+            DropEventApplyResult::UpdatedToast("Mounted 1 file (1.0 KB)".into())
+        );
+        assert_eq!(ds.active_mounts.len(), 3);
 
         let mounted_custom = ds.apply_event(
             Some(10),
@@ -596,10 +823,13 @@ mod tests {
             },
         );
         assert_eq!(
-            mounted_custom.as_deref(),
-            Some("Mounted 3 files (4.0 KB) (Design Assets)")
+            mounted_custom,
+            DropEventApplyResult::UpdatedToast("Mounted 3 files (4.0 KB) (Design Assets)".into())
         );
-        assert_eq!(ds.active_lazy_mounts, 4);
+        assert_eq!(ds.active_mounts.len(), 4);
+
+        ds.toggle_mount_popover();
+        assert!(ds.mount_popover_open);
 
         let closed = ds.apply_event(
             Some(10),
@@ -611,32 +841,72 @@ mod tests {
                 },
             },
         );
-        assert_eq!(closed.as_deref(), Some("On-demand share closed (revoked)"));
-        assert_eq!(ds.active_lazy_mounts, 3);
+        assert_eq!(
+            closed,
+            DropEventApplyResult::UpdatedToast("On-demand share closed (revoked)".into())
+        );
+        assert_eq!(ds.active_mounts.len(), 3);
+        assert!(ds.mount_popover_open);
+
+        for id in [3, 4, 5] {
+            let _ = ds.apply_event(
+                Some(10),
+                ScreenFileDropEvent {
+                    attempt_id: 10,
+                    kind: ScreenFileDropEventKind::LazyMountClosed {
+                        transfer_id: id,
+                        reason: "done".into(),
+                    },
+                },
+            );
+        }
+        assert!(ds.active_mounts.is_empty());
+        assert!(!ds.mount_popover_open);
 
         assert_eq!(
             ds.apply_event(
                 Some(10),
                 ScreenFileDropEvent {
                     attempt_id: 10,
-                    kind: ScreenFileDropEventKind::Rejected {
-                        reason: "view-only session".into(),
+                    kind: ScreenFileDropEventKind::Progress {
+                        transfer_id: 8,
+                        files_completed: 0,
+                        total_files: 1,
+                        bytes_transferred: 0,
+                        total_bytes: 100,
+                        bytes_per_sec: 0,
                     },
                 },
-            )
-            .as_deref(),
-            Some("File drop rejected: view-only session")
+            ),
+            DropEventApplyResult::UpdatedSilent
         );
         assert_eq!(
             ds.apply_event(
                 Some(10),
                 ScreenFileDropEvent {
                     attempt_id: 10,
-                    kind: ScreenFileDropEventKind::Unsupported("legacy peer".into()),
+                    kind: ScreenFileDropEventKind::Rejected {
+                        transfer_id: 8,
+                        reason: "view-only session".into(),
+                    },
                 },
-            )
-            .as_deref(),
-            Some("File transfer unsupported: legacy peer")
+            ),
+            DropEventApplyResult::UpdatedToast("File drop rejected: view-only session".into())
+        );
+        assert!(ds.inflight_transfers.is_empty());
+
+        assert_eq!(
+            ds.apply_event(
+                Some(10),
+                ScreenFileDropEvent {
+                    attempt_id: 10,
+                    kind: ScreenFileDropEventKind::Unsupported {
+                        transfer_id: 9,
+                        message: "legacy peer".into(),
+                    },
+                },
+            ),
+            DropEventApplyResult::UpdatedToast("File transfer unsupported: legacy peer".into())
         );
 
         let mut app_state = AppState::scene_devices_screen();
@@ -650,14 +920,20 @@ mod tests {
             &mut app_state,
             ScreenFileDropEvent {
                 attempt_id: attempt.id + 1,
-                kind: ScreenFileDropEventKind::Failed("stale".into()),
+                kind: ScreenFileDropEventKind::Failed {
+                    transfer_id: 10,
+                    error: "stale".into(),
+                },
             },
         ));
         assert!(apply_screen_file_drop_event(
             &mut app_state,
             ScreenFileDropEvent {
                 attempt_id: attempt.id,
-                kind: ScreenFileDropEventKind::Failed("network lost".into()),
+                kind: ScreenFileDropEventKind::Failed {
+                    transfer_id: 10,
+                    error: "network lost".into(),
+                },
             },
         ));
         assert_eq!(
