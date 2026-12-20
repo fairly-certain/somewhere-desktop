@@ -168,14 +168,14 @@ impl ScreenFileDropState {
             } => {
                 self.active_lazy_mounts = self.active_lazy_mounts.saturating_add(1);
                 format!(
-                    "Mounted {} lazily on remote ({})",
+                    "Sharing {} on demand ({})",
                     file_count_phrase(total_entries),
                     format_byte_count(total_bytes)
                 )
             }
             ScreenFileDropEventKind::LazyMountClosed { reason, .. } => {
                 self.active_lazy_mounts = self.active_lazy_mounts.saturating_sub(1);
-                format!("Lazy mount closed ({reason})")
+                format!("On-demand share closed ({reason})")
             }
             ScreenFileDropEventKind::Rejected { reason } => {
                 format!("File drop rejected: {reason}")
@@ -532,10 +532,7 @@ mod tests {
                 },
             },
         );
-        assert_eq!(
-            lazy.as_deref(),
-            Some("Mounted 1 file lazily on remote (512 B)")
-        );
+        assert_eq!(lazy.as_deref(), Some("Sharing 1 file on demand (512 B)"));
         assert_eq!(ds.active_lazy_mounts, 1);
 
         let closed = ds.apply_event(
@@ -548,7 +545,7 @@ mod tests {
                 },
             },
         );
-        assert_eq!(closed.as_deref(), Some("Lazy mount closed (revoked)"));
+        assert_eq!(closed.as_deref(), Some("On-demand share closed (revoked)"));
         assert_eq!(ds.active_lazy_mounts, 0);
 
         assert_eq!(

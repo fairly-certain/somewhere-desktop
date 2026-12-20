@@ -591,7 +591,7 @@ mod tests {
                 },
             },
         );
-        assert!(mounted.is_some_and(|s| s.contains("Mounted 1 file lazily on remote")));
+        assert!(mounted.is_some_and(|s| s.contains("Sharing 1 file on demand")));
         assert_eq!(drop_state.active_lazy_mounts, 1);
 
         let closed = drop_state.apply_event(
@@ -605,7 +605,11 @@ mod tests {
             },
         );
         assert!(
-            closed.is_some_and(|s| s.contains("Lazy mount closed") && !s.contains("Sent")),
+            closed.is_some_and(|s| {
+                s.contains("On-demand share closed")
+                    && !s.contains("Sent")
+                    && !s.contains("Transferred")
+            }),
             "closure must never claim transfer success"
         );
         assert_eq!(drop_state.active_lazy_mounts, 0);
