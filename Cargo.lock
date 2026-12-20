@@ -949,7 +949,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2776,7 +2776,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2790,7 +2790,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-surface"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=55e48edd9f7bfb36de324bca449e93f7f48b5012#55e48edd9f7bfb36de324bca449e93f7f48b5012"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=0e4c31b7d771178bf6ff6e53c97d2243e98e67eb#0e4c31b7d771178bf6ff6e53c97d2243e98e67eb"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",
@@ -2800,7 +2800,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "block2",
  "bytes",
@@ -2815,7 +2815,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "ashpd",
  "cc",
@@ -2836,7 +2836,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "postcard",
  "serde",
@@ -2845,7 +2845,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-session"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "bytes",
  "plugged-in-media",
@@ -2863,7 +2863,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2888,7 +2888,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport-iroh"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2911,7 +2911,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "ash",
  "libc",
@@ -3139,7 +3139,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4207,7 +4207,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4266,7 +4266,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4732,7 +4732,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sw-client-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=07143d0b8297c907957131f2b96abebb83c0ce7d#07143d0b8297c907957131f2b96abebb83c0ce7d"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c21710a4f0daa5e150b76e3d015c2bf4565831f8#c21710a4f0daa5e150b76e3d015c2bf4565831f8"
 dependencies = [
  "base64 0.23.1",
  "p256",
@@ -4753,7 +4753,7 @@ dependencies = [
 [[package]]
 name = "sw-contract"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=07143d0b8297c907957131f2b96abebb83c0ce7d#07143d0b8297c907957131f2b96abebb83c0ce7d"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c21710a4f0daa5e150b76e3d015c2bf4565831f8#c21710a4f0daa5e150b76e3d015c2bf4565831f8"
 dependencies = [
  "jiff",
  "regress",
@@ -4764,7 +4764,7 @@ dependencies = [
 [[package]]
 name = "sw-digest"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=07143d0b8297c907957131f2b96abebb83c0ce7d#07143d0b8297c907957131f2b96abebb83c0ce7d"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c21710a4f0daa5e150b76e3d015c2bf4565831f8#c21710a4f0daa5e150b76e3d015c2bf4565831f8"
 dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -4773,12 +4773,12 @@ dependencies = [
 [[package]]
 name = "sw-names"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=07143d0b8297c907957131f2b96abebb83c0ce7d#07143d0b8297c907957131f2b96abebb83c0ce7d"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c21710a4f0daa5e150b76e3d015c2bf4565831f8#c21710a4f0daa5e150b76e3d015c2bf4565831f8"
 
 [[package]]
 name = "sw-store"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/somewhere.git?rev=07143d0b8297c907957131f2b96abebb83c0ce7d#07143d0b8297c907957131f2b96abebb83c0ce7d"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev=c21710a4f0daa5e150b76e3d015c2bf4565831f8#c21710a4f0daa5e150b76e3d015c2bf4565831f8"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -4860,7 +4860,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5747,7 +5747,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
