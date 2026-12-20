@@ -38,7 +38,11 @@ pub(super) struct UpdateWorker {
 }
 
 impl UpdateWorker {
-    pub(super) fn start(app: AppHandle<AppState>, store_path: PathBuf) -> Self {
+    pub(super) fn start(
+        app: AppHandle<AppState>,
+        store_path: PathBuf,
+        view_cache: Arc<super::views::ViewSnapshotCache>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel();
         #[expect(
@@ -47,7 +51,7 @@ impl UpdateWorker {
         )]
         let handle = std::thread::Builder::new()
             .name("somewhere-updater".into())
-            .spawn(move || run(&app, &rx, &stop_rx, &store_path))
+            .spawn(move || run(&app, &rx, &stop_rx, &store_path, &view_cache))
             .ok();
         Self {
             tx,
@@ -96,6 +100,7 @@ fn run(
     rx: &mpsc::Receiver<Task>,
     stop: &mpsc::Receiver<()>,
     store: &std::path::Path,
+    view_cache: &Arc<super::views::ViewSnapshotCache>,
 ) {
     let install = InstallMethod::current();
     if let Some(platform) = Platform::current() {
@@ -123,6 +128,7 @@ fn run(
                 },
                 stop,
                 store,
+                view_cache,
             ),
             Task::Shutdown => break,
         }

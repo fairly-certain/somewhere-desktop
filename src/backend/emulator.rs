@@ -16,6 +16,7 @@ pub(super) fn start(
     app: &AppHandle<AppState>,
     worker: &mpsc::Sender<BackendCommand>,
     subs: &mut Vec<Arc<Subscription>>,
+    view_cache: &Arc<super::views::ViewSnapshotCache>,
     request: Request,
 ) {
     let target = request.target.clone();
@@ -42,6 +43,7 @@ pub(super) fn start(
             app,
             worker,
             subs,
+            view_cache,
             sw_names::MACHINE_FORWARD_V1.into(),
             target.arguments(),
             format!("Forward ADB for {}", target.machine),

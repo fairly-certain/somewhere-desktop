@@ -47,6 +47,7 @@ impl Worker {
         app: &AppHandle<AppState>,
         worker: &mpsc::Sender<BackendCommand>,
         subs: &mut Vec<Arc<Subscription>>,
+        view_cache: &Arc<super::views::ViewSnapshotCache>,
         request: Request,
     ) {
         self.stop();
@@ -66,6 +67,7 @@ impl Worker {
             app,
             worker,
             subs,
+            view_cache,
             sw_names::MACHINE_FORWARD_V1.into(),
             target.arguments(),
             format!("Stream emulator on {}", target.machine),
