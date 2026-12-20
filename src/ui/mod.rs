@@ -10,6 +10,7 @@ mod devices_screen_drop;
 mod devices_screen_drop_controls;
 mod devices_screen_hud;
 mod devices_screen_input;
+mod devices_screen_input_gestures;
 #[cfg(feature = "screen-benchmark")]
 pub(crate) use devices_screen_input::dispatch_screen_start;
 mod emulator_canvas;

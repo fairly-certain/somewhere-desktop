@@ -107,6 +107,10 @@ pub(crate) struct ScreenViewerState {
     /// Last absolute pointer position (`0..=65535`) synced to the remote host, used to prepend
     /// `MouseAbs` before scroll gestures when needed.
     pub(crate) last_synced_abs: Option<(u16, u16)>,
+    /// `true` while a pinch gesture started in the viewer canvas is active on the host so
+    /// mid-gesture drift into letterbox bars keeps Rune's gesture ownership alive and gate
+    /// close/reopen starts cleanly with a fresh `Began`.
+    pub(crate) pinch_active: bool,
     /// True while the local viewer pointer is inside the fitted video rectangle (`fit_rect`).
     pub(crate) pointer_in_video_rect: bool,
     /// Detects when a physical mouse on the remote host takes over while the viewer pointer is idle.
@@ -177,6 +181,7 @@ impl Default for ScreenViewerState {
             cursor_owner: CursorOwner::EmbeddedInVideo,
             cursor_offset: Live::new([0.0, 0.0]),
             last_synced_abs: None,
+            pinch_active: false,
             pointer_in_video_rect: false,
             host_takeover: HostTakeoverDetector::new(),
             key_translator: KeyTranslator::new(default_keyboard_profile_for_peer_os(None)),
@@ -260,6 +265,7 @@ impl ScreenViewerState {
                 self.last_synced_abs = None;
                 self.key_translator.reset();
             }
+            self.pinch_active = false;
             self.pointer_in_video_rect = false;
             self.host_takeover.reset();
             let _cleared = self.file_drop.clear_hover();
@@ -280,6 +286,7 @@ impl ScreenViewerState {
     pub(crate) fn release_all_ungated(&mut self) {
         self.key_translator.reset();
         self.last_synced_abs = None;
+        self.pinch_active = false;
         if self.active && self.allow_input {
             self.input_sink.release_all_now();
         }
@@ -339,6 +346,7 @@ impl ScreenViewerState {
         self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
         self.last_synced_abs = None;
+        self.pinch_active = false;
         self.pointer_in_video_rect = false;
         self.host_takeover.reset();
         self.key_translator = KeyTranslator::new(profile);
@@ -390,6 +398,7 @@ impl ScreenViewerState {
         self.prediction = cursor::CursorPrediction::default();
         self.cursor_owner = CursorOwner::EmbeddedInVideo;
         self.last_synced_abs = None;
+        self.pinch_active = false;
         self.pointer_in_video_rect = false;
         self.host_takeover.reset();
         self.key_translator.reset();
