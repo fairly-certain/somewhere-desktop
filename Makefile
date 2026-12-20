@@ -4,8 +4,20 @@
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
+DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
+# Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
+# pure local development goals. Stock Rust, empty goals, install/install-dev, codesign,
+# qa-remote, hooks, open, clean, and mixed invocations are left untouched.
+OHM_DEV_GOALS := run build check fmt clippy clippy-live test pins tokens path-deps mobile snap snap-all
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
+ifneq ($(strip $(MAKECMDGOALS)),)
+ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
 export CARGO_BUILD_BUILD_DIR ?= $(HOME)/.cache/ohm-build-dir
+ifeq ($(shell uname -s)-$(shell uname -m),Linux-x86_64)
+export RUSTFLAGS :=
+endif
+endif
+endif
 endif
 ifeq ($(UNAME_S),Linux)
 ifneq ($(wildcard /usr/lib/x86_64-linux-gnu),)
@@ -88,16 +100,16 @@ qa-remote:
 
 install:
 ifeq ($(UNAME_S),Linux)
-	bash scripts/install-linux.sh --no-deps
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --no-deps
 else
-	bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)" --open
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)" --open
 endif
 
 install-dev:
 ifeq ($(UNAME_S),Linux)
-	bash scripts/install-linux.sh --no-deps
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --no-deps
 else
-	bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
 endif
 
 open:

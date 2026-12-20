@@ -170,7 +170,12 @@ if [[ -z "$binary" ]]; then
   fi
   TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/target}"
   echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
-  cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+  if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
+    cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+  else
+    env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+      cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+  fi
   binary="$TARGET_DIR/$TARGET_SUBDIR/$EXE_NAME"
 fi
 [[ -f "$binary" ]] || die "$binary is not a file"

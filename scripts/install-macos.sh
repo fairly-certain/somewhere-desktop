@@ -84,7 +84,12 @@ case "$PROFILE" in
 esac
 
 echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
-cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
+  cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+else
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+fi
 
 BIN_PATH="$DESKTOP_DIR/target/$TARGET_SUBDIR/somewhere-desktop"
 if [[ ! -x "$BIN_PATH" ]]; then
