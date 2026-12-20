@@ -11,10 +11,12 @@ struct LiveScreenSessionView: View {
 
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var session = PluggedInViewerSession()
     @StateObject private var network = NetworkPathObserver()
     @State private var showHud = true
     @State private var status = "Connecting…"
+    @State private var lockdownOutcome: LockdownOutcome?
     @State private var sessionId: String?
     @State private var bundle: URL?
 
@@ -45,11 +47,18 @@ struct LiveScreenSessionView: View {
                 Button(role: .destructive) {
                     session.stop()
                     sessionId = nil
-                    Task { await model.lockdown() }
-                    status = "Locked down"
+                    lockdownOutcome = nil
+                    status = "Viewer stopped · lockdown pending"
+                    Task {
+                        let outcome = await model.lockdown()
+                        lockdownOutcome = outcome
+                        status = outcome.statusText
+                    }
                 } label: {
                     Label("Emergency Seat Lockdown", systemImage: "lock.shield")
+                        .frame(minWidth: 44, minHeight: 44)
                 }
+                .disabled(model.lockdownBusy)
             }
         }
         .sheet(item: $bundle) { url in
@@ -71,9 +80,16 @@ struct LiveScreenSessionView: View {
         .onChange(of: scenePhase) { phase in session.handleScenePhase(phase) }
     }
 
+    private var statusTint: Color {
+        if let outcome = lockdownOutcome {
+            return outcome.isConfirmed ? .green : .red
+        }
+        return session.isRunning ? .green : .orange
+    }
+
     private var statusBar: some View {
         HStack(spacing: 8) {
-            Pill(text: status, tint: session.isRunning ? .green : .orange)
+            Pill(text: status, tint: statusTint)
             if let route = model.route {
                 Pill(text: route.label, tint: .blue)
             }
@@ -82,6 +98,7 @@ struct LiveScreenSessionView: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.85))
         }
+        .animation(reduceMotion ? nil : .default, value: status)
     }
 
     private func start() async {

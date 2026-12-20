@@ -90,6 +90,23 @@ def check_ios(version: str) -> list[str]:
     for name in IOS_SOURCES:
         if not (ios / "Somewhere/Sources" / name).is_file():
             errors.append(f"mobile/ios/Somewhere/Sources/{name}: missing")
+
+    ios_sources = ios / "Somewhere/Sources"
+    live_view = (ios_sources / "LiveScreenSessionView.swift").read_text(encoding="utf-8")
+    mobile_app = (ios_sources / "SomewhereMobileApp.swift").read_text(encoding="utf-8")
+    models = (ios_sources / "SomewhereModels.swift").read_text(encoding="utf-8")
+    if 'status = "Locked down"' in live_view:
+        errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: must not assign 'Locked down' before host confirmation")
+    if 'Viewer stopped · lockdown pending' not in live_view:
+        errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: must show pending state while awaiting lockdown confirmation")
+    if "LockdownOutcome" not in models or 'root["locked"] as? Bool' not in models:
+        errors.append("mobile/ios/Somewhere/Sources/SomewhereModels.swift: must decode explicit boolean 'locked' into LockdownOutcome")
+    if "LockdownOutcome.fromReplyJson" not in mobile_app:
+        errors.append("mobile/ios/Somewhere/Sources/SomewhereMobileApp.swift: lockdown() must settle via LockdownOutcome.fromReplyJson")
+    if "accessibilityReduceMotion" not in live_view:
+        errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: must respect accessibilityReduceMotion")
+    if "minWidth: 44, minHeight: 44" not in live_view:
+        errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: emergency lockdown control must keep >= 44 pt touch target")
     return errors
 
 
@@ -117,6 +134,22 @@ def check_android(version: str) -> list[str]:
     for name in ANDROID_SOURCES:
         if not (src / name).is_file():
             errors.append(f"{(src / name).relative_to(ROOT)}: missing")
+
+    seats_model = (src / "SeatsModel.java").read_text(encoding="utf-8")
+    screen_viewer = (src / "ScreenViewerActivity.java").read_text(encoding="utf-8")
+    main_activity = (src / "MainActivity.java").read_text(encoding="utf-8")
+    if "parseLockdownConfirmed" not in seats_model:
+        errors.append("mobile/android/.../SeatsModel.java: missing parseLockdownConfirmed")
+    for fname, content in [
+        ("ScreenViewerActivity.java", screen_viewer),
+        ("MainActivity.java", main_activity),
+    ]:
+        if "parseLockdownConfirmed" not in content:
+            errors.append(f"mobile/android/.../{fname}: lockdown must confirm boolean 'locked' via SeatsModel.parseLockdownConfirmed")
+        if "setMinHeight(" not in content or "setMinWidth(" not in content:
+            errors.append(f"mobile/android/.../{fname}: buttons must enforce >= 48dp minimum touch targets")
+    if "Viewer stopped · lockdown pending" not in screen_viewer:
+        errors.append("mobile/android/.../ScreenViewerActivity.java: must show pending state while awaiting lockdown confirmation")
     return errors
 
 

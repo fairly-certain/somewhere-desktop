@@ -380,20 +380,35 @@ public final class MainActivity extends Activity {
     }
 
     private void lockdown() {
+        if (remote == null) {
+            statusLine.setTextColor(RED);
+            statusLine.setText("Lockdown unconfirmed: controller unavailable");
+            return;
+        }
         statusLine.setTextColor(AMBER);
-        statusLine.setText("Locking down…");
+        statusLine.setText("Lockdown pending…");
         remote.submit(c -> {
             remote.ensureConnected(c);
             return c.lockdownSeatJson();
         }, (reply, error) -> {
             if (error != null) {
                 statusLine.setTextColor(RED);
-                statusLine.setText("Lockdown failed: " + SomewhereRemote.describe(error));
+                statusLine.setText("Lockdown unconfirmed: " + SomewhereRemote.describe(error));
                 return;
             }
-            statusLine.setTextColor(GREEN);
-            statusLine.setText("Lockdown: " + reply);
-            refresh(false);
+            try {
+                if (SeatsModel.parseLockdownConfirmed(reply)) {
+                    statusLine.setTextColor(GREEN);
+                    statusLine.setText("Lockdown confirmed: " + reply);
+                    refresh(false);
+                } else {
+                    statusLine.setTextColor(RED);
+                    statusLine.setText("Lockdown unconfirmed: host reported locked=false");
+                }
+            } catch (Exception e) {
+                statusLine.setTextColor(RED);
+                statusLine.setText("Lockdown unconfirmed: " + e.getMessage());
+            }
         });
     }
 
@@ -415,6 +430,9 @@ public final class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
+        int minTouch = dp(48);
+        b.setMinHeight(minTouch);
+        b.setMinWidth(minTouch);
         b.setOnClickListener(onClick);
         return b;
     }

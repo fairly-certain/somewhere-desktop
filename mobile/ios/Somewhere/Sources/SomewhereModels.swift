@@ -264,6 +264,53 @@ struct ScreenStart: Sendable {
     }
 }
 
+/// `POST /v1/devices/seat/lockdown` reply: `{ locked, ... }`.
+struct LockdownReply: Equatable, Sendable {
+    let locked: Bool
+    let rawJson: String
+
+    static func decode(_ json: String) throws -> LockdownReply {
+        let root = try JSON.object(json)
+        guard let locked = root["locked"] as? Bool else {
+            throw JSON.Failure.missing("locked")
+        }
+        return LockdownReply(locked: locked, rawJson: json)
+    }
+}
+
+/// Explicit settlement of an Emergency Seat Lockdown request.
+/// Stopping the local viewer never confirms host lockdown until the host replies `locked == true`.
+enum LockdownOutcome: Equatable, Sendable {
+    case confirmed(summary: String)
+    case unconfirmed(reason: String)
+
+    static func fromReplyJson(_ json: String) -> LockdownOutcome {
+        do {
+            let reply = try LockdownReply.decode(json)
+            if reply.locked {
+                return .confirmed(summary: JSON.pretty(json))
+            }
+            return .unconfirmed(reason: "host reported locked=false")
+        } catch {
+            return .unconfirmed(reason: error.localizedDescription)
+        }
+    }
+
+    var isConfirmed: Bool {
+        if case .confirmed = self { return true }
+        return false
+    }
+
+    var statusText: String {
+        switch self {
+        case .confirmed:
+            return "Locked down"
+        case .unconfirmed(let reason):
+            return "Viewer stopped · lockdown unconfirmed (\(reason))"
+        }
+    }
+}
+
 /// Lenient JSON helpers for daemon replies (fields can be added without breaking the app).
 enum JSON {
     enum Failure: LocalizedError {

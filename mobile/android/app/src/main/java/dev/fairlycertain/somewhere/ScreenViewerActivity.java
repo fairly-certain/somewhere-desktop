@@ -240,17 +240,31 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void lockdown() {
-        if (remote == null) {
-            return;
-        }
         session.stop();
         sessionId = null;
-        setStatus("Locking down…", AMBER);
+        if (remote == null) {
+            setStatus("Viewer stopped · lockdown unconfirmed (no host)", RED);
+            return;
+        }
+        setStatus("Viewer stopped · lockdown pending", AMBER);
         remote.submit(c -> {
             remote.ensureConnected(c);
             return c.lockdownSeatJson();
-        }, (reply, error) -> setStatus(error == null ? "Locked down" : "Lockdown failed: "
-                + SomewhereRemote.describe(error), error == null ? GREEN : RED));
+        }, (reply, error) -> {
+            if (error != null) {
+                setStatus("Viewer stopped · lockdown unconfirmed (" + SomewhereRemote.describe(error) + ")", RED);
+                return;
+            }
+            try {
+                if (SeatsModel.parseLockdownConfirmed(reply)) {
+                    setStatus("Locked down", GREEN);
+                } else {
+                    setStatus("Viewer stopped · lockdown unconfirmed (host reported locked=false)", RED);
+                }
+            } catch (Exception e) {
+                setStatus("Viewer stopped · lockdown unconfirmed (" + e.getMessage() + ")", RED);
+            }
+        });
     }
 
     private void sampleStats() {
@@ -384,6 +398,9 @@ public final class ScreenViewerActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
+        int minTouch = Math.round(48 * getResources().getDisplayMetrics().density);
+        b.setMinHeight(minTouch);
+        b.setMinWidth(minTouch);
         b.setOnClickListener(onClick);
         return b;
     }

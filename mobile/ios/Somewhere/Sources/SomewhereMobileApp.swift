@@ -193,17 +193,44 @@ final class AppModel: ObservableObject {
 
     /// Emergency Seat Lockdown: a signed `sw-seat-lockdown-v1` request that closes every session
     /// and revokes every unattended lease on the host. Only the host's local socket clears it.
-    func lockdown() async {
-        guard let remote else { return }
+    @discardableResult
+    func lockdown() async -> LockdownOutcome {
+        guard let remote else {
+            let reason = "controller unavailable"
+            lastError = "Lockdown unconfirmed: \(reason)"
+            return .unconfirmed(reason: reason)
+        }
+        guard pairedHost != nil else {
+            let reason = "no paired host"
+            lastError = "Lockdown unconfirmed: \(reason)"
+            return .unconfirmed(reason: reason)
+        }
         lockdownBusy = true
         defer { lockdownBusy = false }
         do {
-            if route == nil { await connect() }
+            if route == nil {
+                await connect()
+                guard route != nil else {
+                    let reason = lastError ?? "host unreachable"
+                    lastError = "Lockdown unconfirmed: \(reason)"
+                    return .unconfirmed(reason: reason)
+                }
+            }
             let reply = try await remote.run { try $0.lockdownSeatJson() }
+            let outcome = LockdownOutcome.fromReplyJson(reply)
             lockdownSummary = JSON.pretty(reply)
-            await refresh()
+            switch outcome {
+            case .confirmed:
+                lastError = nil
+                await refresh()
+            case .unconfirmed(let reason):
+                lastError = "Lockdown unconfirmed: \(reason)"
+            }
+            return outcome
         } catch {
-            lastError = "Lockdown failed: \(SomewhereRemote.describe(error))"
+            let detail = SomewhereRemote.describe(error)
+            lastError = "Lockdown failed: \(detail)"
+            return .unconfirmed(reason: detail)
         }
     }
 }

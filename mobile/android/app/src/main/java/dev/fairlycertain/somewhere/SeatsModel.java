@@ -173,6 +173,18 @@ final class SeatsModel {
         return new ScreenStart(sessionId, grant.toString(), root.optString("message", null));
     }
 
+    /**
+     * {@code POST /v1/devices/seat/lockdown} reply: requires an explicit boolean
+     * {@code locked: true} before the UI may claim the host is locked down.
+     */
+    static boolean parseLockdownConfirmed(String json) throws JSONException {
+        JSONObject root = new JSONObject(json);
+        if (!root.has("locked") || !(root.get("locked") instanceof Boolean)) {
+            throw new JSONException("the daemon reply has no boolean locked field");
+        }
+        return root.getBoolean("locked");
+    }
+
     /** A readiness-style value that may be a string or an object with {@code state}. */
     private static String label(Object value) {
         if (value instanceof String) {
