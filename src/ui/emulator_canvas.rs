@@ -233,10 +233,10 @@ mod tests {
     }
 
     fn has(rt: &mut Runtime<AppState>, label: &str) -> bool {
-        rt.accessibility_tree()
-            .nodes
-            .iter()
-            .any(|(_, node)| node.label().is_some_and(|s| s.contains(label)))
+        rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label().is_some_and(|s| s.contains(label))
+                || node.value().is_some_and(|s| s.contains(label))
+        })
     }
 
     fn runtime(state: AppState) -> Runtime<AppState> {

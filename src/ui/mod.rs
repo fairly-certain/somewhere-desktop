@@ -1889,7 +1889,7 @@ mod tests {
                     matches!(scene_name, "vpn-form" | "vpn-discover" | "devices-pairing");
                 if is_modal {
                     let has_dialog = tree.nodes.iter().any(|(_, node)| {
-                        node.role() == rune::accesskit::Role::Dialog
+                        node.role() == rune::a11y::Role::Dialog
                             && node.label().is_some_and(|l| !l.trim().is_empty())
                     });
                     assert!(
@@ -1909,8 +1909,7 @@ mod tests {
                         );
                     }
                     let has_main = tree.nodes.iter().any(|(_, node)| {
-                        node.role() == rune::accesskit::Role::Main
-                            && node.label() == Some(active_label)
+                        node.role() == rune::a11y::Role::Main && node.label() == Some(active_label)
                     });
                     assert!(
                         has_main,
@@ -1921,7 +1920,7 @@ mod tests {
                 for (_, node) in &tree.nodes {
                     if matches!(
                         node.role(),
-                        rune::accesskit::Role::Button | rune::accesskit::Role::TextInput
+                        rune::a11y::Role::Button | rune::a11y::Role::TextInput
                     ) {
                         let has_name = node.label().is_some_and(|l| !l.trim().is_empty());
                         assert!(
@@ -1983,7 +1982,7 @@ mod tests {
             assert!(
                 tree.nodes
                     .iter()
-                    .any(|(_, node)| node.role() == rune::accesskit::Role::Button
+                    .any(|(_, node)| node.role() == rune::a11y::Role::Button
                         && node.label() == Some(label)),
                 "missing {label}"
             );

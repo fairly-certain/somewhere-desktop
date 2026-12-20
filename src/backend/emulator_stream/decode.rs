@@ -169,8 +169,9 @@ impl Presenter {
             self.bridge
                 .push_frame(&self.request.surface, &frame)
                 .map_err(io::Error::other)?;
-            if let Decoder::Native(decoder) = &mut self.decoder {
-                decoder.recycle(frame);
+            match &mut self.decoder {
+                Decoder::Native(decoder) => decoder.recycle(frame),
+                Decoder::Avc(avc) => avc.recycle(frame),
             }
         }
         // Count actual surface completions, including a lone frame on an idle phone.

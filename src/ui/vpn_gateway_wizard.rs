@@ -301,7 +301,7 @@ fn wrap_row(gap: f32) -> El {
 }
 
 fn muted_wrap(msg: impl Into<String>, p: Paint) -> El {
-    text(msg)
+    text(msg.into())
         .font(p.k.ty.small)
         .color(p.muted())
         .wrap()

@@ -9,10 +9,42 @@ use plugged_in_media::{
     ColorMatrix, FrameBacking, Nv12Buffer, PixelFormat, VideoFrame, now_monotonic_us,
 };
 
+const BUFFER_POOL_CAPACITY: usize = 4;
+const MAX_DECODE_THREADS: usize = 4;
+
+fn decode_thread_count() -> String {
+    // Keep decoder threading bounded and slice-only so low-delay idle screens flush immediately.
+    std::thread::available_parallelism()
+        .map_or(MAX_DECODE_THREADS, |n| n.get().clamp(1, MAX_DECODE_THREADS))
+        .to_string()
+}
+
+fn take_buffer(
+    spare: &mut Option<Nv12Buffer>,
+    recycled: &Receiver<Nv12Buffer>,
+    width: u32,
+    height: u32,
+    matrix: ColorMatrix,
+) -> Nv12Buffer {
+    spare
+        .take()
+        .or_else(|| recycled.try_recv().ok())
+        .filter(|buf| {
+            buf.width == width
+                && buf.height == height
+                && buf.pixel_format == PixelFormat::Nv12
+                && buf.matrix == matrix
+        })
+        .unwrap_or_else(|| Nv12Buffer::new(width, height, matrix))
+}
+
 pub(super) struct Avc {
+    width: u32,
+    height: u32,
     child: Child,
     input: Option<SyncSender<Vec<u8>>>,
     output: Receiver<VideoFrame>,
+    recycle: SyncSender<Nv12Buffer>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -22,6 +54,7 @@ impl Avc {
         reason = "Avc owns, kills and joins the decoder and both pipe workers"
     )]
     pub(super) fn new(width: u32, height: u32) -> io::Result<Self> {
+        let threads = decode_thread_count();
         let child = Command::new("ffmpeg")
             .args([
                 "-nostdin",
@@ -29,7 +62,9 @@ impl Avc {
                 "error",
                 "-xerror",
                 "-threads",
-                "1",
+                &threads,
+                "-thread_type",
+                "slice",
                 "-flags",
                 "low_delay",
                 "-probesize",
@@ -43,7 +78,7 @@ impl Avc {
                 "-i",
                 "pipe:0",
                 "-an",
-                // FFmpeg 6 otherwise buffers the only frame of an idle screen.
+                // FFmpeg 6+ otherwise buffers the only frame of an idle screen.
                 "-threads",
                 "1",
                 "-flush_packets",
@@ -65,10 +100,14 @@ impl Avc {
             .map_err(|e| io::Error::other(format!("H.264 requires ffmpeg on PATH: {e}")))?;
         let (input, packets) = mpsc::sync_channel::<Vec<u8>>(8);
         let (frames, output) = mpsc::sync_channel(2);
+        let (recycle, recycled) = mpsc::sync_channel(BUFFER_POOL_CAPACITY);
         let mut decoder = Self {
+            width,
+            height,
             child,
             input: Some(input),
             output,
+            recycle,
             workers: Vec::new(),
         };
         let mut stdin = decoder
@@ -99,8 +138,9 @@ impl Avc {
             .workers
             .push(Builder::new().name("avc-output".into()).spawn(move || {
                 let matrix = ColorMatrix::Bt709Video;
+                let mut spare = None;
                 for frame_id in 1..=u32::MAX {
-                    let mut buf = Nv12Buffer::new(width, height, matrix);
+                    let mut buf = take_buffer(&mut spare, &recycled, width, height, matrix);
                     if stdout
                         .read_exact(&mut buf.y_plane)
                         .and_then(|_| stdout.read_exact(&mut buf.uv_plane))
@@ -119,12 +159,28 @@ impl Avc {
                         decode_done_us: now_monotonic_us(),
                         backing: FrameBacking::CpuNv12(buf),
                     };
-                    if let Err(mpsc::TrySendError::Disconnected(_)) = frames.try_send(frame) {
-                        break;
+                    match frames.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(dropped)) => {
+                            if let FrameBacking::CpuNv12(buf) = dropped.backing {
+                                spare = Some(buf);
+                            }
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
                     }
                 }
             })?);
         Ok(decoder)
+    }
+
+    pub(super) fn recycle(&self, frame: VideoFrame) {
+        if let FrameBacking::CpuNv12(buf) = frame.backing
+            && buf.width == self.width
+            && buf.height == self.height
+            && buf.pixel_format == PixelFormat::Nv12
+        {
+            drop(self.recycle.try_send(buf));
+        }
     }
 
     pub(super) fn submit(&self, data: Vec<u8>) -> io::Result<()> {
@@ -163,6 +219,42 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn buffer_pool_reuses_spare_and_recycled_allocations_and_checks_geometry() {
+        let matrix = ColorMatrix::Bt709Video;
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel(BUFFER_POOL_CAPACITY);
+        let mut spare = None;
+
+        // First buffer allocates fresh planes.
+        let first = take_buffer(&mut spare, &recycle_rx, 64, 64, matrix);
+        let y_ptr = first.y_plane.as_ptr();
+        let uv_ptr = first.uv_plane.as_ptr();
+
+        // Returned buffer is reused in place without reallocating.
+        recycle_tx.try_send(first).unwrap();
+        let reused = take_buffer(&mut spare, &recycle_rx, 64, 64, matrix);
+        assert_eq!(reused.y_plane.as_ptr(), y_ptr);
+        assert_eq!(reused.uv_plane.as_ptr(), uv_ptr);
+
+        // Local spare (from a full output channel drop) is preferred over channel recv.
+        let spare_buf = Nv12Buffer::new(64, 64, matrix);
+        let spare_y_ptr = spare_buf.y_plane.as_ptr();
+        spare = Some(spare_buf);
+        recycle_tx.try_send(reused).unwrap();
+        let from_spare = take_buffer(&mut spare, &recycle_rx, 64, 64, matrix);
+        assert_eq!(from_spare.y_plane.as_ptr(), spare_y_ptr);
+
+        // Mismatched geometry is rejected in favour of a correctly sized buffer.
+        let mismatched = Nv12Buffer::new(32, 32, matrix);
+        spare = Some(mismatched);
+        let resized = take_buffer(&mut spare, &recycle_rx, 64, 64, matrix);
+        assert_eq!((resized.width, resized.height), (64, 64));
+
+        // Thread count stays bounded in 1..=MAX_DECODE_THREADS.
+        let parsed: usize = decode_thread_count().parse().unwrap();
+        assert!((1..=MAX_DECODE_THREADS).contains(&parsed));
+    }
+
+    #[test]
     #[ignore = "requires the FFmpeg H.264 runtime"]
     fn decodes_a_single_static_android_frame_without_waiting_for_more_input() {
         // Locally generated black 32x32 Annex-B frame, SPS + PPS + IDR.
@@ -179,5 +271,6 @@ mod tests {
             .push_frame(&rune::NativeSurface::new(), &frame)
             .unwrap();
         assert_eq!((frame.width, frame.height), (32, 32));
+        decoder.recycle(frame);
     }
 }

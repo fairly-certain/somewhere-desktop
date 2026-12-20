@@ -170,7 +170,7 @@ mod tests {
         ];
         let tree = rt.accessibility_tree();
         tree.nodes.iter().find_map(|(_, n)| {
-            (n.role() == rune::accesskit::Role::Button)
+            (n.role() == rune::a11y::Role::Button)
                 .then(|| n.label())
                 .flatten()
                 .filter(|l| labels.contains(l))

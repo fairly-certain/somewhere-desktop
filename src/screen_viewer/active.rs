@@ -192,7 +192,7 @@ impl ActivePinnedViewer {
 
         let presenter = Arc::downgrade(&host);
         // Preserve submitted_at for the generation's presentation ledger.
-        surface_for_observer.set_observer(Arc::new(move |timing| {
+        surface_for_observer.set_completion_observer(Arc::new(move |timing| {
             if let Some(completed) = timing.completed_at
                 && let Ok(id) = u32::try_from(timing.frame_id)
                 && let Some(host) = presenter.upgrade()

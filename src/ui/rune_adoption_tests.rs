@@ -290,7 +290,7 @@ mod regions {
 
 #[cfg(test)]
 mod kit_components {
-    use rune::accesskit::{Role, Toggled};
+    use rune::a11y::{Role, Toggled};
     use rune::{Env, Runtime};
 
     use crate::state::{AppState, MachineDetailTab};
@@ -459,7 +459,7 @@ mod kit_components {
         assert!(rt.find("offline-banner").is_some());
         let tree = rt.accessibility_tree();
         let status = tree.nodes.iter().any(|(_, n)| {
-            n.role() == Role::Status && n.live().is_some_and(|l| l != rune::accesskit::Live::Off)
+            n.role() == Role::Status && n.live().is_some_and(|l| l != rune::a11y::Live::Off)
         });
         assert!(status, "the offline callout is a polite live status");
         rt.click("offline-retry");

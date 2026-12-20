@@ -174,6 +174,10 @@ fn launch(forward: &Forward, app: &AppHandle<AppState>, request: &Request) -> Re
 
 // Preserve partial reads across socket timeouts. Input and asynchronous decoder output
 // must make progress even when the phone is static or a packet arrives in fragments.
+// Keep this short (4 ms instead of 12 ms) so queued controls and decoded frames stay
+// responsive without busy-spinning or violating single-writer socket ownership.
+const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(4);
+
 struct Pump<'a, F> {
     reader: &'a mut TcpStream,
     tick: F,
@@ -237,7 +241,7 @@ impl Connection {
         check_open(request)?;
         socket.set_nodelay(true)?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-        socket.set_read_timeout(Some(Duration::from_millis(12)))?;
+        socket.set_read_timeout(Some(STREAM_READ_TIMEOUT))?;
         let mut websocket = (!raw_tcp).then(ws::State::default);
         let writer = socket.try_clone()?;
         let mut pump = Pump {
