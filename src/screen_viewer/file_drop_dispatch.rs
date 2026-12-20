@@ -267,6 +267,8 @@ fn wait_for_drop_outcome(
             transfer_id,
             total_entries,
             total_bytes,
+            mount_confirmed,
+            mount_label,
             handle,
         } => {
             emit(ScreenFileDropEvent {
@@ -275,6 +277,8 @@ fn wait_for_drop_outcome(
                     transfer_id,
                     total_entries,
                     total_bytes,
+                    mount_confirmed,
+                    mount_label,
                 },
             });
             let reason = match tokio::runtime::Builder::new_current_thread().build() {
@@ -578,9 +582,10 @@ mod tests {
                 .is_some_and(|s| s.starts_with("Sent 1 file ("))
         );
 
-        // Also confirm lazy mount closure event decrements active count and never says "Sent".
+        // Also confirm lazy mount events cover unconfirmed (N-1 host), confirmed default label,
+        // confirmed custom label, and closure decrements active count without saying "Sent".
         let mut drop_state = ScreenFileDropState::default();
-        let mounted = drop_state.apply_event(
+        let unconfirmed = drop_state.apply_event(
             Some(current_id),
             ScreenFileDropEvent {
                 attempt_id: current_id,
@@ -588,11 +593,49 @@ mod tests {
                     transfer_id: 9,
                     total_entries: 1,
                     total_bytes: payload.len() as u64,
+                    mount_confirmed: false,
+                    mount_label: None,
                 },
             },
         );
-        assert!(mounted.is_some_and(|s| s.contains("Sharing 1 file on demand")));
+        assert!(unconfirmed.is_some_and(|s| s.contains("Sharing 1 file on demand")));
         assert_eq!(drop_state.active_lazy_mounts, 1);
+
+        let confirmed_default = drop_state.apply_event(
+            Some(current_id),
+            ScreenFileDropEvent {
+                attempt_id: current_id,
+                kind: ScreenFileDropEventKind::LazyMountActive {
+                    transfer_id: 10,
+                    total_entries: 1,
+                    total_bytes: payload.len() as u64,
+                    mount_confirmed: true,
+                    mount_label: Some("Plugged-In Share".into()),
+                },
+            },
+        );
+        assert!(confirmed_default.is_some_and(|s| {
+            s.starts_with("Mounted 1 file (") && !s.contains("Plugged-In Share")
+        }));
+        assert_eq!(drop_state.active_lazy_mounts, 2);
+
+        let confirmed_custom = drop_state.apply_event(
+            Some(current_id),
+            ScreenFileDropEvent {
+                attempt_id: current_id,
+                kind: ScreenFileDropEventKind::LazyMountActive {
+                    transfer_id: 11,
+                    total_entries: 2,
+                    total_bytes: payload.len() as u64,
+                    mount_confirmed: true,
+                    mount_label: Some("Project Files".into()),
+                },
+            },
+        );
+        assert!(confirmed_custom.is_some_and(|s| {
+            s.starts_with("Mounted 2 files (") && s.ends_with(" (Project Files)")
+        }));
+        assert_eq!(drop_state.active_lazy_mounts, 3);
 
         let closed = drop_state.apply_event(
             Some(current_id),
@@ -612,7 +655,7 @@ mod tests {
             }),
             "closure must never claim transfer success"
         );
-        assert_eq!(drop_state.active_lazy_mounts, 0);
+        assert_eq!(drop_state.active_lazy_mounts, 2);
 
         weak_sink.detach_live();
         drop(handle);

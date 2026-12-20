@@ -47,6 +47,8 @@ pub(crate) enum ScreenFileDropEventKind {
         transfer_id: u64,
         total_entries: usize,
         total_bytes: u64,
+        mount_confirmed: bool,
+        mount_label: Option<String>,
     },
     LazyMountClosed {
         transfer_id: u64,
@@ -164,14 +166,25 @@ impl ScreenFileDropState {
             ScreenFileDropEventKind::LazyMountActive {
                 total_entries,
                 total_bytes,
+                mount_confirmed,
+                mount_label,
                 ..
             } => {
                 self.active_lazy_mounts = self.active_lazy_mounts.saturating_add(1);
-                format!(
-                    "Sharing {} on demand ({})",
-                    file_count_phrase(total_entries),
-                    format_byte_count(total_bytes)
-                )
+                let entries = file_count_phrase(total_entries);
+                let bytes = format_byte_count(total_bytes);
+                if mount_confirmed {
+                    let trimmed_label = mount_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|label| !label.is_empty() && *label != "Plugged-In Share");
+                    match trimmed_label {
+                        Some(label) => format!("Mounted {entries} ({bytes}) ({label})"),
+                        None => format!("Mounted {entries} ({bytes})"),
+                    }
+                } else {
+                    format!("Sharing {entries} on demand ({bytes})")
+                }
             }
             ScreenFileDropEventKind::LazyMountClosed { reason, .. } => {
                 self.active_lazy_mounts = self.active_lazy_mounts.saturating_sub(1);
@@ -529,11 +542,64 @@ mod tests {
                     transfer_id: 2,
                     total_entries: 1,
                     total_bytes: 512,
+                    mount_confirmed: false,
+                    mount_label: None,
                 },
             },
         );
         assert_eq!(lazy.as_deref(), Some("Sharing 1 file on demand (512 B)"));
         assert_eq!(ds.active_lazy_mounts, 1);
+
+        let mounted_default = ds.apply_event(
+            Some(10),
+            ScreenFileDropEvent {
+                attempt_id: 10,
+                kind: ScreenFileDropEventKind::LazyMountActive {
+                    transfer_id: 3,
+                    total_entries: 2,
+                    total_bytes: 2048,
+                    mount_confirmed: true,
+                    mount_label: Some("Plugged-In Share".into()),
+                },
+            },
+        );
+        assert_eq!(mounted_default.as_deref(), Some("Mounted 2 files (2.0 KB)"));
+        assert_eq!(ds.active_lazy_mounts, 2);
+
+        let mounted_empty = ds.apply_event(
+            Some(10),
+            ScreenFileDropEvent {
+                attempt_id: 10,
+                kind: ScreenFileDropEventKind::LazyMountActive {
+                    transfer_id: 4,
+                    total_entries: 1,
+                    total_bytes: 1024,
+                    mount_confirmed: true,
+                    mount_label: Some("   ".into()),
+                },
+            },
+        );
+        assert_eq!(mounted_empty.as_deref(), Some("Mounted 1 file (1.0 KB)"));
+        assert_eq!(ds.active_lazy_mounts, 3);
+
+        let mounted_custom = ds.apply_event(
+            Some(10),
+            ScreenFileDropEvent {
+                attempt_id: 10,
+                kind: ScreenFileDropEventKind::LazyMountActive {
+                    transfer_id: 5,
+                    total_entries: 3,
+                    total_bytes: 4096,
+                    mount_confirmed: true,
+                    mount_label: Some("Design Assets".into()),
+                },
+            },
+        );
+        assert_eq!(
+            mounted_custom.as_deref(),
+            Some("Mounted 3 files (4.0 KB) (Design Assets)")
+        );
+        assert_eq!(ds.active_lazy_mounts, 4);
 
         let closed = ds.apply_event(
             Some(10),
@@ -546,7 +612,7 @@ mod tests {
             },
         );
         assert_eq!(closed.as_deref(), Some("On-demand share closed (revoked)"));
-        assert_eq!(ds.active_lazy_mounts, 0);
+        assert_eq!(ds.active_lazy_mounts, 3);
 
         assert_eq!(
             ds.apply_event(
