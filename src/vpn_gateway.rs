@@ -3,7 +3,9 @@
 
 use rune::TextEdit;
 use serde_json::Value;
-use sw_client_core::{OperationRecord, ViewPage};
+use sw_client_core::OperationRecord;
+#[cfg(test)]
+use sw_client_core::ViewPage;
 
 use crate::state::AppState;
 use crate::vpn_gateway_setup::{
@@ -85,6 +87,26 @@ impl Default for VpnGatewaySplitDnsState {
 }
 
 impl VpnGatewaySplitDnsState {
+    /// Returns true when the server-projected gateway fields match `other`.
+    #[must_use]
+    pub(crate) fn projected_eq(&self, other: &Self) -> bool {
+        self.loaded == other.loaded
+            && self.placement == other.placement
+            && self.healthy == other.healthy
+            && self.active_gateway_ip == other.active_gateway_ip
+            && self.active_gateway_online == other.active_gateway_online
+            && self.stale_domains == other.stale_domains
+            && self.findings == other.findings
+            && self.bridge_running == other.bridge_running
+            && self.bridge_tailnet_ip == other.bridge_tailnet_ip
+            && self.bridge_auth_url == other.bridge_auth_url
+            && self.bridge_error == other.bridge_error
+            && self.oauth_test == other.oauth_test
+            && self.target_ip_input.text == other.target_ip_input.text
+            && self.oauth_binding_input.text == other.oauth_binding_input.text
+            && self.show_advanced == other.show_advanced
+    }
+
     #[must_use]
     pub(crate) fn placement_label(&self) -> &str {
         GATEWAY_PLACEMENTS
@@ -296,9 +318,18 @@ fn decode_pack_object(obj: &Value) -> Option<VpnPackItem> {
 }
 
 /// Decodes the optional `kind: "gateway_split_dns"` row from a `vpn` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_vpn_gateway_split_dns(page: &ViewPage) -> Option<VpnGatewaySplitDnsState> {
     let root: Value = serde_json::from_str(&page.body).ok()?;
+    decode_vpn_gateway_split_dns_from_value(&root)
+}
+
+/// Decodes the optional `kind: "gateway_split_dns"` row from an already-parsed `vpn` JSON document.
+#[must_use]
+pub(crate) fn decode_vpn_gateway_split_dns_from_value(
+    root: &Value,
+) -> Option<VpnGatewaySplitDnsState> {
     let rows = root.get("rows")?.as_array()?;
     let row = rows.iter().find(|r| {
         r.get("current")
@@ -311,11 +342,18 @@ pub(crate) fn decode_vpn_gateway_split_dns(page: &ViewPage) -> Option<VpnGateway
 }
 
 /// Decodes all `kind: "vpn_pack:<bundle>"` rows from a `vpn` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_vpn_packs(page: &ViewPage) -> Vec<VpnPackItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_vpn_packs_from_value(&root)
+}
+
+/// Decodes all `kind: "vpn_pack:<bundle>"` rows from an already-parsed `vpn` JSON document.
+#[must_use]
+pub(crate) fn decode_vpn_packs_from_value(root: &Value) -> Vec<VpnPackItem> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };

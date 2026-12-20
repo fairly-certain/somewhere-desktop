@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use rune::TextEdit;
 use serde_json::Value;
-use sw_client_core::{OperationRecord, ViewPage};
+use sw_client_core::OperationRecord;
+#[cfg(test)]
+use sw_client_core::ViewPage;
 
 /// Canonical capability names re-exported from `sw-names`.
 pub(crate) const CAP_SECRETS_PROVIDERS_OBSERVE: &str = sw_names::SECRETS_PROVIDERS_OBSERVE_V1;
@@ -255,11 +257,18 @@ fn decode_item_meta(v: &Value) -> Option<SecretItemMetaRow> {
 }
 
 /// Decodes a `secrets_providers` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_secret_providers(page: &ViewPage) -> Vec<SecretProviderItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_secret_providers_from_value(&root)
+}
+
+/// Decodes a `secrets_providers` View payload from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_secret_providers_from_value(root: &Value) -> Vec<SecretProviderItem> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -272,11 +281,18 @@ pub(crate) fn decode_secret_providers(page: &ViewPage) -> Vec<SecretProviderItem
 }
 
 /// Decodes a `secrets_bindings` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_secret_bindings(page: &ViewPage) -> Vec<SecretBindingItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_secret_bindings_from_value(&root)
+}
+
+/// Decodes a `secrets_bindings` View payload from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_secret_bindings_from_value(root: &Value) -> Vec<SecretBindingItem> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };

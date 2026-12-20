@@ -9,11 +9,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rune::AppHandle;
-use sw_client_core::{Core, CoreError, Outcome, ViewPage};
+#[cfg(test)]
+use sw_client_core::ViewPage;
+use sw_client_core::{Core, CoreError, Outcome};
 
 use super::updates_actions::{SubmitCx, UpdateCommand, submit};
 use super::updates_worker::UpdateWorker;
-use crate::backend::{apply_view_page, push_notice, views};
+use crate::backend::{apply_view_page_cached, push_notice, views};
 use crate::state::AppState;
 use crate::updates::{
     Presence, UPDATES_VIEW, client_id_path, load_or_create_client_id, presence_input,
@@ -27,6 +29,7 @@ pub(super) struct HandleCx<'a> {
     pub(super) op_subs: &'a mut Vec<Arc<sw_client_core::Subscription>>,
     pub(super) store_path: &'a str,
     pub(super) updater: &'a UpdateWorker,
+    pub(super) view_cache: &'a Arc<views::ViewSnapshotCache>,
 }
 
 /// Runs one [`UpdateCommand`] on the worker thread (staging and the coupled flow are handed
@@ -39,6 +42,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
         op_subs,
         store_path,
         updater,
+        view_cache,
     } = cx;
     match cmd {
         UpdateCommand::StageDesktopUpdate(update) => return updater.stage(update),
@@ -69,6 +73,10 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
     match cmd {
         UpdateCommand::RefreshUpdateClient => {
             let (info, client_id) = read_client(&core, Path::new(store_path));
+            if let Some(ref info) = info {
+                view_cache.sync_scope(Some(&info.id), core.context().as_deref());
+                view_cache.invalidate_views(&["daemon"]);
+            }
             app.update(move |s, _| {
                 if let Some(info) = info {
                     s.daemon_info = Some(info);
@@ -81,7 +89,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                     Err(_) => {}
                 }
             });
-            refresh(&core, app);
+            refresh(&core, app, view_cache);
         }
         UpdateCommand::RegisterUpdateClient(client_id) => match register(&core, &client_id) {
             Ok(op) => {
@@ -93,13 +101,14 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                         app,
                         worker_tx,
                         op_subs,
+                        view_cache,
                     },
                     sw_names::UPDATES_CLIENT_REGISTER_V1,
                     "Enable restart notices".into(),
                     None,
                     op,
                 );
-                refresh(&core, app);
+                refresh(&core, app, view_cache);
             }
             Err(presence) => app.update(move |s, _| s.updates.presence = presence),
         },
@@ -110,7 +119,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                 Ok(()) => push_notice(app, "Checking for updates…".into(), false),
                 Err(msg) => push_notice(app, msg, true),
             }
-            refresh(&core, app);
+            refresh(&core, app, view_cache);
         }
         UpdateCommand::StartCoupledHostAndDesktopUpdate {
             request_id,
@@ -140,19 +149,40 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                 app,
                 worker_tx,
                 op_subs,
+                view_cache,
             };
             if submit(&other, &mut sub_cx) {
-                refresh(&core, app);
+                refresh(&core, app, view_cache);
             }
         }
     }
 }
 
 /// Folds a complete `updates` View page into the state, toasting a newly raised reload request.
+#[cfg(test)]
 pub(crate) fn apply_page(s: &mut AppState, page: &ViewPage) {
     if s.updates.apply_page(page) != Ok(true) {
         return;
     }
+    toast_reload_request(s);
+}
+
+/// Folds a pre-decoded `updates` View snapshot into state; returns `true` when state changed.
+pub(crate) fn apply_decoded_page(
+    s: &mut AppState,
+    decoded: Result<crate::updates::DecodedUpdatesPage, String>,
+) -> bool {
+    let Ok(decoded) = decoded else {
+        return false;
+    };
+    let (changed, raised) = s.updates.apply_decoded_page(decoded);
+    if raised {
+        toast_reload_request(s);
+    }
+    changed
+}
+
+fn toast_reload_request(s: &mut AppState) {
     let target = s
         .updates
         .reload
@@ -234,9 +264,13 @@ pub(super) fn check_channel(core: &Core, channel: Option<&str>) -> Result<(), St
 }
 
 /// Re-reads every page of the `updates` View. An older `swd` without it is skipped silently.
-pub(super) fn refresh(core: &Core, app: &AppHandle<AppState>) {
+pub(super) fn refresh(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: &Arc<views::ViewSnapshotCache>,
+) {
     if let Ok(page) = views::read_full_view(core, UPDATES_VIEW, None) {
-        apply_view_page(app, UPDATES_VIEW, None, page);
+        apply_view_page_cached(app, UPDATES_VIEW, None, page, view_cache);
     }
 }
 

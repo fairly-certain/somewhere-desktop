@@ -94,32 +94,53 @@ impl UpdatesState {
     /// reload request for this desktop. Older out-of-order pages for the same daemon epoch and
     /// pages that do not decode leave the state unchanged.
     pub(crate) fn apply_page(&mut self, page: &ViewPage) -> Result<bool, String> {
-        let parsed_cursor = page.cursor.as_deref().and_then(parse_cursor_seq);
+        let decoded = decode_updates_page(page)?;
+        Ok(self.apply_decoded_page(decoded).1)
+    }
+
+    /// Folds a pre-decoded `updates` View snapshot off the UI thread.
+    /// Returns `(state_changed, newly_raised_reload)`.
+    pub(crate) fn apply_decoded_page(&mut self, decoded: DecodedUpdatesPage) -> (bool, bool) {
+        let parsed_cursor = decoded.cursor;
         if let (Some((cur_epoch, cur_seq)), Some((new_epoch, new_seq))) =
             (&self.last_cursor, &parsed_cursor)
             && cur_epoch == new_epoch
             && *new_seq < *cur_seq
         {
-            return Ok(false);
+            return (false, false);
         }
-        let snapshot =
-            UpdatesConvergenceSnapshot::from_view_page(page).map_err(|e| e.to_string())?;
+        let mut changed = false;
         // The daemon keeps presence in memory. A network reconnect preserves it,
         // but a different daemon or a host restart needs a fresh opt-in.
-        if !page.cached
+        if !decoded.cached
             && let (Some((previous, _)), Some((current, _))) = (&self.last_cursor, &parsed_cursor)
             && previous != current
         {
+            if self.presence != Presence::Unregistered
+                || self.reload.is_some()
+                || self.last_toasted_reload.is_some()
+            {
+                changed = true;
+            }
             self.presence = Presence::Unregistered;
             self.reload = None;
             self.last_toasted_reload = None;
         }
-        if parsed_cursor.is_some() {
+        if parsed_cursor.is_some() && self.last_cursor != parsed_cursor {
             self.last_cursor = parsed_cursor;
+            changed = true;
         }
-        self.snapshot = snapshot;
-        self.loaded = true;
-        match decode_pending_privileged(page) {
+        if self.snapshot != decoded.snapshot {
+            self.snapshot = decoded.snapshot;
+            changed = true;
+        }
+        if !self.loaded {
+            self.loaded = true;
+            changed = true;
+        }
+        let prev_priv = self.pending_privileged.clone();
+        let prev_op_priv = self.op_pending_privileged.clone();
+        match decoded.pending_privileged {
             Some(Some(cmd)) => self.pending_privileged = Some(cmd),
             Some(None) => {
                 self.op_pending_privileged = None;
@@ -127,7 +148,15 @@ impl UpdatesState {
             }
             None => self.pending_privileged = self.op_pending_privileged.clone(),
         }
-        Ok(self.refresh_reload())
+        if self.pending_privileged != prev_priv || self.op_pending_privileged != prev_op_priv {
+            changed = true;
+        }
+        let prev_reload = self.reload.clone();
+        let raised = self.refresh_reload();
+        if self.reload != prev_reload || raised {
+            changed = true;
+        }
+        (changed, raised)
     }
 
     /// Applies `pending_privileged` extracted from a settled `host.upgrade.v1` or
@@ -318,10 +347,30 @@ fn fixture_body() -> Value {
     ]})
 }
 
+/// Pre-decoded `updates` View snapshot (parsed off the UI thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecodedUpdatesPage {
+    pub(crate) cursor: Option<(String, u64)>,
+    pub(crate) cached: bool,
+    pub(crate) snapshot: UpdatesConvergenceSnapshot,
+    pub(crate) pending_privileged: Option<Option<String>>,
+}
+
+/// Decodes one complete `updates` View page off the UI thread.
+pub(crate) fn decode_updates_page(page: &ViewPage) -> Result<DecodedUpdatesPage, String> {
+    let snapshot = UpdatesConvergenceSnapshot::from_view_page(page).map_err(|e| e.to_string())?;
+    let body: Value = serde_json::from_str(&page.body).map_err(|e| e.to_string())?;
+    Ok(DecodedUpdatesPage {
+        cursor: page.cursor.as_deref().and_then(parse_cursor_seq),
+        cached: page.cached,
+        snapshot,
+        pending_privileged: decode_pending_privileged_from_value(&body),
+    })
+}
+
 /// Reads `pending_privileged` from the host release row when explicitly present (`Some(Some(cmd))`
 /// for true, `Some(None)` for explicit false, `None` when the row omits the field).
-fn decode_pending_privileged(page: &ViewPage) -> Option<Option<String>> {
-    let body: Value = serde_json::from_str(&page.body).ok()?;
+fn decode_pending_privileged_from_value(body: &Value) -> Option<Option<String>> {
     let host = body.get("rows")?.as_array()?.iter().rev().find_map(|row| {
         let cur = row.get("current").unwrap_or(row);
         (cur.get("kind").and_then(Value::as_str) == Some("release")).then_some(cur)

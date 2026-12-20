@@ -136,6 +136,26 @@ pub(crate) fn format_count(count: u64, singular: &str, plural: &str) -> String {
     }
 }
 
+/// Rounds a finite RTT value (ms) to tenths using the same convention as [`format_rtt_ms`].
+#[must_use]
+pub(crate) fn quantise_rtt_tenths(rtt_ms: f64) -> Option<i64> {
+    rtt_ms.is_finite().then(|| (rtt_ms * 10.0).round() as i64)
+}
+
+/// Formats round-trip latency in milliseconds from [`quantise_rtt_tenths`] so displayed
+/// text and `TelemetryDigest` equality agree on every halfway value (e.g. `2.25` vs `2.26`).
+#[must_use]
+pub(crate) fn format_rtt_ms(rtt_ms: f64) -> String {
+    quantise_rtt_tenths(rtt_ms).map_or_else(
+        || "—".into(),
+        |tenths| {
+            let sign = if tenths < 0 { "-" } else { "" };
+            let abs = tenths.unsigned_abs();
+            format!("{sign}{}.{} ms", abs / 10, abs % 10)
+        },
+    )
+}
+
 /// Formats a byte count with binary units (`"512 B"`, `"1.5 MiB"`).
 #[must_use]
 pub(crate) fn format_bytes(bytes: u64) -> String {

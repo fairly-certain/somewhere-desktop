@@ -409,11 +409,10 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
     } else {
         "—".into()
     };
-    let rtt_value = if let Some(rtt) = receiver.and_then(|h| h.control_rtt_ms).or(sv.rtt_ms) {
-        format!("{rtt:.3} ms")
-    } else {
-        "—".into()
-    };
+    let rtt_value = receiver
+        .and_then(|h| h.control_rtt_ms)
+        .or(sv.rtt_ms)
+        .map_or_else(|| "—".into(), crate::format::format_rtt_ms);
 
     let zero_copy_badge = if sv.attempt.is_some()
         && receiver.is_none_or(|h| h.session_submitted.unwrap_or_default() == 0)

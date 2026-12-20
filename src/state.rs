@@ -55,6 +55,11 @@ pub(crate) struct AppState {
     pub(crate) daemon_status: DaemonStatus,
     pub(crate) daemon_info: Option<DaemonInfoView>,
     pub(crate) initial_load_pending: bool,
+    pub(crate) initial_machines_loaded: bool,
+    pub(crate) initial_providers_loaded: bool,
+    pub(crate) machines_age_observed_at: Option<std::time::Instant>,
+    pub(crate) vpn_age_observed_at: Option<std::time::Instant>,
+    pub(crate) daemon_age_observed_at: Option<std::time::Instant>,
     pub(crate) refreshing: bool,
     pub(crate) last_error: Option<String>,
     pub(crate) last_error_detail: Option<String>,
@@ -166,6 +171,11 @@ impl Default for AppState {
             daemon_status: DaemonStatus::Reconnecting,
             daemon_info: None,
             initial_load_pending: false,
+            initial_machines_loaded: false,
+            initial_providers_loaded: false,
+            machines_age_observed_at: None,
+            vpn_age_observed_at: None,
+            daemon_age_observed_at: None,
             refreshing: false,
             last_error: None,
             last_error_detail: None,
@@ -517,13 +527,6 @@ impl AppState {
     #[must_use]
     pub(crate) fn pending_code_decision(&self) -> Option<&DecisionItem> {
         self.decisions.iter().find(|d| d.is_code_entry())
-    }
-
-    #[must_use]
-    pub(crate) fn cached_age_ms(&self) -> u64 {
-        self.machines_age_ms
-            .max(self.vpn_age_ms)
-            .max(self.daemon_info.as_ref().map_or(0, |d| d.age_ms))
     }
 
     /// Submits a typed Intent to `forged` via `forge-client-core`.

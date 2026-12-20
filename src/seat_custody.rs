@@ -452,6 +452,35 @@ pub(crate) struct LockdownState {
 }
 
 /// All custody state the Devices pane renders.
+/// Pre-decoded `GET /v1/devices/seat/list` snapshot (parsed off the UI thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecodedSeatList {
+    pub(crate) grants: BTreeMap<String, DeviceGrant>,
+    pub(crate) locked: Option<bool>,
+}
+
+/// Parses `GET /v1/devices/seat/list` off the UI thread.
+pub(crate) fn decode_seat_list_json(raw: &str) -> Result<DecodedSeatList, String> {
+    let v: Value =
+        serde_json::from_str(raw).map_err(|e| format!("Could not read device permissions: {e}"))?;
+    let mut grants: BTreeMap<String, DeviceGrant> = BTreeMap::new();
+    if let Some(rows) = v.get("grants").and_then(Value::as_array) {
+        // swd lists newest first. Show an active grant ahead of revoked history.
+        for (principal, grant) in rows.iter().filter_map(DeviceGrant::from_list_row) {
+            if grants.get(&principal).is_none_or(|current| {
+                current.status == GrantStatus::Revoked && grant.status != GrantStatus::Revoked
+            }) {
+                let _previous = grants.insert(principal, grant);
+            }
+        }
+    }
+    let locked = v
+        .get("locked")
+        .or_else(|| v.get("locked_down"))
+        .and_then(Value::as_bool);
+    Ok(DecodedSeatList { grants, locked })
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeatCustodyState {
     pub(crate) source_mode: SourceMode,
@@ -503,28 +532,26 @@ impl SeatCustodyState {
 
     /// Fold a `GET /v1/devices/seat/list` answer: the host's grants and lockdown flag.
     pub(crate) fn apply_seat_list_json(&mut self, raw: &str) -> Result<(), String> {
-        let v: Value = serde_json::from_str(raw)
-            .map_err(|e| format!("Could not read device permissions: {e}"))?;
-        self.grants.clear();
-        if let Some(rows) = v.get("grants").and_then(Value::as_array) {
-            // swd lists newest first. Show an active grant ahead of revoked history.
-            for (principal, grant) in rows.iter().filter_map(DeviceGrant::from_list_row) {
-                if self.grants.get(&principal).is_none_or(|current| {
-                    current.status == GrantStatus::Revoked && grant.status != GrantStatus::Revoked
-                }) {
-                    let _previous = self.grants.insert(principal, grant);
-                }
-            }
+        let decoded = decode_seat_list_json(raw)?;
+        let _ = self.apply_seat_list_decoded(decoded);
+        Ok(())
+    }
+
+    /// Applies pre-decoded `GET /v1/devices/seat/list` state and returns `true` only when
+    /// grants or lockdown state actually changed.
+    pub(crate) fn apply_seat_list_decoded(&mut self, decoded: DecodedSeatList) -> bool {
+        let mut changed = self.grants != decoded.grants;
+        if changed {
+            self.grants = decoded.grants;
         }
         if !self.lockdown.busy
-            && let Some(locked) = v
-                .get("locked")
-                .or_else(|| v.get("locked_down"))
-                .and_then(Value::as_bool)
+            && let Some(locked) = decoded.locked
+            && self.lockdown.locked != locked
         {
             self.lockdown.locked = locked;
+            changed = true;
         }
-        Ok(())
+        changed
     }
 
     /// Mark lockdown as in flight (`< 1 s` budget on the host).

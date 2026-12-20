@@ -1,9 +1,36 @@
 //! Track visible viewer changes so unchanged stats ticks can skip a rebuild.
 
-use super::{LinkRoute, ScreenViewerState, receiver};
+use super::{LinkRoute, ScreenViewerPhase, ScreenViewerState, receiver};
+use crate::nav::Section;
+use crate::state::AppState;
+
+impl AppState {
+    /// True when the viewer's telemetry strip or diagnostics panel is currently mounted.
+    /// Returns `false` off the Devices section or while live native fullscreen owns the window.
+    #[must_use]
+    pub(crate) fn telemetry_chrome_visible(&self) -> bool {
+        if self.section != Section::Devices {
+            return false;
+        }
+        let sv = &self.devices.screen_viewer;
+        let immersive_live = sv.capture.in_native_fullscreen
+            && sv.active
+            && !sv.connecting
+            && sv.first_visible_frame_presented()
+            && sv.error.is_none()
+            && matches!(sv.effective_phase(), ScreenViewerPhase::Live)
+            && !self
+                .devices
+                .active_screen_session
+                .as_ref()
+                .is_some_and(|sess| sess.role == "host");
+        !immersive_live
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WaterfallReceiverDigest {
+    gpu_confirmed: u64,
     session_submitted: Option<u64>,
     fec_recovered: Option<u64>,
     decode_thousandths: Option<i64>,
@@ -25,8 +52,7 @@ pub(crate) struct TelemetryDigest {
     sampled: bool,
     fps_rounded: Option<i64>,
     bitrate_tenths: Option<i64>,
-    rtt_thousandths: Option<i64>,
-    gpu_confirmed: u64,
+    rtt_tenths: Option<i64>,
     drops_total: Option<u64>,
     needs_keyframe: Option<bool>,
     renderer_pending: bool,
@@ -38,6 +64,8 @@ pub(crate) struct TelemetryDigest {
     waterfall_samples: usize,
     waterfall_receiver: Option<WaterfallReceiverDigest>,
 }
+
+use crate::format::quantise_rtt_tenths;
 
 impl ScreenViewerState {
     fn compute_telemetry_digest(
@@ -52,13 +80,10 @@ impl ScreenViewerState {
         let bitrate_tenths = (sampled || self.bitrate_mbps > 0.0)
             .then(|| quantise(self.bitrate_mbps, 10.0))
             .flatten();
-        let rtt_thousandths = receiver
+        let rtt_tenths = receiver
             .and_then(|h| h.control_rtt_ms)
             .or(self.rtt_ms)
-            .and_then(|v| quantise(v, 1000.0));
-        let gpu_confirmed = receiver
-            .map(|h| h.gpu_confirmed)
-            .unwrap_or(self.frames_rendered);
+            .and_then(quantise_rtt_tenths);
         let renderer_pending = self.attempt.is_some()
             && receiver.is_none_or(|h| h.session_submitted.unwrap_or_default() == 0);
         let waterfall_receiver = self
@@ -68,6 +93,7 @@ impl ScreenViewerState {
                 receiver.map(|h| {
                     let d = h.drops;
                     WaterfallReceiverDigest {
+                        gpu_confirmed: h.gpu_confirmed,
                         session_submitted: h.session_submitted,
                         fec_recovered: h.fec_recovered,
                         decode_thousandths: h
@@ -99,8 +125,7 @@ impl ScreenViewerState {
             sampled,
             fps_rounded,
             bitrate_tenths,
-            rtt_thousandths,
-            gpu_confirmed,
+            rtt_tenths,
             drops_total: receiver.map(|h| h.drops.total),
             needs_keyframe: receiver.and_then(|h| h.needs_keyframe),
             renderer_pending,
@@ -132,5 +157,67 @@ impl ScreenViewerState {
             self.telemetry_digest = Some(next);
         }
         changed
+    }
+
+    /// Evaluates telemetry rebuild eligibility for one stats tick. When telemetry chrome is
+    /// hidden, clears the cached digest so returning to visible and seeing any real change
+    /// (`A -> hidden B -> visible B -> A`) can never be suppressed.
+    pub(crate) fn on_stats_telemetry_check(
+        &mut self,
+        visible: bool,
+        receiver: Option<receiver::ReceiverHealth>,
+        waterfall_stored: bool,
+    ) -> bool {
+        if visible {
+            self.should_rebuild_telemetry(receiver, waterfall_stored)
+        } else {
+            self.telemetry_digest = None;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_telemetry_never_suppresses_next_real_metric_change() {
+        let mut sv = ScreenViewerState {
+            rtt_ms: Some(10.0),
+            ..ScreenViewerState::default()
+        };
+        // Visible A -> rebuilds and records A.
+        assert!(sv.on_stats_telemetry_check(true, None, false));
+        // Unchanged visible A -> skips rebuild.
+        assert!(!sv.on_stats_telemetry_check(true, None, false));
+
+        // Hidden B -> skips rebuild and clears digest.
+        sv.rtt_ms = Some(25.0);
+        assert!(!sv.on_stats_telemetry_check(false, None, false));
+        assert!(sv.telemetry_digest.is_none());
+
+        // Visible B -> rebuilds and records B.
+        assert!(sv.on_stats_telemetry_check(true, None, false));
+
+        // Returning to A -> MUST rebuild (not suppressed as stale A == A).
+        sv.rtt_ms = Some(10.0);
+        assert!(sv.on_stats_telemetry_check(true, None, false));
+    }
+
+    #[test]
+    fn rtt_rounding_matches_display_formatting_at_halfway_values() {
+        use crate::format::format_rtt_ms;
+
+        assert_eq!(quantise_rtt_tenths(2.25), Some(23));
+        assert_eq!(format_rtt_ms(2.25), "2.3 ms");
+        assert_eq!(quantise_rtt_tenths(2.26), Some(23));
+        assert_eq!(format_rtt_ms(2.26), "2.3 ms");
+        assert_eq!(quantise_rtt_tenths(2.35), Some(24));
+        assert_eq!(format_rtt_ms(2.35), "2.4 ms");
+        assert_eq!(quantise_rtt_tenths(0.0), Some(0));
+        assert_eq!(format_rtt_ms(-0.0), "0.0 ms");
+        assert_eq!(quantise_rtt_tenths(f64::NAN), None);
+        assert_eq!(format_rtt_ms(f64::NAN), "—");
     }
 }

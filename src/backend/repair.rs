@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rune::AppHandle;
 use sw_client_core::{Core, CoreConfig};
 
-use crate::backend::{BackendCommand, probe_and_refresh, push_notice};
+use crate::backend::{BackendCommand, probe_and_refresh_cached, push_notice, views};
 use crate::host_config::{
     HostConfigValues, SavedApprovalRule, enable_local_runtime_toml, load_host_config_dir,
     resolve_config_dir, save_host_config_toml, write_saved_approvals,
@@ -220,6 +220,7 @@ pub(crate) fn enable_local_runtime_from_worker(
     app: &AppHandle<AppState>,
     kind: &str,
     worker_tx: &std::sync::mpsc::Sender<BackendCommand>,
+    view_cache: &Arc<views::ViewSnapshotCache>,
 ) {
     let dir = resolve_config_dir();
     let path = dir.join("config.toml");
@@ -243,7 +244,7 @@ pub(crate) fn enable_local_runtime_from_worker(
             "config.toml already declares a compute backend or [[instances]]; preserved existing configuration and refreshing daemon…".into(),
             false,
         );
-        probe_and_refresh(core, app);
+        probe_and_refresh_cached(core, app, view_cache);
         return;
     }
     match core.give_way() {

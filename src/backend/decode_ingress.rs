@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use sw_client_core::{OperationRecord, ViewPage};
+use sw_client_core::OperationRecord;
+#[cfg(test)]
+use sw_client_core::ViewPage;
 
 use crate::ingress::{
     IngressEndpointRow, IngressGrantRow, IngressPersonaBinding, IngressPersonaSpec,
@@ -55,11 +57,18 @@ pub(crate) struct IngressOperationUpdate {
 }
 
 /// Decodes the `endpoints` View into sorted `IngressEndpointRow` items.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_endpoints(page: &ViewPage) -> Vec<IngressEndpointRow> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_endpoints_from_value(&root)
+}
+
+/// Decodes the `endpoints` View from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_endpoints_from_value(root: &Value) -> Vec<IngressEndpointRow> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -119,11 +128,18 @@ pub(crate) fn decode_endpoints(page: &ViewPage) -> Vec<IngressEndpointRow> {
 }
 
 /// Decodes the `shares` View into active HTTPS shares sorted by expiry.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_shares(page: &ViewPage) -> Vec<IngressShareRow> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_shares_from_value(&root)
+}
+
+/// Decodes the `shares` View from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_shares_from_value(root: &Value) -> Vec<IngressShareRow> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -173,11 +189,18 @@ pub(crate) fn decode_shares(page: &ViewPage) -> Vec<IngressShareRow> {
 }
 
 /// Decodes the `grants` View into active scoped agent browser grants sorted by expiry.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_grants(page: &ViewPage) -> Vec<IngressGrantRow> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_grants_from_value(&root)
+}
+
+/// Decodes the `grants` View from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_grants_from_value(root: &Value) -> Vec<IngressGrantRow> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -228,11 +251,18 @@ pub(crate) fn decode_grants(page: &ViewPage) -> Vec<IngressGrantRow> {
 }
 
 /// Decodes the `personas` View into active machine dev SSO persona bindings.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_personas(page: &ViewPage) -> Vec<IngressPersonaBinding> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_personas_from_value(&root)
+}
+
+/// Decodes the `personas` View from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_personas_from_value(root: &Value) -> Vec<IngressPersonaBinding> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -278,11 +308,18 @@ pub(crate) fn decode_personas(page: &ViewPage) -> Vec<IngressPersonaBinding> {
 
 /// Decodes the `peers` View into structured `PeerSummary` rows (daemon ULID -> friendly
 /// `display_name` / short host label, `self`, and `reachable`), skipping revoked/quarantined peers.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_peers(page: &ViewPage) -> Vec<PeerSummary> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_peers_from_value(&root)
+}
+
+/// Decodes the `peers` View from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_peers_from_value(root: &Value) -> Vec<PeerSummary> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -363,11 +400,18 @@ pub(crate) fn peer_reachable_map(peers: &[PeerSummary]) -> BTreeMap<String, bool
 
 /// Decodes the `peers` View into an authority/node-alias -> normalized DNS label lookup table
 /// for Phase 2 cross-peer `<machine>.<peer>.sw.localhost` projection.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_peer_labels(page: &ViewPage) -> BTreeMap<String, String> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return BTreeMap::new();
     };
+    decode_peer_labels_from_value(&root)
+}
+
+/// Decodes peer DNS labels from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_peer_labels_from_value(root: &Value) -> BTreeMap<String, String> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return BTreeMap::new();
     };

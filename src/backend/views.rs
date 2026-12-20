@@ -6,6 +6,7 @@
 //! `coverage` entries so federated Views never silently truncate.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rune::AppHandle;
@@ -64,6 +65,284 @@ pub(crate) fn trigger_auxiliary_observes(core: &Arc<Core>) {
     ));
 }
 
+/// Metadata preserved from a single or merged View snapshot without retaining raw JSON text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewPageMeta {
+    pub(crate) name: String,
+    pub(crate) cursor: Option<String>,
+    pub(crate) fold: Option<String>,
+    pub(crate) continuation: Option<String>,
+    pub(crate) cached: bool,
+    pub(crate) age_ms: u64,
+}
+
+/// A single or multi-page View parsed ONCE into a `serde_json::Value`, avoiding
+/// re-serialisation (`base.to_string()`) and redundant UI-thread re-parsing.
+#[derive(Debug, Clone)]
+pub(crate) struct MergedViewPage {
+    pub(crate) meta: ViewPageMeta,
+    pub(crate) body_hash: u64,
+    pub(crate) value: Value,
+    /// Present only for single-page reads so callers like `sw-client-core`'s
+    /// `UpdatesSnapshot::from_view_page` can borrow the wire body without re-serialising.
+    pub(crate) raw_body: Option<String>,
+}
+
+impl MergedViewPage {
+    pub(crate) fn from_single(page: ViewPage) -> Self {
+        let body_hash = hash_str(&page.body);
+        let value = serde_json::from_str::<Value>(&page.body).unwrap_or_else(|_| json!({}));
+        Self {
+            meta: ViewPageMeta {
+                name: page.name,
+                cursor: page.cursor,
+                fold: page.fold,
+                continuation: page.continuation,
+                cached: page.cached,
+                age_ms: page.age_ms,
+            },
+            body_hash,
+            value,
+            raw_body: Some(page.body),
+        }
+    }
+
+    pub(crate) fn to_view_page(&self) -> ViewPage {
+        ViewPage {
+            name: self.meta.name.clone(),
+            body: self
+                .raw_body
+                .clone()
+                .unwrap_or_else(|| self.value.to_string()),
+            cursor: self.meta.cursor.clone(),
+            fold: self.meta.fold.clone(),
+            continuation: self.meta.continuation.clone(),
+            cached: self.meta.cached,
+            age_ms: self.meta.age_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ViewCacheKey {
+    view_name: String,
+    subject: Option<String>,
+    instance: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedViewSig {
+    cursor: Option<String>,
+    fold: Option<String>,
+    body_hash: u64,
+    cached: bool,
+    /// Whole-second age bucket for cached offline views so `offline_banner` updates as age grows.
+    cached_age_secs: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct ViewCacheEntry {
+    applied_gen: u64,
+    applied_sig: Option<CachedViewSig>,
+    applied_live_cursor: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct ViewCacheState {
+    epoch: u64,
+    next_gen: u64,
+    entries: HashMap<ViewCacheKey, ViewCacheEntry>,
+    /// Per-view invalidation fences so even outstanding first claims without an existing entry
+    /// (or with non-default subjects/instances) are rejected.
+    view_fences: HashMap<String, u64>,
+    /// Global fence for `invalidate_all_except(keep_view)`.
+    except_fence: Option<(String, u64)>,
+    scope: Option<(Option<String>, Option<String>)>,
+}
+
+fn parse_live_cursor(meta: &ViewPageMeta) -> Option<u64> {
+    if meta.cached {
+        return None;
+    }
+    meta.cursor.as_deref()?.parse::<u64>().ok()
+}
+
+/// Generation-stamped token issued before decoding a View snapshot and verified inside
+/// `app.update_if` so concurrent producers can never let an older snapshot overwrite a newer one.
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotClaim {
+    key: ViewCacheKey,
+    sig: CachedViewSig,
+    live_cursor: Option<u64>,
+    epoch: u64,
+    generation: u64,
+}
+
+/// Deduplicates and orders View snapshots across `probe_and_refresh`, SSE listeners, and
+/// operation refreshes. Signatures are committed only when a generation actually wins inside
+/// `app.update_if`, so UI state and cache never disagree.
+#[derive(Debug, Default)]
+pub(crate) struct ViewSnapshotCache {
+    state: Mutex<ViewCacheState>,
+}
+
+impl ViewSnapshotCache {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ViewCacheState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns a generation-stamped [`SnapshotClaim`] unless this exact signature is already
+    /// committed on the UI. Call [`Self::try_commit`] inside `app.update_if` before applying.
+    pub(crate) fn claim(
+        &self,
+        view_name: &str,
+        subject: Option<&str>,
+        instance: Option<&str>,
+        meta: &ViewPageMeta,
+        body_hash: u64,
+    ) -> Option<SnapshotClaim> {
+        let key = ViewCacheKey {
+            view_name: view_name.to_owned(),
+            subject: subject.map(str::to_owned),
+            instance: instance.map(str::to_owned),
+        };
+        let sig = CachedViewSig {
+            cursor: meta.cursor.clone(),
+            fold: meta.fold.clone(),
+            body_hash,
+            cached: meta.cached,
+            cached_age_secs: meta.cached.then_some(meta.age_ms / 1000),
+        };
+        let live_cursor = parse_live_cursor(meta);
+        let mut state = self.lock_state();
+        if let Some(entry) = state.entries.get(&key) {
+            if let (Some(inc), Some(app)) = (live_cursor, entry.applied_live_cursor)
+                && inc < app
+            {
+                return None;
+            }
+            if entry.applied_sig.as_ref() == Some(&sig) {
+                // Fence any older in-flight claim (e.g. pending B) now that A is confirmed current.
+                state.next_gen = state.next_gen.wrapping_add(1);
+                let fence = state.next_gen;
+                if let Some(entry_mut) = state.entries.get_mut(&key) {
+                    entry_mut.applied_gen = fence;
+                }
+                return None;
+            }
+        }
+        state.next_gen = state.next_gen.wrapping_add(1);
+        let generation = state.next_gen;
+        Some(SnapshotClaim {
+            key,
+            sig,
+            live_cursor,
+            epoch: state.epoch,
+            generation,
+        })
+    }
+
+    /// Attempts to commit `claim` inside `app.update_if`. Returns `false` if the cache was
+    /// cleared/invalidated or a newer generation or live cursor has already won for this view.
+    pub(crate) fn try_commit(&self, claim: &SnapshotClaim) -> bool {
+        let mut state = self.lock_state();
+        if state.epoch != claim.epoch {
+            return false;
+        }
+        if state
+            .view_fences
+            .get(&claim.key.view_name)
+            .is_some_and(|&fence| claim.generation <= fence)
+        {
+            return false;
+        }
+        if let Some((ref keep_view, fence)) = state.except_fence
+            && claim.key.view_name != *keep_view
+            && claim.generation <= fence
+        {
+            return false;
+        }
+        let entry = state.entries.entry(claim.key.clone()).or_default();
+        if claim.generation <= entry.applied_gen {
+            return false;
+        }
+        if let (Some(inc), Some(app)) = (claim.live_cursor, entry.applied_live_cursor)
+            && inc < app
+        {
+            return false;
+        }
+        entry.applied_gen = claim.generation;
+        entry.applied_sig = Some(claim.sig.clone());
+        entry.applied_live_cursor = claim.live_cursor;
+        true
+    }
+
+    /// Invalidates cached signatures and fences already-in-flight claims (including first claims
+    /// with no committed entry yet) whenever operation results mutate projected UI state.
+    pub(crate) fn invalidate_views(&self, view_names: &[&str]) {
+        if view_names.is_empty() {
+            return;
+        }
+        let mut state = self.lock_state();
+        state.next_gen = state.next_gen.wrapping_add(1);
+        let fence = state.next_gen;
+        for &view_name in view_names {
+            state.view_fences.insert(view_name.to_owned(), fence);
+            for (key, entry) in &mut state.entries {
+                if key.view_name == view_name {
+                    entry.applied_gen = fence;
+                    entry.applied_sig = None;
+                    entry.applied_live_cursor = None;
+                }
+            }
+        }
+    }
+
+    /// Invalidates all views except `keep_view` (used when the active context switches).
+    pub(crate) fn invalidate_all_except(&self, keep_view: &str) {
+        let mut state = self.lock_state();
+        state.next_gen = state.next_gen.wrapping_add(1);
+        let fence = state.next_gen;
+        state.except_fence = Some((keep_view.to_owned(), fence));
+        for (key, entry) in &mut state.entries {
+            if key.view_name != keep_view {
+                entry.applied_gen = fence;
+                entry.applied_sig = None;
+                entry.applied_live_cursor = None;
+            }
+        }
+    }
+
+    /// Clears cached view signatures whenever the active daemon identity or context changes.
+    pub(crate) fn sync_scope(&self, daemon_id: Option<&str>, context: Option<&str>) {
+        let next = Some((daemon_id.map(str::to_owned), context.map(str::to_owned)));
+        let mut state = self.lock_state();
+        if state.scope.is_some() && state.scope != next {
+            state.epoch = state.epoch.wrapping_add(1);
+            state.entries.clear();
+            state.view_fences.clear();
+            state.except_fence = None;
+        }
+        state.scope = next;
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.lock_state();
+        state.epoch = state.epoch.wrapping_add(1);
+        state.entries.clear();
+        state.view_fences.clear();
+        state.except_fence = None;
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Keeps all `LIVE_VIEW_NAMES` subscriptions active, pruning any subscription ended by an
 /// older daemon (such as `updates` before an upgrade) and re-subscribing it on reconnect.
 pub(crate) fn attach_view_subs(
@@ -71,6 +350,7 @@ pub(crate) fn attach_view_subs(
     app: &AppHandle<AppState>,
     worker_tx: &mpsc::Sender<BackendCommand>,
     view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
+    view_cache: &Arc<ViewSnapshotCache>,
 ) {
     view_subs.retain(|(_, sub)| sub.is_active());
     let first_attach = view_subs.is_empty();
@@ -83,6 +363,7 @@ pub(crate) fn attach_view_subs(
             core: core.clone(),
             app: app.clone(),
             worker_tx: worker_tx.clone(),
+            view_cache: Arc::clone(view_cache),
             refresh_guard: Mutex::new(()),
         });
         view_subs.push((view_name, core.subscribe(view_name.into(), None, listener)));
@@ -99,6 +380,37 @@ pub(crate) fn read_full_view(
     subject: Option<&str>,
 ) -> Result<ViewPage, Box<CoreError>> {
     read_full_view_paged(core, view_name, subject, None, None)
+}
+
+/// Reads and merges all pages of `view_name` into a single parsed `MergedViewPage`
+/// without re-serialising multi-page JSON payloads.
+pub(crate) fn read_full_view_merged(
+    core: &Core,
+    view_name: &str,
+    subject: Option<&str>,
+) -> Result<MergedViewPage, Box<CoreError>> {
+    for attempt in 0..=MAX_CURSOR_RESTARTS {
+        let first = fetch_single_page(core, view_name, subject, None, None, None)?;
+        let first_cached = first.cached;
+        let (merged, moved) =
+            collect_remaining_pages_merged(core, view_name, subject, first, None, None)?;
+        if !moved {
+            return Ok(merged);
+        }
+        if attempt == MAX_CURSOR_RESTARTS {
+            if !first_cached {
+                return Err(Box::new(CoreError::Protocol {
+                    detail: format!(
+                        "view {view_name} cursor moved across {MAX_CURSOR_RESTARTS} restart(s); refusing truncated partial snapshot"
+                    ),
+                }));
+            }
+            return Ok(merged);
+        }
+    }
+    Err(Box::new(CoreError::Protocol {
+        detail: format!("view {view_name} pagination exhausted without a consistent snapshot"),
+    }))
 }
 
 /// Reads all pages of `view_name` with an optional row/byte page budget, merging rows and coverage.
@@ -154,6 +466,7 @@ pub(crate) fn read_full_view_paged(
 ///
 /// On live snapshots, returns `Err` if continuation pagination fails or exhausts restarts so the
 /// caller skips applying a truncated partial page.
+#[cfg(test)]
 pub(crate) fn complete_view_page(
     core: &Core,
     view_name: &str,
@@ -168,6 +481,31 @@ pub(crate) fn complete_view_page(
         collect_remaining_pages(core, view_name, subject, first_page, None, None)?;
     if moved {
         match read_full_view(core, view_name, subject) {
+            Ok(full) => Ok(full),
+            Err(err) if !first_cached => Err(err),
+            Err(_) => Ok(merged),
+        }
+    } else {
+        Ok(merged)
+    }
+}
+
+/// Completes a `ViewPage` delivered by `StreamListener::on_snapshot` into a single parsed
+/// `MergedViewPage` without re-serialising multi-page JSON payloads.
+pub(crate) fn complete_view_page_merged(
+    core: &Core,
+    view_name: &str,
+    subject: Option<&str>,
+    first_page: ViewPage,
+) -> Result<MergedViewPage, Box<CoreError>> {
+    if first_page.continuation.is_none() {
+        return Ok(MergedViewPage::from_single(first_page));
+    }
+    let first_cached = first_page.cached;
+    let (merged, moved) =
+        collect_remaining_pages_merged(core, view_name, subject, first_page, None, None)?;
+    if moved {
+        match read_full_view_merged(core, view_name, subject) {
             Ok(full) => Ok(full),
             Err(err) if !first_cached => Err(err),
             Err(_) => Ok(merged),
@@ -195,15 +533,34 @@ fn fetch_single_page(
             .view_of(view_name.to_owned(), subj.to_owned(), cursor, rows, bytes)
             .map_err(Box::new),
         None if supports_all_contexts(view_name) => {
-            let mut args = HashMap::new();
-            args.insert("all_contexts".to_owned(), "1".to_owned());
-            match core.view_with(view_name.to_owned(), args, cursor.clone(), rows, bytes) {
-                Ok(page) => Ok(page),
-                // Graceful fallback when talking to an older swd that rejects `all_contexts`.
-                Err(CoreError::Refused { .. }) => core
-                    .view(view_name.to_owned(), cursor, rows, bytes)
-                    .map_err(Box::new),
-                Err(err) => Err(Box::new(err)),
+            if core.all_contexts() {
+                // Match `core.subscribe` by relying on `X-Sw-All-Contexts: 1` so explicit reads
+                // and subscriptions share the exact `::all_contexts` offline SQLite cache key.
+                match core.view(view_name.to_owned(), cursor.clone(), rows, bytes) {
+                    Ok(page) => Ok(page),
+                    // Older swd refusing `X-Sw-All-Contexts`: pass explicit `context=` so
+                    // `sw-client-core` suppresses the `X-Sw-All-Contexts` header on fallback.
+                    Err(CoreError::Refused { .. }) => {
+                        let mut args = HashMap::new();
+                        args.insert(
+                            "context".to_owned(),
+                            core.context().unwrap_or_else(|| "default".to_owned()),
+                        );
+                        core.view_with(view_name.to_owned(), args, cursor, rows, bytes)
+                            .map_err(Box::new)
+                    }
+                    Err(err) => Err(Box::new(err)),
+                }
+            } else {
+                let mut args = HashMap::new();
+                args.insert("all_contexts".to_owned(), "1".to_owned());
+                match core.view_with(view_name.to_owned(), args, cursor.clone(), rows, bytes) {
+                    Ok(page) => Ok(page),
+                    Err(CoreError::Refused { .. }) => core
+                        .view(view_name.to_owned(), cursor, rows, bytes)
+                        .map_err(Box::new),
+                    Err(err) => Err(Box::new(err)),
+                }
             }
         }
         None => core
@@ -212,16 +569,32 @@ fn fetch_single_page(
     }
 }
 
-fn collect_remaining_pages(
+fn has_uncontinued_live_omissions(value: &Value) -> bool {
+    value
+        .get("omissions")
+        .and_then(|o| o.get("rows"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0
+}
+
+fn collect_remaining_pages_merged(
     core: &Core,
     view_name: &str,
     subject: Option<&str>,
     first: ViewPage,
     rows_per_page: Option<u32>,
     bytes_per_page: Option<u32>,
-) -> Result<(ViewPage, bool), Box<CoreError>> {
+) -> Result<(MergedViewPage, bool), Box<CoreError>> {
     if first.continuation.is_none() {
-        return Ok((first, false));
+        let first_cached = first.cached;
+        let merged = MergedViewPage::from_single(first);
+        if !first_cached && has_uncontinued_live_omissions(&merged.value) {
+            return Err(Box::new(CoreError::Protocol {
+                detail: format!("view {view_name} omitted rows without a continuation cursor"),
+            }));
+        }
+        return Ok((merged, false));
     }
     let expected_cursor = first.cursor.clone();
     let expected_fold = first.fold.clone();
@@ -232,10 +605,30 @@ fn collect_remaining_pages(
     let mut cursor_moved = false;
 
     while let Some(cursor) = next_cursor.take() {
-        if pages.len() >= MAX_VIEW_PAGES
-            || cursor.is_empty()
-            || !seen_cursors.insert(cursor.clone())
-        {
+        if pages.len() >= MAX_VIEW_PAGES {
+            if !first_cached {
+                return Err(Box::new(CoreError::Protocol {
+                    detail: format!(
+                        "view {view_name} exceeded {MAX_VIEW_PAGES}-page limit with continuation remaining"
+                    ),
+                }));
+            }
+            break;
+        }
+        if cursor.is_empty() {
+            if !first_cached {
+                return Err(Box::new(CoreError::Protocol {
+                    detail: format!("view {view_name} returned empty continuation cursor"),
+                }));
+            }
+            break;
+        }
+        if !seen_cursors.insert(cursor.clone()) {
+            if !first_cached {
+                return Err(Box::new(CoreError::Protocol {
+                    detail: format!("view {view_name} repeated continuation cursor {cursor:?}"),
+                }));
+            }
             break;
         }
         let page = match fetch_single_page(
@@ -265,15 +658,53 @@ fn collect_remaining_pages(
             break;
         }
         let empty_rows = page_row_count(&page) == 0;
-        next_cursor = if empty_rows {
-            None
+        if empty_rows && page.continuation.is_some() {
+            if !first_cached {
+                return Err(Box::new(CoreError::Protocol {
+                    detail: format!(
+                        "view {view_name} returned empty continuation page while more pages remain"
+                    ),
+                }));
+            }
+            next_cursor = None;
         } else {
-            page.continuation.clone()
-        };
+            next_cursor = page.continuation.clone();
+        }
+        if !first_cached
+            && next_cursor.is_none()
+            && serde_json::from_str::<Value>(&page.body)
+                .ok()
+                .is_some_and(|v| has_uncontinued_live_omissions(&v))
+        {
+            return Err(Box::new(CoreError::Protocol {
+                detail: format!(
+                    "view {view_name} continuation page omitted rows without a continuation cursor"
+                ),
+            }));
+        }
         pages.push(page);
     }
 
-    Ok((merge_view_pages(pages), cursor_moved))
+    Ok((merge_view_values(pages), cursor_moved))
+}
+
+fn collect_remaining_pages(
+    core: &Core,
+    view_name: &str,
+    subject: Option<&str>,
+    first: ViewPage,
+    rows_per_page: Option<u32>,
+    bytes_per_page: Option<u32>,
+) -> Result<(ViewPage, bool), Box<CoreError>> {
+    let (merged, moved) = collect_remaining_pages_merged(
+        core,
+        view_name,
+        subject,
+        first,
+        rows_per_page,
+        bytes_per_page,
+    )?;
+    Ok((merged.to_view_page(), moved))
 }
 
 fn page_row_count(page: &ViewPage) -> usize {
@@ -283,55 +714,85 @@ fn page_row_count(page: &ViewPage) -> usize {
         .unwrap_or(0)
 }
 
-/// Merges a sequence of `ViewPage`s from one View projection into a single combined `ViewPage`.
+/// Merges a sequence of `ViewPage`s into a single `MergedViewPage`, parsing each page ONCE
+/// and never re-serialising multi-page JSON back to a `String`.
 #[must_use]
-pub(crate) fn merge_view_pages(pages: Vec<ViewPage>) -> ViewPage {
+pub(crate) fn merge_view_values(pages: Vec<ViewPage>) -> MergedViewPage {
     if pages.len() <= 1 {
-        return pages.into_iter().next().unwrap_or(ViewPage {
-            name: String::new(),
-            body: "{}".into(),
-            cursor: None,
-            fold: None,
-            continuation: None,
-            cached: false,
-            age_ms: 0,
-        });
+        return pages
+            .into_iter()
+            .next()
+            .map(MergedViewPage::from_single)
+            .unwrap_or_else(|| MergedViewPage {
+                meta: ViewPageMeta {
+                    name: String::new(),
+                    cursor: None,
+                    fold: None,
+                    continuation: None,
+                    cached: false,
+                    age_ms: 0,
+                },
+                body_hash: hash_str("{}"),
+                value: json!({}),
+                raw_body: Some("{}".into()),
+            });
     }
 
     let cached = pages.iter().any(|p| p.cached);
     let age_ms = pages.iter().map(|p| p.age_ms).max().unwrap_or(0);
     let final_continuation = pages.last().and_then(|p| p.continuation.clone());
-    let name = pages[0].name.clone();
-    let cursor = pages[0].cursor.clone();
-    let fold = pages[0].fold.clone();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for p in &pages {
+        p.body.hash(&mut hasher);
+        0xffu8.hash(&mut hasher);
+    }
+    let body_hash = hasher.finish();
 
-    let mut base = serde_json::from_str::<Value>(&pages[0].body).unwrap_or_else(|_| json!({}));
+    let mut pages_iter = pages.into_iter();
+    let first = pages_iter.next().unwrap_or(ViewPage {
+        name: String::new(),
+        body: "{}".into(),
+        cursor: None,
+        fold: None,
+        continuation: None,
+        cached: false,
+        age_ms: 0,
+    });
+    let name = first.name;
+    let cursor = first.cursor;
+    let fold = first.fold;
+
+    let mut base = serde_json::from_str::<Value>(&first.body).unwrap_or_else(|_| json!({}));
     let mut all_rows: Vec<Value> = Vec::new();
     let mut all_coverage: Vec<Value> = Vec::new();
     let mut seen_coverage: BTreeSet<String> = BTreeSet::new();
     let mut all_contradictions: Vec<Value> = Vec::new();
     let mut last_omissions: Option<Value> = None;
 
-    for page in &pages {
-        let Ok(val) = serde_json::from_str::<Value>(&page.body) else {
-            continue;
-        };
-        if let Some(rows) = val.get("rows").and_then(Value::as_array) {
-            all_rows.extend(rows.iter().cloned());
+    let mut absorb = |val: &mut Value| {
+        if let Some(rows) = val.get_mut("rows").and_then(Value::as_array_mut) {
+            all_rows.append(rows);
         }
-        if let Some(cov) = val.get("coverage").and_then(Value::as_array) {
-            for entry in cov {
+        if let Some(cov) = val.get_mut("coverage").and_then(Value::as_array_mut) {
+            for entry in cov.drain(..) {
                 let dedup_key = entry.to_string();
                 if seen_coverage.insert(dedup_key) {
-                    all_coverage.push(entry.clone());
+                    all_coverage.push(entry);
                 }
             }
         }
-        if let Some(contra) = val.get("contradictions").and_then(Value::as_array) {
-            all_contradictions.extend(contra.iter().cloned());
+        if let Some(contra) = val.get_mut("contradictions").and_then(Value::as_array_mut) {
+            all_contradictions.append(contra);
         }
-        if let Some(om) = val.get("omissions") {
-            last_omissions = Some(om.clone());
+        if let Some(om) = val.get_mut("omissions").map(Value::take) {
+            last_omissions = Some(om);
+        }
+    };
+
+    absorb(&mut base);
+    for page in pages_iter {
+        if let Ok(mut val) = serde_json::from_str::<Value>(&page.body) {
+            absorb(&mut val);
         }
     }
 
@@ -350,14 +811,18 @@ pub(crate) fn merge_view_pages(pages: Vec<ViewPage>) -> ViewPage {
         }
     }
 
-    ViewPage {
-        name,
-        body: base.to_string(),
-        cursor,
-        fold,
-        continuation: final_continuation,
-        cached,
-        age_ms,
+    MergedViewPage {
+        meta: ViewPageMeta {
+            name,
+            cursor,
+            fold,
+            continuation: final_continuation,
+            cached,
+            age_ms,
+        },
+        body_hash,
+        value: base,
+        raw_body: None,
     }
 }
 
@@ -769,5 +1234,139 @@ mod tests {
             matches!(*err, CoreError::Unreachable { .. }),
             "expected Unreachable error on dropped page 2, got {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test unix socket server returns deterministic malformed pagination frames and is joined before exit"
+    )]
+    fn complete_view_page_merged_rejects_repeated_cursor_empty_continuation_and_page_cap() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::Builder::new()
+            .prefix("sw-pagerr-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let sock = dir.path().join("mock.sock");
+        let store = dir.path().join("desktop-core.db");
+        let listener = UnixListener::bind(&sock).expect("bind mock socket");
+        // mode 0 = repeated cursor; mode 1 = empty continuation page; mode 2 = endless distinct cursors.
+        let mode = Arc::new(AtomicUsize::new(0));
+        let page_seq = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let m = mode.clone();
+        let seq = page_seq.clone();
+        let st = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("views-pagination-error-mock".into())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if st.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut client) = incoming else { break };
+                    let mut reader = BufReader::new(&client);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).unwrap_or(0) == 0
+                            || hdr == "\r\n"
+                            || hdr == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+                    let n = seq.fetch_add(1, Ordering::AcqRel);
+                    let (rows, next_cont) = match m.load(Ordering::Acquire) {
+                        0 => (vec![json!({"key": "r2", "current": {}})], "cur-repeat".to_owned()),
+                        1 => (Vec::<Value>::new(), "cur-after-empty".to_owned()),
+                        _ => (vec![json!({"key": format!("r{n}"), "current": {}})], format!("cur-{n}")),
+                    };
+                    let body = json!({
+                        "contract_version": 9,
+                        "view": "providers",
+                        "cursor": "dmn_01linux:1:100",
+                        "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000099",
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 1 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": rows,
+                        "omissions": { "rows": 1, "continuation": next_cont }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(client.write_all(resp.as_bytes()));
+                }
+            })
+            .expect("spawn mock server");
+
+        let cfg = make_core_config(sock.display().to_string(), &store);
+        let core = Core::new(cfg).expect("open core");
+
+        let make_first = |cont: &str| ViewPage {
+            name: "providers".into(),
+            body: json!({
+                "contract_version": 9,
+                "view": "providers",
+                "cursor": "dmn_01linux:1:100",
+                "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000099",
+                "rows": [{"key": "r1", "current": {}}],
+                "omissions": { "rows": 1, "continuation": cont }
+            })
+            .to_string(),
+            cursor: Some("dmn_01linux:1:100".into()),
+            fold: Some(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000099".into(),
+            ),
+            continuation: Some(cont.into()),
+            cached: false,
+            age_ms: 0,
+        };
+
+        // 1) Repeated continuation cursor must return Protocol error.
+        mode.store(0, Ordering::Release);
+        let err = complete_view_page_merged(&core, "providers", None, make_first("cur-repeat"))
+            .expect_err("repeated cursor must fail");
+        assert!(
+            matches!(*err, CoreError::Protocol { ref detail } if detail.contains("repeated")),
+            "expected repeated cursor Protocol error, got {err:?}"
+        );
+
+        // 2) Empty continuation page while continuation remains must return Protocol error.
+        mode.store(1, Ordering::Release);
+        let err = complete_view_page_merged(&core, "providers", None, make_first("cur-empty"))
+            .expect_err("empty continuation page must fail");
+        assert!(
+            matches!(*err, CoreError::Protocol { ref detail } if detail.contains("empty continuation")),
+            "expected empty continuation Protocol error, got {err:?}"
+        );
+
+        // 3) Hitting MAX_VIEW_PAGES with remaining continuation must return Protocol error.
+        mode.store(2, Ordering::Release);
+        page_seq.store(1, Ordering::Release);
+        let err = complete_view_page_merged(&core, "providers", None, make_first("cur-start"))
+            .expect_err("page-cap truncation must fail");
+        assert!(
+            matches!(*err, CoreError::Protocol { ref detail } if detail.contains("page limit")),
+            "expected page-limit Protocol error, got {err:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(std::os::unix::net::UnixStream::connect(&sock));
+        handle.join().expect("join mock server");
     }
 }

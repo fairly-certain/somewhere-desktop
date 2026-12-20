@@ -5,10 +5,13 @@
 
 use serde::Deserialize as _;
 use serde_json::Value;
-use sw_client_core::{OperationRecord, ViewPage};
+#[cfg(test)]
+use sw_client_core::ViewPage;
+
+pub(crate) use super::decode_op::{decode_operation_details, decode_output_line};
 
 use crate::model::{
-    DaemonInfoView, DecisionInteraction, DecisionItem, InteractionKindView, IssueItem, LogLine,
+    DaemonInfoView, DecisionInteraction, DecisionItem, InteractionKindView, IssueItem,
     MachineCoverageWarning, MachineEmulatorInfo, MachineEndpointInfo, MachineInfo, ProviderItem,
     ReadinessFix, ReadinessStep,
 };
@@ -46,9 +49,20 @@ fn i64_at(val: &Value, path: &[&str]) -> Option<i64> {
 }
 
 /// Decodes a `daemon` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_daemon(page: &ViewPage) -> Option<DaemonInfoView> {
     let root: Value = serde_json::from_str(&page.body).ok()?;
+    decode_daemon_from_value(&root, page.cached, page.age_ms)
+}
+
+/// Decodes a `daemon` View payload from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_daemon_from_value(
+    root: &Value,
+    cached: bool,
+    age_ms: u64,
+) -> Option<DaemonInfoView> {
     let row = root.get("rows")?.as_array()?.first()?;
     let current = row.get("current")?;
     Some(DaemonInfoView {
@@ -61,8 +75,8 @@ pub(crate) fn decode_daemon(page: &ViewPage) -> Option<DaemonInfoView> {
         api_max: u64_at(current, &["api", "max"])
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(8),
-        cached: page.cached,
-        age_ms: page.age_ms,
+        cached,
+        age_ms,
     })
 }
 
@@ -116,11 +130,18 @@ fn decode_emulator(value: &Value) -> Option<MachineEmulatorInfo> {
 }
 
 /// Decodes a `machines` View page into sorted `MachineInfo` rows.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_machines(page: &ViewPage) -> Vec<MachineInfo> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_machines_from_value(&root)
+}
+
+/// Decodes a `machines` View payload from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_machines_from_value(root: &Value) -> Vec<MachineInfo> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -239,11 +260,18 @@ pub(crate) fn decode_machines(page: &ViewPage) -> Vec<MachineInfo> {
 }
 
 /// Decodes stale or unavailable `coverage[]` warnings from a `machines` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_machines_coverage(page: &ViewPage) -> Vec<MachineCoverageWarning> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_machines_coverage_from_value(&root)
+}
+
+/// Decodes stale or unavailable `coverage[]` warnings from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_machines_coverage_from_value(root: &Value) -> Vec<MachineCoverageWarning> {
     let Some(entries) = root.get("coverage").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -273,11 +301,18 @@ pub(crate) fn decode_machines_coverage(page: &ViewPage) -> Vec<MachineCoverageWa
 }
 
 /// Decodes a `decisions` View page, sorted by deadline (most urgent first).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_decisions(page: &ViewPage) -> Vec<DecisionItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_decisions_from_value(&root)
+}
+
+/// Decodes a `decisions` View payload from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_decisions_from_value(root: &Value) -> Vec<DecisionItem> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -337,11 +372,18 @@ pub(crate) fn decode_decisions(page: &ViewPage) -> Vec<DecisionItem> {
 }
 
 /// Decodes a `readiness` View page (`subject=vpn|machine|daemon`).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_readiness(page: &ViewPage) -> Vec<ReadinessStep> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_readiness_from_value(&root)
+}
+
+/// Decodes a `readiness` View payload from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_readiness_from_value(root: &Value) -> Vec<ReadinessStep> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -416,11 +458,18 @@ fn format_data_locality(current: &Value) -> Option<String> {
 }
 
 /// Decodes a `providers` View page, preserving federated owner, source, reachability, and locality.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_providers(page: &ViewPage) -> Vec<ProviderItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_providers_from_value(&root)
+}
+
+/// Decodes a `providers` View payload from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_providers_from_value(root: &Value) -> Vec<ProviderItem> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -487,11 +536,18 @@ pub(crate) fn decode_providers(page: &ViewPage) -> Vec<ProviderItem> {
 }
 
 /// Decodes deduplicated attention rows from `swd`'s common `issues` View.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_issues(page: &ViewPage) -> Vec<IssueItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_issues_from_value(&root)
+}
+
+/// Decodes deduplicated attention rows from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_issues_from_value(root: &Value) -> Vec<IssueItem> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -546,9 +602,16 @@ pub(crate) fn decode_issues(page: &ViewPage) -> Vec<IssueItem> {
 }
 
 /// Decodes the active workspace context name from a `contexts` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_active_context(page: &ViewPage) -> Option<String> {
     let root: Value = serde_json::from_str(&page.body).ok()?;
+    decode_active_context_from_value(&root)
+}
+
+/// Decodes the active workspace context name from an already-parsed JSON document.
+#[must_use]
+pub(crate) fn decode_active_context_from_value(root: &Value) -> Option<String> {
     if let Some(rows) = root.get("rows").and_then(Value::as_array) {
         for row in rows {
             let cur = row.get("current").unwrap_or(row);
@@ -562,79 +625,10 @@ pub(crate) fn decode_active_context(page: &ViewPage) -> Option<String> {
             }
         }
     }
-    str_at(&root, &["active"])
+    str_at(root, &["active"])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-/// Decodes a `line` frame from `GET /v1/output/{machine}`.
-#[must_use]
-pub(crate) fn decode_output_line(frame_json: &str) -> Option<LogLine> {
-    let val: Value = serde_json::from_str(frame_json).ok()?;
-    let text = str_at(&val, &["line"])
-        .or_else(|| str_at(&val, &["text"]))
-        .unwrap_or_default()
-        .to_owned();
-    let component = str_at(&val, &["component"]).unwrap_or("log").to_owned();
-    let timestamp = str_at(&val, &["at"])
-        .or_else(|| str_at(&val, &["timestamp"]))
-        .unwrap_or("")
-        .to_owned();
-    Some(LogLine {
-        component,
-        timestamp,
-        text,
-    })
-}
-
-/// Decoded error, forward listen URL, and proxy status from an Operation record body.
-pub(crate) type OperationDetails = (
-    Option<(String, Option<String>)>,
-    Option<String>,
-    Option<(bool, String)>,
-);
-
-/// Extracts an optional `(error_message, error_reason)`, listen endpoint, and proxy update from an Operation record body.
-#[must_use]
-pub(crate) fn decode_operation_details(op: &OperationRecord) -> OperationDetails {
-    let Ok(val) = serde_json::from_str::<Value>(&op.body) else {
-        return (None, None, None);
-    };
-    let error_msg = str_at(&val, &["result", "error", "message"])
-        .or_else(|| str_at(&val, &["error", "message"]))
-        .or_else(|| str_at(&val, &["failure", "message"]))
-        .map(str::to_owned);
-    let error_reason = str_at(&val, &["result", "error", "reason"])
-        .or_else(|| str_at(&val, &["error", "reason"]))
-        .or_else(|| str_at(&val, &["failure", "reason"]))
-        .map(str::to_owned);
-    let error = error_msg.map(|m| (m, error_reason));
-    let forward_listen = match (
-        str_at(&val, &["result", "listen_host"]),
-        u64_at(&val, &["result", "listen_port"]),
-    ) {
-        (Some(host), Some(port)) if val["result"]["raw_tcp"] == true => {
-            Some(format!("{host}:{port}"))
-        }
-        (Some(host), Some(port)) => Some(format!("http://{host}:{port}/")),
-        _ => None,
-    };
-    let proxy = val.get("result").filter(|r| r.is_object()).and_then(|r| {
-        if op.capability.as_deref() != Some(sw_names::MACHINE_PROXY_STATUS_V1) {
-            return None;
-        }
-        let running = bool_at(r, &["running"])
-            .or_else(|| bool_at(r, &["active"]))
-            .unwrap_or(op.state == "succeeded");
-        let detail = str_at(r, &["listen"])
-            .or_else(|| str_at(r, &["address"]))
-            .or_else(|| str_at(r, &["output"]))
-            .unwrap_or("web proxy checked")
-            .to_owned();
-        Some((running, detail))
-    });
-    (error, forward_listen, proxy)
 }
 
 #[cfg(test)]

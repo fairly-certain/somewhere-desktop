@@ -8,8 +8,9 @@ use sw_client_core::{Core, Outcome, Subscription};
 use crate::backend::listeners::OpListener;
 use crate::backend::{
     BackendCommand, apply_ingress_operation_update, apply_secrets_operation_update,
-    apply_view_page, apply_vpn_gateway_operation_update, apply_vpn_operation_updates, decode,
-    decode_ingress, probe_and_refresh, push_notice, views,
+    apply_view_page_cached, apply_vpn_gateway_operation_update, apply_vpn_operation_updates,
+    collect_operation_invalidated_views, decode, decode_ingress, probe_and_refresh_cached,
+    push_notice, views,
 };
 use crate::model::{MAX_OPERATIONS, OperationItem, ProxyStatusView, ResolvedPreview};
 use crate::state::AppState;
@@ -19,6 +20,7 @@ pub(super) fn connect_device(
     app: &AppHandle<AppState>,
     worker_tx: &mpsc::Sender<BackendCommand>,
     op_subs: &mut Vec<Arc<Subscription>>,
+    view_cache: &Arc<views::ViewSnapshotCache>,
     plan: crate::network_setup::Enrollment,
     summary: String,
 ) {
@@ -34,6 +36,7 @@ pub(super) fn connect_device(
             app,
             worker_tx,
             op_subs,
+            view_cache,
             crate::network_setup::ENROLL.into(),
             plan.arguments.to_string(),
             summary,
@@ -62,6 +65,7 @@ pub(super) fn handle_submit_intent(
     app: &AppHandle<AppState>,
     worker_tx: &mpsc::Sender<BackendCommand>,
     op_subs: &mut Vec<Arc<Subscription>>,
+    view_cache: &Arc<views::ViewSnapshotCache>,
     capability: String,
     arguments_json: String,
     summary: String,
@@ -93,6 +97,18 @@ pub(super) fn handle_submit_intent(
                         crate::vpn_discover::decode_vpn_discover_operation(&op);
                     let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(&op);
                     let secrets_update = crate::secrets::decode_secrets_operation(&op);
+                    let invalidated = collect_operation_invalidated_views(
+                        vpn_profiles_update.is_some(),
+                        vpn_gateway_update.gateway_split_dns.is_some(),
+                        vpn_gateway_update.packs.is_some(),
+                        secrets_update.providers.is_some(),
+                        secrets_update.bindings.is_some(),
+                        ingress_update.runtime_info.is_some()
+                            || ingress_update.persona_catalog.is_some()
+                            || ingress_update.shared_url.is_some(),
+                        false,
+                    );
+                    view_cache.invalidate_views(&invalidated);
                     let launch_now = open_when_ready
                         .then(|| forward_listen.clone())
                         .flatten()
@@ -210,14 +226,15 @@ pub(super) fn handle_submit_intent(
                             op.id.clone(),
                             app.clone(),
                             worker_tx.clone(),
+                            Some(Arc::clone(view_cache)),
                         ));
                         op_subs.push(core.events(op.id, op.cursor, listener));
                         if let Ok(page) = views::read_full_view(core, "decisions", None) {
-                            apply_view_page(app, "decisions", None, page);
+                            apply_view_page_cached(app, "decisions", None, page, view_cache);
                         }
                         return Some(accepted);
                     } else {
-                        probe_and_refresh(core, app);
+                        probe_and_refresh_cached(core, app, view_cache);
                     }
                 } else {
                     clear_pending_submit(app, clear_machine, &capability, enrollment_keys);
@@ -286,11 +303,16 @@ pub(super) fn clear_pending_submit(
     });
 }
 
-pub(super) fn cancel(core: &Core, app: &AppHandle<AppState>, operation: String) {
+pub(super) fn cancel(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: &Arc<views::ViewSnapshotCache>,
+    operation: String,
+) {
     match core.cancel(operation) {
         Ok(status) => {
             if let Some(op) = status.operation {
-                super::update_operation_record(app, &op);
+                super::update_operation_record_cached(app, &op, Some(Arc::clone(view_cache)));
             }
             push_notice(app, "Cancel requested".into(), false);
         }

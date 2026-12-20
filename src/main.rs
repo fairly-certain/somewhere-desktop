@@ -29,6 +29,7 @@ mod nav;
 mod network_setup;
 mod platform;
 mod plugged_in;
+mod plugged_in_decode;
 mod prefs;
 mod private_staging;
 #[cfg(feature = "screen-benchmark")]

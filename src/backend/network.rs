@@ -29,7 +29,7 @@ impl Observer {
                         .host_tailscale_status_json()
                         .ok()
                         .and_then(|raw| Snapshot::decode(&raw));
-                    app.update(move |s, _| s.network_setup.observe(setup));
+                    app.update_if(move |s, _| s.network_setup.observe_changed(setup));
                 }
             })
             .ok();

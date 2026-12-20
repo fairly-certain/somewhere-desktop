@@ -6,6 +6,7 @@
 mod custody;
 pub(crate) mod decode;
 pub(crate) mod decode_ingress;
+mod decode_op;
 mod devices;
 mod devices_urgent;
 mod emulator;
@@ -32,10 +33,13 @@ use rune::{AppHandle, NativeSurface};
 use sw_client_core::{Core, CoreConfig, ViewPage, default_config};
 
 pub(crate) use custody::SeatCommand;
+#[cfg(test)]
 use operations::merge_vpn_gateway_state;
+use operations::merge_vpn_gateway_state_changed;
 pub(crate) use operations::{
     apply_ingress_operation_update, apply_secrets_operation_update,
-    apply_vpn_gateway_operation_update, apply_vpn_operation_updates, update_operation_record,
+    apply_vpn_gateway_operation_update, apply_vpn_operation_updates,
+    collect_operation_invalidated_views, update_operation_record, update_operation_record_cached,
 };
 pub(crate) use updates_actions::UpdateCommand;
 
@@ -47,6 +51,10 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub(crate) enum BackendCommand {
     ProbeAndRefresh,
+    RefreshView {
+        view_name: String,
+        attempt: u8,
+    },
     RefreshAuxiliaryViews,
     RepairDaemon,
     RefreshDecisions,
@@ -104,6 +112,9 @@ pub(crate) enum BackendCommand {
         components: Vec<String>,
         filter: Option<String>,
         follow: bool,
+    },
+    ScheduleLogFlush {
+        buffer: Arc<listeners::LogBatchBuffer>,
     },
     StopLogs,
     ResolvePreviewUrl {
@@ -391,134 +402,426 @@ fn daemon_offline(s: &mut AppState) {
         .clear_on_daemon_offline("Local daemon is offline".into());
 }
 
-fn daemon_connected(s: &mut AppState) {
-    let reconnect = !s.is_live();
-    s.daemon_status = DaemonStatus::Connected;
-    if reconnect && let Some(worker) = &s.backend {
-        worker.send(BackendCommand::RefreshDeviceSeats);
-    }
+/// Pre-decoded View payload computed off the UI thread so `app.update_if` never parses JSON.
+#[derive(Debug)]
+enum DecodedViewPayload {
+    Daemon(Option<crate::model::DaemonInfoView>),
+    Machines {
+        machines: Vec<crate::model::MachineInfo>,
+        warnings: Vec<crate::model::MachineCoverageWarning>,
+    },
+    Vpn {
+        profiles: Vec<crate::vpn_profiles::VpnProfileItem>,
+        gateway: Option<Box<crate::vpn_gateway::VpnGatewaySplitDnsState>>,
+        packs: Vec<crate::vpn_gateway::VpnPackItem>,
+    },
+    SecretsProviders(Vec<crate::secrets::SecretProviderItem>),
+    SecretsBindings(Vec<crate::secrets::SecretBindingItem>),
+    Decisions(Vec<crate::model::DecisionItem>),
+    Issues(Vec<crate::model::IssueItem>),
+    Providers(Vec<crate::model::ProviderItem>),
+    Endpoints(Vec<crate::ingress::IngressEndpointRow>),
+    Shares(Vec<crate::ingress::IngressShareRow>),
+    Grants(Vec<crate::ingress::IngressGrantRow>),
+    Personas(Vec<crate::ingress::IngressPersonaBinding>),
+    Updates(Box<Result<crate::updates::DecodedUpdatesPage, String>>),
+    Peers {
+        labels: std::collections::BTreeMap<String, String>,
+        peers: Vec<crate::model::PeerSummary>,
+        fleet_peers: Vec<crate::fleet::FleetPeer>,
+    },
+    Contexts(Option<String>),
+    Readiness {
+        subject: Option<String>,
+        instance: Option<String>,
+        steps: Vec<crate::model::ReadinessStep>,
+    },
+    Unknown,
 }
 
-pub(crate) fn apply_view_page(
-    app: &AppHandle<AppState>,
-    view_name: &str,
-    subject: Option<&str>,
-    page: ViewPage,
-) {
-    apply_view_page_scoped(app, view_name, subject, None, page);
-}
-
-pub(crate) fn apply_view_page_scoped(
-    app: &AppHandle<AppState>,
+fn decode_merged_view(
     view_name: &str,
     subject: Option<&str>,
     instance: Option<&str>,
-    page: ViewPage,
-) {
-    let view = view_name.to_owned();
-    let subj = subject.map(str::to_owned);
-    let inst = instance.map(str::to_owned);
-    app.update(move |s, _tx| {
-        if !page.cached {
-            daemon_connected(s);
-            s.initial_load_pending = false;
+    merged: &views::MergedViewPage,
+) -> DecodedViewPayload {
+    let root = &merged.value;
+    match view_name {
+        "daemon" => DecodedViewPayload::Daemon(decode::decode_daemon_from_value(
+            root,
+            merged.meta.cached,
+            merged.meta.age_ms,
+        )),
+        "machines" => DecodedViewPayload::Machines {
+            machines: decode::decode_machines_from_value(root),
+            warnings: decode::decode_machines_coverage_from_value(root),
+        },
+        "vpn" => DecodedViewPayload::Vpn {
+            profiles: crate::vpn_profiles::decode_vpn_profiles_from_value(root),
+            gateway: crate::vpn_gateway::decode_vpn_gateway_split_dns_from_value(root)
+                .map(Box::new),
+            packs: crate::vpn_gateway::decode_vpn_packs_from_value(root),
+        },
+        "secrets_providers" => DecodedViewPayload::SecretsProviders(
+            crate::secrets::decode_secret_providers_from_value(root),
+        ),
+        "secrets_bindings" => DecodedViewPayload::SecretsBindings(
+            crate::secrets::decode_secret_bindings_from_value(root),
+        ),
+        "decisions" => DecodedViewPayload::Decisions(decode::decode_decisions_from_value(root)),
+        "issues" => DecodedViewPayload::Issues(decode::decode_issues_from_value(root)),
+        "providers" => DecodedViewPayload::Providers(decode::decode_providers_from_value(root)),
+        "endpoints" => {
+            DecodedViewPayload::Endpoints(decode_ingress::decode_endpoints_from_value(root))
         }
-        match view.as_str() {
-            "daemon" => {
-                s.initial_load_pending = false;
-                if let Some(info) = decode::decode_daemon(&page) {
-                    s.daemon_info = Some(info);
+        "shares" => DecodedViewPayload::Shares(decode_ingress::decode_shares_from_value(root)),
+        "grants" => DecodedViewPayload::Grants(decode_ingress::decode_grants_from_value(root)),
+        "personas" => {
+            DecodedViewPayload::Personas(decode_ingress::decode_personas_from_value(root))
+        }
+        "updates" => {
+            let page = merged.to_view_page();
+            DecodedViewPayload::Updates(Box::new(crate::updates::decode_updates_page(&page)))
+        }
+        "peers" => DecodedViewPayload::Peers {
+            labels: decode_ingress::decode_peer_labels_from_value(root),
+            peers: decode_ingress::decode_peers_from_value(root),
+            fleet_peers: crate::fleet::decode_peer_releases_from_value(root),
+        },
+        "contexts" => DecodedViewPayload::Contexts(decode::decode_active_context_from_value(root)),
+        "readiness" => DecodedViewPayload::Readiness {
+            subject: subject.map(str::to_owned),
+            instance: instance.map(str::to_owned),
+            steps: decode::decode_readiness_from_value(root),
+        },
+        _ => DecodedViewPayload::Unknown,
+    }
+}
+
+#[cfg(test)]
+fn daemon_connected(s: &mut AppState) {
+    let _ = daemon_connected_changed(s);
+}
+
+fn daemon_connected_changed(s: &mut AppState) -> bool {
+    let was_live = s.is_live();
+    let changed = s.daemon_status != DaemonStatus::Connected;
+    s.daemon_status = DaemonStatus::Connected;
+    if !was_live && let Some(worker) = &s.backend {
+        worker.send(BackendCommand::RefreshDeviceSeats);
+    }
+    changed
+}
+
+fn apply_decoded_view(
+    app: &AppHandle<AppState>,
+    cached: bool,
+    age_ms: u64,
+    payload: DecodedViewPayload,
+    claim: Option<(Arc<views::ViewSnapshotCache>, views::SnapshotClaim)>,
+) {
+    app.update_if(move |s, _tx| {
+        if let Some((ref cache, ref tok)) = claim
+            && !cache.try_commit(tok)
+        {
+            return false;
+        }
+        let mut changed = false;
+        if !cached {
+            changed |= daemon_connected_changed(s);
+            if s.machines_age_observed_at.take().is_some()
+                | s.vpn_age_observed_at.take().is_some()
+                | s.daemon_age_observed_at.take().is_some()
+            {
+                changed = true;
+            }
+        }
+        match payload {
+            DecodedViewPayload::Daemon(info) => {
+                if let Some(info) = info {
+                    if cached {
+                        s.daemon_age_observed_at = Some(worker::now_monotonic());
+                    }
+                    if s.daemon_info.as_ref() != Some(&info) {
+                        if cached
+                            && s.daemon_info
+                                .as_ref()
+                                .is_some_and(|prev| prev.id != info.id)
+                            && let Some((ref cache, _)) = claim
+                        {
+                            cache.invalidate_all_except("daemon");
+                        }
+                        s.daemon_info = Some(info);
+                        changed = true;
+                    }
                 }
             }
-            "machines" => {
-                s.initial_load_pending = false;
-                let machines = decode::decode_machines(&page);
-                let warnings = decode::decode_machines_coverage(&page);
-                s.replace_machines(machines);
-                s.machines_coverage_warnings = warnings;
-                s.machines_cached = page.cached;
-                s.machines_age_ms = page.age_ms;
+            DecodedViewPayload::Machines { machines, warnings } => {
+                changed |= worker_helpers::settle_initial_view(s, "machines");
+                if s.machines != machines {
+                    s.replace_machines(machines);
+                    changed = true;
+                }
+                if s.machines_coverage_warnings != warnings {
+                    s.machines_coverage_warnings = warnings;
+                    changed = true;
+                }
+                if s.machines_cached != cached {
+                    s.machines_cached = cached;
+                    changed = true;
+                }
+                if cached {
+                    s.machines_age_observed_at = Some(worker::now_monotonic());
+                    if s.machines_age_ms / 1000 != age_ms / 1000 {
+                        changed = true;
+                    }
+                }
+                s.machines_age_ms = age_ms;
             }
-            "vpn" => apply_vpn_view_snapshot(s, &page),
-            "secrets_providers" => {
-                s.secrets.providers = crate::secrets::decode_secret_providers(&page);
+            DecodedViewPayload::Vpn {
+                profiles,
+                gateway,
+                packs,
+            } => {
+                if cached {
+                    s.vpn_age_observed_at = Some(worker::now_monotonic());
+                    if s.vpn_age_ms / 1000 != age_ms / 1000 {
+                        changed = true;
+                    }
+                }
+                s.vpn_age_ms = age_ms;
+                if s.vpn_profiles != profiles {
+                    s.vpn_profiles = profiles;
+                    changed = true;
+                }
+                if let Some(gw) = gateway {
+                    changed |= merge_vpn_gateway_state_changed(s, *gw);
+                }
+                if s.vpn_packs != packs {
+                    s.vpn_packs = packs;
+                    changed = true;
+                }
             }
-            "secrets_bindings" => {
-                s.secrets.bindings = crate::secrets::decode_secret_bindings(&page);
+            DecodedViewPayload::SecretsProviders(providers) => {
+                if s.secrets.providers != providers {
+                    s.secrets.providers = providers;
+                    changed = true;
+                }
             }
-            "decisions" => {
-                s.decisions = decode::decode_decisions(&page);
+            DecodedViewPayload::SecretsBindings(bindings) => {
+                if s.secrets.bindings != bindings {
+                    s.secrets.bindings = bindings;
+                    changed = true;
+                }
+            }
+            DecodedViewPayload::Decisions(decisions) => {
+                if s.decisions != decisions {
+                    s.decisions = decisions;
+                    changed = true;
+                }
                 prune_stale_decision_state(s);
                 s.deliver_pending_oauth_secret();
                 s.apply_desktop_auto_approve();
             }
-            "issues" => s.issues = decode::decode_issues(&page),
-            "providers" => s.providers = decode::decode_providers(&page),
-            "endpoints" => s.ingress_endpoints = decode_ingress::decode_endpoints(&page),
-            "shares" => s.ingress_shares = decode_ingress::decode_shares(&page),
-            "grants" => s.ingress_grants = decode_ingress::decode_grants(&page),
-            "personas" => s.ingress_personas = decode_ingress::decode_personas(&page),
-            "updates" => updates::apply_page(s, &page),
-            "peers" => {
-                s.peer_labels = decode_ingress::decode_peer_labels(&page);
-                let peers = decode_ingress::decode_peers(&page);
-                s.peer_names = decode_ingress::peer_names_map(&peers);
-                s.peer_reachable = decode_ingress::peer_reachable_map(&peers);
-                s.fleet.peers = crate::fleet::decode_peer_releases(&page);
+            DecodedViewPayload::Issues(issues) => {
+                if s.issues != issues {
+                    s.issues = issues;
+                    changed = true;
+                }
             }
-            "contexts" => {
-                if let Some(active) = decode::decode_active_context(&page) {
+            DecodedViewPayload::Providers(providers) => {
+                changed |= worker_helpers::settle_initial_view(s, "providers");
+                if s.providers != providers {
+                    s.providers = providers;
+                    changed = true;
+                }
+            }
+            DecodedViewPayload::Endpoints(endpoints) => {
+                if s.ingress_endpoints != endpoints {
+                    s.ingress_endpoints = endpoints;
+                    changed = true;
+                }
+            }
+            DecodedViewPayload::Shares(shares) => {
+                if s.ingress_shares != shares {
+                    s.ingress_shares = shares;
+                    changed = true;
+                }
+            }
+            DecodedViewPayload::Grants(grants) => {
+                if s.ingress_grants != grants {
+                    s.ingress_grants = grants;
+                    changed = true;
+                }
+            }
+            DecodedViewPayload::Personas(personas) => {
+                if s.ingress_personas != personas {
+                    s.ingress_personas = personas;
+                    changed = true;
+                }
+            }
+            DecodedViewPayload::Updates(decoded) => {
+                changed |= updates::apply_decoded_page(s, *decoded);
+            }
+            DecodedViewPayload::Peers {
+                labels,
+                peers,
+                fleet_peers,
+            } => {
+                if s.peer_labels != labels {
+                    s.peer_labels = labels;
+                    changed = true;
+                }
+                let peer_names = decode_ingress::peer_names_map(&peers);
+                if s.peer_names != peer_names {
+                    s.peer_names = peer_names;
+                    changed = true;
+                }
+                let peer_reachable = decode_ingress::peer_reachable_map(&peers);
+                if s.peer_reachable != peer_reachable {
+                    s.peer_reachable = peer_reachable;
+                    changed = true;
+                }
+                if s.fleet.peers != fleet_peers {
+                    s.fleet.peers = fleet_peers;
+                    changed = true;
+                }
+            }
+            DecodedViewPayload::Contexts(active) => {
+                if let Some(active) = active
+                    && (s.context_name != active || !s.context_from_view)
+                {
+                    let ctx_changed = s.context_name != active;
                     s.context_name = active;
                     s.context_from_view = true;
-                }
-            }
-            "readiness" => {
-                let steps = decode::decode_readiness(&page);
-                match subj.as_deref() {
-                    Some("vpn") => s.vpn_readiness = steps,
-                    Some("machine") => {
-                        if let Some(key) = inst {
-                            let scoped_key = if key.contains(':') {
-                                key
-                            } else {
-                                let owner = s.self_daemon_id().unwrap_or("local");
-                                format!("{owner}:{key}")
-                            };
-                            s.machine_readiness_by_instance.insert(scoped_key, steps);
-                        } else {
-                            s.machine_readiness = steps;
-                        }
+                    if ctx_changed && let Some((ref cache, _)) = claim {
+                        cache.invalidate_all_except("contexts");
                     }
-                    Some("daemon") => s.daemon_readiness = steps,
-                    _ => {}
+                    changed = true;
                 }
             }
-            _ => {}
+            DecodedViewPayload::Readiness {
+                subject,
+                instance,
+                steps,
+            } => match subject.as_deref() {
+                Some("vpn") => {
+                    if s.vpn_readiness != steps {
+                        s.vpn_readiness = steps;
+                        changed = true;
+                    }
+                }
+                Some("machine") => {
+                    if let Some(key) = instance {
+                        let scoped_key = if key.contains(':') {
+                            key
+                        } else {
+                            let owner = s.self_daemon_id().unwrap_or("local");
+                            format!("{owner}:{key}")
+                        };
+                        if s.machine_readiness_by_instance.get(&scoped_key) != Some(&steps) {
+                            s.machine_readiness_by_instance.insert(scoped_key, steps);
+                            changed = true;
+                        }
+                    } else if s.machine_readiness != steps {
+                        s.machine_readiness = steps;
+                        changed = true;
+                    }
+                }
+                Some("daemon") if s.daemon_readiness != steps => {
+                    s.daemon_readiness = steps;
+                    changed = true;
+                }
+                _ => {}
+            },
+            DecodedViewPayload::Unknown => {}
         }
+        let had_emu = s.embedded_emulator.is_some();
         s.check_emulator();
+        if had_emu && s.embedded_emulator.is_none() {
+            changed = true;
+        }
+        changed
     });
 }
 
-fn refresh_readiness_all(core: &Core, app: &AppHandle<AppState>) {
+pub(crate) fn apply_merged_view_cached(
+    app: &AppHandle<AppState>,
+    view_name: &str,
+    subject: Option<&str>,
+    instance: Option<&str>,
+    merged: &views::MergedViewPage,
+    view_cache: &Arc<views::ViewSnapshotCache>,
+) {
+    let Some(claim) =
+        view_cache.claim(view_name, subject, instance, &merged.meta, merged.body_hash)
+    else {
+        return;
+    };
+    let payload = decode_merged_view(view_name, subject, instance, merged);
+    apply_decoded_view(
+        app,
+        merged.meta.cached,
+        merged.meta.age_ms,
+        payload,
+        Some((Arc::clone(view_cache), claim)),
+    );
+}
+
+pub(crate) fn apply_view_page_cached(
+    app: &AppHandle<AppState>,
+    view_name: &str,
+    subject: Option<&str>,
+    page: ViewPage,
+    view_cache: &Arc<views::ViewSnapshotCache>,
+) {
+    let merged = views::MergedViewPage::from_single(page);
+    apply_merged_view_cached(app, view_name, subject, None, &merged, view_cache);
+}
+
+pub(crate) fn refresh_readiness_all_cached(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: Option<&Arc<views::ViewSnapshotCache>>,
+) {
     for subject in ["vpn", "machine", "daemon"] {
-        if let Ok(page) = views::read_full_view(core, "readiness", Some(subject)) {
-            apply_view_page(app, "readiness", Some(subject), page);
+        if let Ok(merged) = views::read_full_view_merged(core, "readiness", Some(subject)) {
+            if let Some(cache) = view_cache {
+                apply_merged_view_cached(app, "readiness", Some(subject), None, &merged, cache);
+            } else {
+                let payload = decode_merged_view("readiness", Some(subject), None, &merged);
+                apply_decoded_view(app, merged.meta.cached, merged.meta.age_ms, payload, None);
+            }
         }
     }
 }
 
-pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
+pub(crate) fn probe_daemon_once(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: Option<&Arc<views::ViewSnapshotCache>>,
+) {
     match core.probe() {
         Ok(info) => {
             let id = info.id;
             let build = info.build.unwrap_or_else(|| "unknown".into());
             let epoch = info.epoch.unwrap_or(0);
             let api_max = info.api_max.unwrap_or(8);
-            app.update(move |s, _tx| {
-                daemon_connected(s);
-                s.initial_load_pending = false;
-                s.last_error = None;
-                if s.daemon_info.is_none() {
+            if let Some(cache) = view_cache {
+                cache.sync_scope(Some(&id), core.context().as_deref());
+            }
+            app.update_if(move |s, _tx| {
+                let mut changed = daemon_connected_changed(s);
+                if s.machines_age_observed_at.take().is_some()
+                    | s.vpn_age_observed_at.take().is_some()
+                    | s.daemon_age_observed_at.take().is_some()
+                {
+                    changed = true;
+                }
+                if s.last_error.take().is_some() {
+                    changed = true;
+                }
+                if s.daemon_info.as_ref().is_none_or(|cur| cur.id != id) {
                     s.daemon_info = Some(crate::model::DaemonInfoView {
                         id,
                         build,
@@ -528,29 +831,73 @@ pub(crate) fn probe_and_refresh(core: &Core, app: &AppHandle<AppState>) {
                         cached: false,
                         age_ms: 0,
                     });
+                    changed = true;
                 }
+                changed
             });
         }
         Err(err) => {
+            if let Some(cache) = view_cache {
+                cache.clear();
+            }
             let msg = err.to_string();
             app.update(move |s, _tx| {
                 daemon_offline(s);
                 s.initial_load_pending = false;
+                let now = worker::now_monotonic();
+                if s.machines_age_ms > 0 && s.machines_age_observed_at.is_none() {
+                    s.machines_age_observed_at = Some(now);
+                }
+                if s.vpn_age_ms > 0 && s.vpn_age_observed_at.is_none() {
+                    s.vpn_age_observed_at = Some(now);
+                }
+                if s.daemon_info.as_ref().is_some_and(|d| d.age_ms > 0)
+                    && s.daemon_age_observed_at.is_none()
+                {
+                    s.daemon_age_observed_at = Some(now);
+                }
                 s.set_error(msg);
             });
         }
     }
+}
+
+pub(crate) fn probe_and_refresh_cached(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: &Arc<views::ViewSnapshotCache>,
+) {
+    probe_and_refresh_inner(core, app, Some(view_cache));
+}
+
+fn probe_and_refresh_inner(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: Option<&Arc<views::ViewSnapshotCache>>,
+) {
+    probe_daemon_once(core, app, view_cache);
     for view_name in views::LIVE_VIEW_NAMES {
-        if let Ok(page) = views::read_full_view(core, view_name, None) {
-            apply_view_page(app, view_name, None, page);
+        if let Ok(merged) = views::read_full_view_merged(core, view_name, None) {
+            if let Some(cache) = view_cache {
+                apply_merged_view_cached(app, view_name, None, None, &merged, cache);
+            } else {
+                let payload = decode_merged_view(view_name, None, None, &merged);
+                apply_decoded_view(app, merged.meta.cached, merged.meta.age_ms, payload, None);
+            }
         }
     }
-    refresh_readiness_all(core, app);
-    app.update(|s, _tx| {
-        s.refreshing = false;
+    refresh_readiness_all_cached(core, app, view_cache);
+    app.update_if(|s, _tx| {
+        if s.refreshing {
+            s.refreshing = false;
+            true
+        } else {
+            false
+        }
     });
 }
 
+#[cfg(test)]
 fn apply_vpn_view_snapshot(s: &mut AppState, page: &ViewPage) {
     s.vpn_age_ms = page.age_ms;
     s.vpn_profiles = crate::vpn_profiles::decode_vpn_profiles(page);

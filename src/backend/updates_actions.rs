@@ -81,6 +81,7 @@ pub(super) struct SubmitCx<'a> {
     pub(super) app: &'a AppHandle<AppState>,
     pub(super) worker_tx: &'a mpsc::Sender<BackendCommand>,
     pub(super) op_subs: &'a mut Vec<Arc<Subscription>>,
+    pub(super) view_cache: &'a Arc<super::views::ViewSnapshotCache>,
 }
 
 /// Runs one of the typed submits; returns `false` for commands this module does not own.
@@ -233,12 +234,17 @@ pub(super) fn track(
         s.set_toast(format!("Submitted {summary}"));
     });
     if op.terminal {
-        super::update_operation_record(cx.app, &op);
+        super::update_operation_record_cached(
+            cx.app,
+            &op,
+            Some(std::sync::Arc::clone(cx.view_cache)),
+        );
     } else {
         let listener = Arc::new(OpListener::new(
             op.id.clone(),
             cx.app.clone(),
             cx.worker_tx.clone(),
+            Some(Arc::clone(cx.view_cache)),
         ));
         cx.op_subs.push(cx.core.events(op.id, op.cursor, listener));
     }

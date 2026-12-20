@@ -8,10 +8,14 @@ use std::sync::Arc;
 use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_protocol::{
     ActiveScreenSession, ActiveSeatSession, Edge, PermissionKind, PermissionReport,
-    PermissionStatus, SeatDescriptor, SeatSourceStatus,
+    PermissionStatus, SeatSourceStatus,
 };
 use serde_json::Value;
 
+pub(crate) use crate::plugged_in_decode::{
+    DecodedDaemonSeats, DecodedDaemonStatus, DecodedPeerStatus, decode_daemon_seats_json,
+    decode_daemon_status_json,
+};
 use crate::screen_viewer::ScreenViewerState;
 use crate::seat_custody::SeatCustodyState;
 
@@ -51,7 +55,7 @@ impl PeerNetworkPath {
     }
 
     /// Decodes the tagged `network_path` object, falling back to `network_path_kind`.
-    fn from_row(row: &Value) -> Option<Self> {
+    pub(crate) fn from_row(row: &Value) -> Option<Self> {
         let tagged = row.get("network_path");
         let kind = tagged
             .and_then(|v| v.get("kind").or(Some(v)))
@@ -104,61 +108,6 @@ pub(crate) struct PeerRemediationHint {
     pub(crate) detail: String,
 }
 
-/// Decodes `remediation_hints` (structured objects, or bare strings from older fakes),
-/// sorted by ascending priority. Healthy and idle routes never carry hints.
-fn decode_remediation_hints(row: &Value, path: &PeerNetworkPath) -> Vec<PeerRemediationHint> {
-    if !path.is_degraded() {
-        return Vec::new();
-    }
-    let Some(arr) = row.get("remediation_hints").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut hints: Vec<PeerRemediationHint> = arr
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, h)| {
-            let fallback_priority = u8::try_from(idx + 1).unwrap_or(u8::MAX);
-            if let Some(title) = h.as_str() {
-                return Some(PeerRemediationHint {
-                    id: format!("hint_{}", idx + 1),
-                    priority: fallback_priority,
-                    title: title.to_owned(),
-                    detail: String::new(),
-                });
-            }
-            let str_field = |k: &str| h.get(k).and_then(Value::as_str).map(str::to_owned);
-            let title = str_field("title").or_else(|| str_field("detail"))?;
-            Some(PeerRemediationHint {
-                id: str_field("id").unwrap_or_else(|| format!("hint_{}", idx + 1)),
-                priority: h
-                    .get("priority")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u8::try_from(v).ok())
-                    .unwrap_or(fallback_priority),
-                detail: str_field("detail")
-                    .filter(|d| *d != title)
-                    .unwrap_or_default(),
-                title,
-            })
-        })
-        .collect();
-    hints.sort_by_key(|h| h.priority);
-    hints
-}
-
-/// Decodes `SeatDescriptor.sources` from a peer row (`sources`, or `descriptor.sources`),
-/// skipping entries this build cannot read.
-fn decode_seat_sources(row: &Value) -> Option<Vec<SeatSourceStatus>> {
-    row.get("sources")
-        .or_else(|| row.get("descriptor").and_then(|d| d.get("sources")))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect()
-        })
-}
-
 /// One enrolled remote Tailscale peer discovered through `swd` (`GET /v1/devices/seats`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FederatedDevicePeer {
@@ -196,47 +145,43 @@ impl FederatedDevicePeer {
         self.roles.is_empty() || self.roles.iter().any(|r| r == "input_sink")
     }
 
-    /// Folds the diagnostics fields of a `GET /v1/devices/status` (or seats) peer row.
-    fn apply_status_row(&mut self, row: &Value) {
-        // Partial status updates may omit sources. An explicit empty list clears them.
-        if let Some(sources) = decode_seat_sources(row) {
+    /// Folds pre-decoded diagnostics of a `GET /v1/devices/status` (or seats) peer row.
+    fn apply_decoded_status(&mut self, row: DecodedPeerStatus) {
+        if let Some(sources) = row.sources {
             self.sources = sources;
         }
-        if let Some(reachable) = row.get("reachable").and_then(Value::as_bool) {
+        if let Some(reachable) = row.reachable {
             self.reachable = reachable;
         }
-        if let Some(running) = row.get("agent_running").and_then(Value::as_bool) {
+        if let Some(running) = row.agent_running {
             self.agent_running = running;
         }
-        if let Some(roles) = row.get("roles").and_then(Value::as_array) {
-            self.roles = roles
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
+        if let Some(roles) = row.roles {
+            self.roles = roles;
         }
-        if let Some(readiness) = row.get("readiness").and_then(Value::as_str) {
-            self.readiness = readiness.to_owned();
+        if let Some(readiness) = row.readiness {
+            self.readiness = readiness;
         }
-        if let Some(os) = row.get("os").and_then(Value::as_str)
-            && !os.is_empty()
-            && os != "unknown"
-        {
-            self.os = os.to_owned();
+        if let Some(os) = row.os {
+            self.os = os;
         }
-        if let Some(err) = row.get("error").and_then(Value::as_str) {
-            self.error = Some(err.to_owned());
-        } else if row.get("reachable").is_some() {
+        if let Some(err) = row.error {
+            self.error = Some(err);
+        } else if row.has_reachable {
             self.error = None;
         }
-        if let Some(draining) = row.get("draining").and_then(Value::as_bool) {
+        if let Some(draining) = row.draining {
             self.draining = draining;
         }
-        if let Some(path) = PeerNetworkPath::from_row(row) {
+        if let Some(path) = row.network_path {
             self.network_path = path;
         }
-        if row.get("remediation_hints").is_some() {
-            self.remediation_hints = decode_remediation_hints(row, &self.network_path);
+        if let Some(hints) = row.remediation_hints {
+            if self.network_path.is_degraded() {
+                self.remediation_hints = hints;
+            } else {
+                self.remediation_hints.clear();
+            }
         } else if !self.network_path.is_degraded() {
             self.remediation_hints.clear();
         }
@@ -365,44 +310,74 @@ impl DevicesState {
     /// Merges `swd`'s read-only `GET /v1/devices/status` diagnostics: local drain state plus
     /// each peer's draining flag, six-state route and remediation hints, matched by `daemon`.
     /// Never clears seat state, so an unparsable or older payload leaves seats untouched.
+    #[cfg(test)]
     pub(crate) fn apply_daemon_status_json(&mut self, raw: &str) {
-        let Ok(root) = serde_json::from_str::<Value>(raw) else {
-            return;
-        };
-        if let Some(draining) = root
-            .get("local")
-            .and_then(|l| l.get("draining"))
-            .and_then(Value::as_bool)
+        if let Some(decoded) = decode_daemon_status_json(raw) {
+            let _ = self.apply_daemon_status_decoded(decoded);
+        }
+    }
+
+    /// Applies pre-decoded `GET /v1/devices/status` diagnostics and returns `true` only when
+    /// at least one visible field changed.
+    pub(crate) fn apply_daemon_status_decoded(&mut self, decoded: DecodedDaemonStatus) -> bool {
+        let mut changed = false;
+        if let Some(draining) = decoded.local_draining
+            && self.local_draining != draining
         {
             self.local_draining = draining;
+            changed = true;
         }
-        let Some(rows) = root.get("peers").and_then(Value::as_array) else {
-            return;
-        };
-        for row in rows {
-            let Some(daemon) = row.get("daemon").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(peer) = self.federated_peers.iter_mut().find(|p| p.daemon == daemon) {
-                peer.apply_status_row(row);
+        for row in decoded.peers {
+            if let Some(peer) = self
+                .federated_peers
+                .iter_mut()
+                .find(|p| p.daemon == row.daemon)
+            {
+                let before = peer.clone();
+                peer.apply_decoded_status(row);
+                if *peer != before {
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
     /// An offline daemon invalidates the entire peer list. An agent error
     /// or malformed seats response alone does not establish that.
     pub(crate) fn clear_on_daemon_offline(&mut self, msg: String) {
+        let _ = self.clear_on_daemon_offline_changed(msg);
+    }
+
+    /// Clears offline daemon state and returns `true` only if any field changed.
+    pub(crate) fn clear_on_daemon_offline_changed(&mut self, msg: String) -> bool {
+        let peers_changed = !self.federated_peers.is_empty();
         self.federated_peers.clear();
-        self.clear_on_refresh_error(msg);
+        self.clear_on_refresh_error_changed(msg) || peers_changed
     }
 
     /// Clear stale live session state whenever the daemon or local agent becomes unreachable.
+    #[cfg(test)]
     pub(crate) fn clear_on_refresh_error(&mut self, msg: String) {
+        let _ = self.clear_on_refresh_error_changed(msg);
+    }
+
+    /// Clears stale live session state and returns `true` only if any field changed.
+    pub(crate) fn clear_on_refresh_error_changed(&mut self, msg: String) -> bool {
+        let default_snap = EngineSnapshot::default();
+        let changed = self.local_agent_running
+            || self.local_agent_error.as_deref() != Some(msg.as_str())
+            || self.active_session.is_some()
+            || self.active_screen_session.is_some()
+            || *self.snapshot != default_snap;
         self.local_agent_running = false;
         self.local_agent_error = Some(msg);
         self.active_session = None;
         self.active_screen_session = None;
-        self.snapshot = Arc::new(EngineSnapshot::default());
+        if *self.snapshot != default_snap {
+            self.snapshot = Arc::new(default_snap);
+        }
+        changed
     }
 
     /// Update local preview focus state strictly in deterministic scene mode.
@@ -439,34 +414,110 @@ impl DevicesState {
     }
 
     /// Fold raw JSON from `swd`'s `GET /v1/devices/seats` into `DevicesState`.
+    #[cfg(test)]
     pub(crate) fn apply_daemon_seats_json(&mut self, raw: &str) {
-        let Ok(root) = serde_json::from_str::<Value>(raw) else {
-            self.clear_on_refresh_error("failed to parse /v1/devices/seats JSON".into());
-            return;
-        };
+        match decode_daemon_seats_json(raw) {
+            Ok(decoded) => {
+                let _ = self.apply_daemon_seats_decoded(decoded);
+            }
+            Err(err) => self.clear_on_refresh_error(err),
+        }
+    }
 
-        if let Some(local) = root.get("local") {
-            let running = local
-                .get("agent_running")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            self.local_agent_running = running;
-            self.local_agent_error = local
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+    /// Applies combined `seats` + `status` polls and returns `true` only when the final merged
+    /// observable state changed.
+    pub(crate) fn apply_daemon_poll_decoded(
+        &mut self,
+        seats: Result<DecodedDaemonSeats, String>,
+        status: Option<DecodedDaemonStatus>,
+    ) -> bool {
+        let before_peers = self.federated_peers.clone();
+        let before_edges = self.selected_edges.clone();
+        let before_local = (
+            self.local_agent_running,
+            self.local_agent_error.clone(),
+            self.local_host_name.clone(),
+            self.permissions.clone(),
+            self.log_tail.clone(),
+            self.active_session.clone(),
+            self.active_screen_session.clone(),
+            (*self.snapshot).clone(),
+            self.local_draining,
+        );
+        match seats {
+            Ok(decoded) => {
+                let _ = self.apply_daemon_seats_decoded(decoded);
+            }
+            Err(err) => {
+                let _ = self.clear_on_refresh_error_changed(err);
+            }
+        }
+        if let Some(status) = status {
+            let _ = self.apply_daemon_status_decoded(status);
+        }
+        before_peers != self.federated_peers
+            || before_edges != self.selected_edges
+            || before_local.0 != self.local_agent_running
+            || before_local.1 != self.local_agent_error
+            || before_local.2 != self.local_host_name
+            || before_local.3 != self.permissions
+            || before_local.4 != self.log_tail
+            || before_local.5 != self.active_session
+            || before_local.6 != self.active_screen_session
+            || before_local.7 != *self.snapshot
+            || before_local.8 != self.local_draining
+    }
 
-            if !running {
-                self.active_session = None;
-                self.active_screen_session = None;
-                self.snapshot = Arc::new(EngineSnapshot::default());
-            } else if let Some(desc_val) = local.get("descriptor") {
-                match serde_json::from_value::<SeatDescriptor>(desc_val.clone()) {
+    /// Applies pre-decoded `GET /v1/devices/seats` state and returns `true` only when
+    /// at least one visible field changed.
+    pub(crate) fn apply_daemon_seats_decoded(&mut self, decoded: DecodedDaemonSeats) -> bool {
+        let mut changed = false;
+        if let Some(local) = decoded.local {
+            let effective_error = match &local.descriptor {
+                Some(Err(err)) if local.running => Some(err.clone()),
+                _ => local.error.clone(),
+            };
+            if self.local_agent_running != local.running {
+                self.local_agent_running = local.running;
+                changed = true;
+            }
+            if self.local_agent_error != effective_error {
+                self.local_agent_error = effective_error;
+                changed = true;
+            }
+
+            let clear_local = |s: &mut Self, changed: &mut bool| {
+                let default_snap = EngineSnapshot::default();
+                if s.active_session.take().is_some() {
+                    *changed = true;
+                }
+                if s.active_screen_session.take().is_some() {
+                    *changed = true;
+                }
+                if *s.snapshot != default_snap {
+                    s.snapshot = Arc::new(default_snap);
+                    *changed = true;
+                }
+            };
+
+            if !local.running {
+                clear_local(self, &mut changed);
+            } else if let Some(desc_res) = local.descriptor {
+                match desc_res {
                     Ok(desc) => {
-                        self.local_host_name = desc.host_name;
-                        self.permissions = desc.permissions;
-                        self.log_tail = desc.recent_logs;
-                        if let Some(ref sess) = desc.active_session {
+                        if self.local_host_name != desc.host_name {
+                            self.local_host_name = desc.host_name;
+                            changed = true;
+                        }
+                        if self.permissions != desc.permissions {
+                            self.permissions = desc.permissions;
+                            changed = true;
+                        }
+                        if self.log_tail != desc.recent_logs {
+                            self.log_tail = desc.recent_logs;
+                            changed = true;
+                        }
+                        let next_snap = if let Some(ref sess) = desc.active_session {
                             let mut snap = (*self.snapshot).clone();
                             snap.running = true;
                             snap.peer_connected = sess.connected;
@@ -485,84 +536,75 @@ impl DevicesState {
                             snap.wakeup_send_p50_us = sess.wakeup_send_p50_us;
                             snap.wakeup_send_p99_us = sess.wakeup_send_p99_us;
                             snap.return_dead_p50_us = sess.return_dead_p50_us;
-                            self.snapshot = Arc::new(snap);
+                            snap
                         } else {
-                            self.snapshot = Arc::new(EngineSnapshot::default());
+                            EngineSnapshot::default()
+                        };
+                        if *self.snapshot != next_snap {
+                            self.snapshot = Arc::new(next_snap);
+                            changed = true;
                         }
-                        self.active_session = desc.active_session;
-                        self.active_screen_session = desc.active_screen_session;
+                        if self.active_session != desc.active_session {
+                            self.active_session = desc.active_session;
+                            changed = true;
+                        }
+                        if self.active_screen_session != desc.active_screen_session {
+                            self.active_screen_session = desc.active_screen_session;
+                            changed = true;
+                        }
                     }
-                    Err(e) => {
-                        self.active_session = None;
-                        self.active_screen_session = None;
-                        self.snapshot = Arc::new(EngineSnapshot::default());
-                        self.local_agent_error =
-                            Some(format!("failed to decode seat descriptor: {e}"));
+                    Err(_err) => {
+                        clear_local(self, &mut changed);
                     }
                 }
             } else {
-                self.active_session = None;
-                self.active_screen_session = None;
-                self.snapshot = Arc::new(EngineSnapshot::default());
+                clear_local(self, &mut changed);
             }
         }
 
-        if let Some(peers_arr) = root.get("peers").and_then(Value::as_array) {
+        if let Some(peers_rows) = decoded.peers {
+            let previous_snapshot = self.federated_peers.clone();
             let mut previous = std::mem::take(&mut self.federated_peers);
-            let mut parsed = Vec::with_capacity(peers_arr.len());
-            for row in peers_arr {
-                let Some(daemon) = row.get("daemon").and_then(Value::as_str) else {
-                    continue;
-                };
-                let display_name = row
-                    .get("display_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(daemon)
-                    .to_owned();
-                let remembered_edge = parse_edge_str(
-                    row.get("remembered_edge")
-                        .and_then(Value::as_str)
-                        .unwrap_or("left"),
-                );
+            let mut parsed = Vec::with_capacity(peers_rows.len());
+            for row in peers_rows {
                 // Status-only fields survive a seats refresh until the next status merge.
                 let (draining, network_path, remediation_hints) = previous
                     .iter()
-                    .position(|p| p.daemon == daemon)
+                    .position(|p| p.daemon == row.daemon)
                     .map(|i| previous.swap_remove(i))
                     .map(|p| (p.draining, p.network_path, p.remediation_hints))
                     .unwrap_or_default();
                 let mut peer = FederatedDevicePeer {
-                    daemon: daemon.to_owned(),
-                    display_name,
+                    daemon: row.daemon,
+                    display_name: row.display_name,
                     reachable: false,
                     agent_running: false,
                     readiness: "unavailable".into(),
-                    os: row
-                        .get("os")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
-                    form_factor: row
-                        .get("form_factor")
-                        .and_then(Value::as_str)
-                        .unwrap_or("desktop")
-                        .to_owned(),
+                    os: row.os,
+                    form_factor: row.form_factor,
                     roles: Vec::new(),
-                    remembered_edge,
-                    error: row.get("error").and_then(Value::as_str).map(str::to_owned),
+                    remembered_edge: row.remembered_edge,
+                    error: row.error,
                     draining,
                     network_path,
                     remediation_hints,
                     sources: Vec::new(),
                 };
-                peer.apply_status_row(row);
-                self.selected_edges
-                    .entry(peer.daemon.clone())
-                    .or_insert(peer.remembered_edge);
+                peer.apply_decoded_status(row.status);
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    self.selected_edges.entry(peer.daemon.clone())
+                {
+                    e.insert(peer.remembered_edge);
+                    changed = true;
+                }
                 parsed.push(peer);
+            }
+            if previous_snapshot != parsed {
+                changed = true;
             }
             self.federated_peers = parsed;
         }
+        changed
     }
 }
 
@@ -583,7 +625,7 @@ pub(crate) fn permission_wire_name(kind: PermissionKind) -> &'static str {
     }
 }
 
-fn parse_edge_str(raw: &str) -> Edge {
+pub(crate) fn parse_edge_str(raw: &str) -> Edge {
     match raw.trim().to_ascii_lowercase().as_str() {
         "left" => Edge::Left,
         "top" => Edge::Top,

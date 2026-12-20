@@ -385,6 +385,7 @@ impl ScreenShareHost for SomewhereScreenHost {
         let emitted_before_present = !self.attempt.has_presented();
         let owner = Arc::clone(&self.attempt);
         self.app.update_if(move |s, _tx| {
+            let telemetry_visible_before = s.telemetry_chrome_visible();
             let sv = &mut s.devices.screen_viewer;
             if !sv.owns(&owner) {
                 return false;
@@ -446,7 +447,13 @@ impl ScreenShareHost for SomewhereScreenHost {
                     sv.waiting_hint = Some(note);
                 }
             }
-            cursor_rebuilt || sv.should_rebuild_telemetry(receiver_snapshot, stored)
+            let telemetry_visible_after = s.telemetry_chrome_visible();
+            let telemetry_rebuilt = s.devices.screen_viewer.on_stats_telemetry_check(
+                telemetry_visible_before || telemetry_visible_after,
+                receiver_snapshot,
+                stored,
+            );
+            cursor_rebuilt || telemetry_rebuilt
         });
     }
 

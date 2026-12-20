@@ -8,6 +8,42 @@ use crate::model::{ProxyStatusView, ResolvedPreview};
 use crate::state::AppState;
 
 pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &OperationRecord) {
+    update_operation_record_cached(app, record, None);
+}
+
+pub(crate) fn collect_operation_invalidated_views(
+    has_vpn_profiles: bool,
+    has_vpn_gateway: bool,
+    has_vpn_packs: bool,
+    has_secrets_providers: bool,
+    has_secrets_bindings: bool,
+    has_ingress_update: bool,
+    has_privileged_update: bool,
+) -> Vec<&'static str> {
+    let mut views = Vec::new();
+    if has_vpn_profiles || has_vpn_gateway || has_vpn_packs {
+        views.push("vpn");
+    }
+    if has_secrets_providers {
+        views.push("secrets_providers");
+    }
+    if has_secrets_bindings {
+        views.push("secrets_bindings");
+    }
+    if has_ingress_update {
+        views.extend_from_slice(&["endpoints", "shares", "grants", "personas"]);
+    }
+    if has_privileged_update {
+        views.push("updates");
+    }
+    views
+}
+
+pub(crate) fn update_operation_record_cached(
+    app: &AppHandle<AppState>,
+    record: &OperationRecord,
+    view_cache: Option<std::sync::Arc<super::views::ViewSnapshotCache>>,
+) {
     let (error_info, forward_listen, proxy_update) = decode::decode_operation_details(record);
     let formatted_error = error_info
         .as_ref()
@@ -18,6 +54,17 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
     let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(record);
     let secrets_update = crate::secrets::decode_secrets_operation(record);
     let privileged_update = crate::updates::decode_operation_pending_privileged(record);
+    let mutated = collect_operation_invalidated_views(
+        vpn_profiles_update.is_some(),
+        vpn_gateway_update.gateway_split_dns.is_some(),
+        vpn_gateway_update.packs.is_some(),
+        secrets_update.providers.is_some(),
+        secrets_update.bindings.is_some(),
+        ingress_update.runtime_info.is_some()
+            || ingress_update.persona_catalog.is_some()
+            || ingress_update.shared_url.is_some(),
+        privileged_update.is_some(),
+    );
     let op_id = record.id.clone();
     let capability = record.capability.clone().unwrap_or_default();
     let state = record.state.clone();
@@ -97,6 +144,9 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
         apply_ingress_operation_update(s, ingress_update);
         s.updates
             .apply_operation_pending_privileged(privileged_update);
+        if let Some(ref cache) = view_cache {
+            cache.invalidate_views(&mutated);
+        }
     });
 }
 
@@ -118,8 +168,15 @@ pub(crate) fn apply_vpn_operation_updates(
 
 pub(super) fn merge_vpn_gateway_state(
     s: &mut AppState,
-    mut gw: crate::vpn_gateway::VpnGatewaySplitDnsState,
+    gw: crate::vpn_gateway::VpnGatewaySplitDnsState,
 ) {
+    let _ = merge_vpn_gateway_state_changed(s, gw);
+}
+
+pub(super) fn merge_vpn_gateway_state_changed(
+    s: &mut AppState,
+    mut gw: crate::vpn_gateway::VpnGatewaySplitDnsState,
+) -> bool {
     let prev_oauth = s.vpn_gateway.oauth_binding_input.clone();
     let prev_test = s.vpn_gateway.oauth_test.clone();
     let prev_adv = s.vpn_gateway.show_advanced;
@@ -136,9 +193,12 @@ pub(super) fn merge_vpn_gateway_state(
         .as_ref()
         .and_then(|r| r.gateway_ip.as_deref())
         .is_some_and(|report_ip| current_gateway_ip != Some(report_ip));
+    let mut setup_changed = false;
     if identity_changed {
+        setup_changed = prev_setup.verify_report.is_some();
         prev_setup.on_gateway_identity_changed();
     } else if report_ip_mismatch {
+        setup_changed = prev_setup.verify_report.is_some();
         prev_setup.verify_report = None;
     }
     if !prev_oauth.text.trim().is_empty() {
@@ -149,7 +209,9 @@ pub(super) fn merge_vpn_gateway_state(
     }
     gw.show_advanced = prev_adv;
     gw.setup = prev_setup;
+    let changed = setup_changed || !s.vpn_gateway.projected_eq(&gw);
     s.vpn_gateway = gw;
+    changed
 }
 
 pub(crate) fn apply_vpn_gateway_operation_update(

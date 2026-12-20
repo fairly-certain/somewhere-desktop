@@ -634,17 +634,24 @@ mod tests {
             "identical tick with waterfall hidden must not rebuild even if a waterfall sample was binned"
         );
 
-        // Sub-display jitter (rounds to same 60 fps, 14.8 Mbps, 1.400 ms) skips rebuild.
+        // Sub-display jitter (rounds to same 60 fps, 14.8 Mbps, 1.4 ms) skips rebuild.
         sv.fps = 60.2;
         sv.bitrate_mbps = 14.82;
-        sv.rtt_ms = Some(1.4002);
-        health.control_rtt_ms = Some(1.4002);
+        sv.rtt_ms = Some(1.44);
+        health.control_rtt_ms = Some(1.44);
         assert!(
             !sv.should_rebuild_telemetry(Some(health), true),
             "sub-display metric jitter must not trigger a full UI rebuild"
         );
 
-        // Coalesced RTT change visible at 3 decimals triggers a rebuild on the stats tick.
+        // Incrementing gpu_confirmed while the waterfall diagnostics panel is hidden skips rebuild.
+        health.gpu_confirmed += 1;
+        assert!(
+            !sv.should_rebuild_telemetry(Some(health), false),
+            "gpu_confirmed changes must not rebuild when waterfall diagnostics are hidden"
+        );
+
+        // Coalesced RTT change visible at 1 decimal triggers a rebuild on the stats tick.
         sv.rtt_ms = Some(2.250);
         health.control_rtt_ms = Some(2.250);
         assert!(
@@ -660,13 +667,57 @@ mod tests {
             "new drop event must rebuild on the next stats tick"
         );
 
-        // When the waterfall HUD is open, newly stored bins trigger a rebuild even if strip text matches.
+        // When the waterfall HUD is open, newly stored bins and gpu_confirmed trigger rebuilds.
         sv.waterfall.visible = true;
         assert!(sv.should_rebuild_telemetry(Some(health), false));
+        assert!(!sv.should_rebuild_telemetry(Some(health), false));
+        health.gpu_confirmed += 1;
+        assert!(
+            sv.should_rebuild_telemetry(Some(health), false),
+            "open waterfall diagnostics must rebuild when gpu_confirmed advances"
+        );
         assert!(!sv.should_rebuild_telemetry(Some(health), false));
         assert!(
             sv.should_rebuild_telemetry(Some(health), true),
             "open waterfall HUD must rebuild when a new waterfall bin is recorded"
+        );
+    }
+
+    #[test]
+    fn telemetry_chrome_visible_gates_off_section_and_native_fullscreen() {
+        let mut state = crate::state::AppState::scene_devices_screen();
+        assert!(state.telemetry_chrome_visible());
+
+        state.section = crate::nav::Section::Machines;
+        assert!(
+            !state.telemetry_chrome_visible(),
+            "telemetry chrome is hidden outside Devices"
+        );
+
+        state.section = crate::nav::Section::Devices;
+        state.devices.screen_viewer.attempt = None;
+        state.devices.screen_viewer.capture.in_native_fullscreen = true;
+        state.devices.screen_viewer.active = true;
+        state.devices.screen_viewer.connecting = false;
+        state.devices.screen_viewer.error = None;
+        state.devices.screen_viewer.phase = ScreenViewerPhase::Live;
+        state.devices.screen_viewer.frames_rendered = 1;
+        // Host banner remains visible in native fullscreen.
+        assert!(
+            state.telemetry_chrome_visible(),
+            "host screen session keeps chrome visible in native fullscreen"
+        );
+        state.devices.active_screen_session = None;
+        assert!(
+            !state.telemetry_chrome_visible(),
+            "live native fullscreen hides telemetry chrome"
+        );
+
+        // An error exits fullscreen back to the windowed viewer card.
+        state.devices.screen_viewer.error = Some("link lost".into());
+        assert!(
+            state.telemetry_chrome_visible(),
+            "errors restore telemetry chrome visibility"
         );
     }
 

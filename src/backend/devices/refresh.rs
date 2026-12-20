@@ -63,41 +63,126 @@ fn refresh_sync(
             if !current() {
                 return;
             }
-            let status = core.devices_status_json().ok();
+            let status = core
+                .devices_status_json()
+                .ok()
+                .and_then(|s| crate::plugged_in::decode_daemon_status_json(&s));
             // `GET /v1/devices/seat/list` is Wave 6: an older `swd` keeps the last grants.
             if !current() {
                 return;
             }
-            let seat_list = core.devices_seat_list_json().ok();
-            app.update(move |s, _tx| {
+            let seat_list = core
+                .devices_seat_list_json()
+                .ok()
+                .and_then(|s| crate::seat_custody::decode_seat_list_json(&s).ok());
+            // Decode seats JSON (including SeatDescriptor) off the UI thread.
+            let seats = crate::plugged_in::decode_daemon_seats_json(&raw);
+            app.update_if(move |s, _tx| {
                 if !current() {
-                    return;
+                    return false;
                 }
                 if matches!(s.daemon_status, crate::model::DaemonStatus::Offline) {
-                    return;
+                    return false;
                 }
-                s.devices.apply_daemon_seats_json(&raw);
-                if let Some(status) = status {
-                    s.devices.apply_daemon_status_json(&status);
-                }
+                let mut changed = s.devices.apply_daemon_poll_decoded(seats, status);
                 if let Some(list) = seat_list {
-                    drop(s.devices.custody.apply_seat_list_json(&list));
+                    changed |= s.devices.custody.apply_seat_list_decoded(list);
                 }
+                changed
             });
         }
         Err(err) => {
             let msg = err.to_string();
             let unreachable = matches!(err, sw_client_core::CoreError::Unreachable { .. });
-            app.update(move |s, _tx| {
+            app.update_if(move |s, _tx| {
                 if !current() {
-                    return;
+                    return false;
                 }
                 if unreachable {
-                    s.devices.clear_on_daemon_offline(msg);
+                    s.devices.clear_on_daemon_offline_changed(msg)
                 } else {
-                    s.devices.clear_on_refresh_error(msg);
+                    s.devices.clear_on_refresh_error_changed(msg)
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unchanged_decoded_device_polls_report_false() {
+        let mut devices = crate::plugged_in::DevicesState::default();
+        let seats_raw = r#"{
+            "local": { "agent_running": false },
+            "peers": [{ "daemon": "dmn_1", "display_name": "mac", "reachable": true, "os": "macos" }]
+        }"#;
+        let status_raw = r#"{
+            "local": { "draining": false },
+            "peers": [{ "daemon": "dmn_1", "draining": false, "network_path": { "kind": "direct_lan" } }]
+        }"#;
+        let list_raw = r#"{ "locked": false, "grants": [] }"#;
+
+        let seats = crate::plugged_in::decode_daemon_seats_json(seats_raw).expect("seats");
+        assert!(devices.apply_daemon_seats_decoded(seats.clone()));
+        assert!(
+            !devices.apply_daemon_seats_decoded(seats),
+            "identical seats poll must not trigger UI rebuild"
+        );
+
+        let status = crate::plugged_in::decode_daemon_status_json(status_raw).expect("status");
+        assert!(devices.apply_daemon_status_decoded(status.clone()));
+        assert!(
+            !devices.apply_daemon_status_decoded(status),
+            "identical status poll must not trigger UI rebuild"
+        );
+
+        let list = crate::seat_custody::decode_seat_list_json(list_raw).expect("list");
+        assert!(
+            !devices.custody.apply_seat_list_decoded(list),
+            "identical seat list poll must not trigger UI rebuild"
+        );
+    }
+
+    #[test]
+    fn repeated_combined_seats_status_polls_and_malformed_descriptors_report_false() {
+        let mut devices = crate::plugged_in::DevicesState::default();
+        // Repeated combined poll where seats carries error=null/roles=[] and status overrides them.
+        let seats_raw = r#"{
+            "local": { "agent_running": true, "descriptor": { "bad": true } },
+            "peers": [{ "daemon": "dmn_1", "display_name": "mac", "reachable": true, "roles": [], "os": "macos" }]
+        }"#;
+        let status_raw = r#"{
+            "local": { "draining": false },
+            "peers": [{
+                "daemon": "dmn_1",
+                "reachable": true,
+                "roles": ["screen_source"],
+                "error": "degraded link",
+                "network_path": { "kind": "tailscale_derp", "region": "fra" }
+            }]
+        }"#;
+
+        let seats1 = crate::plugged_in::decode_daemon_seats_json(seats_raw).expect("seats1");
+        let status1 = crate::plugged_in::decode_daemon_status_json(status_raw).expect("status1");
+        assert!(
+            devices.apply_daemon_poll_decoded(Ok(seats1), Some(status1)),
+            "first combined poll must report changed"
+        );
+        let seats2 = crate::plugged_in::decode_daemon_seats_json(seats_raw).expect("seats2");
+        let status2 = crate::plugged_in::decode_daemon_status_json(status_raw).expect("status2");
+        assert!(
+            !devices.apply_daemon_poll_decoded(Ok(seats2), Some(status2)),
+            "identical repeated combined seats+status poll must not trigger UI rebuild"
+        );
+
+        // Repeated malformed descriptor alone (standalone seats apply) must also report false.
+        let seats3 = crate::plugged_in::decode_daemon_seats_json(seats_raw).expect("seats3");
+        let mut isolated = crate::plugged_in::DevicesState::default();
+        assert!(isolated.apply_daemon_seats_decoded(seats3.clone()));
+        assert!(
+            !isolated.apply_daemon_seats_decoded(seats3),
+            "repeated malformed descriptor must not trigger UI rebuild"
+        );
     }
 }

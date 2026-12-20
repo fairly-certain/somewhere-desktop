@@ -6,13 +6,17 @@ use std::time::{Duration, Instant};
 use rune::{AppHandle, NativeSurface};
 use sw_client_core::{CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 
-use crate::backend::listeners::RawLogListener;
+use crate::backend::listeners::{LogBatchBuffer, RawLogListener};
 pub(super) use crate::backend::worker_helpers::start_unavailable;
-use crate::backend::worker_helpers::{ensure_core, sweep_offline};
+use crate::backend::worker_helpers::{
+    ensure_core, flush_due_log_buffer, run_due_view_retries, run_periodic_tick, schedule_log_flush,
+    schedule_view_retry,
+};
+#[cfg(test)]
+use crate::backend::worker_helpers::{has_visible_relative_time, sweep_offline_changed};
 use crate::backend::worker_submit::{clear_pending_submit, handle_submit_intent};
 use crate::backend::{
-    BackendCommand, apply_view_page, apply_view_page_scoped, custody, probe_and_refresh,
-    push_notice, repair, views,
+    BackendCommand, custody, probe_and_refresh_cached, push_notice, repair, views,
 };
 use crate::state::AppState;
 
@@ -34,12 +38,28 @@ pub(super) fn run_worker(
 ) {
     let core_slot = &urgent.core;
     let mut view_subs: Vec<(&'static str, Arc<Subscription>)> = Vec::new();
+    let view_cache = Arc::new(views::ViewSnapshotCache::default());
+    macro_rules! ensure {
+        () => {
+            ensure_core(
+                &config,
+                core_slot,
+                &mut view_subs,
+                &view_cache,
+                &app,
+                &worker_tx,
+            )
+        };
+    }
     repair::load_host_config_into(&app);
-    let _ = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
+    let _ = ensure!();
 
     let mut op_subs: Vec<Arc<Subscription>> = Vec::new();
     let mut emulator_stream = super::emulator_stream::Worker::default();
-    let mut active_logs: Option<Arc<RawOutput>> = None;
+    let mut active_logs: Option<(Arc<RawOutput>, Arc<LogBatchBuffer>)> = None;
+    let mut log_flush: Option<(Instant, Arc<LogBatchBuffer>)> = None;
+    let mut view_retries: std::collections::BTreeMap<String, (Instant, u8)> =
+        std::collections::BTreeMap::new();
     let mut toast_expiry: Option<(u64, Instant)> = None;
     let mut copied_expiry: Option<(u64, Instant)> = None;
     let device_worker = Arc::new(super::devices::DeviceWorker::start(
@@ -51,6 +71,7 @@ pub(super) fn run_worker(
     let update_worker = super::updates_worker::UpdateWorker::start(
         app.clone(),
         std::path::PathBuf::from(&config.store_path),
+        Arc::clone(&view_cache),
     );
     let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
     let mut presleep_woke = false;
@@ -68,28 +89,10 @@ pub(super) fn run_worker(
         let now = now_monotonic();
         if now >= devices_poll_at {
             devices_poll_at = now + Duration::from_secs(2);
-            if let Some(core) = core_slot.get() {
-                let core_c = Arc::clone(core);
-                let dw = Arc::downgrade(&device_worker);
-                app.update(move |s, _tx| {
-                    s.check_emulator();
-                    // The machines stream also reports Ended independently of probes.
-                    if sweep_offline(s) {
-                        return;
-                    }
-                    let should_poll = s.section == crate::nav::Section::Devices
-                        || s.devices.active_session.is_some()
-                        || s.devices.active_screen_session.is_some()
-                        || s.devices.screen_viewer.active;
-                    if should_poll && let Some(dw) = dw.upgrade() {
-                        if s.section == crate::nav::Section::Devices {
-                            dw.network.check(&core_c);
-                        }
-                        dw.enqueue_refresh(core_c);
-                    }
-                });
-            }
+            run_periodic_tick(&app, core_slot.get().cloned(), &device_worker);
         }
+        run_due_view_retries(&mut view_retries, now, core_slot.get(), &app, &view_cache);
+        flush_due_log_buffer(active_logs.as_ref(), &mut log_flush, now, &app);
         if let Some((seq, deadline)) = toast_expiry
             && now >= deadline
         {
@@ -117,6 +120,8 @@ pub(super) fn run_worker(
         let next_deadline = [
             toast_expiry.map(|(_, d)| d),
             copied_expiry.map(|(_, d)| d),
+            log_flush.as_ref().map(|(d, _)| *d),
+            view_retries.values().map(|(d, _)| *d).min(),
             Some(devices_poll_at),
         ]
         .into_iter()
@@ -165,25 +170,28 @@ pub(super) fn run_worker(
                 repair::save_approvals_from_worker(&app, &rules);
             }
             BackendCommand::EnableLocalRuntime { kind } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
-                    repair::enable_local_runtime_from_worker(&core, &app, &kind, &worker_tx);
+                if let Some(core) = ensure!() {
+                    repair::enable_local_runtime_from_worker(
+                        &core,
+                        &app,
+                        &kind,
+                        &worker_tx,
+                        &view_cache,
+                    );
                 } else {
                     app.update(|s, _tx| s.enabling_runtime = None);
                 }
             }
             BackendCommand::ProbeAndRefresh => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
-                    probe_and_refresh(&core, &app);
+                if let Some(core) = ensure!() {
+                    probe_and_refresh_cached(&core, &app, &view_cache);
                 }
             }
+            BackendCommand::RefreshView { view_name, attempt } => {
+                schedule_view_retry(&mut view_retries, view_name, attempt, now_monotonic());
+            }
             BackendCommand::RefreshAuxiliaryViews => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     // The machines listener sends this on every stream reconnect.
                     device_worker.enqueue_refresh(core.clone());
                     views::trigger_auxiliary_observes(&core);
@@ -195,10 +203,10 @@ pub(super) fn run_worker(
                         for (_, sub) in view_subs.drain(..) {
                             sub.cancel();
                         }
-                        if let Some(core) =
-                            ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                        {
-                            probe_and_refresh(&core, &app);
+                        view_retries.clear();
+                        view_cache.clear();
+                        if let Some(core) = ensure!() {
+                            probe_and_refresh_cached(&core, &app, &view_cache);
                             app.update(|s, _tx| {
                                 s.host_config.restart_recommended = false;
                             });
@@ -206,6 +214,8 @@ pub(super) fn run_worker(
                         }
                     }
                     Err(err) => {
+                        view_retries.clear();
+                        view_cache.clear();
                         app.update(|s, _tx| {
                             super::daemon_offline(s);
                             s.refreshing = false;
@@ -215,45 +225,53 @@ pub(super) fn run_worker(
                 }
             }
             BackendCommand::RefreshDecisions => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                    && let Ok(page) = views::read_full_view(&core, "decisions", None)
+                if let Some(core) = ensure!()
+                    && let Ok(page) = views::read_full_view_merged(&core, "decisions", None)
                 {
-                    apply_view_page(&app, "decisions", None, page);
+                    super::apply_merged_view_cached(
+                        &app,
+                        "decisions",
+                        None,
+                        None,
+                        &page,
+                        &view_cache,
+                    );
                 }
             }
             BackendCommand::RefreshReadiness { subject, instance } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                    && let Ok(page) = views::read_full_view(&core, "readiness", Some(&subject))
+                if let Some(core) = ensure!()
+                    && let Ok(page) =
+                        views::read_full_view_merged(&core, "readiness", Some(&subject))
                 {
-                    apply_view_page_scoped(
+                    super::apply_merged_view_cached(
                         &app,
                         "readiness",
                         Some(&subject),
                         instance.as_deref(),
-                        page,
+                        &page,
+                        &view_cache,
                     );
                 }
             }
             BackendCommand::ConnectDevice(plan, summary) => {
-                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure!();
                 super::worker_submit::connect_device(
                     core.as_ref(),
                     &app,
                     &worker_tx,
                     &mut op_subs,
+                    &view_cache,
                     plan,
                     summary,
                 );
             }
             BackendCommand::StreamEmulator(request) => {
-                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
-                emulator_stream.start(core, &app, &worker_tx, &mut op_subs, *request);
+                let core = ensure!();
+                emulator_stream.start(core, &app, &worker_tx, &mut op_subs, &view_cache, *request);
             }
             BackendCommand::ViewEmulator(request) => {
-                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
-                super::emulator::start(core, &app, &worker_tx, &mut op_subs, *request);
+                let core = ensure!();
+                super::emulator::start(core, &app, &worker_tx, &mut op_subs, &view_cache, *request);
             }
             BackendCommand::SubmitIntent {
                 capability,
@@ -264,14 +282,13 @@ pub(super) fn run_worker(
                 forward_port,
                 open_when_ready,
             } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     handle_submit_intent(
                         &core,
                         &app,
                         &worker_tx,
                         &mut op_subs,
+                        &view_cache,
                         capability,
                         arguments_json,
                         summary,
@@ -291,8 +308,7 @@ pub(super) fn run_worker(
                 arguments_json,
                 is_auto,
             } => {
-                let Some(core) = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                else {
+                let Some(core) = ensure!() else {
                     let op_fail = operation.clone();
                     let att_fail = attempt.clone();
                     let msg = "Daemon is offline; reply was not sent.".to_owned();
@@ -303,75 +319,65 @@ pub(super) fn run_worker(
                     push_notice(&app, msg, true);
                     continue;
                 };
+                let fail_answer = |msg: String| {
+                    let op_fail = operation.clone();
+                    let att_fail = attempt.clone();
+                    let msg_inline = msg.clone();
+                    app.update(move |s, _tx| {
+                        record_decision_answer_failure(s, op_fail, att_fail, is_auto, msg_inline);
+                    });
+                    if let Ok(page) = views::read_full_view_merged(&core, "decisions", None) {
+                        super::apply_merged_view_cached(
+                            &app,
+                            "decisions",
+                            None,
+                            None,
+                            &page,
+                            &view_cache,
+                        );
+                    }
+                    push_notice(&app, msg, true);
+                };
                 match core.answer(operation.clone(), attempt.clone(), arguments_json) {
-                    Ok(sub) => {
-                        if sub.outcome == Outcome::Accepted {
-                            let op_done = operation.clone();
-                            let att_done = attempt.clone();
-                            app.update(move |s, _tx| {
-                                s.pending_decision_answers.remove(&op_done);
-                                s.auto_in_flight_ops.remove(&op_done);
-                                let key = (op_done.clone(), att_done);
-                                s.decision_errors.remove(&key);
-                                s.auto_failed_attempts.remove(&key);
-                                if is_auto {
-                                    s.auto_answered_ops.insert(op_done.clone());
-                                }
-                                s.decisions.retain(|d| d.operation != op_done);
-                            });
-                            probe_and_refresh(&core, &app);
-                        } else {
-                            let msg = sub
-                                .refusal
-                                .map(|r| r.message)
-                                .unwrap_or_else(|| format!("Answer outcome: {:?}", sub.outcome));
-                            let op_fail = operation.clone();
-                            let att_fail = attempt.clone();
-                            let msg_inline = msg.clone();
-                            app.update(move |s, _tx| {
-                                record_decision_answer_failure(
-                                    s, op_fail, att_fail, is_auto, msg_inline,
-                                );
-                            });
-                            if let Ok(page) = views::read_full_view(&core, "decisions", None) {
-                                apply_view_page(&app, "decisions", None, page);
-                            }
-                            push_notice(&app, msg, true);
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format!("Reply failed: {err}");
-                        let op_fail = operation.clone();
-                        let att_fail = attempt.clone();
-                        let msg_inline = msg.clone();
+                    Ok(sub) if sub.outcome == Outcome::Accepted => {
+                        let op_done = operation.clone();
+                        let att_done = attempt.clone();
+                        view_cache.invalidate_views(&["decisions"]);
                         app.update(move |s, _tx| {
-                            record_decision_answer_failure(
-                                s, op_fail, att_fail, is_auto, msg_inline,
-                            );
+                            s.pending_decision_answers.remove(&op_done);
+                            s.auto_in_flight_ops.remove(&op_done);
+                            let key = (op_done.clone(), att_done);
+                            s.decision_errors.remove(&key);
+                            s.auto_failed_attempts.remove(&key);
+                            if is_auto {
+                                s.auto_answered_ops.insert(op_done.clone());
+                            }
+                            s.decisions.retain(|d| d.operation != op_done);
                         });
-                        if let Ok(page) = views::read_full_view(&core, "decisions", None) {
-                            apply_view_page(&app, "decisions", None, page);
-                        }
-                        push_notice(&app, msg, true);
+                        probe_and_refresh_cached(&core, &app, &view_cache);
                     }
+                    Ok(sub) => {
+                        let msg = sub
+                            .refusal
+                            .map(|r| r.message)
+                            .unwrap_or_else(|| format!("Answer outcome: {:?}", sub.outcome));
+                        fail_answer(msg);
+                    }
+                    Err(err) => fail_answer(format!("Reply failed: {err}")),
                 }
             }
             BackendCommand::CancelOperation { operation } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
-                    super::worker_submit::cancel(&core, &app, operation);
+                if let Some(core) = ensure!() {
+                    super::worker_submit::cancel(&core, &app, &view_cache, operation);
                 }
             }
             BackendCommand::UndoOperation { operation } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     match core.undo(operation.clone()) {
                         Ok(sub) => {
                             if sub.outcome == Outcome::Accepted {
                                 push_notice(&app, "Undo submitted".into(), false);
-                                probe_and_refresh(&core, &app);
+                                probe_and_refresh_cached(&core, &app, &view_cache);
                             } else {
                                 let msg = sub
                                     .refusal
@@ -391,13 +397,14 @@ pub(super) fn run_worker(
                 filter,
                 follow,
             } => {
-                let Some(core) = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                else {
+                let Some(core) = ensure!() else {
                     continue;
                 };
-                if let Some(prev) = active_logs.take() {
+                if let Some((prev, prev_buf)) = active_logs.take() {
                     prev.cancel();
+                    prev_buf.flush_into(&app);
                 }
+                log_flush = None;
                 let mk = machine_key.clone();
                 app.update(move |s, _tx| {
                     s.logs.machine = Some(mk);
@@ -414,12 +421,14 @@ pub(super) fn run_worker(
                     follow,
                     delegation: None,
                 };
+                let buffer = Arc::new(LogBatchBuffer::new(machine_key));
                 let listener = Arc::new(RawLogListener {
-                    machine_key,
+                    buffer: Arc::clone(&buffer),
                     app: app.clone(),
+                    worker_tx: worker_tx.clone(),
                 });
                 match core.output(machine, query, listener) {
-                    Ok(handle) => active_logs = Some(handle),
+                    Ok(handle) => active_logs = Some((handle, buffer)),
                     Err(err) => {
                         let msg = err.to_string();
                         app.update(move |s, _tx| {
@@ -429,9 +438,21 @@ pub(super) fn run_worker(
                     }
                 }
             }
+            BackendCommand::ScheduleLogFlush { buffer } => {
+                schedule_log_flush(
+                    active_logs.as_ref().map(|(_, b)| b),
+                    &mut log_flush,
+                    buffer,
+                    now_monotonic(),
+                );
+            }
             BackendCommand::StopLogs => {
-                if let Some(prev) = active_logs.take() {
+                if let Some((prev, prev_buf)) = active_logs.take() {
                     prev.cancel();
+                    prev_buf.flush_into(&app);
+                }
+                if let Some((_, pending_buf)) = log_flush.take() {
+                    pending_buf.flush_into(&app);
                 }
                 app.update(|s, _tx| {
                     s.logs.active = false;
@@ -445,9 +466,7 @@ pub(super) fn run_worker(
                 instance,
                 open_in_browser,
             } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     repair::handle_resolve_preview(
                         &core,
                         &app,
@@ -461,51 +480,39 @@ pub(super) fn run_worker(
                 }
             }
             BackendCommand::ReauthTailscale => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     repair::handle_reauth_tailscale(&core, &app, &worker_tx);
                 } else {
                     app.update(|s, _tx| s.tailscale_reauth_busy = false);
                 }
             }
             BackendCommand::RefreshDeviceSeats => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     device_worker.enqueue_refresh(Arc::clone(&core));
                     device_worker.network.check(&core);
                 }
             }
             BackendCommand::DeviceShare { peer, edge } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     device_worker.enqueue_share(Arc::clone(&core), peer, edge);
                 } else {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                 }
             }
             BackendCommand::DeviceStop { peer, session_id } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     device_worker.enqueue_stop(Arc::clone(&core), peer, session_id);
                 } else {
                     app.update(|s, _tx| s.devices.sharing_busy = false);
                 }
             }
             BackendCommand::DeviceFocus { remote } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     device_worker.enqueue_focus(Arc::clone(&core), remote);
                 }
             }
             BackendCommand::DevicePermission { kind } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     device_worker.enqueue_permission(Arc::clone(&core), kind);
                 }
             }
@@ -515,9 +522,7 @@ pub(super) fn run_worker(
                 attempt,
             } => {
                 attempt.backend_received();
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     device_worker.screen_queue().send(
                         &urgent,
                         Arc::clone(&core),
@@ -535,18 +540,16 @@ pub(super) fn run_worker(
                 device_worker.enqueue_screen_force_keyframe();
             }
             BackendCommand::DevicePresleep { action, reason } => {
-                if let Some(core) =
-                    ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx)
-                {
+                if let Some(core) = ensure!() {
                     device_worker.enqueue_presleep_owned(core, action, reason);
                 }
             }
             BackendCommand::DeviceSeat(cmd) => {
-                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure!();
                 custody::handle(cmd, &device_worker, core, &app, &config.store_path);
             }
             BackendCommand::Update(cmd) => {
-                let core = ensure_core(&config, core_slot, &mut view_subs, &app, &worker_tx);
+                let core = ensure!();
                 let cx = super::updates::HandleCx {
                     core,
                     app: &app,
@@ -554,6 +557,7 @@ pub(super) fn run_worker(
                     op_subs: &mut op_subs,
                     store_path: &config.store_path,
                     updater: &update_worker,
+                    view_cache: &view_cache,
                 };
                 super::updates::handle(cmd, cx);
             }
@@ -570,8 +574,9 @@ pub(super) fn run_worker(
     // continues running in the background and observes real OS sleep directly (`IORegisterForSystemPower`
     // on macOS / `login1` `PrepareForSleep` on Linux).
 
-    if let Some(prev) = active_logs.take() {
+    if let Some((prev, prev_buf)) = active_logs.take() {
         prev.cancel();
+        prev_buf.flush_into(&app);
     }
     for (_, sub) in view_subs {
         sub.cancel();
@@ -602,7 +607,7 @@ fn record_decision_answer_failure(
 
 #[cfg(test)]
 mod tests {
-    use super::super::worker_helpers::reset_offline_start;
+    use super::super::worker_helpers::{reset_offline_start, sweep_offline};
     use super::*;
     use crate::model::DaemonStatus;
 
@@ -615,7 +620,10 @@ mod tests {
         s.devices.federated_peers.clear();
         s.devices.local_agent_running = true;
         s.devices.active_screen_session = Some(Default::default());
+        assert_eq!(sweep_offline_changed(&mut s), (true, true));
         assert!(sweep_offline(&mut s));
+        // Second sweep on already-cleared offline state must report no change (zero rebuild).
+        assert_eq!(sweep_offline_changed(&mut s), (true, false));
         assert!(!s.devices.local_agent_running);
         assert!(s.devices.active_session.is_none());
         assert!(s.devices.active_screen_session.is_none());
@@ -720,5 +728,92 @@ mod tests {
             None,
             Some("micheal@micheals-macbook-pro")
         ));
+    }
+
+    #[test]
+    fn start_logs_replacement_ignores_stale_schedule_and_accepts_new_buffer_from_first_line() {
+        use crate::backend::listeners::LOG_BATCH_FLUSH_INTERVAL;
+        use crate::model::LogLine;
+
+        let buf_a = Arc::new(LogBatchBuffer::new("machine-a".into()));
+        let buf_b = Arc::new(LogBatchBuffer::new("machine-b".into()));
+        let t0 = now_monotonic();
+        let _ = buf_a.push_at(
+            LogLine {
+                timestamp: "2026-12-20T12:00:00Z".into(),
+                component: "swd".into(),
+                text: "old".into(),
+            },
+            t0,
+        );
+        let t_b_first = t0 + Duration::from_millis(5);
+        let _ = buf_b.push_at(
+            LogLine {
+                timestamp: "2026-12-20T12:00:01Z".into(),
+                component: "swd".into(),
+                text: "new".into(),
+            },
+            t_b_first,
+        );
+
+        // Sequence: StartLogs(B) clears log_flush and sets active=B; then stale Schedule(A) pops;
+        // then Schedule(B) pops 20 ms later.
+        let active = Some(Arc::clone(&buf_b));
+        let mut log_flush = None;
+        let pop_time = t_b_first + Duration::from_millis(20);
+        schedule_log_flush(
+            active.as_ref(),
+            &mut log_flush,
+            Arc::clone(&buf_a),
+            pop_time,
+        );
+        assert!(
+            log_flush.is_none(),
+            "stale ScheduleLogFlush(A) must be rejected after StartLogs(B)"
+        );
+        schedule_log_flush(
+            active.as_ref(),
+            &mut log_flush,
+            Arc::clone(&buf_b),
+            pop_time,
+        );
+        let (deadline, scheduled) = log_flush.expect("ScheduleLogFlush(B) must be accepted");
+        assert!(Arc::ptr_eq(&scheduled, &buf_b));
+        assert_eq!(
+            deadline,
+            t_b_first + LOG_BATCH_FLUSH_INTERVAL,
+            "30 ms deadline must be measured from B's first buffered line, not pop time"
+        );
+    }
+
+    #[test]
+    fn relative_time_helper_keeps_deadlines_and_offline_ages_ticking() {
+        let mut s = AppState::default();
+        assert!(!has_visible_relative_time(&s));
+
+        s.daemon_status = DaemonStatus::Offline;
+        s.initial_load_pending = false;
+        s.machines_age_ms = 5_000;
+        assert!(has_visible_relative_time(&s));
+
+        s.daemon_status = DaemonStatus::Connected;
+        assert!(!has_visible_relative_time(&s));
+
+        s.decisions.push(crate::model::DecisionItem {
+            operation: "op_1".into(),
+            tree_root: "op_1".into(),
+            action: sw_names::MACHINE_START_V1.into(),
+            subject: "machine:a".into(),
+            summary: "start".into(),
+            answer_key: "att_1".into(),
+            asked_at: "2026-12-20T12:00:00Z".into(),
+            deadline: "2026-12-20T12:05:00Z".into(),
+            on_expiry: "deny".into(),
+            replies: vec!["once".into()],
+            save_pattern: None,
+            addressed_to: None,
+            interaction: None,
+        });
+        assert!(has_visible_relative_time(&s));
     }
 }

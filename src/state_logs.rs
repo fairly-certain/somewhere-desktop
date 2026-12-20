@@ -5,6 +5,33 @@ use crate::model::ResolvedPreview;
 use crate::state::AppState;
 
 impl AppState {
+    #[must_use]
+    pub(crate) fn cached_age_ms(&self) -> u64 {
+        let elapsed_age = |base: u64, observed_at: Option<std::time::Instant>| -> u64 {
+            if !self.is_live()
+                && let Some(t) = observed_at
+            {
+                base.saturating_add(t.elapsed().as_millis() as u64)
+            } else {
+                base
+            }
+        };
+        let machines = elapsed_age(self.machines_age_ms, self.machines_age_observed_at);
+        let vpn = elapsed_age(self.vpn_age_ms, self.vpn_age_observed_at);
+        let daemon = elapsed_age(
+            self.daemon_info.as_ref().map_or(0, |d| d.age_ms),
+            self.daemon_age_observed_at,
+        );
+        machines.max(vpn).max(daemon)
+    }
+
+    #[must_use]
+    pub(crate) fn has_cached_age_observation(&self) -> bool {
+        self.machines_age_observed_at.is_some()
+            || self.vpn_age_observed_at.is_some()
+            || self.daemon_age_observed_at.is_some()
+    }
+
     pub(crate) fn start_logs(&mut self, machine_key: String, machine: String, follow: bool) {
         if !self.is_live() {
             self.set_error("Daemon is offline; live log streaming unavailable.");

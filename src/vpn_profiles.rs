@@ -6,7 +6,9 @@
 
 use rune::TextEdit;
 use serde_json::Value;
-use sw_client_core::{OperationRecord, ViewPage};
+use sw_client_core::OperationRecord;
+#[cfg(test)]
+use sw_client_core::ViewPage;
 
 use crate::state::AppState;
 
@@ -201,11 +203,18 @@ fn decode_profile_object(prof: &Value) -> Option<VpnProfileItem> {
 }
 
 /// Decodes all `kind: "profile:<id>"` rows from a `vpn` View page.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_vpn_profiles(page: &ViewPage) -> Vec<VpnProfileItem> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_vpn_profiles_from_value(&root)
+}
+
+/// Decodes all `kind: "profile:<id>"` rows from an already-parsed `vpn` JSON document.
+#[must_use]
+pub(crate) fn decode_vpn_profiles_from_value(root: &Value) -> Vec<VpnProfileItem> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };

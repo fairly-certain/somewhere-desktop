@@ -9,7 +9,9 @@
 
 use rune::TextEdit;
 use serde_json::Value;
-use sw_client_core::{FleetConvergeRequest, PeerRow, ViewPage};
+#[cfg(test)]
+use sw_client_core::ViewPage;
+use sw_client_core::{FleetConvergeRequest, PeerRow};
 
 use crate::updates::version_is_newer;
 
@@ -76,11 +78,18 @@ pub(crate) fn drift(version: Option<&str>, target: &str) -> Drift {
 
 /// Decodes each live peer's release from the `peers` View (rows may nest the claim under
 /// `peer`); revoked and identity-quarantined peers are left out.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn decode_peer_releases(page: &ViewPage) -> Vec<FleetPeer> {
     let Ok(root) = serde_json::from_str::<Value>(&page.body) else {
         return Vec::new();
     };
+    decode_peer_releases_from_value(&root)
+}
+
+/// Decodes each live peer's release from an already-parsed `peers` JSON document.
+#[must_use]
+pub(crate) fn decode_peer_releases_from_value(root: &Value) -> Vec<FleetPeer> {
     let Some(rows) = root.get("rows").and_then(Value::as_array) else {
         return Vec::new();
     };

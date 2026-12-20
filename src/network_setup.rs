@@ -13,7 +13,7 @@ use crate::state::{AppState, Section};
 
 pub(crate) const ENROLL: &str = sw_names::KERNEL_DAEMON_ENROLL_V1;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Snapshot {
     version: u32,
     pub(crate) local_node_id: String,
@@ -22,7 +22,7 @@ pub(crate) struct Snapshot {
     pub(crate) candidates: Vec<Candidate>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Candidate {
     pub(crate) node_id: String,
     pub(crate) dns_name: String,
@@ -40,7 +40,7 @@ pub(crate) struct Enrollment {
     pub(crate) arguments: Value,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Request {
     kind: String,
     review_only: bool,
@@ -144,11 +144,21 @@ pub(crate) struct NetworkSetup {
 }
 
 impl NetworkSetup {
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, snapshot: Option<Snapshot>) {
+        let _ = self.observe_changed(snapshot);
+    }
+
+    /// Updates observed Tailscale status and returns `true` only when visible state changed.
+    pub(crate) fn observe_changed(&mut self, snapshot: Option<Snapshot>) -> bool {
+        let mut changed = !self.checked;
         self.checked = true;
         let old_account = self.snapshot.as_ref().map(|s| &s.local_node_id);
         let new_account = snapshot.as_ref().map(|s| &s.local_node_id);
         if old_account != new_account {
+            if !self.search.text.is_empty() {
+                changed = true;
+            }
             self.search = TextEdit::default();
         }
         if old_account != new_account
@@ -157,11 +167,18 @@ impl NetworkSetup {
                 .as_ref()
                 .is_some_and(|id| snapshot.as_ref().and_then(|s| s.candidate(id)).is_none())
         {
+            if self.selected.is_some() || self.submitting.is_some() || self.operation.is_some() {
+                changed = true;
+            }
             self.selected = None;
             self.submitting = None;
             self.operation = None;
         }
-        self.snapshot = snapshot;
+        if self.snapshot != snapshot {
+            self.snapshot = snapshot;
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn offer(&self) -> bool {
@@ -334,7 +351,11 @@ mod tests {
         };
         let stored = std::fs::read_to_string(file).expect("test fixture");
         assert!(!stored.contains("nMac") && !stored.contains("linux.example"));
-        setup.observe(Some(fixture()));
+        assert!(setup.observe_changed(Some(fixture())));
+        assert!(
+            !setup.observe_changed(Some(fixture())),
+            "identical Tailscale snapshot must not trigger UI rebuild"
+        );
         assert!(!setup.offer());
         setup.selected = Some("nLinux".into());
         setup.submitting = Some("old".into());

@@ -18,7 +18,7 @@
 //! Every event is tagged with the `request_id` the UI reserved, so a superseded request's late
 //! events are dropped ([`crate::updater::SelfUpdater::coupled_event`]).
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use rune::AppHandle;
@@ -274,6 +274,7 @@ pub(super) fn run(
     job: &Coupled,
     stop: &mpsc::Receiver<()>,
     store: &std::path::Path,
+    view_cache: &Arc<super::views::ViewSnapshotCache>,
 ) {
     let started = now_monotonic();
     let deadline = started + BUDGET;
@@ -360,6 +361,9 @@ pub(super) fn run(
         match core.operation(op_id.clone()) {
             Ok(op) if op.terminal => {
                 let privileged = crate::updates::decode_operation_pending_privileged(&op);
+                if privileged.is_some() {
+                    view_cache.invalidate_views(&["updates"]);
+                }
                 app.update(move |s, _tx| {
                     s.updates.apply_operation_pending_privileged(privileged);
                 });
@@ -412,7 +416,7 @@ pub(super) fn run(
             return advance(timed_out());
         }
     };
-    super::updates::refresh(core, app);
+    super::updates::refresh(core, app, view_cache);
     advance(CoupledEvent::HostReloaded {
         desktop_version: desktop.as_ref().map(|d| d.version.clone()),
     });
