@@ -14,8 +14,10 @@ use rune::AppHandle;
 use sw_client_core::{Core, Outcome, Subscription};
 
 use super::{BackendCommand, emulator::live_forward, worker_submit::handle_submit_intent};
+#[cfg(unix)]
+use crate::emulator_stream::PipeFds;
 use crate::emulator_stream::{
-    Control, Mode, Request,
+    CancelHandle, Control, Mode, Request, WakeHandle,
     wire::{self, Frame},
     ws,
 };
@@ -25,7 +27,7 @@ use crate::state::AppState;
 mod decode;
 
 #[derive(Default)]
-pub(super) struct Worker(Option<(Arc<AtomicBool>, JoinHandle<()>)>);
+pub(super) struct Worker(Option<(CancelHandle, JoinHandle<()>)>);
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -35,8 +37,8 @@ impl Drop for Worker {
 
 impl Worker {
     fn stop(&mut self) {
-        if let Some((stop, task)) = self.0.take() {
-            stop.store(true, Ordering::Release);
+        if let Some((cancel, task)) = self.0.take() {
+            cancel.cancel();
             drop(task.join());
         }
     }
@@ -55,7 +57,11 @@ impl Worker {
             return;
         }
         let target = &request.target;
-        let fail = |msg: &str| finish(app, &request, msg.to_owned());
+        let cancel = request.cancel_handle();
+        let fail = |msg: &str| {
+            cancel.wake_handle.close();
+            finish(app, &cancel.stop, msg.to_owned());
+        };
         let Some(core) = core else {
             return fail("Reconnect to the daemon before viewing.");
         };
@@ -79,7 +85,6 @@ impl Worker {
         ) else {
             return fail("Cannot open the emulator forward. Check Operations.");
         };
-        let session = request.clone();
         let ui = app.clone();
         let forward = Forward {
             core,
@@ -87,6 +92,7 @@ impl Worker {
             owned,
             app: app.clone(),
         };
+        let thread_cancel = cancel.clone();
         #[expect(
             clippy::disallowed_methods,
             reason = "Worker joins this thread before takeover or shutdown"
@@ -94,15 +100,37 @@ impl Worker {
         let started = std::thread::Builder::new()
             .name("emulator-stream".into())
             .spawn(move || {
-                let result = launch(&forward, &ui, &session);
+                let _close_wake = CloseWake::new(request.wake_handle.clone());
+                let result = launch(&forward, &ui, &request);
                 if let Err(message) = result {
-                    finish(&ui, &session, message);
+                    finish(&ui, &request.stop, message);
                 }
-                // Dropping the forward also covers startup failure and unwind.
+                // Dropping the forward, request, and CloseWake also covers failure and unwind.
             });
         match started {
-            Ok(task) => self.0 = Some((request.stop, task)),
+            Ok(task) => self.0 = Some((thread_cancel, task)),
             Err(e) => fail(&format!("Cannot start emulator worker: {e}")),
+        }
+    }
+}
+
+struct CloseWake(Option<Arc<WakeHandle>>);
+
+impl CloseWake {
+    fn new(wake_handle: Arc<WakeHandle>) -> Self {
+        Self(Some(wake_handle))
+    }
+
+    #[cfg(unix)]
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseWake {
+    fn drop(&mut self) {
+        if let Some(wake_handle) = self.0.take() {
+            wake_handle.close();
         }
     }
 }
@@ -131,8 +159,8 @@ impl Drop for Forward {
     }
 }
 
-fn finish(app: &AppHandle<AppState>, request: &Request, message: String) {
-    let owner = request.stop.clone();
+fn finish(app: &AppHandle<AppState>, owner: &Arc<AtomicBool>, message: String) {
+    let owner = owner.clone();
     app.update(move |s, _| {
         if let Some(v) = s.viewer_for(&owner) {
             v.fail(message);
@@ -172,29 +200,263 @@ fn launch(forward: &Forward, app: &AppHandle<AppState>, request: &Request) -> Re
     run(socket, endpoint.raw_tcp, app, request).map_err(|e| format!("Emulator stream: {e}"))
 }
 
-// Preserve partial reads across socket timeouts. Input and asynchronous decoder output
-// must make progress even when the phone is static or a packet arrives in fragments.
-// Keep this short (4 ms instead of 12 ms) so queued controls and decoded frames stay
-// responsive without busy-spinning or violating single-writer socket ownership.
-const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(4);
+const HANDSHAKE_TIMEOUT_US: u64 = 15_000_000;
+const FRAME_STALL_TIMEOUT_US: u64 = 30_000_000;
+#[cfg(unix)]
+const WRITE_TIMEOUT_US: u64 = 2_000_000;
 
-struct Pump<'a, F> {
-    reader: &'a mut TcpStream,
-    tick: F,
-    started: u64,
+#[cfg(not(unix))]
+const STREAM_READ_TIMEOUT: Duration = Duration::from_millis(12);
+
+#[cfg(unix)]
+enum WaitOutcome {
+    Socket,
+    Wake,
+    Timeout,
+}
+
+#[cfg(unix)]
+fn remaining_timespec(remaining_us: u64) -> rustix::event::Timespec {
+    // Cap at i32::MAX ms so platforms without ppoll (such as macOS) never return EINVAL.
+    let capped_us = remaining_us.min(i32::MAX as u64 * 1_000);
+    rustix::event::Timespec {
+        tv_sec: (capped_us / 1_000_000) as rustix::event::Secs,
+        tv_nsec: ((capped_us % 1_000_000) * 1_000) as _,
+    }
+}
+
+fn remaining_us(deadline_us: u64, message: &'static str) -> io::Result<u64> {
+    deadline_us
+        .checked_sub(now_monotonic_us())
+        .filter(|&r| r > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, message))
+}
+
+#[cfg(unix)]
+fn wait_fds(
+    socket: &TcpStream,
+    wake: &PipeFds,
+    socket_events: rustix::event::PollFlags,
+    remaining_us: u64,
+    #[cfg_attr(not(test), allow(unused_variables))] wake_handle: &WakeHandle,
+) -> io::Result<WaitOutcome> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let timeout = remaining_timespec(remaining_us);
+    let mut fds = [
+        PollFd::new(socket, socket_events),
+        PollFd::new(&wake.rx, PollFlags::IN),
+    ];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) => {
+            #[cfg(test)]
+            wake_handle.record_poll_wake();
+            Ok(WaitOutcome::Timeout)
+        }
+        Ok(_) => {
+            #[cfg(test)]
+            wake_handle.record_poll_wake();
+            let wake_revents = fds[1].revents();
+            let sock_revents = fds[0].revents();
+            if wake_revents.intersects(PollFlags::ERR | PollFlags::NVAL | PollFlags::HUP) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Emulator stream wake pipe closed",
+                ));
+            }
+            if wake_revents.contains(PollFlags::IN) {
+                return Ok(WaitOutcome::Wake);
+            }
+            if sock_revents.contains(PollFlags::NVAL) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Emulator stream socket closed",
+                ));
+            }
+            // Preserve socket retries on POLLHUP so remaining buffered bytes drain first.
+            if !sock_revents.is_empty() {
+                return Ok(WaitOutcome::Socket);
+            }
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Emulator stream wait ended unexpectedly",
+            ))
+        }
+        Err(rustix::io::Errno::INTR) => Ok(WaitOutcome::Socket),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(unix)]
+fn write_nonblocking(
+    socket: &mut TcpStream,
+    data: &[u8],
+    wake: &PipeFds,
+    stop: &AtomicBool,
+    wake_handle: &WakeHandle,
+    deadline_us: u64,
+    renotify: &mut bool,
+) -> io::Result<usize> {
+    loop {
+        check_open(stop)?;
+        let _remaining = remaining_us(deadline_us, "Bridge write timed out")?;
+        match socket.write(data) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = remaining_us(deadline_us, "Bridge write timed out")?;
+                if matches!(
+                    wait_fds(
+                        socket,
+                        wake,
+                        rustix::event::PollFlags::OUT,
+                        remaining,
+                        wake_handle,
+                    )?,
+                    WaitOutcome::Wake
+                ) {
+                    // Drain so we can keep waiting for POLLOUT/stop without spinning, then
+                    // re-signal once the whole write finishes so queued wakes are not lost.
+                    wake.drain();
+                    *renotify = true;
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_all_with_deadline(
+    socket: &mut TcpStream,
+    mut buf: &[u8],
+    wake: &PipeFds,
+    stop: &AtomicBool,
+    wake_handle: &WakeHandle,
+    deadline_us: u64,
+) -> io::Result<()> {
+    let mut renotify = false;
+    let result = loop {
+        if buf.is_empty() {
+            break Ok(());
+        }
+        match write_nonblocking(
+            socket,
+            buf,
+            wake,
+            stop,
+            wake_handle,
+            deadline_us,
+            &mut renotify,
+        ) {
+            Ok(0) => {
+                break Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    if renotify {
+        wake.notify();
+    }
+    result
+}
+
+#[cfg(unix)]
+struct SocketWriter {
+    socket: TcpStream,
+    wake: Arc<PipeFds>,
+    stop: Arc<AtomicBool>,
+    wake_handle: Arc<WakeHandle>,
     timeout_us: u64,
 }
 
+#[cfg(unix)]
+impl Write for SocketWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let deadline_us = now_monotonic_us().saturating_add(self.timeout_us);
+        let mut renotify = false;
+        let result = write_nonblocking(
+            &mut self.socket,
+            data,
+            &self.wake,
+            &self.stop,
+            &self.wake_handle,
+            deadline_us,
+            &mut renotify,
+        );
+        if renotify {
+            self.wake.notify();
+        }
+        result
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let deadline_us = now_monotonic_us().saturating_add(self.timeout_us);
+        write_all_with_deadline(
+            &mut self.socket,
+            buf,
+            &self.wake,
+            &self.stop,
+            &self.wake_handle,
+            deadline_us,
+        )
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+struct Pump<'a, F> {
+    reader: &'a mut TcpStream,
+    #[cfg(unix)]
+    wake: &'a PipeFds,
+    #[cfg(unix)]
+    stop: &'a AtomicBool,
+    #[cfg(unix)]
+    wake_handle: &'a WakeHandle,
+    tick: F,
+    deadline_us: u64,
+}
+
+#[cfg(unix)]
 impl<F: FnMut() -> io::Result<()>> Read for Pump<'_, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             (self.tick)()?;
-            if now_monotonic_us().saturating_sub(self.started) > self.timeout_us {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Bridge stopped responding",
-                ));
+            let _remaining = remaining_us(self.deadline_us, "Bridge stopped responding")?;
+            match self.reader.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = remaining_us(self.deadline_us, "Bridge stopped responding")?;
+                    if matches!(
+                        wait_fds(
+                            self.reader,
+                            self.wake,
+                            rustix::event::PollFlags::IN,
+                            remaining,
+                            self.wake_handle,
+                        )?,
+                        WaitOutcome::Wake
+                    ) {
+                        self.wake.drain();
+                    }
+                }
+                result => return result,
             }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl<F: FnMut() -> io::Result<()>> Read for Pump<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            (self.tick)()?;
+            let _remaining = remaining_us(self.deadline_us, "Bridge stopped responding")?;
             match self.reader.read(buf) {
                 Err(e)
                     if matches!(
@@ -207,6 +469,48 @@ impl<F: FnMut() -> io::Result<()>> Read for Pump<'_, F> {
     }
 }
 
+#[cfg(unix)]
+impl<F> Write for Pump<'_, F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let deadline_us = self
+            .deadline_us
+            .min(now_monotonic_us().saturating_add(WRITE_TIMEOUT_US));
+        let mut renotify = false;
+        let result = write_nonblocking(
+            self.reader,
+            data,
+            self.wake,
+            self.stop,
+            self.wake_handle,
+            deadline_us,
+            &mut renotify,
+        );
+        if renotify {
+            self.wake.notify();
+        }
+        result
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let deadline_us = self
+            .deadline_us
+            .min(now_monotonic_us().saturating_add(WRITE_TIMEOUT_US));
+        write_all_with_deadline(
+            self.reader,
+            buf,
+            self.wake,
+            self.stop,
+            self.wake_handle,
+            deadline_us,
+        )
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.reader.flush()
+    }
+}
+
+#[cfg(not(unix))]
 impl<F> Write for Pump<'_, F> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.reader.write(data)
@@ -218,14 +522,25 @@ impl<F> Write for Pump<'_, F> {
 
 struct Connection {
     socket: TcpStream,
-    writer: Box<dyn Write>,
+    #[cfg(unix)]
+    wake: Arc<PipeFds>,
+    #[cfg(unix)]
+    wake_handle: Arc<WakeHandle>,
+    writer: Box<dyn Write + Send>,
     websocket: Option<ws::State>,
     grant: wire::Grant,
     controls: mpsc::Receiver<Control>,
 }
 
-fn check_open(request: &Request) -> io::Result<()> {
-    if request.stopped() {
+impl Drop for Connection {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        self.wake_handle.close();
+    }
+}
+
+fn check_open(stop: &AtomicBool) -> io::Result<()> {
+    if stop.load(Ordering::Acquire) {
         Err(io::Error::other("Viewer closed"))
     } else {
         Ok(())
@@ -234,23 +549,54 @@ fn check_open(request: &Request) -> io::Result<()> {
 
 impl Connection {
     fn open(
-        mut socket: TcpStream,
+        socket: TcpStream,
         raw_tcp: bool,
         request: &Request,
     ) -> io::Result<(Self, mpsc::SyncSender<Control>)> {
-        check_open(request)?;
+        Self::open_with_timeout(socket, raw_tcp, request, HANDSHAKE_TIMEOUT_US)
+    }
+
+    fn open_with_timeout(
+        mut socket: TcpStream,
+        raw_tcp: bool,
+        request: &Request,
+        handshake_timeout_us: u64,
+    ) -> io::Result<(Self, mpsc::SyncSender<Control>)> {
+        #[cfg(unix)]
+        let wake = request.wake_handle.init()?;
+        #[cfg(unix)]
+        let mut close_on_err = CloseWake::new(request.wake_handle.clone());
+        check_open(&request.stop)?;
         socket.set_nodelay(true)?;
-        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-        socket.set_read_timeout(Some(STREAM_READ_TIMEOUT))?;
+        #[cfg(unix)]
+        socket.set_nonblocking(true)?;
+        #[cfg(not(unix))]
+        {
+            socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+            socket.set_read_timeout(Some(STREAM_READ_TIMEOUT))?;
+        }
         let mut websocket = (!raw_tcp).then(ws::State::default);
         let writer = socket.try_clone()?;
+        #[cfg(unix)]
+        let writer = SocketWriter {
+            socket: writer,
+            wake: Arc::clone(&wake),
+            stop: request.stop.clone(),
+            wake_handle: request.wake_handle.clone(),
+            timeout_us: WRITE_TIMEOUT_US,
+        };
         let mut pump = Pump {
             reader: &mut socket,
-            tick: || check_open(request),
-            started: now_monotonic_us(),
-            timeout_us: 15_000_000,
+            #[cfg(unix)]
+            wake: &wake,
+            #[cfg(unix)]
+            stop: &request.stop,
+            #[cfg(unix)]
+            wake_handle: &request.wake_handle,
+            tick: || check_open(&request.stop),
+            deadline_us: now_monotonic_us().saturating_add(handshake_timeout_us),
         };
-        let (grant, writer): (_, Box<dyn Write>) = if let Some(state) = &mut websocket {
+        let (grant, writer): (_, Box<dyn Write + Send>) = if let Some(state) = &mut websocket {
             let port = pump.reader.peer_addr()?.port();
             ws::upgrade(&mut pump, port)?;
             let grant = wire::handshake(
@@ -264,11 +610,17 @@ impl Connection {
             (grant, Box::new(writer))
         };
         let (tx, controls) = mpsc::sync_channel(128);
+        #[cfg(unix)]
+        close_on_err.disarm();
         Ok((
             Self {
                 writer,
                 websocket,
                 socket,
+                #[cfg(unix)]
+                wake,
+                #[cfg(unix)]
+                wake_handle: request.wake_handle.clone(),
                 grant,
                 controls,
             },
@@ -279,14 +631,28 @@ impl Connection {
     fn next(
         &mut self,
         request: &Request,
+        poll: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Frame> {
+        self.next_with_timeout(request, FRAME_STALL_TIMEOUT_US, poll)
+    }
+
+    fn next_with_timeout(
+        &mut self,
+        request: &Request,
+        timeout_us: u64,
         mut poll: impl FnMut() -> io::Result<()>,
     ) -> io::Result<Frame> {
         let mut pump = Pump {
             reader: &mut self.socket,
-            started: now_monotonic_us(),
-            timeout_us: 30_000_000,
+            #[cfg(unix)]
+            wake: &self.wake,
+            #[cfg(unix)]
+            stop: &request.stop,
+            #[cfg(unix)]
+            wake_handle: &request.wake_handle,
+            deadline_us: now_monotonic_us().saturating_add(timeout_us),
             tick: || {
-                check_open(request)?;
+                check_open(&request.stop)?;
                 for control in self.controls.try_iter() {
                     wire::send(&mut self.writer, &mut self.grant.mode, control)?;
                 }
@@ -361,5 +727,7 @@ fn run(
     }
 }
 
+#[cfg(all(test, unix))]
+mod deadline_tests;
 #[cfg(test)]
 mod tests;

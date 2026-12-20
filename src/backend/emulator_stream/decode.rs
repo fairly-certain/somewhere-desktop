@@ -1,5 +1,6 @@
 //! Feed decoded emulator frames into the same Rune surface bridge as screen sharing.
 mod avc;
+mod avc_ffmpeg;
 
 use std::io;
 use std::sync::{
@@ -15,7 +16,7 @@ use plugged_in_media::{
 use rune::AppHandle;
 
 use crate::emulator_stream::{
-    Request,
+    Request, WakeHandle,
     wire::{Codec, Grant},
 };
 use crate::state::AppState;
@@ -26,13 +27,13 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn open(grant: Grant) -> io::Result<Self> {
+    fn open(grant: Grant, on_frame: Option<avc::FrameWaker>) -> io::Result<Self> {
         let (width, height) = (u32::from(grant.width), u32::from(grant.height));
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(io::Error::other("NV12 requires even emulator dimensions"));
         }
         match grant.codec {
-            Codec::H264 => Ok(Self::Avc(avc::Avc::new(width, height)?)),
+            Codec::H264 => Ok(Self::Avc(avc::Avc::new(width, height, on_frame)?)),
             Codec::H265 => {
                 let decoder = NativeDecoderFactory
                     .create(
@@ -40,7 +41,7 @@ impl Decoder {
                         height,
                         PixelFormat::Nv12,
                         ColorMatrix::Bt709Video,
-                        None,
+                        on_frame,
                     )
                     .map_err(io::Error::other)?;
                 if decoder.backend_name() == "null" {
@@ -50,6 +51,24 @@ impl Decoder {
                 }
                 Ok(Self::Native(decoder))
             }
+        }
+    }
+}
+
+fn frame_waker(wake_handle: &Arc<WakeHandle>) -> avc::FrameWaker {
+    let wake_handle = wake_handle.clone();
+    Arc::new(move || wake_handle.notify())
+}
+
+fn make_frame_presented_handler(
+    completed: Arc<AtomicU64>,
+    wake_handle: Arc<WakeHandle>,
+) -> impl Fn(u32, u64) + Send + Sync + 'static {
+    move |_, _| {
+        // Wake the worker only when the first presentation completes so input can enable
+        // immediately on a static screen without adding wakeups on steady-state frames.
+        if completed.fetch_add(1, Ordering::Release) == 0 {
+            wake_handle.notify();
         }
     }
 }
@@ -74,14 +93,14 @@ impl Presenter {
         request: &Request,
         app: &AppHandle<AppState>,
     ) -> io::Result<Self> {
-        let decoder = Decoder::open(grant)?;
+        let decoder = Decoder::open(grant, Some(frame_waker(&request.wake_handle)))?;
         let wake = app.clone();
         request.surface.set_waker(Arc::new(move || wake.wake()));
         let completed = Arc::new(AtomicU64::default());
-        let counter = completed.clone();
-        install_frame_presented_observer(&request.surface, move |_, _| {
-            counter.fetch_add(1, Ordering::Relaxed);
-        });
+        install_frame_presented_observer(
+            &request.surface,
+            make_frame_presented_handler(completed.clone(), request.wake_handle.clone()),
+        );
         Ok(Self {
             grant,
             decoder,
@@ -101,7 +120,7 @@ impl Presenter {
         if (width, height) != (self.grant.width, self.grant.height) {
             self.grant.width = width;
             self.grant.height = height;
-            self.decoder = Decoder::open(self.grant)?;
+            self.decoder = Decoder::open(self.grant, Some(frame_waker(&self.request.wake_handle)))?;
             self.needs_key = true;
         }
         Ok(())
@@ -175,7 +194,7 @@ impl Presenter {
             }
         }
         // Count actual surface completions, including a lone frame on an idle phone.
-        let count = self.completed.load(Ordering::Relaxed);
+        let count = self.completed.load(Ordering::Acquire);
         let now = now_monotonic_us();
         let elapsed = now.saturating_sub(self.last_us);
         if count > 0 && (self.last_count == 0 || elapsed >= 1_000_000) {
@@ -201,5 +220,112 @@ impl Presenter {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    use crate::backend::emulator_stream::Connection;
+    use crate::emulator_stream::Control;
+    use crate::emulator_stream::Mode;
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "waits briefly so the worker blocks in poll(2) before the first GPU present fires"
+    )]
+    fn first_gpu_presentation_wakes_silent_worker_without_extra_steady_state_wakes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client_sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server_sock, _) = listener.accept().unwrap();
+        let mut request = AppState::scene_machines_mobile_embedded()
+            .embedded_emulator
+            .unwrap()
+            .request;
+        request.mode = Mode::Interactive;
+        let mut viewer = AppState::scene_machines_mobile_embedded()
+            .embedded_emulator
+            .unwrap();
+        viewer.status_label = "Waiting for video";
+        viewer.frames_rendered = 0;
+        let reply = *b"SWEM\x01\0\x01\x02\x04\x38\x07\x80";
+        std::io::Write::write_all(&mut server_sock, &reply).unwrap();
+        let (mut conn, tx) = Connection::open(client_sock, true, &request).unwrap();
+        viewer.grant(conn.grant, Some(tx));
+        assert_eq!(viewer.status_label, "Waiting for video");
+        assert_eq!(viewer.frames_rendered, 0);
+        // Non-release input stays disabled before the first presentation completes.
+        viewer.send(Control::Text("blocked".into()));
+        assert!(viewer.frames_rendered == 0);
+
+        let completed = Arc::new(AtomicU64::default());
+        let on_presented =
+            make_frame_presented_handler(completed.clone(), request.wake_handle.clone());
+        let wakes_before = request.wake_handle.poll_wakes();
+        let first_present_us = Arc::new(AtomicU64::default());
+        let wake_latency_us = Arc::new(AtomicU64::default());
+        let wakes_on_present = Arc::new(AtomicU64::default());
+        let first_ts = first_present_us.clone();
+        let latency_out = wake_latency_us.clone();
+        let wakes_out = wakes_on_present.clone();
+        let worker_completed = completed.clone();
+
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                conn.next(&request, || {
+                    let count = worker_completed.load(Ordering::Acquire);
+                    if count > 0 {
+                        let started = first_ts.load(Ordering::Acquire);
+                        latency_out.store(
+                            now_monotonic_us().saturating_sub(started),
+                            Ordering::Release,
+                        );
+                        wakes_out.store(
+                            request
+                                .wake_handle
+                                .poll_wakes()
+                                .saturating_sub(wakes_before),
+                            Ordering::Release,
+                        );
+                        viewer.status_label = "Live";
+                        viewer.frames_rendered = count;
+                        request.cancel();
+                    }
+                    Ok(())
+                })
+            });
+
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(request.wake_handle.poll_wakes() - wakes_before, 0);
+
+            first_present_us.store(now_monotonic_us(), Ordering::Release);
+            on_presented(1, now_monotonic_us());
+            let err = worker.join().unwrap().unwrap_err();
+            assert!(err.to_string().contains("closed"), "{err}");
+        });
+
+        let latency = wake_latency_us.load(Ordering::Acquire);
+        assert!(
+            latency < 50_000,
+            "first presentation wake took {latency}us (>50ms)"
+        );
+        assert_eq!(viewer.status_label, "Live");
+        assert_eq!(viewer.frames_rendered, 1);
+        assert_eq!(wakes_on_present.load(Ordering::Acquire), 1);
+
+        // Second presentation increments counter without waking again.
+        let wake_handle = Arc::new(WakeHandle::default());
+        let pipe = wake_handle.init().unwrap();
+        let steady_completed = Arc::new(AtomicU64::new(1));
+        let steady_handler = make_frame_presented_handler(steady_completed.clone(), wake_handle);
+        steady_handler(2, now_monotonic_us());
+        assert_eq!(steady_completed.load(Ordering::Acquire), 2);
+        let mut buf = [0u8; 8];
+        let err = rustix::io::read(&pipe.rx, &mut buf).unwrap_err();
+        assert_eq!(err, rustix::io::Errno::AGAIN);
     }
 }

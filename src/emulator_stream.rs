@@ -1,9 +1,15 @@
 //! One embedded viewer. A new connection always gets a new surface and input queue.
+use std::io;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::SyncSender,
 };
+
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use rune::NativeSurface;
 
@@ -16,21 +22,177 @@ pub(crate) mod ws;
 use wire::{Codec, Grant};
 pub(crate) use wire::{Control, Mode};
 
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct PipeFds {
+    pub(crate) rx: OwnedFd,
+    pub(crate) tx: OwnedFd,
+}
+
+#[cfg(unix)]
+impl PipeFds {
+    fn new() -> io::Result<Self> {
+        let (rx, tx) = create_nonblocking_cloexec_pipe()?;
+        Ok(Self { rx, tx })
+    }
+
+    pub(crate) fn notify(&self) {
+        loop {
+            match rustix::io::write(&self.tx, &[1u8]) {
+                Ok(_) => return,
+                Err(rustix::io::Errno::INTR) => continue,
+                // EAGAIN means unread bytes are already queued; EPIPE means reader closed.
+                Err(_) => return,
+            }
+        }
+    }
+
+    pub(crate) fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            match rustix::io::read(&self.rx, &mut buf) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) => return,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )
+))]
+fn create_nonblocking_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    Ok(pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?)
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))
+))]
+fn create_nonblocking_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (rx, tx) = rustix::pipe::pipe()?;
+    rustix::io::fcntl_setfd(&rx, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::fcntl_setfd(&tx, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(&rx, true)?;
+    rustix::io::ioctl_fionbio(&tx, true)?;
+    Ok((rx, tx))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WakeHandle {
+    #[cfg(unix)]
+    pipe: Mutex<Option<Arc<PipeFds>>>,
+    #[cfg(test)]
+    poll_wakes: AtomicU64,
+}
+
+impl WakeHandle {
+    #[cfg(unix)]
+    pub(crate) fn init(&self) -> io::Result<Arc<PipeFds>> {
+        let mut slot = self
+            .pipe
+            .lock()
+            .map_err(|_| io::Error::other("Wake pipe lock poisoned"))?;
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let fds = Arc::new(PipeFds::new()?);
+        *slot = Some(Arc::clone(&fds));
+        Ok(fds)
+    }
+
+    pub(crate) fn notify(&self) {
+        #[cfg(unix)]
+        if let Ok(slot) = self.pipe.lock()
+            && let Some(fds) = slot.as_ref()
+        {
+            fds.notify();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        #[cfg(unix)]
+        if let Ok(mut slot) = self.pipe.lock() {
+            *slot = None;
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn has_pipe(&self) -> bool {
+        self.pipe.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_poll_wake(&self) {
+        self.poll_wakes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_wakes(&self) -> u64 {
+        self.poll_wakes.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CancelHandle {
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) wake_handle: Arc<WakeHandle>,
+}
+
+impl CancelHandle {
+    pub(crate) fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake_handle.notify();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Request {
     pub(crate) target: Target,
     pub(crate) mode: Mode,
     pub(crate) surface: NativeSurface,
     pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) wake_handle: Arc<WakeHandle>,
 }
 
 impl Request {
+    pub(crate) fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            stop: self.stop.clone(),
+            wake_handle: self.wake_handle.clone(),
+        }
+    }
+
     pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
 
+    pub(crate) fn wake(&self) {
+        self.wake_handle.notify();
+    }
+
     pub(crate) fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
+        self.wake_handle.notify();
     }
 }
 
@@ -87,12 +249,13 @@ impl Viewer {
             return;
         }
         let release = matches!(control, Control::Release);
-        if let Some(sender) = &self.controls
-            && sender.try_send(control).is_err()
-        {
-            // Never strand a pressed key or a grant if the worker has stalled.
-            self.fail("Input queue unavailable. Reopen the emulator viewer.".into());
-            return;
+        if let Some(sender) = &self.controls {
+            if sender.try_send(control).is_err() {
+                // Never strand a pressed key or a grant if the worker has stalled.
+                self.fail("Input queue unavailable. Reopen the emulator viewer.".into());
+                return;
+            }
+            self.request.wake();
         }
         if release {
             self.granted_mode = Mode::ViewOnly;
@@ -152,6 +315,7 @@ impl AppState {
             mode,
             surface: NativeSurface::new(),
             stop: Arc::default(),
+            wake_handle: Arc::default(),
         };
         let mut viewer = Viewer {
             request: request.clone(),

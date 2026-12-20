@@ -123,12 +123,12 @@ fn validate(headers: &[u8], key: &str) -> io::Result<()> {
 
 pub(crate) fn upgrade(io: &mut (impl Read + Write), port: u16) -> io::Result<()> {
     let key = base64(&random::<16>()?);
-    write!(
-        io,
+    let req = format!(
         "GET /sw-emu-stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
         Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n\
         Sec-WebSocket-Version: 13\r\n\r\n"
-    )?;
+    );
+    io.write_all(req.as_bytes())?;
     // Stop exactly at CRLF CRLF, even if the first frame shares the response packet.
     let mut headers = Vec::new();
     while headers.len() < 8192 {

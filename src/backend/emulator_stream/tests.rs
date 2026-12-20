@@ -3,7 +3,7 @@ use crate::emulator_stream::wire::Codec;
 use crate::screen_input::local_to_stream_norm;
 use std::net::{Ipv4Addr, TcpListener};
 
-fn packet(kind: u8, payload: &[u8]) -> Vec<u8> {
+pub(super) fn packet(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut bytes = vec![kind];
     bytes.extend(0x1020304050607080_u64.to_be_bytes());
     bytes.extend((payload.len() as u32).to_be_bytes());
@@ -11,7 +11,7 @@ fn packet(kind: u8, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn sockets(mode: Mode) -> (TcpStream, TcpStream, Request) {
+pub(super) fn sockets(mode: Mode) -> (TcpStream, TcpStream, Request) {
     let mut r = AppState::scene_machines_mobile_embedded()
         .embedded_emulator
         .unwrap()
@@ -27,7 +27,7 @@ fn sockets(mode: Mode) -> (TcpStream, TcpStream, Request) {
     (client, server, r)
 }
 
-fn pair(mode: Mode, status: u8, grant: u8) -> (TcpStream, TcpStream, Request) {
+pub(super) fn pair(mode: Mode, status: u8, grant: u8) -> (TcpStream, TcpStream, Request) {
     let (client, mut server, r) = sockets(mode);
     let mut reply = *b"SWEM\x01\0\0\x02\x04\x38\x07\x80";
     reply[5] = status;
@@ -207,26 +207,169 @@ fn stalled_partial_packet_does_not_block_control_or_close() {
     let (mut client, tx) = Connection::open(socket, true, &r).unwrap();
     bridge.write_all(&[2, 0, 0]).unwrap();
     let mut ticks = 0;
+    let started_us = now_monotonic_us();
     let err = client
         .next(&r, || {
             ticks += 1;
             if ticks == 3 {
                 tx.send(Control::Release).unwrap();
+                r.wake();
             }
-            if ticks == 5 {
+            if ticks == 4 {
                 r.cancel();
             }
             Ok(())
         })
         .unwrap_err();
+    let elapsed_us = now_monotonic_us().saturating_sub(started_us);
     assert!(err.to_string().contains("closed"));
+    assert!(
+        elapsed_us < 50_000,
+        "partial packet wake took {elapsed_us}us"
+    );
     drop(client);
     let mut bytes = Vec::new();
     bridge.read_to_end(&mut bytes).unwrap();
     assert_eq!(&bytes[10..], &[0x13]);
 }
 
-fn websocket_request(bridge: &mut TcpStream) -> String {
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "measures real OS poll(2) idle wakeups over a 200ms wall-clock window"
+)]
+fn idle_stream_does_not_spin_and_stop_wakes_immediately() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (socket, _bridge, r) = pair(Mode::ViewOnly, 0, 0);
+    let (mut client, _tx) = Connection::open(socket, true, &r).unwrap();
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let reader_ticks = Arc::clone(&ticks);
+    let wakes_before = r.wake_handle.poll_wakes();
+
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            client.next(&r, || {
+                reader_ticks.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+        });
+
+        std::thread::sleep(Duration::from_millis(200));
+        let idle_wakes = r.wake_handle.poll_wakes() - wakes_before;
+        let idle_ticks = ticks.load(Ordering::Relaxed);
+        assert!(
+            idle_wakes <= 1,
+            "expected 0 (or <=1) idle poll wakeups in 200ms, got {idle_wakes}"
+        );
+        assert_eq!(
+            idle_ticks, 1,
+            "expected exactly 1 initial tick before blocking, got {idle_ticks}"
+        );
+
+        let stop_started_us = now_monotonic_us();
+        r.cancel();
+        let err = reader.join().unwrap().unwrap_err();
+        let stop_latency_us = now_monotonic_us().saturating_sub(stop_started_us);
+        assert!(err.to_string().contains("closed"), "{err}");
+        assert!(
+            stop_latency_us < 50_000,
+            "stop latency {stop_latency_us}us exceeded 50ms"
+        );
+        let total_wakes = r.wake_handle.poll_wakes() - wakes_before;
+        assert_eq!(
+            total_wakes, 1,
+            "expected exactly 1 wakeup (for stop), got {total_wakes}"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "waits briefly so the reader blocks in poll(2) before sending Control::Release"
+)]
+fn control_wakeup_flushes_immediately_while_stream_is_idle() {
+    let (socket, mut bridge, r) = pair(Mode::Interactive, 0, 1);
+    let (mut client, tx) = Connection::open(socket, true, &r).unwrap();
+
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| client.next(&r, || Ok(())));
+        std::thread::sleep(Duration::from_millis(30));
+
+        let sent_at_us = now_monotonic_us();
+        tx.send(Control::Release).unwrap();
+        r.wake();
+
+        let mut hello = [0u8; 10];
+        bridge.read_exact(&mut hello).unwrap();
+        let mut release = [0u8; 1];
+        bridge.read_exact(&mut release).unwrap();
+        let control_latency_us = now_monotonic_us().saturating_sub(sent_at_us);
+        assert_eq!(release, [0x13]);
+        assert!(
+            control_latency_us < 50_000,
+            "control wakeup latency {control_latency_us}us exceeded 50ms"
+        );
+
+        r.cancel();
+        assert!(reader.join().unwrap().is_err());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "paces fragmented TCP writes to exercise partial reads across poll(2) waits"
+)]
+fn partial_frame_across_writes_and_stall_deadline_work() {
+    let (socket, mut bridge, r) = pair(Mode::ViewOnly, 0, 0);
+    let (mut client, _tx) = Connection::open(socket, true, &r).unwrap();
+    let payload = b"\0\0\x01\x65\xaa\xbb";
+    let frame = packet(2, payload);
+
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            bridge.write_all(&frame[..1]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            bridge.write_all(&frame[1..10]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            bridge.write_all(&frame[10..]).unwrap();
+        });
+        assert_eq!(
+            client.next_with_timeout(&r, 500_000, || Ok(())).unwrap(),
+            Frame::Video {
+                key: true,
+                pts_us: 0x1020304050607080,
+                data: payload.to_vec(),
+            }
+        );
+        sender.join().unwrap();
+    });
+
+    // Now write an incomplete frame and confirm the real stall deadline fires without polling.
+    bridge.write_all(&[2, 0, 0]).unwrap();
+    let wakes_before = r.wake_handle.poll_wakes();
+    let started_us = now_monotonic_us();
+    let err = client.next_with_timeout(&r, 80_000, || Ok(())).unwrap_err();
+    let elapsed_us = now_monotonic_us().saturating_sub(started_us);
+    let wakes = r.wake_handle.poll_wakes() - wakes_before;
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(err.to_string().contains("stopped responding"), "{err}");
+    assert!(
+        (70_000..300_000).contains(&elapsed_us),
+        "stall deadline elapsed {elapsed_us}us"
+    );
+    assert!(
+        wakes <= 2,
+        "expected minimal wakeups on partial stall (socket read + deadline), got {wakes}"
+    );
+}
+
+pub(super) fn websocket_request(bridge: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         assert!(bytes.len() < 8192);
@@ -254,7 +397,7 @@ fn websocket_request(bridge: &mut TcpStream) -> String {
     ws::accept(key)
 }
 
-fn masked_frame(bridge: &mut TcpStream, opcode: u8) -> Vec<u8> {
+pub(super) fn masked_frame(bridge: &mut TcpStream, opcode: u8) -> Vec<u8> {
     let mut header = [0; 2];
     bridge.read_exact(&mut header).unwrap();
     assert_eq!(header[0], 0x80 | opcode);
