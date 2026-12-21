@@ -32,6 +32,8 @@ pub(crate) struct ActivePinnedViewer {
     handle: Arc<PinnedViewerHandle>,
     /// 10 Hz waterfall ring + stress state for the flight-recorder bundle.
     recorder: Arc<SessionFlightRecorder>,
+    /// Persistent rolling JSONL screen + sound telemetry logger.
+    media_log: Arc<super::session_log::ViewerMediaLogger>,
     /// The host adapter's handle slot, cleared on shutdown so no handle outlives the session.
     viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>>,
     input_sink: ScreenInputSink,
@@ -175,9 +177,12 @@ impl ActivePinnedViewer {
             "viewer",
             Arc::clone(StressController::global()),
         ));
+        let media_log = Arc::new(super::session_log::ViewerMediaLogger::default_for_session());
+        media_log.log_lifecycle(attempt.id, "session_start", &parsed.source_mode);
         let viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>> = Arc::new(ArcSwapOption::empty());
         let host = Arc::new(SomewhereScreenHost {
             recorder: Arc::clone(&recorder),
+            media_log: Arc::clone(&media_log),
             viewer: Arc::clone(&viewer_slot),
             surface,
             bridge: Mutex::new(bridge),
@@ -271,6 +276,7 @@ impl ActivePinnedViewer {
         Ok(Self {
             handle,
             recorder,
+            media_log,
             viewer_slot,
             input_sink,
             drop_sink,
@@ -353,6 +359,8 @@ impl ActivePinnedViewer {
 
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
     pub(crate) fn shutdown(&self) {
+        self.media_log
+            .log_lifecycle(self.attempt.id, "session_end", "shutdown");
         self.replacement_provider.cancel();
         retire_generation(&self.attempt, &self.intentional_shutdown);
         release_before_detach(
@@ -404,6 +412,8 @@ impl ActivePinnedViewer {
 
 impl Drop for ActivePinnedViewer {
     fn drop(&mut self) {
+        self.media_log
+            .log_lifecycle(self.attempt.id, "session_end", "drop");
         self.replacement_provider.cancel();
         self.intentional_shutdown.store(true, Ordering::Release);
         self.input_sink.detach_live();

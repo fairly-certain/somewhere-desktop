@@ -22,6 +22,8 @@ use crate::state::AppState;
 pub(super) struct SomewhereScreenHost {
     /// Session flight recorder fed one 10 Hz waterfall snapshot per stats tick.
     pub(super) recorder: Arc<SessionFlightRecorder>,
+    /// Persistent rolling JSONL screen + sound telemetry logger.
+    pub(super) media_log: Arc<crate::screen_viewer::session_log::ViewerMediaLogger>,
     /// The viewer handle, set right after spawn, read lock-free on 120 Hz GPU presentation
     /// confirmations and stats ticks.
     pub(super) viewer: Arc<ArcSwapOption<PinnedViewerHandle>>,
@@ -382,6 +384,60 @@ impl ScreenShareHost for SomewhereScreenHost {
             SessionLinkStatus::IdleSkipping => "Idle",
             SessionLinkStatus::Degraded => "Degraded",
         };
+        let (sound_state_label, audio_snap) = {
+            let viewer_guard = self.viewer.load();
+            match viewer_guard.as_deref() {
+                Some(h) => {
+                    let s = match h.sound_state() {
+                        Some(plugged_in_session::audio::SoundState::Off) => "off",
+                        Some(plugged_in_session::audio::SoundState::Waiting) => "waiting",
+                        Some(plugged_in_session::audio::SoundState::Receiving) => "receiving",
+                        Some(plugged_in_session::audio::SoundState::Muted) => "muted",
+                        Some(plugged_in_session::audio::SoundState::Stopped) => "stopped",
+                        Some(plugged_in_session::audio::SoundState::AwaitingHost) => {
+                            "awaiting_host"
+                        }
+                        Some(plugged_in_session::audio::SoundState::TimedOut) => "timed_out",
+                        Some(plugged_in_session::audio::SoundState::Unavailable) => "unavailable",
+                        Some(plugged_in_session::audio::SoundState::OutputFailed) => {
+                            "output_failed"
+                        }
+                        Some(plugged_in_session::audio::SoundState::CaptureFailed) => {
+                            "capture_failed"
+                        }
+                        Some(plugged_in_session::audio::SoundState::Interrupted) => "interrupted",
+                        None => "none",
+                    };
+                    (s, h.audio_telemetry())
+                }
+                None => ("none", None),
+            }
+        };
+        let route_label = live_route.map_or("unknown", LinkRoute::label);
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "monotonic cadence throttle for diagnostic viewer telemetry log"
+        )]
+        let log_now = Instant::now();
+        self.media_log.maybe_log_tick(
+            log_now,
+            crate::screen_viewer::session_log::ViewerTickSnapshot {
+                attempt_id: self.attempt.id,
+                status: status_label,
+                route: route_label,
+                fps: stats.fps,
+                bitrate_mbps: stats.bitrate_mbps,
+                rtt_ms: latest_rtt,
+                decode_ms: stats.decode_ms,
+                gpu_ms: stats.gpu_ms,
+                frames_rendered: stats.frames_rendered.max(completed),
+                fec_recovered: stats.fec_recovered,
+                needs_keyframe: stats.needs_keyframe,
+                zero_copy: stats.zero_copy,
+                sound_state: sound_state_label,
+                audio: audio_snap,
+            },
+        );
         let emitted_before_present = !self.attempt.has_presented();
         let owner = Arc::clone(&self.attempt);
         self.app.update_if(move |s, _tx| {
@@ -470,6 +526,8 @@ impl ScreenShareHost for SomewhereScreenHost {
         if let Some(health) = self.attempt.receiver().health.as_mut() {
             health.record_drop(stage);
         }
+        self.media_log
+            .log_drop_event(self.attempt.id, stage, detail);
         if stage == "viewer_decode_err"
             && !self
                 .presentation_error_reported
@@ -769,6 +827,7 @@ mod tests {
                 "viewer",
                 Arc::clone(plugged_in_session::StressController::global()),
             )),
+            media_log: Arc::new(crate::screen_viewer::session_log::ViewerMediaLogger::disabled()),
             viewer: Arc::new(ArcSwapOption::empty()),
             surface: NativeSurface::new(),
             bridge: Mutex::new(RuneVideoBridge::without_wgpu()),

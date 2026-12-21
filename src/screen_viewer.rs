@@ -30,6 +30,8 @@ pub(crate) mod receiver;
 mod recovery;
 #[cfg(feature = "plugged-in-live")]
 mod recovery_rpc;
+#[cfg(feature = "plugged-in-live")]
+pub(crate) mod session_log;
 #[cfg(not(feature = "plugged-in-live"))]
 mod stub;
 #[cfg(not(feature = "plugged-in-live"))]
