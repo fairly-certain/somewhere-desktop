@@ -192,6 +192,7 @@ impl ActivePinnedViewer {
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
             attempt: Arc::clone(&attempt),
             latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
+            last_present_us: AtomicU64::new(0),
             presentation_error_reported: AtomicBool::new(false),
         });
 

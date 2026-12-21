@@ -1,11 +1,6 @@
-//! Persistent, strictly redacted rolling JSONL telemetry logger for live viewer
-//! screen-share and sound-share sessions (`schema_version: 1`).
-//!
-//! Writes a 1 Hz steady-state heartbeat plus immediate records on any audio glitch
-//! counter delta (underruns, arrival gaps, stale flushes, late/missing/skipped/rebuffered
-//! packets, concealed blocks, device restarts), sound state transition, video drop event,
-//! keyframe request, or fps cliff. Auto-rotates at 5 MiB (`.jsonl.1`, bounded at 10 MiB).
-//! Never logs hostnames, IP addresses, usernames, tokens, or session identifiers.
+//! Rolling redacted JSONL telemetry logger for viewer screen/sound sessions (`schema_version: 1`).
+//! Writes 1 Hz heartbeats plus immediate anomalies; rotates at 5 MiB (`.jsonl.1`, cap 10 MiB).
+//! Never logs hostnames, IPs, usernames, tokens, or session identifiers.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -36,6 +31,7 @@ pub(crate) struct ViewerTickSnapshot {
     pub(crate) rtt_ms: Option<f64>,
     pub(crate) decode_ms: f64,
     pub(crate) gpu_ms: f64,
+    pub(crate) present_ms: Option<f64>,
     pub(crate) frames_rendered: u64,
     pub(crate) fec_recovered: u64,
     pub(crate) needs_keyframe: bool,
@@ -53,10 +49,7 @@ struct Inner {
     ended: bool,
 }
 
-/// Thread-safe rolling JSONL writer for viewer-side screen + sound telemetry.
-///
-/// Disk I/O runs on a dedicated background thread fed by a bounded channel so
-/// callers (`on_stats`, `on_drop_event`) never block on filesystem flushes.
+/// Rolling JSONL writer for viewer screen/sound telemetry; disk I/O runs on a bounded background thread.
 #[derive(Debug)]
 pub(crate) struct ViewerMediaLogger {
     inner: Mutex<Inner>,
@@ -77,18 +70,13 @@ impl ViewerMediaLogger {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Resolve `$XDG_STATE_HOME/somewhere/screen-sound-telemetry.jsonl` (falling back to
-    /// `$HOME/.local/state/somewhere/screen-sound-telemetry.jsonl`). Disabled during `cfg(test)`.
+    /// Resolve `$XDG_STATE_HOME` / `$HOME/.local/state` `somewhere/screen-sound-telemetry.jsonl`. Disabled in tests.
     #[must_use]
     pub(crate) fn default_for_session() -> Self {
         #[cfg(test)]
-        {
-            Self::disabled()
-        }
+        return Self::disabled();
         #[cfg(not(test))]
-        {
-            Self::with_optional_path(default_log_path(), MAX_LOG_BYTES)
-        }
+        Self::with_optional_path(default_log_path(), MAX_LOG_BYTES)
     }
 
     #[must_use]
@@ -268,10 +256,8 @@ fn format_tick_line(
 ) -> String {
     let d_frames = prev.map_or(0, |p| cur.frames_rendered.saturating_sub(p.frames_rendered));
     let d_fec = prev.map_or(0, |p| cur.fec_recovered.saturating_sub(p.fec_recovered));
-    let rtt_json = cur
-        .rtt_ms
-        .filter(|v| v.is_finite())
-        .map_or_else(|| "null".to_owned(), |v| format!("{v:.2}"));
+    let rtt_json = opt_f64_json(cur.rtt_ms);
+    let present_json = opt_f64_json(cur.present_ms);
     #[cfg(feature = "plugged-in-live")]
     let audio_json = match cur.audio.as_ref() {
         Some(a) => {
@@ -329,7 +315,7 @@ fn format_tick_line(
     let audio_json = "null".to_owned();
 
     format!(
-        "{{\"schema\":1,\"role\":\"viewer\",\"ts_ms\":{},\"attempt\":{},\"event\":\"viewer_tick\",\"anomaly\":{},\"dt_ms\":{},\"status\":{},\"route\":{},\"sound_state\":{},\"video\":{{\"fps\":{:.1},\"mbps\":{:.2},\"rtt_ms\":{},\"decode_ms\":{:.2},\"gpu_ms\":{:.2},\"frames\":{},\"d_frames\":{},\"fec\":{},\"d_fec\":{},\"needs_kf\":{},\"zero_copy\":{}}},\"audio\":{}}}\n",
+        "{{\"schema\":1,\"role\":\"viewer\",\"ts_ms\":{},\"attempt\":{},\"event\":\"viewer_tick\",\"anomaly\":{},\"dt_ms\":{},\"status\":{},\"route\":{},\"sound_state\":{},\"video\":{{\"fps\":{:.1},\"mbps\":{:.2},\"rtt_ms\":{},\"decode_ms\":{:.2},\"gpu_ms\":{:.2},\"present_ms\":{},\"frames\":{},\"d_frames\":{},\"fec\":{},\"d_fec\":{},\"needs_kf\":{},\"zero_copy\":{}}},\"audio\":{}}}\n",
         wall_clock_ms(),
         cur.attempt_id,
         anomaly,
@@ -342,6 +328,7 @@ fn format_tick_line(
         rtt_json,
         sanitize_f64(cur.decode_ms),
         sanitize_f64(cur.gpu_ms),
+        present_json,
         cur.frames_rendered,
         d_frames,
         cur.fec_recovered,
@@ -350,6 +337,11 @@ fn format_tick_line(
         cur.zero_copy,
         audio_json,
     )
+}
+
+fn opt_f64_json(v: Option<f64>) -> String {
+    v.filter(|x| x.is_finite())
+        .map_or_else(|| "null".to_owned(), |x| format!("{x:.2}"))
 }
 
 fn sanitize_f64(v: f64) -> f64 {
@@ -501,6 +493,7 @@ mod tests {
             rtt_ms: Some(2.4),
             decode_ms: 1.5,
             gpu_ms: 0.8,
+            present_ms: Some(1.45),
             frames_rendered: 120,
             fec_recovered: 0,
             needs_keyframe: false,
@@ -540,6 +533,7 @@ mod tests {
         assert!(lines.len() >= 2);
         assert_eq!(lines[0]["anomaly"], false);
         assert_eq!(lines[0]["dt_ms"], 0);
+        assert_eq!(lines[0]["video"]["present_ms"], 1.45);
         assert_eq!(lines[1]["anomaly"], true);
         assert_eq!(lines[1]["dt_ms"], 300);
         #[cfg(feature = "plugged-in-live")]

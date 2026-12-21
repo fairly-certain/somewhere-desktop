@@ -40,6 +40,8 @@ pub(super) struct SomewhereScreenHost {
     /// Latest control RTT (ms) as `f64::to_bits` (`f64::NAN` before first sample), coalesced into
     /// `on_stats` ticks instead of triggering unsynchronized UI rebuilds.
     pub(super) latest_rtt_bits: AtomicU64,
+    /// Submit-to-GPU-completion duration (µs) of the last validated presented frame (`0` before first).
+    pub(super) last_present_us: AtomicU64,
     /// Ensures GPU presentation or decode errors surface once without flooding UI updates.
     pub(super) presentation_error_reported: AtomicBool,
 }
@@ -75,20 +77,27 @@ impl SomewhereScreenHost {
         frame_id: u32,
         update: impl FnOnce(
             &mut crate::screen_viewer::presentation::Presentations,
-        ) -> Option<(u64, u64)>,
+        ) -> Option<crate::screen_viewer::presentation::PresentedFrame>,
     ) {
         let (at_us, frame_epoch, notify_visible) = {
             let mut receiver = self.attempt.receiver();
             if self.intentional_shutdown.load(Ordering::Acquire) || self.attempt.cancelled() {
                 return;
             }
-            let Some((at_us, frame_epoch)) = update(&mut receiver.frames) else {
+            let Some(presented) = update(&mut receiver.frames) else {
                 return;
             };
             let current_epoch = self.attempt.current_recovery_epoch();
-            let promoted = self.attempt.present_for_epoch(frame_id, at_us, frame_epoch);
-            let was_occluded = frame_epoch == current_epoch && self.attempt.set_occluded(false);
-            (at_us, frame_epoch, promoted || was_occluded)
+            let valid_epoch = presented.epoch == current_epoch;
+            let promoted =
+                self.attempt
+                    .present_for_epoch(frame_id, presented.at_us, presented.epoch);
+            let was_occluded = valid_epoch && self.attempt.set_occluded(false);
+            if valid_epoch && self.attempt.has_submitted() {
+                self.last_present_us
+                    .store(presented.present_us, Ordering::Relaxed);
+            }
+            (presented.at_us, presented.epoch, promoted || was_occluded)
         };
         self.presentation_error_reported
             .store(false, Ordering::Release);
@@ -419,6 +428,8 @@ impl ScreenShareHost for SomewhereScreenHost {
             reason = "monotonic cadence throttle for diagnostic viewer telemetry log"
         )]
         let log_now = Instant::now();
+        let present_us = self.last_present_us.load(Ordering::Relaxed);
+        let present_ms = (present_us > 0).then(|| present_us as f64 / 1000.0);
         self.media_log.maybe_log_tick(
             log_now,
             crate::screen_viewer::session_log::ViewerTickSnapshot {
@@ -430,6 +441,7 @@ impl ScreenShareHost for SomewhereScreenHost {
                 rtt_ms: latest_rtt,
                 decode_ms: stats.decode_ms,
                 gpu_ms: stats.gpu_ms,
+                present_ms,
                 frames_rendered: stats.frames_rendered.max(completed),
                 fec_recovered: stats.fec_recovered,
                 needs_keyframe: stats.needs_keyframe,
@@ -837,6 +849,7 @@ mod tests {
             cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
             attempt,
             latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
+            last_present_us: AtomicU64::new(0),
             presentation_error_reported: AtomicBool::new(false),
         }
     }
@@ -977,5 +990,119 @@ mod tests {
             occluded_watchdog.poll(t0 + Duration::from_secs(45), true),
             crate::backend::WatchdogAction::Suspended
         ));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn last_present_us_only_updates_for_validated_current_epoch_completions() {
+        let attempt = Arc::new(crate::screen_viewer::attempt::Attempt::new(
+            "display".into(),
+            true,
+        ));
+        let host = test_screen_host(Arc::clone(&attempt));
+        let base_instant = Instant::now();
+        let old_instant = base_instant - Duration::from_secs(1);
+        let base_us = now_monotonic_us();
+
+        let last_present = || host.last_present_us.load(Ordering::Relaxed);
+        assert_eq!(last_present(), 0);
+
+        // Warm-up, unknown, previous-attempt, and inverted completions never publish.
+        host.confirm_presented(0, base_instant, base_instant + Duration::from_millis(9));
+        host.confirm_presented(99, base_instant, base_instant + Duration::from_millis(8));
+        assert_eq!(last_present(), 0);
+
+        // Register frame 1 in epoch 0 and mark it submitted + accepted.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(1, base_instant, base_us, 0);
+        assert!(attempt.submitted(base_us));
+        host.record_render(1, |frames| frames.accepted_with_epoch(1));
+        assert_eq!(last_present(), 0);
+
+        // Stale previous-attempt draw and inverted completion for frame 1 are rejected.
+        host.confirm_presented(1, old_instant, base_instant + Duration::from_millis(12));
+        host.confirm_presented(1, base_instant + Duration::from_millis(5), base_instant);
+        assert_eq!(last_present(), 0);
+
+        // Validated normal completion publishes submit-to-completion duration.
+        host.confirm_presented(
+            1,
+            base_instant + Duration::from_millis(1),
+            base_instant + Duration::from_millis(4),
+        );
+        assert_eq!(last_present(), 3_000);
+
+        // Duplicate, warm-up, unknown, and failed-push completions do not overwrite.
+        host.confirm_presented(1, base_instant, base_instant + Duration::from_millis(20));
+        host.confirm_presented(0, base_instant, base_instant + Duration::from_millis(20));
+        host.confirm_presented(42, base_instant, base_instant + Duration::from_millis(20));
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(2, base_instant, base_us + 10_000, 0);
+        host.confirm_presented(2, base_instant, base_instant + Duration::from_millis(15));
+        attempt.receiver().frames.failed(2);
+        host.record_render(2, |frames| frames.accepted_with_epoch(2));
+        assert_eq!(last_present(), 3_000);
+
+        // Wrong-epoch normal completion does not overwrite after recovery advances the epoch.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(3, base_instant, base_us + 20_000, 0);
+        host.record_render(3, |frames| frames.accepted_with_epoch(3));
+        assert_eq!(attempt.begin_recovery(), 1);
+        host.confirm_presented(3, base_instant, base_instant + Duration::from_millis(25));
+        assert_eq!(last_present(), 3_000);
+
+        // Validated early completion keeps its first timestamp and publishes on acceptance.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(4, base_instant, base_us + 30_000, 1);
+        host.confirm_presented(
+            4,
+            base_instant + Duration::from_millis(1),
+            base_instant + Duration::from_millis(6),
+        );
+        host.confirm_presented(
+            4,
+            base_instant + Duration::from_millis(1),
+            base_instant + Duration::from_millis(20),
+        );
+        assert_eq!(last_present(), 3_000);
+        host.record_render(4, |frames| frames.accepted_with_epoch(4));
+        assert_eq!(last_present(), 5_000);
+
+        // Early completion whose epoch goes stale before acceptance does not overwrite.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(5, base_instant, base_us + 40_000, 1);
+        host.confirm_presented(5, base_instant, base_instant + Duration::from_millis(12));
+        assert_eq!(attempt.begin_recovery(), 2);
+        host.record_render(5, |frames| frames.accepted_with_epoch(5));
+        assert_eq!(last_present(), 5_000);
+
+        // Validated normal completion in the new epoch updates cleanly.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(6, base_instant, base_us + 50_000, 2);
+        host.record_render(6, |frames| frames.accepted_with_epoch(6));
+        host.confirm_presented(6, base_instant, base_instant + Duration::from_millis(2));
+        assert_eq!(last_present(), 2_000);
+
+        // Completions after intentional shutdown do not overwrite.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(7, base_instant, base_us + 60_000, 2);
+        host.record_render(7, |frames| frames.accepted_with_epoch(7));
+        host.intentional_shutdown.store(true, Ordering::Release);
+        host.confirm_presented(7, base_instant, base_instant + Duration::from_millis(50));
+        assert_eq!(last_present(), 2_000);
     }
 }

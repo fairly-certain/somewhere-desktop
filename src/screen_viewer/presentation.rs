@@ -2,6 +2,13 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentedFrame {
+    pub(crate) at_us: u64,
+    pub(crate) epoch: u64,
+    pub(crate) present_us: u64,
+}
+
 #[derive(Debug)]
 struct Pending {
     id: u32,
@@ -9,7 +16,7 @@ struct Pending {
     start_us: u64,
     epoch: u64,
     accepted: bool,
-    early_us: Option<u64>,
+    early: Option<PresentedFrame>,
 }
 
 #[derive(Debug, Default)]
@@ -39,7 +46,7 @@ impl Presentations {
             start_us,
             epoch,
             accepted: false,
-            early_us: None,
+            early: None,
         });
     }
 
@@ -50,24 +57,23 @@ impl Presentations {
     // Only the second of push success and render completion releases the timestamp.
     #[cfg(test)]
     pub(crate) fn accepted(&mut self, id: u32) -> Option<u64> {
-        self.accepted_with_epoch(id).map(|(at_us, _)| at_us)
+        self.accepted_with_epoch(id).map(|p| p.at_us)
     }
 
-    pub(crate) fn accepted_with_epoch(&mut self, id: u32) -> Option<(u64, u64)> {
+    pub(crate) fn accepted_with_epoch(&mut self, id: u32) -> Option<PresentedFrame> {
         let index = self.pending.iter().rposition(|p| p.id == id)?;
         let pending = self.pending.get_mut(index)?;
         pending.accepted = true;
-        let at_us = pending.early_us?;
-        let epoch = pending.epoch;
+        let presented = pending.early?;
         self.pending.remove(index);
         self.completed += 1;
-        Some((at_us, epoch))
+        Some(presented)
     }
 
     #[cfg(test)]
     pub(crate) fn complete(&mut self, id: u32, drawn: Instant, completed: Instant) -> Option<u64> {
         self.complete_with_epoch(id, drawn, completed)
-            .map(|(at_us, _)| at_us)
+            .map(|p| p.at_us)
     }
 
     pub(crate) fn complete_with_epoch(
@@ -75,7 +81,7 @@ impl Presentations {
         id: u32,
         drawn: Instant,
         completed: Instant,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<PresentedFrame> {
         // clear() cannot retract an in-flight draw from a previous attempt using this ID.
         let index = self
             .pending
@@ -88,14 +94,20 @@ impl Presentations {
         // Anchor Rune's Instant to the media clock at push, independent of callback delay.
         let delta = u64::try_from(completed.duration_since(pending.start).as_micros()).ok()?;
         let at_us = pending.start_us.checked_add(delta)?;
+        let present_us = u64::try_from(completed.saturating_duration_since(drawn).as_micros())
+            .unwrap_or(u64::MAX);
+        let presented = PresentedFrame {
+            at_us,
+            epoch: pending.epoch,
+            present_us,
+        };
         if !pending.accepted {
-            pending.early_us.get_or_insert(at_us);
+            pending.early.get_or_insert(presented);
             return None;
         }
-        let epoch = pending.epoch;
         self.pending.remove(index);
         self.completed += 1;
-        Some((at_us, epoch))
+        Some(presented)
     }
 }
 
@@ -138,7 +150,14 @@ mod tests {
                 assert_eq!(frames.complete(id, t, t), None);
             }
         }
-        assert_eq!(frames.accepted(2), Some(117));
+        assert_eq!(
+            frames.accepted_with_epoch(2),
+            Some(PresentedFrame {
+                at_us: 117,
+                epoch: 0,
+                present_us: 17,
+            })
+        );
         assert_eq!(frames.complete(2, t, t), None);
         assert_eq!(frames.completed, 1);
     }
