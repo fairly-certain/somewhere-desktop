@@ -19,6 +19,7 @@ use crate::ui::devices_screen::{
 use crate::ui::devices_screen_input::screen_mode_request_toggle;
 use crate::ui::shared::{card, kv_row, neutral_badge, status_pill};
 use peer::peer_row;
+pub(crate) use peer::{can_start_local_agent, dispatch_start_local_agent};
 
 /// Smallest width of a latency tile before the row wraps it onto its own line.
 const METRIC_TILE_MIN_W: f32 = 160.0;
@@ -244,6 +245,22 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
                     .key("devices-refresh-peers")
                     .label("Refresh devices"),
             );
+        if peer::can_start_local_agent(state) {
+            let label = if state.devices.local_agent_starting {
+                "Starting Plugged-In Agent…"
+            } else {
+                "Start Plugged-In Agent"
+            };
+            action_row = action_row.child(
+                Button::new(label)
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(state.devices.local_agent_starting)
+                    .on_press(peer::dispatch_start_local_agent)
+                    .build(p.k)
+                    .key("devices-start-local-agent")
+                    .label("Start Plugged-In Agent on this computer"),
+            );
+        }
         let peer_shows_stop = state.devices.active_session.as_ref().is_some_and(|sess| {
             state
                 .devices
@@ -518,5 +535,52 @@ mod tests {
                     && share[0] + share[2] <= width
             );
         }
+    }
+
+    #[test]
+    fn stopped_local_agent_offers_start_button_while_rejected_daemon_does_not() {
+        let mut state = AppState::scene_devices();
+        state.devices.scene_preview = false;
+        state.devices.active_session = None;
+        state.devices.local_agent_running = false;
+        state.devices.local_agent_error = Some("socket not found".into());
+        let peer_id = state.devices.federated_peers[0].daemon.clone();
+
+        let mut rt = Runtime::new(state, crate::ui::view, (1100.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            rt.presented(&format!("devices-peer-start-agent-{peer_id}"))
+                .is_some(),
+            "peer row should render Start Plugged-In Agent button when agent is stopped"
+        );
+        assert!(
+            rt.presented("devices-start-local-agent").is_some(),
+            "status card should render Start Plugged-In Agent button when agent is stopped"
+        );
+        assert!(
+            rt.presented("devices-perms-start-agent").is_some(),
+            "permissions card should render Start Plugged-In Agent button when agent is stopped"
+        );
+
+        let mut rejected = AppState::scene_devices();
+        rejected.devices.scene_preview = false;
+        rejected.devices.active_session = None;
+        rejected.devices.local_agent_running = false;
+        rejected.devices.local_agent_error =
+            Some("plugged-in-agent closed connection without replying".into());
+        let mut rt_rej = Runtime::new(
+            rejected,
+            crate::ui::view,
+            (1100.0, 900.0),
+            Env::new(true, 2.0),
+        );
+        rt_rej.frame(0.0);
+        assert!(
+            rt_rej
+                .presented(&format!("devices-peer-start-agent-{peer_id}"))
+                .is_none(),
+            "rejected daemon must not show Start Plugged-In Agent button"
+        );
+        assert!(rt_rej.presented("devices-start-local-agent").is_none());
     }
 }

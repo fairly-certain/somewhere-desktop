@@ -125,6 +125,7 @@ impl AppState {
                 "[plugged-in-agent] Focus returned to local seat (epoch 18, 0 stuck keys)".into(),
             ],
             local_agent_running: true,
+            local_agent_starting: false,
             local_agent_error: None,
             local_host_name: "MacBook-Pro".into(),
             active_session: Some(ActiveSeatSession {

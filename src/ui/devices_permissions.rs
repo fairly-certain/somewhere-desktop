@@ -162,6 +162,20 @@ pub(crate) fn permissions_card(state: &AppState, p: Paint) -> El {
                         .key("devices-perms-refresh")
                         .label("Refresh permission statuses"),
                 )
+                .children(crate::ui::devices::can_start_local_agent(state).then(|| {
+                    let label = if state.devices.local_agent_starting {
+                        "Starting Plugged-In Agent…"
+                    } else {
+                        "Start Plugged-In Agent"
+                    };
+                    Button::new(label)
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(state.devices.local_agent_starting)
+                        .on_press(crate::ui::devices::dispatch_start_local_agent)
+                        .build(p.k)
+                        .key("devices-perms-start-agent")
+                        .label("Start Plugged-In Agent on this computer")
+                }))
                 .children(
                     (state.capabilities.os == crate::platform::HostOs::MacOs).then(|| {
                         Button::new("Reveal Agent in Finder")

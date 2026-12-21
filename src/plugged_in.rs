@@ -194,6 +194,7 @@ pub(crate) struct DevicesState {
     pub(crate) snapshot: Arc<EngineSnapshot>,
     pub(crate) log_tail: Vec<String>,
     pub(crate) local_agent_running: bool,
+    pub(crate) local_agent_starting: bool,
     pub(crate) local_agent_error: Option<String>,
     pub(crate) local_host_name: String,
     pub(crate) active_session: Option<ActiveSeatSession>,
@@ -222,6 +223,7 @@ impl Default for DevicesState {
             snapshot: Arc::new(EngineSnapshot::default()),
             log_tail: Vec::new(),
             local_agent_running: false,
+            local_agent_starting: false,
             local_agent_error: None,
             local_host_name: "Local Seat".into(),
             active_session: None,
@@ -479,6 +481,9 @@ impl DevicesState {
             };
             if self.local_agent_running != local.running {
                 self.local_agent_running = local.running;
+                if local.running {
+                    self.local_agent_starting = false;
+                }
                 changed = true;
             }
             if self.local_agent_error != effective_error {

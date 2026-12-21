@@ -516,6 +516,9 @@ pub(super) fn run_worker(
                     device_worker.enqueue_permission(Arc::clone(&core), kind);
                 }
             }
+            BackendCommand::DeviceStartLocalAgent => {
+                device_worker.enqueue_start_local_agent(ensure!());
+            }
             BackendCommand::DeviceScreenStart {
                 peer,
                 peer_label,

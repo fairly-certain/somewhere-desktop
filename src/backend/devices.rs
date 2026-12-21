@@ -2,7 +2,9 @@
 //! GPU pinned screen viewer so multi-second Tailscale handshakes never stall the primary
 //! `BackendCommand` worker thread.
 
+mod agent_launch;
 mod refresh;
+use agent_launch::launch_local_plugged_in_agent;
 use refresh::Refresh;
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
@@ -81,6 +83,9 @@ enum DeviceTask {
     Permission {
         core: Arc<Core>,
         kind: String,
+    },
+    StartLocalAgent {
+        core: Option<Arc<Core>>,
     },
     ScreenStart {
         core: Arc<Core>,
@@ -217,6 +222,14 @@ impl DeviceWorker {
 
     pub(super) fn enqueue_permission(&self, core: Arc<Core>, kind: String) {
         drop(self.tx.send(DeviceTask::Permission { core, kind }));
+    }
+
+    pub(super) fn enqueue_start_local_agent(&self, core: Option<Arc<Core>>) {
+        if self.tx.send(DeviceTask::StartLocalAgent { core }).is_err() {
+            self.urgent
+                .app
+                .update(|s, _| s.devices.local_agent_starting = false);
+        }
     }
 
     pub(super) fn screen_queue(&self) -> ScreenQueue {
@@ -456,6 +469,22 @@ fn run_device_loop(
                     ),
                 }
             }
+            DeviceTask::StartLocalAgent { core } => match launch_local_plugged_in_agent() {
+                Ok(msg) => {
+                    app.update(|s, _tx| s.devices.local_agent_starting = false);
+                    push_notice(&app, msg.to_owned(), false);
+                    if let Some(core) = core {
+                        refresh.after_action(core);
+                    }
+                }
+                Err(err) => {
+                    app.update(|s, _tx| s.devices.local_agent_starting = false);
+                    push_error_detailed(&app, ("Couldn't start Plugged-In Agent".into(), err));
+                    if let Some(core) = core {
+                        refresh.after_action(core);
+                    }
+                }
+            },
             DeviceTask::ScreenStart {
                 core,
                 peer,

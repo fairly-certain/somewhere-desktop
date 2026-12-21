@@ -50,12 +50,36 @@ fn action_group(
         )
 }
 
-fn is_local_agent_rejected(err: &str) -> bool {
+pub(crate) fn is_local_agent_rejected(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("closed connection")
         || lower.contains("code-signature")
         || lower.contains("unauthorized")
         || lower.contains("permission denied")
+}
+
+/// True when Plugged-In Agent appears stopped on this computer and can be launched from the UI.
+#[must_use]
+pub(crate) fn can_start_local_agent(state: &AppState) -> bool {
+    state.capabilities.plugged_in
+        && !state.devices.local_agent_running
+        && !state
+            .devices
+            .local_agent_error
+            .as_deref()
+            .is_some_and(is_local_agent_rejected)
+}
+
+pub(crate) fn dispatch_start_local_agent(s: &mut AppState) {
+    if let Some(worker) = &s.backend {
+        s.devices.local_agent_starting = true;
+        worker.send(BackendCommand::DeviceStartLocalAgent);
+        s.set_toast("Starting Plugged-In Agent…");
+    } else if s.devices.scene_preview {
+        s.devices.local_agent_running = true;
+        s.devices.local_agent_error = None;
+        s.set_toast("Started Plugged-In Agent (preview)");
+    }
 }
 
 /// Why Share Mouse is unavailable for this peer, or `None` when it can start.
@@ -166,6 +190,15 @@ pub(super) fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -
         );
     }
 
+    let share_block = if is_active_peer {
+        None
+    } else {
+        share_block_reason(state, peer)
+    };
+    let offer_start_agent = !is_active_peer
+        && share_block == Some("Start Plugged-In Agent on this computer first")
+        && can_start_local_agent(state);
+
     let action_btn = if is_active_peer {
         let peer_id = peer.daemon.clone();
         let sess_id = state
@@ -193,11 +226,24 @@ pub(super) fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -
             .build(p.k)
             .key(format!("devices-peer-stop-{}", peer.daemon))
             .label(label)
+    } else if offer_start_agent {
+        let label = if state.devices.local_agent_starting {
+            "Starting…"
+        } else {
+            "Start Plugged-In Agent"
+        };
+        Button::new(label)
+            .variant(ButtonVariant::Contrast)
+            .disabled(state.devices.local_agent_starting)
+            .on_press(dispatch_start_local_agent)
+            .build(p.k)
+            .key(format!("devices-peer-start-agent-{}", peer.daemon))
+            .label("Start Plugged-In Agent on this computer")
     } else {
         let peer_id = peer.daemon.clone();
         let peer_name = peer.display_name.clone();
         let btn_text = format!("Share Mouse with {}", peer.display_name);
-        let can_share = share_block_reason(state, peer).is_none();
+        let can_share = share_block.is_none();
         Button::new("Share Mouse")
             .variant(ButtonVariant::Contrast)
             .disabled(!can_share)
@@ -232,17 +278,15 @@ pub(super) fn peer_row(state: &AppState, peer: &FederatedDevicePeer, p: Paint) -
     };
 
     // Share Mouse mirrors the screen groups: button on top, state or block reason below.
-    let share_block = if is_active_peer {
-        None
-    } else {
-        share_block_reason(state, peer)
-    };
     let share_caption = match (active_edge, share_block) {
         (Some(running), _) if running == selected_edge => {
             format!("Mouse & keyboard · Active on {running:?} edge")
         }
         (Some(running), _) => {
             format!("Mouse & keyboard · Active on {running:?} edge, next share {selected_edge:?}")
+        }
+        (None, Some(_)) if offer_start_agent => {
+            "Mouse & keyboard · Plugged-In Agent is stopped on this computer".into()
         }
         (None, Some(reason)) => format!("Mouse & keyboard · {reason}"),
         (None, None) => format!("Mouse & keyboard · Cross the {selected_edge:?} edge to enter"),
@@ -503,6 +547,8 @@ mod tests {
                 Some("Start Plugged-In Agent on this computer first"),
                 "error: {err:?}"
             );
+            state.capabilities.plugged_in = true;
+            assert!(can_start_local_agent(&state));
         }
     }
 }

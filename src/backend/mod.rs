@@ -141,6 +141,7 @@ pub(crate) enum BackendCommand {
     DevicePermission {
         kind: String,
     },
+    DeviceStartLocalAgent,
     DeviceScreenStart {
         peer: String,
         peer_label: String,
