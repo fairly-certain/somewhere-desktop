@@ -140,14 +140,34 @@ impl VpnProfileItem {
     }
 
     #[must_use]
+    pub(crate) fn uses_layer1_cidr_routing(&self) -> bool {
+        matches!(self.driver.as_str(), "wireguard" | "openconnect" | "proxy")
+            && !self.routes.is_empty()
+    }
+
+    #[must_use]
     pub(crate) fn reachability_note(&self) -> Option<&'static str> {
         if !self.is_connected() || self.needs_attention() {
             return None;
         }
         match self.local_routing_state.as_deref() {
-            Some("ready") => Some("Local split-DNS routing ready"),
+            Some("ready") => {
+                if !self.domains.is_empty() && self.uses_layer1_cidr_routing() {
+                    Some("Local split-DNS and CIDR routing ready")
+                } else if self.domains.is_empty() && self.uses_layer1_cidr_routing() {
+                    Some("Local CIDR routing ready")
+                } else {
+                    Some("Local split-DNS routing ready")
+                }
+            }
             Some("proxy_only") => Some("Connected in proxy mode (local SOCKS5/HTTP proxy)"),
-            Some("attaching") => Some("Attaching local split-DNS routing..."),
+            Some("attaching") => {
+                if self.domains.is_empty() && self.uses_layer1_cidr_routing() {
+                    Some("Attaching local CIDR routing...")
+                } else {
+                    Some("Attaching local split-DNS routing...")
+                }
+            }
             Some("recovering") => Some("Reconnecting after network change…"),
             _ => None,
         }
@@ -824,9 +844,49 @@ mod tests {
         ready.local_routing_state = Some("ready".into());
         assert!(!ready.needs_attention());
         assert_eq!(ready.attention_message(), None);
+        // OpenVPN routes are kernel-managed, not Layer 1 CIDR routes.
         assert_eq!(
             ready.reachability_note(),
             Some("Local split-DNS routing ready")
+        );
+
+        let mut ready_wg_both = connected_work();
+        ready_wg_both.driver = "wireguard".into();
+        ready_wg_both.local_routing_state = Some("ready".into());
+        assert_eq!(
+            ready_wg_both.reachability_note(),
+            Some("Local split-DNS and CIDR routing ready")
+        );
+
+        let mut ready_domains_only = connected_work();
+        ready_domains_only.routes.clear();
+        ready_domains_only.local_routing_state = Some("ready".into());
+        assert_eq!(
+            ready_domains_only.reachability_note(),
+            Some("Local split-DNS routing ready")
+        );
+
+        let mut ready_routes_only = connected_work();
+        ready_routes_only.driver = "wireguard".into();
+        ready_routes_only.domains.clear();
+        ready_routes_only.local_routing_state = Some("ready".into());
+        assert_eq!(
+            ready_routes_only.reachability_note(),
+            Some("Local CIDR routing ready")
+        );
+
+        let mut degraded_routes_only = connected_work();
+        degraded_routes_only.driver = "wireguard".into();
+        degraded_routes_only.domains.clear();
+        degraded_routes_only.local_routing_state = Some("degraded".into());
+        degraded_routes_only.local_routing_problem = Some(
+            "Configured route(s) 10.0.0.0/8 were rejected or conflict with another route.".into(),
+        );
+        assert!(degraded_routes_only.needs_attention());
+        assert_eq!(degraded_routes_only.reachability_note(), None);
+        assert_eq!(
+            degraded_routes_only.attention_message().as_deref(),
+            Some("Configured route(s) 10.0.0.0/8 were rejected or conflict with another route.")
         );
 
         let mut inactive = connected_work();
@@ -883,6 +943,15 @@ mod tests {
             Some("Attaching local split-DNS routing...")
         );
 
+        let mut attaching_routes_only = connected_work();
+        attaching_routes_only.driver = "wireguard".into();
+        attaching_routes_only.domains.clear();
+        attaching_routes_only.local_routing_state = Some("attaching".into());
+        assert_eq!(
+            attaching_routes_only.reachability_note(),
+            Some("Attaching local CIDR routing...")
+        );
+
         let mut recovering = connected_work();
         recovering.local_routing_state = Some("recovering".into());
         assert!(recovering.is_recovering());
@@ -920,5 +989,34 @@ mod tests {
         disconnected_empty.state = "disconnected".into();
         assert!(!disconnected_empty.needs_attention());
         assert_eq!(disconnected_empty.attention_message(), None);
+    }
+
+    #[test]
+    fn simultaneous_connected_profiles_with_overlapping_routes_stay_healthy() {
+        let mut alpha = connected_work();
+        alpha.id = "alpha".into();
+        alpha.driver = "wireguard".into();
+        alpha.domains = vec!["alpha.internal".into()];
+        alpha.routes = vec!["10.0.0.0/8".into()];
+        alpha.local_routing_state = Some("ready".into());
+
+        let mut beta = connected_work();
+        beta.id = "beta".into();
+        beta.default = false;
+        beta.driver = "wireguard".into();
+        beta.domains.clear();
+        beta.routes = vec!["10.10.0.0/16".into()];
+        beta.local_routing_state = Some("ready".into());
+
+        for p in [&alpha, &beta] {
+            assert!(p.is_connected());
+            assert!(!p.needs_attention());
+            assert_eq!(p.attention_message(), None);
+        }
+        assert_eq!(
+            alpha.reachability_note(),
+            Some("Local split-DNS and CIDR routing ready")
+        );
+        assert_eq!(beta.reachability_note(), Some("Local CIDR routing ready"));
     }
 }

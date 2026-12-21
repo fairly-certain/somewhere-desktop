@@ -397,6 +397,35 @@ mod tests {
         let json = a11y_json(ready);
         assert!(json.contains("\"Connected\""), "missing Connected: {json}");
         assert!(json.contains("Local split-DNS routing ready"));
+        assert!(!json.contains("CIDR routing ready"));
+
+        let ready_wg = vpn_state_with(|pr| {
+            pr.driver = "wireguard".into();
+            pr.local_routing_state = Some("ready".into());
+        });
+        let json = a11y_json(ready_wg);
+        assert!(json.contains("Local split-DNS and CIDR routing ready"));
+
+        let wg_routes_ready = vpn_state_with(|pr| {
+            pr.driver = "wireguard".into();
+            pr.domains.clear();
+            pr.local_routing_state = Some("ready".into());
+        });
+        let json = a11y_json(wg_routes_ready);
+        assert!(json.contains("Local CIDR routing ready"));
+
+        let wg_routes_degraded = vpn_state_with(|pr| {
+            pr.driver = "wireguard".into();
+            pr.domains.clear();
+            pr.local_routing_state = Some("degraded".into());
+            pr.local_routing_problem = Some(
+                "Configured route(s) 10.0.0.0/8 were rejected or conflict with another route."
+                    .into(),
+            );
+        });
+        let json = a11y_json(wg_routes_degraded);
+        assert!(json.contains("\"Needs attention\""));
+        assert!(json.contains("were rejected or conflict with another route."));
 
         let degraded = vpn_state_with(|pr| {
             pr.local_routing_state = Some("degraded".into());
@@ -480,5 +509,37 @@ mod tests {
         });
         let json = a11y_json(state);
         assert_eq!(json.matches("DNS probe timed out").count(), 1);
+    }
+
+    #[test]
+    fn two_simultaneous_connected_profiles_with_overlapping_routes_render_calmly() {
+        let mut state = AppState {
+            section: Section::Vpn,
+            ..AppState::scene_vpn()
+        };
+        if let Some(first) = state.vpn_profiles.get_mut(0) {
+            first.state = "connected".into();
+            first.driver = "wireguard".into();
+            first.routing_mode = "split_gateway".into();
+            first.domains = vec!["alpha.internal".into()];
+            first.routes = vec!["10.0.0.0/8".into()];
+            first.local_routing_state = Some("ready".into());
+        }
+        if let Some(second) = state.vpn_profiles.get_mut(1) {
+            second.state = "connected".into();
+            second.driver = "wireguard".into();
+            second.routing_mode = "split_gateway".into();
+            second.domains.clear();
+            second.routes = vec!["10.10.0.0/16".into()];
+            second.local_routing_state = Some("ready".into());
+        }
+        let json = a11y_json(state);
+        assert!(
+            json.contains("2/2 connected"),
+            "missing 2/2 connected: {json}"
+        );
+        assert!(json.contains("Local split-DNS and CIDR routing ready"));
+        assert!(json.contains("Local CIDR routing ready"));
+        assert!(!json.contains("Needs attention"));
     }
 }
