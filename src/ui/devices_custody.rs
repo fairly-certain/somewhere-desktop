@@ -4,16 +4,15 @@
 //! redeem), and one-click emergency lockdown.
 
 use rune::{El, LiveRegion, col, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, TextInput};
+use rune_kit::{Button, ButtonVariant};
 
 use crate::backend::{BackendCommand, SeatCommand};
 use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
-use crate::seat_custody::{
-    DeviceGrant, GrantStatus, LockdownOutcome, SourceMode, ssh_pair_command,
-};
+use crate::seat_custody::{DeviceGrant, GrantStatus, LockdownOutcome, SourceMode};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+pub(crate) use crate::ui::devices_pairing::mount_pairing_modal;
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
 pub(super) fn source_mode_selector(state: &AppState, p: Paint) -> El {
@@ -356,218 +355,12 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
     body.child(actions)
 }
 
-fn redeem_pairing(s: &mut AppState) {
-    if !s.devices.custody.verify_pairing_input() {
-        return;
-    }
-    let Some(uri) = s.devices.custody.pairing.verified.clone() else {
-        return;
-    };
-    if let Some(worker) = &s.backend {
-        let host = if s.devices.local_host_name.is_empty() {
-            "desktop"
-        } else {
-            s.devices.local_host_name.as_str()
-        };
-        let label = format!("Somewhere.app on {host}");
-        s.devices.custody.pairing.busy = true;
-        s.devices.custody.pairing.notice = None;
-        worker.send(BackendCommand::DeviceSeat(SeatCommand::Redeem {
-            uri: uri.clone(),
-            label,
-        }));
-        s.set_toast(format!("Pairing with {}…", uri.daemon));
-    } else if s.devices.scene_preview {
-        let _prev = s.devices.custody.grants.insert(
-            uri.daemon.clone(),
-            DeviceGrant {
-                grant_id: None,
-                controller_id: uri.daemon.clone(),
-                label: "preview".into(),
-                status: GrantStatus::Interactive,
-                lease_expires_at_unix_s: None,
-            },
-        );
-        s.devices.custody.pairing.open = false;
-        s.set_toast(format!("Paired with {} (preview)", uri.daemon));
-    }
-}
-
-/// Mints a single-use link on this host for another controller to redeem.
-fn mint_pairing(s: &mut AppState) {
-    if let Some(worker) = &s.backend {
-        s.devices.custody.pairing.busy = true;
-        s.devices.custody.pairing.error = None;
-        worker.send(BackendCommand::DeviceSeat(SeatCommand::Pair {
-            caps_preset: "interactive".into(),
-        }));
-    } else if s.devices.scene_preview {
-        s.devices.custody.pairing.error =
-            Some("Preview: creating a link needs Somewhere running on this computer".into());
-    }
-}
-
-fn pairing_body(state: &AppState, p: Paint) -> El {
-    let pairing = &state.devices.custody.pairing;
-    let mut body = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(METRICS.gap_sm)
-        .child(
-            text("Paste or scan a pairing link from the computer you want to control. Each link works once and expires within 10 minutes. Pairing signs the link with this desktop's hardware-backed key.")
-                .font(p.k.ty.ui)
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        )
-        .child(
-            TextInput::new(&pairing.uri_input)
-                .label("Pairing link")
-                .placeholder("sw://pair?daemon=…&token=…&tls_pin=…&addrs=…")
-                .width(None)
-                .on_edit(|s: &mut AppState| &mut s.devices.custody.pairing.uri_input)
-                .build(p.k)
-                .key("devices-pairing-uri")
-                .w_full(),
-        );
-    if let Some(err) = &pairing.error {
-        body = body.child(
-            text(err.clone())
-                .role("alert")
-                .font(p.k.ty.small)
-                .color(p.danger_colors().fg)
-                .wrap()
-                .w_full(),
-        );
-    } else if let Some(note) = &pairing.notice {
-        body = body.child(
-            text(note.clone())
-                .role("status")
-                .font(p.k.ty.small)
-                .color(p.success_colors().fg)
-                .wrap()
-                .w_full(),
-        );
-    } else if let Some(uri) = &pairing.verified {
-        let pin = uri
-            .tls_pin
-            .as_deref()
-            .map_or("no TLS pin".to_owned(), |pin| {
-                format!("TLS pin {}…", pin.get(..12).unwrap_or(pin))
-            });
-        let route = if uri.addrs.is_empty() {
-            uri.iroh
-                .as_ref()
-                .map_or("no route".to_owned(), |_| "iroh".to_owned())
-        } else {
-            uri.addrs.join(", ")
-        };
-        body = body.child(
-            text(format!("Verified host {} · {pin} · {route}", uri.daemon))
-                .key("devices-pairing-verified")
-                .font(p.k.ty.small)
-                .color(p.success_colors().fg)
-                .wrap()
-                .w_full(),
-        );
-    }
-    if let Some(minted) = &pairing.minted {
-        body = body.child(
-            col()
-                .key("devices-pairing-minted")
-                .w_full()
-                .min_w(0.0)
-                .gap(METRICS.gap_xs)
-                .child(
-                    text("One-time link for another device (expires in 10 minutes):")
-                        .font(p.field_label())
-                        .color(p.text()),
-                )
-                .child(
-                    text(minted.uri.clone())
-                        .font(p.k.ty.mono)
-                        .color(p.text())
-                        .wrap()
-                        .w_full(),
-                ),
-        );
-    }
-    let ssh_host = pairing.ssh_host.as_deref().unwrap_or("<host>");
-    body.child(
-        text("Or create a link on that computer over SSH:")
-            .key("devices-pairing-ssh-label")
-            .font(p.field_label())
-            .color(p.text()),
-    )
-    .child(
-        text(ssh_pair_command(ssh_host))
-            .key("devices-pairing-ssh-command")
-            .font(p.k.ty.mono)
-            .color(p.text())
-            .wrap()
-            .w_full(),
-    )
-    .child(
-        row()
-            .key("devices-pairing-actions")
-            .w_full()
-            .justify_end()
-            .gap(METRICS.gap_sm)
-            .child(
-                Button::new("Close")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| {
-                        s.devices.custody.pairing.open = false;
-                        s.clear_error();
-                    })
-                    .build(p.k)
-                    .key("devices-pairing-close"),
-            )
-            .child(
-                Button::new("Create link here")
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(pairing.busy)
-                    .on_press(mint_pairing)
-                    .build(p.k)
-                    .key("devices-pairing-mint")
-                    .label("Create a one-time pairing link on this computer"),
-            )
-            .child(
-                Button::new("Verify and pair")
-                    .variant(ButtonVariant::Contrast)
-                    .disabled(pairing.busy)
-                    .on_press(redeem_pairing)
-                    .build(p.k)
-                    .key("devices-pairing-redeem")
-                    .label("Verify the pairing link and pair this desktop"),
-            ),
-    )
-}
-
-/// Mounts the pairing Dialog when open.
-pub(crate) fn mount_pairing_modal(state: &AppState, p: Paint, layer: &mut Vec<El>) {
-    if !state.devices.custody.pairing.open {
-        return;
-    }
-    Dialog::new("devices-pairing-dialog", "Pair a device")
-        .open(true)
-        .fit()
-        .width(540.0)
-        .body_padded(true)
-        .child(pairing_body(state, p))
-        .on_close(|s: &mut AppState| {
-            s.devices.custody.pairing.open = false;
-            s.clear_error();
-        })
-        .build(p.k, layer);
-}
-
 #[cfg(test)]
 mod tests {
     use rune::{Env, Runtime};
 
     use crate::link_hud::RELAYED_LOW_BANDWIDTH_LABEL;
-    use crate::seat_custody::{GrantStatus, SourceMode};
+    use crate::seat_custody::{GrantStatus, PAIRING_COPY_MINTED_KEY, SourceMode};
     use crate::state::AppState;
     use crate::theme::METRICS;
     use crate::ui::view;
@@ -686,6 +479,79 @@ mod tests {
         assert!(rt.state.devices.custody.pairing.open);
         click(&mut rt, "devices-pairing-close");
         assert!(!rt.state.devices.custody.pairing.open);
+    }
+
+    #[test]
+    fn pairing_dialog_renders_scannable_qr_and_copy_action_when_minted() {
+        let mut state = AppState::scene_devices();
+        state.devices.custody.pairing.open = true;
+        state.devices.custody.pairing.minted = Some(
+            crate::seat_custody::MintedPair::from_answer(
+                r#"{"pair_uri":"sw://pair?daemon=dmn_01H&token=tok_1&tls_pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&addrs=192.168.1.10:7777&iroh=&relays=","expires_at_unix_s":1800000000}"#,
+            )
+            .expect("minted pair"),
+        );
+        let mut rt = runtime(state);
+        let (qr_rect, _) = rt
+            .presented("devices-pairing-qr")
+            .expect("minted pairing QR bitmap must render");
+        assert!(qr_rect[2] >= 120.0 && (qr_rect[2] - qr_rect[3]).abs() < 0.5);
+        assert!(rt.find(PAIRING_COPY_MINTED_KEY).is_some());
+        assert!(rt.find("devices-pairing-copy-ssh").is_some());
+        click(&mut rt, PAIRING_COPY_MINTED_KEY);
+        assert!(rt.state.is_copied(PAIRING_COPY_MINTED_KEY));
+        click(&mut rt, "devices-pairing-mint");
+        assert!(!rt.state.is_copied(PAIRING_COPY_MINTED_KEY));
+    }
+
+    #[test]
+    fn pairing_dialog_wraps_long_uri_and_keeps_footer_visible_at_720p() {
+        let long_relays = (0..18)
+            .map(|i| format!("https://relay-{i:02}.example.internal:443"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let uri = format!(
+            "sw://pair?daemon=dmn_01H&token=tok_1&tls_pin=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&addrs=192.168.1.10:7777,100.64.0.12:7777&iroh=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789&relays={long_relays}"
+        );
+        assert!(uri.len() >= 800, "test URI should exceed 800 bytes");
+        let answer = format!(r#"{{"pair_uri":"{uri}","expires_at_unix_s":1800000000}}"#);
+        let mut state = AppState::scene_devices();
+        state.devices.custody.pairing.open = true;
+        state.devices.custody.pairing.minted =
+            Some(crate::seat_custody::MintedPair::from_answer(&answer).expect("minted"));
+        let mut rt = Runtime::new(state, view, (1120.0, 720.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let (close_rect, _) = rt
+            .presented("devices-pairing-close")
+            .expect("Close button must render");
+        assert!(
+            close_rect[1] + close_rect[3] <= 720.0,
+            "Close button bottom {} exceeds 720p viewport",
+            close_rect[1] + close_rect[3]
+        );
+        let (uri_rect, _) = rt
+            .presented("devices-pairing-minted-uri")
+            .expect("minted URI text must render");
+        assert!(
+            uri_rect[2] <= 540.0,
+            "minted URI text width {} overflows 540px dialog",
+            uri_rect[2]
+        );
+    }
+
+    #[test]
+    fn pairing_dialog_hides_scan_prompt_when_qr_unavailable() {
+        let mut state = AppState::scene_devices();
+        state.devices.custody.pairing.open = true;
+        state.devices.custody.pairing.minted = Some(crate::seat_custody::MintedPair {
+            uri: "sw://pair?daemon=dmn_01H&token=tok_1".into(),
+            expires_at_unix_s: 1_800_000_000,
+            qr: None,
+        });
+        let rt = runtime(state);
+        assert!(rt.find("devices-pairing-qr").is_none());
+        assert!(rt.find("devices-pairing-minted-heading-scan").is_none());
+        assert!(rt.find("devices-pairing-minted-heading-copy").is_some());
     }
 
     #[test]

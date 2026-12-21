@@ -32,6 +32,7 @@ mod plugged_in;
 mod plugged_in_decode;
 mod prefs;
 mod private_staging;
+mod qr;
 #[cfg(feature = "screen-benchmark")]
 mod screen_benchmark;
 mod screen_input;

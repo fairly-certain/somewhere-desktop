@@ -519,6 +519,13 @@ impl AppState {
             .is_some_and(|(k, _)| k.as_str() == key)
     }
 
+    /// Clears the inline `"Copied"` state for `key` (for example when the underlying value changes).
+    pub(crate) fn clear_copied(&mut self, key: &str) {
+        if self.is_copied(key) {
+            self.copied_key = None;
+        }
+    }
+
     #[must_use]
     pub(crate) fn running_machine_count(&self) -> usize {
         self.machines.iter().filter(|m| m.is_running()).count()

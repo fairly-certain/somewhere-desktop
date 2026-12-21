@@ -113,6 +113,7 @@ fn pair(core: Option<&Core>, app: &AppHandle<AppState>, caps_preset: &str) {
             Ok(minted) => {
                 pairing.error = None;
                 pairing.minted = Some(minted);
+                s.clear_copied(crate::seat_custody::PAIRING_COPY_MINTED_KEY);
             }
             Err(err) => pairing.error = Some(err),
         }

@@ -4,6 +4,7 @@ mod decisions;
 mod devices;
 mod devices_custody;
 mod devices_diagnostics;
+mod devices_pairing;
 mod devices_permissions;
 mod devices_screen;
 mod devices_screen_drop;

@@ -18,12 +18,15 @@ use plugged_in_protocol::{
     SourceMode as WireSourceMode, SourceReadiness as WireReadiness, SourceResolution,
     resolve_source_mode,
 };
-use rune::TextEdit;
+use rune::{Pixels, TextEdit};
 use serde_json::{Value, json};
 use sw_client_core::SeatPairUri;
 use sw_client_core::seat_auth::parse_seat_pair_uri;
 
 use crate::plugged_in::FederatedDevicePeer;
+
+/// Key for the inline copy button next to a minted pairing link.
+pub(crate) const PAIRING_COPY_MINTED_KEY: &str = "devices-pairing-copy-minted";
 
 /// `swd` endpoint that tears down every seat and revokes every unattended lease in `< 1 s`.
 #[cfg(test)]
@@ -365,12 +368,36 @@ pub(crate) fn revoke_request_json(grant_id: &str) -> String {
     json!({ "grant_id": grant_id }).to_string()
 }
 
+/// Pre-rendered scannable QR image for a minted pairing link.
+#[derive(Clone)]
+pub(crate) struct MintedPairQr {
+    pub(crate) pixels: Pixels,
+    pub(crate) side: u32,
+}
+
+impl std::fmt::Debug for MintedPairQr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedPairQr")
+            .field("side", &self.side)
+            .finish()
+    }
+}
+
 /// A pairing link minted on this host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct MintedPair {
     pub(crate) uri: String,
     pub(crate) expires_at_unix_s: i64,
+    pub(crate) qr: Option<MintedPairQr>,
 }
+
+impl PartialEq for MintedPair {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri == other.uri && self.expires_at_unix_s == other.expires_at_unix_s
+    }
+}
+
+impl Eq for MintedPair {}
 
 impl MintedPair {
     /// Decodes a `POST /v1/devices/seat/pair` answer.
@@ -383,12 +410,17 @@ impl MintedPair {
             .ok_or("the pairing answer has no pair_uri")?;
         parse_seat_pair_uri(uri.to_owned())
             .map_err(|e| format!("swd minted an invalid pairing link: {e}"))?;
+        let qr = crate::qr::QrCode::encode(uri, crate::qr::QrLevel::Low)
+            .ok()
+            .and_then(|code| code.to_pixels(crate::qr::QUIET_MODULES))
+            .map(|(pixels, side)| MintedPairQr { pixels, side });
         Ok(Self {
             uri: uri.to_owned(),
             expires_at_unix_s: v
                 .get("expires_at_unix_s")
                 .and_then(Value::as_i64)
                 .unwrap_or_default(),
+            qr,
         })
     }
 }
