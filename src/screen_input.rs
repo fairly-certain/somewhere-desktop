@@ -214,7 +214,10 @@ impl ScreenInputSink {
         self.inner.live.store(Some(handle));
     }
 
-    #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        feature = "plugged-in-live"
+    ))]
     pub(crate) fn sound_handle(&self) -> Option<Arc<PinnedViewerHandle>> {
         self.inner.live.load_full()
     }

@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwapOption;
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{ScreenDialDirection, StressDirective};
-#[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "linux")),
+    feature = "screen-benchmark"
+))]
 use plugged_in_session::spawn_pinned_viewer;
 use plugged_in_session::{
     HostPifsManagerConfig, PifsReceiverManager, PinnedViewerConfig, PinnedViewerHandle,
@@ -19,7 +22,10 @@ use rune::{AppHandle, NativeSurface};
 use sw_client_core::Core;
 
 use super::attempt::{self, Attempt};
-#[cfg(all(target_os = "macos", not(feature = "screen-benchmark")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    not(feature = "screen-benchmark")
+))]
 use super::sound;
 use super::{generation_surface, receiver, recovery, release_before_detach, retire_generation};
 use crate::screen_input::ScreenInputSink;
@@ -233,9 +239,15 @@ impl ActivePinnedViewer {
             attempt.benchmark.hub.get_or_init(|| Arc::clone(&hub));
             cfg.with_telemetry(hub)
         };
-        #[cfg(all(target_os = "macos", not(feature = "screen-benchmark")))]
+        #[cfg(all(
+            any(target_os = "macos", target_os = "linux"),
+            not(feature = "screen-benchmark")
+        ))]
         let handle = sound::spawn(cfg, host, &parsed.source_mode);
-        #[cfg(any(not(target_os = "macos"), feature = "screen-benchmark"))]
+        #[cfg(any(
+            not(any(target_os = "macos", target_os = "linux")),
+            feature = "screen-benchmark"
+        ))]
         let handle = spawn_pinned_viewer(cfg, host);
         let handle = Arc::new(handle);
         if let Some(caps) = parsed.pifs_capabilities {

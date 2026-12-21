@@ -479,7 +479,10 @@ impl crate::state::AppState {
             local_trusted_sound_config: local_trusted_sound_config_presence(),
         };
         let summary = format_attempt_summary(attempt, &ctx);
-        #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+        #[cfg(all(
+            any(target_os = "macos", target_os = "linux"),
+            feature = "plugged-in-live"
+        ))]
         if current
             && let Some(audio) = self
                 .devices
@@ -497,7 +500,10 @@ impl crate::state::AppState {
 
     #[must_use]
     fn viewer_sound_state_label(&self) -> &'static str {
-        #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+        #[cfg(all(
+            any(target_os = "macos", target_os = "linux"),
+            feature = "plugged-in-live"
+        ))]
         {
             use plugged_in_session::audio::SoundState;
             let Some(handle) = self.devices.screen_viewer.input_sink.sound_handle() else {
@@ -518,7 +524,10 @@ impl crate::state::AppState {
                 None => "unknown",
             }
         }
-        #[cfg(not(all(target_os = "macos", feature = "plugged-in-live")))]
+        #[cfg(not(all(
+            any(target_os = "macos", target_os = "linux"),
+            feature = "plugged-in-live"
+        )))]
         {
             "unknown"
         }

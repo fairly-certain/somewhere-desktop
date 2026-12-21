@@ -40,7 +40,7 @@ mod stub;
 pub(crate) use stub::ActivePinnedViewer;
 #[cfg(all(
     feature = "plugged-in-live",
-    target_os = "macos",
+    any(target_os = "macos", target_os = "linux"),
     not(feature = "screen-benchmark")
 ))]
 mod sound;

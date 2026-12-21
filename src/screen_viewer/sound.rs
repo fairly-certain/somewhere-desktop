@@ -13,7 +13,7 @@ pub(super) fn spawn(
         spawn_pinned_viewer(cfg, host)
     } else {
         let track = plugged_in_session::audio::desktop_track(&cfg.session_binding_token);
-        match plugged_in_session::mac_audio::playback(track) {
+        match plugged_in_session::audio::desktop_playback(track) {
             Ok(audio) => {
                 plugged_in_session::spawn_pinned_viewer_with_audio(cfg, host, audio.wait_for_user())
             }

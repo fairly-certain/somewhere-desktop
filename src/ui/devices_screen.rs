@@ -47,7 +47,10 @@ use toolbar::{
     toolbar_group,
 };
 
-#[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    feature = "plugged-in-live"
+))]
 mod sound;
 
 fn first_frame_line(first: FirstFrame) -> String {
@@ -320,9 +323,15 @@ pub(crate) fn screen_viewer_card(state: &AppState, cx: &Cx<AppState>, p: Paint) 
     };
     let status_colors = viewer_status_colors(sv, p);
 
-    #[cfg(all(target_os = "macos", feature = "plugged-in-live"))]
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        feature = "plugged-in-live"
+    ))]
     let (sound_button, sound_hint) = sound::sound_controls(state, p).unwrap_or_default();
-    #[cfg(not(all(target_os = "macos", feature = "plugged-in-live")))]
+    #[cfg(not(all(
+        any(target_os = "macos", target_os = "linux"),
+        feature = "plugged-in-live"
+    )))]
     let (sound_button, sound_hint) = (None::<El>, None::<El>);
     // Row 1: who you are viewing, how it is going, and the way out. The exit never wraps
     // behind optional controls.
