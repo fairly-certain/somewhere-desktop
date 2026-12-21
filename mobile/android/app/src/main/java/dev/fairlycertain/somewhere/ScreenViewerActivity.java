@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -44,18 +45,31 @@ import dev.pluggedin.surface.PluggedInViewerSession;
 
 /**
  * Live screen session: {@link PluggedInSurfaceView} at the display's highest refresh rate,
- * {@link PluggedInHudOverlayView}, floating Pro Toolbar (Sound, Mic, Camera, Flip, Quality
- * Preset, Code Keys, HUD, Emergency Seat Lockdown), Wi-Fi <-> cellular rebinds via public
- * {@link PluggedInViewerSession#notifyNetworkChange(int, String)}, and Emergency Seat Lockdown.
+ * collapsible {@link PluggedInHudOverlayView} + metrics (hidden by default), sleek collapsible
+ * bottom Pro Toolbar (Audio, Mic, Cam, Flip, Quality, Keys, Stats, Lockdown, Hide), Wi-Fi <->
+ * cellular rebinds via public {@link PluggedInViewerSession#notifyNetworkChange(int, String)}, and
+ * Emergency Seat Lockdown.
  */
 public final class ScreenViewerActivity extends Activity {
     private static final long STATS_TICK_MS = 500;
+    private static final long INFO_TOAST_MS = 2500;
     private static final int REQ_RECORD_AUDIO = 4101;
     private static final int REQ_CAMERA = 4102;
-    private static final int GREEN = Color.rgb(34, 197, 94);
-    private static final int RED = Color.rgb(239, 68, 68);
-    private static final int AMBER = Color.rgb(245, 158, 11);
-    private static final int BLUE = Color.rgb(96, 165, 250);
+
+    private static final int GREEN_TEXT = Color.rgb(34, 197, 94);
+    private static final int GREEN_FILL = Color.rgb(21, 128, 61);     // #15803D
+    private static final int AMBER_TEXT = Color.rgb(245, 158, 11);
+    private static final int AMBER_FILL = Color.rgb(180, 83, 9);      // #B45309
+    private static final int RED_TEXT = Color.rgb(239, 68, 68);
+    private static final int RED_FILL = Color.rgb(127, 29, 29);       // #7F1D1D
+    private static final int RED_LIGHT = Color.rgb(254, 226, 226);    // #FEE2E2
+    private static final int SLATE_FILL = Color.rgb(31, 41, 55);      // #1F2937
+    private static final int SLATE_BORDER = Color.argb(65, 255, 255, 255);
+    private static final int CORAL = Color.rgb(255, 90, 54);          // #FF5A36
+    private static final int BLUE_FILL = Color.rgb(37, 99, 235);      // #2563EB
+    private static final int TEXT_LIGHT = Color.rgb(229, 231, 235);   // #E5E7EB
+    private static final int PILL_BG = Color.argb(185, 15, 23, 42);   // #B90F172A
+    private static final int BAR_BG = Color.argb(230, 17, 24, 39);    // #E6111827
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -63,23 +77,33 @@ public final class ScreenViewerActivity extends Activity {
     private PluggedInSurfaceView surfaceView;
     private PluggedInViewerSession session;
     private MobileCameraCapturer cameraCapturer;
+    private FrameLayout hudContainer;
     private PluggedInHudOverlayView hud;
     private CodeKeysBarView codeKeysBar;
     private TextView statusPill;
     private TextView mediaNoticePill;
+    private TextView infoToastPill;
+    private TextView metrics;
+    private LinearLayout toolbarContainer;
+    private Button expandControlsPill;
     private Button soundButton;
     private Button micButton;
     private Button cameraButton;
     private Button flipButton;
     private Button qualityButton;
     private Button keysButton;
-    private TextView metrics;
+    private Button statsButton;
+    private Button lockdownButton;
+    private Button hideButton;
+    private float density;
+
     private int lastSoundState = Integer.MIN_VALUE;
     private int lastMicState = Integer.MIN_VALUE;
     private int lastCameraState = Integer.MIN_VALUE;
     private int lastCameraFacing = Integer.MIN_VALUE;
     private int displayedCameraFacing = PluggedInNativeBridge.CAMERA_FACING_FRONT;
     private int lastQualityPreset = Integer.MIN_VALUE;
+    private boolean statsVisible = false;
     private int permissionGeneration = 0;
     private int pendingMicPermGen = -1;
     private int pendingCamPermGen = -1;
@@ -101,11 +125,17 @@ public final class ScreenViewerActivity extends Activity {
         }
     };
 
+    private final Runnable dismissInfoToast = () -> {
+        if (infoToastPill != null) {
+            infoToastPill.setVisibility(View.GONE);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         PluggedInSurfaceView.applyPreferredHighRefreshRate(getWindow());
-        float density = getResources().getDisplayMetrics().density;
+        density = getResources().getDisplayMetrics().density;
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -113,40 +143,56 @@ public final class ScreenViewerActivity extends Activity {
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Top-left compact status pill + transient notice/info pills + hidden-by-default stats/HUD.
         LinearLayout topOverlay = new LinearLayout(this);
         topOverlay.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(12 * density);
         topOverlay.setPadding(pad, pad, pad, pad);
 
-        LinearLayout pills = new LinearLayout(this);
-        pills.setOrientation(LinearLayout.HORIZONTAL);
-        pills.setGravity(Gravity.CENTER_VERTICAL);
-        statusPill = pill("Connecting…", AMBER);
-        pills.addView(statusPill);
+        statusPill = overlayPill("● Connecting…", AMBER_TEXT);
+        topOverlay.addView(statusPill);
         try {
             remote = SomewhereRemote.get(this);
-            if (remote.routeLabel() != null) {
-                pills.addView(pill(remote.routeLabel(), BLUE));
-            }
         } catch (Throwable e) {
-            statusPill.setText(SomewhereRemote.describe(e));
+            statusPill.setText("● " + SomewhereRemote.describe(e));
+            statusPill.setTextColor(RED_TEXT);
         }
-        topOverlay.addView(pills);
 
-        mediaNoticePill = pill("", AMBER);
+        mediaNoticePill = overlayPill("", AMBER_TEXT);
         mediaNoticePill.setVisibility(View.GONE);
         LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         noticeLp.topMargin = Math.round(4 * density);
         topOverlay.addView(mediaNoticePill, noticeLp);
 
+        infoToastPill = overlayPill("", Color.WHITE);
+        infoToastPill.setVisibility(View.GONE);
+        LinearLayout.LayoutParams toastLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        toastLp.topMargin = Math.round(4 * density);
+        topOverlay.addView(infoToastPill, toastLp);
+
         metrics = new TextView(this);
-        metrics.setTextColor(Color.WHITE);
-        topOverlay.addView(metrics);
+        metrics.setTextColor(TEXT_LIGHT);
+        metrics.setTextSize(12f);
+        metrics.setTypeface(Typeface.MONOSPACE);
+        metrics.setBackground(roundedDrawable(PILL_BG, SLATE_BORDER, 10));
+        metrics.setPadding(Math.round(10 * density), Math.round(4 * density),
+                Math.round(10 * density), Math.round(4 * density));
+        metrics.setVisibility(View.GONE);
+        LinearLayout.LayoutParams metricsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        metricsLp.topMargin = Math.round(6 * density);
+        topOverlay.addView(metrics, metricsLp);
+
+        hudContainer = new FrameLayout(this);
+        hudContainer.setVisibility(View.GONE);
+        LinearLayout.LayoutParams hudLp = new LinearLayout.LayoutParams(
+                Math.round(380 * density), Math.round(140 * density));
+        hudLp.topMargin = Math.round(6 * density);
+        topOverlay.addView(hudContainer, hudLp);
 
         hud = new PluggedInHudOverlayView(this);
-        topOverlay.addView(hud, new LinearLayout.LayoutParams(
-                Math.round(380 * density), Math.round(140 * density)));
 
         root.addView(topOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -159,53 +205,71 @@ public final class ScreenViewerActivity extends Activity {
         bottomOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
         bottomOverlay.setPadding(pad, 0, pad, pad);
 
+        toolbarContainer = new LinearLayout(this);
+        toolbarContainer.setOrientation(LinearLayout.HORIZONTAL);
+        toolbarContainer.setGravity(Gravity.CENTER_VERTICAL);
+        toolbarContainer.setBackground(roundedDrawable(BAR_BG, Color.argb(51, 255, 255, 255), 24));
+        int barPad = Math.round(4 * density);
+        toolbarContainer.setPadding(barPad * 2, barPad, barPad * 2, barPad);
+
         HorizontalScrollView toolbarScroll = new HorizontalScrollView(this);
         toolbarScroll.setHorizontalScrollBarEnabled(false);
-        GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(Color.argb(195, 18, 20, 26));
-        barBg.setCornerRadius(28 * density);
-        barBg.setStroke(Math.max(1, Math.round(density)), Color.argb(55, 255, 255, 255));
-        toolbarScroll.setBackground(barBg);
 
         LinearLayout toolbar = new LinearLayout(this);
         toolbar.setOrientation(LinearLayout.HORIZONTAL);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        int barPad = Math.round(4 * density);
-        toolbar.setPadding(barPad * 2, barPad, barPad * 2, barPad);
 
-        soundButton = smallButton("Sound off", v -> onSoundButtonClicked());
+        soundButton = pillButton("Audio Off", v -> onSoundButtonClicked(),
+                "Audio: plays remote computer sound on your phone");
         toolbar.addView(soundButton);
 
-        micButton = smallButton("Mic off", v -> onMicButtonClicked());
+        micButton = pillButton("Mic Off", v -> onMicButtonClicked(),
+                "Mic: streams your phone microphone to the remote computer");
         toolbar.addView(micButton);
 
-        cameraButton = smallButton("Cam off", v -> onCameraButtonClicked());
+        cameraButton = pillButton("Cam Off", v -> onCameraButtonClicked(),
+                "Cam: streams your phone camera to the remote computer");
         toolbar.addView(cameraButton);
 
-        flipButton = smallButton("Flip", v -> onFlipButtonClicked());
+        flipButton = pillButton("Flip · Front", v -> onFlipButtonClicked(),
+                "Flip: switches between front and back camera");
         flipButton.setContentDescription("Flip camera between front and back");
+        flipButton.setVisibility(View.GONE);
         toolbar.addView(flipButton);
 
-        qualityButton = smallButton("Auto", v -> onQualityButtonClicked());
+        qualityButton = pillButton("Auto", v -> onQualityButtonClicked(),
+                "Video quality preset: Auto, Crisp text, or Fast low-latency");
         qualityButton.setContentDescription("Quality preset: Auto. Double-tap to cycle.");
         toolbar.addView(qualityButton);
 
-        keysButton = smallButton("Keys", v -> toggleCodeKeys());
+        keysButton = pillButton("Keys", v -> toggleCodeKeys(),
+                "Keys: opens the programmer keys bar (Esc, Ctrl, Cmd, arrows, symbols)");
         keysButton.setContentDescription("Show or hide programmer code keys keyboard");
+        stylePillButton(keysButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
         toolbar.addView(keysButton);
 
-        Button hudButton = smallButton("HUD", v -> hud.setVisibility(
-                hud.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
-        hudButton.setContentDescription("Show or hide waterfall HUD");
-        toolbar.addView(hudButton);
+        statsButton = pillButton("Stats", v -> toggleStats(),
+                "Stats: shows live FPS, bitrate, RTT, and WAN waterfall HUD");
+        statsButton.setContentDescription("Show or hide stats and waterfall HUD");
+        stylePillButton(statsButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
+        toolbar.addView(statsButton);
 
-        Button lockdown = smallButton("Lockdown", v -> lockdown());
-        lockdown.setTextColor(RED);
-        lockdown.setContentDescription("Emergency Seat Lockdown. Double-tap to stop viewer and lock seat.");
-        toolbar.addView(lockdown);
+        lockdownButton = pillButton("Lockdown", v -> lockdown(),
+                "Lockdown: stops viewer and locks every seat on the host");
+        lockdownButton.setContentDescription("Emergency Seat Lockdown. Double-tap to stop viewer and lock seat.");
+        stylePillButton(lockdownButton, RED_FILL, RED_TEXT, RED_LIGHT);
+        toolbar.addView(lockdownButton);
+
+        hideButton = pillButton("▾", v -> setToolbarCollapsed(true),
+                "Hide: collapses the toolbar into a compact Controls pill");
+        hideButton.setContentDescription("Collapse toolbar controls");
+        stylePillButton(hideButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
+        toolbar.addView(hideButton);
 
         toolbarScroll.addView(toolbar);
-        bottomOverlay.addView(toolbarScroll, new LinearLayout.LayoutParams(
+        toolbarContainer.addView(toolbarScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bottomOverlay.addView(toolbarContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         codeKeysBar = new CodeKeysBarView(this, (hid, pressed) -> {
@@ -223,6 +287,23 @@ public final class ScreenViewerActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
+        // Compact collapsed Controls pill (bottom-right), shown when toolbar is collapsed.
+        FrameLayout collapsedHost = new FrameLayout(this);
+        collapsedHost.setPadding(pad, 0, pad, pad);
+        expandControlsPill = pillButton("Controls", v -> setToolbarCollapsed(false),
+                "Controls: expands the viewer toolbar");
+        expandControlsPill.setContentDescription("Expand toolbar controls");
+        stylePillButton(expandControlsPill, BAR_BG, Color.argb(70, 255, 255, 255), Color.WHITE);
+        expandControlsPill.setVisibility(View.GONE);
+        collapsedHost.addView(expandControlsPill, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.END));
+        root.addView(collapsedHost, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM));
 
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             final int left;
@@ -244,6 +325,7 @@ public final class ScreenViewerActivity extends Activity {
             }
             topOverlay.setPadding(pad + left, pad + top, pad + right, pad);
             bottomOverlay.setPadding(pad + left, 0, pad + right, pad + bottom);
+            collapsedHost.setPadding(pad + left, 0, pad + right, pad + bottom);
             return insets;
         });
 
@@ -275,6 +357,7 @@ public final class ScreenViewerActivity extends Activity {
         permissionGeneration++;
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
+        clearInfoToast();
         if (session != null) {
             session.setMicEnabled(false);
             session.setCameraEnabled(false);
@@ -300,6 +383,7 @@ public final class ScreenViewerActivity extends Activity {
         // intact across a transient runtime permission dialog (actual backgrounding runs `onStop`).
         ticking = false;
         main.removeCallbacks(statsTick);
+        clearInfoToast();
         if (session != null) {
             session.setMicEnabled(false);
             session.setCameraEnabled(false);
@@ -323,6 +407,7 @@ public final class ScreenViewerActivity extends Activity {
         permissionGeneration++;
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
+        clearInfoToast();
         if (session != null) {
             session.setMicEnabled(false);
             session.setCameraEnabled(false);
@@ -389,8 +474,9 @@ public final class ScreenViewerActivity extends Activity {
 
         PluggedInViewerSession.PreparedPinnedSession prepared = session.preparePinnedViewer();
         if (prepared == null) {
-            setStatus("Could not bind viewer endpoints ("
-                    + (PluggedInNativeBridge.isLoaded() ? "prepare failed" : "native library not loaded") + ")", RED);
+            setStatus("● Could not bind viewer endpoints ("
+                    + (PluggedInNativeBridge.isLoaded() ? "prepare failed" : "native library not loaded") + ")",
+                    RED_TEXT);
             return;
         }
         String voPin;
@@ -401,7 +487,7 @@ public final class ScreenViewerActivity extends Activity {
             viPin = ready.getString("media_node_id");
         } catch (Exception e) {
             prepared.cancel();
-            setStatus("Bad PINNED_READY: " + e.getMessage(), RED);
+            setStatus("● Bad PINNED_READY: " + e.getMessage(), RED_TEXT);
             return;
         }
         File flight = new File(getCacheDir(), "somewhere-flight.bin");
@@ -409,28 +495,42 @@ public final class ScreenViewerActivity extends Activity {
             remote.ensureConnected(c);
             return SeatsModel.parseScreenStart(c.startScreenSignedJson(daemon, seat,
                     mode == null ? "auto" : mode, interactive, voPin, viPin, null));
-        }, (started, error) -> {
+        }, (startedSession, error) -> {
             if (error != null) {
                 prepared.cancel();
-                setStatus(SomewhereRemote.describe(error), RED);
+                setStatus("● " + SomewhereRemote.describe(error), RED_TEXT);
                 return;
             }
             if (isFinishing() || isDestroyed()) {
                 prepared.cancel();
-                stopRemote(started.sessionId);
+                stopRemote(startedSession.sessionId);
                 return;
             }
-            sessionId = started.sessionId;
-            boolean ok = session.startPinnedViewer(prepared, started.grantJson, null, flight.getAbsolutePath());
+            sessionId = startedSession.sessionId;
+            boolean ok = session.startPinnedViewer(prepared, startedSession.grantJson, null, flight.getAbsolutePath());
             if (ok) {
-                setStatus("Live", GREEN);
+                setStatus(liveStatusLabel(), GREEN_TEXT);
                 updateAllMediaControls();
             } else {
-                setStatus("Viewer failed to start", RED);
+                setStatus("● Viewer failed to start", RED_TEXT);
                 updateAllMediaControls();
                 stopRemoteSession();
             }
         });
+    }
+
+    private String liveStatusLabel() {
+        String label = remote == null ? null : remote.routeLabel();
+        if (label == null || label.isEmpty()) {
+            return "● Live";
+        }
+        if (label.startsWith("Direct")) {
+            return "● Live · Direct";
+        }
+        if (label.startsWith("Iroh")) {
+            return "● Live · Iroh";
+        }
+        return "● Live · " + label;
     }
 
     private void stopRemoteSession() {
@@ -451,6 +551,7 @@ public final class ScreenViewerActivity extends Activity {
         permissionGeneration++;
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
+        clearInfoToast();
         setMediaNotice(null);
         if (session != null) {
             session.setMicEnabled(false);
@@ -466,26 +567,26 @@ public final class ScreenViewerActivity extends Activity {
         sessionId = null;
         updateAllMediaControls();
         if (remote == null) {
-            setStatus("Viewer stopped · lockdown unconfirmed (no host)", RED);
+            setStatus("Viewer stopped · lockdown unconfirmed (no host)", RED_TEXT);
             return;
         }
-        setStatus("Viewer stopped · lockdown pending", AMBER);
+        setStatus("Viewer stopped · lockdown pending", AMBER_TEXT);
         remote.submit(c -> {
             remote.ensureConnected(c);
             return c.lockdownSeatJson();
         }, (reply, error) -> {
             if (error != null) {
-                setStatus("Viewer stopped · lockdown unconfirmed (" + SomewhereRemote.describe(error) + ")", RED);
+                setStatus("Viewer stopped · lockdown unconfirmed (" + SomewhereRemote.describe(error) + ")", RED_TEXT);
                 return;
             }
             try {
                 if (SeatsModel.parseLockdownConfirmed(reply)) {
-                    setStatus("Locked down", GREEN);
+                    setStatus("● Locked down", GREEN_TEXT);
                 } else {
-                    setStatus("Viewer stopped · lockdown unconfirmed (host reported locked=false)", RED);
+                    setStatus("Viewer stopped · lockdown unconfirmed (host reported locked=false)", RED_TEXT);
                 }
             } catch (Exception e) {
-                setStatus("Viewer stopped · lockdown unconfirmed (" + e.getMessage() + ")", RED);
+                setStatus("Viewer stopped · lockdown unconfirmed (" + e.getMessage() + ")", RED_TEXT);
             }
         });
     }
@@ -584,6 +685,7 @@ public final class ScreenViewerActivity extends Activity {
             case PluggedInNativeBridge.MIC_STATE_LIVE:
                 session.setMicEnabled(false);
                 setMediaNotice(null);
+                showInfoToast("Mic off");
                 updateMicControl();
                 break;
             case PluggedInNativeBridge.MIC_STATE_OFF:
@@ -607,6 +709,9 @@ public final class ScreenViewerActivity extends Activity {
         }
         boolean ok = session.setMicEnabled(true);
         setMediaNotice(ok ? null : "Could not enable microphone.");
+        if (ok) {
+            showInfoToast("Mic enabled: streaming phone audio to host");
+        }
         updateMicControl();
     }
 
@@ -620,6 +725,7 @@ public final class ScreenViewerActivity extends Activity {
             case PluggedInNativeBridge.CAMERA_STATE_LIVE:
                 stopCameraAndDisableSession();
                 setMediaNotice(null);
+                showInfoToast("Cam off");
                 break;
             case PluggedInNativeBridge.CAMERA_STATE_OFF:
             case PluggedInNativeBridge.CAMERA_STATE_MUTED:
@@ -645,6 +751,7 @@ public final class ScreenViewerActivity extends Activity {
             cameraCapturer.stop();
             setMediaNotice("Could not enable camera.");
             updateCameraControl();
+            updateFlipControl();
             return;
         }
         setMediaNotice(null);
@@ -655,9 +762,11 @@ public final class ScreenViewerActivity extends Activity {
                     if (isFinishing() || isDestroyed()) {
                         return;
                     }
+                    clearInfoToast();
                     setMediaNotice(message);
                     stopCameraAndDisableSession();
                 }));
+        showInfoToast("Cam enabled: streaming phone camera to host");
         updateCameraControl();
         updateFlipControl();
     }
@@ -693,6 +802,8 @@ public final class ScreenViewerActivity extends Activity {
                 cameraCapturer.switchFacing(nextFacing);
             }
             updateFlipControl();
+            String name = nextFacing == PluggedInNativeBridge.CAMERA_FACING_BACK ? "back" : "front";
+            showInfoToast("Camera switched to " + name);
         }
     }
 
@@ -701,19 +812,24 @@ public final class ScreenViewerActivity extends Activity {
             return;
         }
         int next;
+        String toast;
         switch (lastQualityPreset) {
             case PluggedInNativeBridge.QUALITY_PRESET_AUTO:
                 next = PluggedInNativeBridge.QUALITY_PRESET_CRISP_TEXT;
+                toast = "Quality: Crisp text";
                 break;
             case PluggedInNativeBridge.QUALITY_PRESET_CRISP_TEXT:
                 next = PluggedInNativeBridge.QUALITY_PRESET_LOW_LATENCY_MOTION;
+                toast = "Quality: Fast low-latency";
                 break;
             case PluggedInNativeBridge.QUALITY_PRESET_LOW_LATENCY_MOTION:
             default:
                 next = PluggedInNativeBridge.QUALITY_PRESET_AUTO;
+                toast = "Quality: Auto";
                 break;
         }
         session.setQualityPreset(next);
+        showInfoToast(toast);
         updateQualityControl();
     }
 
@@ -723,10 +839,52 @@ public final class ScreenViewerActivity extends Activity {
             codeKeysBar.releaseAllModifiers();
         }
         codeKeysBar.setVisibility(show ? View.VISIBLE : View.GONE);
-        keysButton.setTextColor(show ? BLUE : Color.WHITE);
+        stylePillButton(keysButton,
+                show ? CORAL : SLATE_FILL,
+                show ? CORAL : SLATE_BORDER,
+                show ? Color.WHITE : TEXT_LIGHT);
         keysButton.setContentDescription(show
                 ? "Programmer code keys keyboard shown. Double-tap to hide."
                 : "Programmer code keys keyboard hidden. Double-tap to show.");
+    }
+
+    private void toggleStats() {
+        statsVisible = !statsVisible;
+        if (statsVisible) {
+            metrics.setVisibility(View.VISIBLE);
+            hud.setVisibility(View.VISIBLE);
+            if (hud.getParent() == null) {
+                hudContainer.addView(hud, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+            hudContainer.setVisibility(View.VISIBLE);
+        } else {
+            hudContainer.removeView(hud);
+            hudContainer.setVisibility(View.GONE);
+            hud.setVisibility(View.GONE);
+            metrics.setVisibility(View.GONE);
+        }
+        stylePillButton(statsButton,
+                statsVisible ? BLUE_FILL : SLATE_FILL,
+                statsVisible ? BLUE_FILL : SLATE_BORDER,
+                statsVisible ? Color.WHITE : TEXT_LIGHT);
+        statsButton.setContentDescription(statsVisible
+                ? "Stats and waterfall HUD shown. Double-tap to hide."
+                : "Stats and waterfall HUD hidden. Double-tap to show.");
+    }
+
+    private void setToolbarCollapsed(boolean collapsed) {
+        if (collapsed) {
+            codeKeysBar.releaseAllModifiers();
+            codeKeysBar.setVisibility(View.GONE);
+            stylePillButton(keysButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
+            keysButton.setContentDescription("Programmer code keys keyboard hidden. Double-tap to show.");
+            toolbarContainer.setVisibility(View.GONE);
+            expandControlsPill.setVisibility(View.VISIBLE);
+        } else {
+            expandControlsPill.setVisibility(View.GONE);
+            toolbarContainer.setVisibility(View.VISIBLE);
+        }
     }
 
     private void updateSoundControl() {
@@ -740,79 +898,96 @@ public final class ScreenViewerActivity extends Activity {
         lastSoundState = state;
         final String label;
         final String description;
-        final int color;
+        final int fill;
+        final int border;
+        final int textColor;
         final boolean enabled;
         switch (state) {
             case PluggedInNativeBridge.SOUND_STATE_OFF:
-                label = "Sound off";
+                label = "Audio Off";
                 description = "Sound off. Double-tap to turn sound on.";
-                color = Color.LTGRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = TEXT_LIGHT;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_MUTED:
-                label = "Sound muted";
+                label = "Muted";
                 description = "Sound muted. Double-tap to turn sound on.";
-                color = Color.LTGRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = TEXT_LIGHT;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_TIMED_OUT:
-                label = "Sound timed out";
+                label = "Audio Off";
                 description = "Sound request timed out. Double-tap to retry sound.";
-                color = AMBER;
+                fill = AMBER_FILL;
+                border = AMBER_FILL;
+                textColor = Color.WHITE;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_AWAITING_HOST:
-                label = "Sound · Cancel";
-                description = "Waiting for host audio. Double-tap to cancel sound request.";
-                color = AMBER;
-                enabled = true;
-                break;
             case PluggedInNativeBridge.SOUND_STATE_WAITING:
-                label = "Sound · Cancel";
-                description = "Connecting sound. Double-tap to cancel sound request.";
-                color = AMBER;
+                label = "Audio Wait";
+                description = "Waiting for host audio. Double-tap to cancel sound request.";
+                fill = AMBER_FILL;
+                border = AMBER_FILL;
+                textColor = Color.WHITE;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_RECEIVING:
-                label = "Sound live";
+                label = "Audio On";
                 description = "Sound live. Double-tap to mute sound.";
-                color = GREEN;
+                fill = GREEN_FILL;
+                border = GREEN_FILL;
+                textColor = Color.WHITE;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_OUTPUT_FAILED:
-                label = "Audio failed";
+                label = "Audio Failed";
                 description = "Sound unavailable: audio output failed.";
-                color = RED;
+                fill = RED_FILL;
+                border = RED_TEXT;
+                textColor = RED_LIGHT;
                 enabled = false;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_CAPTURE_FAILED:
-                label = "Host audio failed";
+                label = "Audio Failed";
                 description = "Sound unavailable: host audio capture failed.";
-                color = RED;
+                fill = RED_FILL;
+                border = RED_TEXT;
+                textColor = RED_LIGHT;
                 enabled = false;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_INTERRUPTED:
-                label = "Sound interrupted";
+                label = "Audio Wait";
                 description = "Sound interrupted.";
-                color = AMBER;
+                fill = AMBER_FILL;
+                border = AMBER_FILL;
+                textColor = Color.WHITE;
                 enabled = false;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_STOPPED:
-                label = "Sound stopped";
+                label = "Audio Off";
                 description = "Sound stopped.";
-                color = Color.GRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = Color.GRAY;
                 enabled = false;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_UNAVAILABLE:
             default:
-                label = "Sound N/A";
+                label = "Audio N/A";
                 description = "Sound unavailable.";
-                color = Color.GRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = Color.GRAY;
                 enabled = false;
                 break;
         }
         soundButton.setText(label);
-        soundButton.setTextColor(color);
+        stylePillButton(soundButton, fill, border, textColor);
         soundButton.setContentDescription(description);
         soundButton.setEnabled(enabled);
         soundButton.setAlpha(enabled ? 1.0f : 0.6f);
@@ -829,49 +1004,65 @@ public final class ScreenViewerActivity extends Activity {
         lastMicState = state;
         final String label;
         final String desc;
-        final int color;
+        final int fill;
+        final int border;
+        final int textColor;
         final boolean enabled;
         switch (state) {
             case PluggedInNativeBridge.MIC_STATE_OFF:
-                label = "Mic off";
+                label = "Mic Off";
                 desc = "Microphone off. Double-tap to enable.";
-                color = Color.LTGRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = TEXT_LIGHT;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.MIC_STATE_MUTED:
-                label = "Mic muted";
+                label = "Mic Off";
                 desc = "Microphone muted. Double-tap to unmute.";
-                color = Color.LTGRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = TEXT_LIGHT;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.MIC_STATE_AWAITING_HOST:
-                label = "Mic · Wait";
+                label = "Mic Wait";
                 desc = "Microphone waiting for host. Double-tap to turn off.";
-                color = AMBER;
+                fill = AMBER_FILL;
+                border = AMBER_FILL;
+                textColor = Color.WHITE;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.MIC_STATE_LIVE:
-                label = "Mic live";
+                label = "Mic Live";
                 desc = "Microphone live. Double-tap to turn off.";
-                color = GREEN;
+                fill = GREEN_FILL;
+                border = GREEN_FILL;
+                textColor = Color.WHITE;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.MIC_STATE_CAPTURE_FAILED:
-                label = "Mic failed";
+                label = "Mic Failed";
                 desc = "Microphone capture failed. Reconnect the session to retry.";
-                color = RED;
+                fill = RED_FILL;
+                border = RED_TEXT;
+                textColor = RED_LIGHT;
                 enabled = false;
+                clearInfoToast();
+                setMediaNotice("Microphone capture failed. Reconnect the session to retry.");
                 break;
             case PluggedInNativeBridge.MIC_STATE_UNAVAILABLE:
             default:
                 label = "Mic N/A";
                 desc = "Microphone unavailable.";
-                color = Color.GRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = Color.GRAY;
                 enabled = false;
                 break;
         }
         micButton.setText(label);
-        micButton.setTextColor(color);
+        stylePillButton(micButton, fill, border, textColor);
         micButton.setContentDescription(desc);
         micButton.setEnabled(enabled);
         micButton.setAlpha(enabled ? 1.0f : 0.6f);
@@ -893,49 +1084,65 @@ public final class ScreenViewerActivity extends Activity {
         }
         final String label;
         final String desc;
-        final int color;
+        final int fill;
+        final int border;
+        final int textColor;
         final boolean enabled;
         switch (state) {
             case PluggedInNativeBridge.CAMERA_STATE_OFF:
-                label = "Cam off";
+                label = "Cam Off";
                 desc = "Camera off. Double-tap to enable.";
-                color = Color.LTGRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = TEXT_LIGHT;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.CAMERA_STATE_MUTED:
-                label = "Cam muted";
+                label = "Cam Off";
                 desc = "Camera muted. Double-tap to enable.";
-                color = Color.LTGRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = TEXT_LIGHT;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST:
-                label = "Cam · Wait";
+                label = "Cam Wait";
                 desc = "Camera waiting for host. Double-tap to turn off.";
-                color = AMBER;
+                fill = AMBER_FILL;
+                border = AMBER_FILL;
+                textColor = Color.WHITE;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.CAMERA_STATE_LIVE:
-                label = "Cam live";
+                label = "Cam Live";
                 desc = "Camera live. Double-tap to turn off.";
-                color = GREEN;
+                fill = GREEN_FILL;
+                border = GREEN_FILL;
+                textColor = Color.WHITE;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.CAMERA_STATE_CAPTURE_FAILED:
-                label = "Cam failed";
+                label = "Cam Failed";
                 desc = "Camera capture failed. Reconnect the session to retry.";
-                color = RED;
+                fill = RED_FILL;
+                border = RED_TEXT;
+                textColor = RED_LIGHT;
                 enabled = false;
+                clearInfoToast();
+                setMediaNotice("Camera capture failed. Reconnect the session to retry.");
                 break;
             case PluggedInNativeBridge.CAMERA_STATE_UNAVAILABLE:
             default:
                 label = "Cam N/A";
                 desc = "Camera unavailable.";
-                color = Color.GRAY;
+                fill = SLATE_FILL;
+                border = SLATE_BORDER;
+                textColor = Color.GRAY;
                 enabled = false;
                 break;
         }
         cameraButton.setText(label);
-        cameraButton.setTextColor(color);
+        stylePillButton(cameraButton, fill, border, textColor);
         cameraButton.setContentDescription(desc);
         cameraButton.setEnabled(enabled);
         cameraButton.setAlpha(enabled ? 1.0f : 0.6f);
@@ -945,9 +1152,13 @@ public final class ScreenViewerActivity extends Activity {
         if (flipButton == null || session == null) {
             return;
         }
+        int camState = session.getCameraState();
+        boolean showFlip = camState == PluggedInNativeBridge.CAMERA_STATE_LIVE
+                || camState == PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST;
+        flipButton.setVisibility(showFlip ? View.VISIBLE : View.GONE);
+
         boolean running = session.isRunning();
-        boolean failed = session.getCameraState() == PluggedInNativeBridge.CAMERA_STATE_CAPTURE_FAILED;
-        boolean enabled = running && !failed;
+        boolean enabled = running && showFlip;
         int nativeFacing = session.getCameraFacing();
         if (cameraCapturer != null
                 && cameraCapturer.isActive()
@@ -960,7 +1171,7 @@ public final class ScreenViewerActivity extends Activity {
         if (nativeFacing != lastCameraFacing) {
             lastCameraFacing = nativeFacing;
             String name = nativeFacing == PluggedInNativeBridge.CAMERA_FACING_BACK ? "Back" : "Front";
-            flipButton.setText("Flip (" + name + ")");
+            flipButton.setText("Flip · " + name);
             flipButton.setContentDescription("Flip camera. Currently " + name + ". Double-tap to switch.");
         }
     }
@@ -1003,7 +1214,7 @@ public final class ScreenViewerActivity extends Activity {
                 label = "Crisp";
                 break;
             case PluggedInNativeBridge.QUALITY_PRESET_LOW_LATENCY_MOTION:
-                label = "Motion";
+                label = "Fast";
                 break;
             case PluggedInNativeBridge.QUALITY_PRESET_AUTO:
             default:
@@ -1090,7 +1301,7 @@ public final class ScreenViewerActivity extends Activity {
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(Intent.createChooser(share, "Share flight recorder bundle"));
         } catch (Exception e) {
-            setStatus("Export failed: " + e.getMessage(), RED);
+            setStatus("● Export failed: " + e.getMessage(), RED_TEXT);
         }
     }
 
@@ -1113,34 +1324,79 @@ public final class ScreenViewerActivity extends Activity {
         }
     }
 
-    private TextView pill(String text, int color) {
+    private void clearInfoToast() {
+        main.removeCallbacks(dismissInfoToast);
+        if (infoToastPill != null) {
+            infoToastPill.setText("");
+            infoToastPill.setVisibility(View.GONE);
+        }
+    }
+
+    private void showInfoToast(String text) {
+        if (infoToastPill == null || text == null || text.isEmpty()) {
+            return;
+        }
+        main.removeCallbacks(dismissInfoToast);
+        infoToastPill.setText(text);
+        infoToastPill.setVisibility(View.VISIBLE);
+        main.postDelayed(dismissInfoToast, INFO_TOAST_MS);
+    }
+
+    private TextView overlayPill(String text, int color) {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(color);
-        tv.setBackgroundColor(Color.argb(170, 0, 0, 0));
-        int p = Math.round(6 * getResources().getDisplayMetrics().density);
-        tv.setPadding(p * 2, p, p * 2, p);
+        tv.setTextSize(12f);
+        tv.setBackground(roundedDrawable(PILL_BG, SLATE_BORDER, 16));
+        int h = Math.round(10 * density);
+        int v = Math.round(5 * density);
+        tv.setPadding(h, v, h, v);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMarginEnd(p);
         tv.setLayoutParams(lp);
         return tv;
     }
 
-    private Button smallButton(String text, View.OnClickListener onClick) {
+    private Button pillButton(String text, View.OnClickListener onClick, String helpText) {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setBackgroundColor(Color.TRANSPARENT);
-        b.setTextColor(Color.WHITE);
-        int minTouch = Math.round(48 * getResources().getDisplayMetrics().density);
-        int padH = Math.round(8 * getResources().getDisplayMetrics().density);
+        b.setTextSize(13f);
+        b.setTextColor(TEXT_LIGHT);
+        int minTouch = Math.round(48 * density);
+        int padH = Math.round(12 * density);
+        int marginH = Math.round(3 * density);
         b.setMinHeight(minTouch);
         b.setMinimumHeight(minTouch);
         b.setMinWidth(minTouch);
         b.setMinimumWidth(minTouch);
         b.setPadding(padH, 0, padH, 0);
+        stylePillButton(b, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, minTouch);
+        lp.setMarginStart(marginH);
+        lp.setMarginEnd(marginH);
+        b.setLayoutParams(lp);
         b.setOnClickListener(onClick);
+        if (helpText != null) {
+            b.setOnLongClickListener(v -> {
+                showInfoToast(helpText);
+                return true;
+            });
+        }
         return b;
+    }
+
+    private void stylePillButton(Button b, int fill, int stroke, int textColor) {
+        b.setBackground(roundedDrawable(fill, stroke, 18));
+        b.setTextColor(textColor);
+    }
+
+    private GradientDrawable roundedDrawable(int fill, int stroke, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(radiusDp * density);
+        d.setStroke(Math.max(1, Math.round(density)), stroke);
+        return d;
     }
 }

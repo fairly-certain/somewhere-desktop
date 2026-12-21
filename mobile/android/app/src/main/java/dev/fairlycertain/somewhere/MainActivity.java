@@ -5,13 +5,21 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -25,10 +33,10 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Somewhere for Android home screen: {@code sw://pair?...} deep-link / paste pairing redeemed by
- * {@code RemoteSomewhereController.redeemPairUri}, the paired host's route (direct HTTPS or iroh
- * WAN), its seats and federated peers, running {@code machines} workspaces, the Auto / Display /
- * Virtual source selector, and Emergency Seat Lockdown.
+ * Somewhere for Android home screen: {@code sw://pair?...} QR scan / deep-link / paste pairing
+ * redeemed by {@code RemoteSomewhereController.redeemPairUri}, the paired host's route (direct
+ * HTTPS or iroh WAN), its seats and federated peers, running {@code machines} workspaces, the
+ * Auto / Display / Virtual source selector, and Emergency Seat Lockdown.
  */
 public final class MainActivity extends Activity {
     static final String EXTRA_TARGET_DAEMON = "target_daemon";
@@ -37,8 +45,22 @@ public final class MainActivity extends Activity {
     static final String EXTRA_SOURCE_MODE = "source_mode";
     static final String EXTRA_INTERACTIVE = "interactive";
 
+    private static final int REQ_SCAN_QR = 4301;
+
+    private static final int BG_ROOT = Color.rgb(10, 14, 21);        // #0A0E15
+    private static final int BG_CARD = Color.rgb(20, 27, 38);        // #141B26
+    private static final int BG_INPUT = Color.rgb(15, 23, 42);       // #0F172A
+    private static final int BG_SECONDARY = Color.rgb(30, 41, 59);   // #1E293B
+    private static final int BG_LOCKDOWN = Color.rgb(127, 29, 29);   // #7F1D1D
+    private static final int BORDER_CARD = Color.rgb(38, 50, 68);    // #263244
+    private static final int BORDER_BTN = Color.rgb(51, 65, 85);     // #334155
+    private static final int TEXT_PRIMARY = Color.rgb(244, 247, 251);// #F4F7FB
+    private static final int TEXT_SECONDARY = Color.rgb(148, 163, 184); // #94A3B8
+    private static final int TEXT_HINT = Color.rgb(100, 116, 139);   // #64748B
+    private static final int ACCENT = Color.rgb(255, 90, 54);        // #FF5A36
     private static final int GREEN = Color.rgb(34, 197, 94);
     private static final int RED = Color.rgb(239, 68, 68);
+    private static final int RED_LIGHT = Color.rgb(254, 226, 226);
     private static final int AMBER = Color.rgb(245, 158, 11);
 
     private SomewhereRemote remote;
@@ -47,16 +69,27 @@ public final class MainActivity extends Activity {
     private LinearLayout hostBox;
     private LinearLayout seatsList;
     private EditText pairInput;
+    private Button scanBtn;
+    private Button pasteBtn;
+    private Button pairBtn;
     private TextView pairStatus;
     private TextView routeStatus;
     private TextView statusLine;
     private RadioGroup sourceGroup;
     private Switch interactiveSwitch;
     private PairUri pendingPair;
+    private final SomewhereRemote.PairingListener pairingListener =
+            (inFlight, daemon, completedOutcome) -> onPairingStateChanged(inFlight, daemon, completedOutcome);
+
+    private boolean isPairingInFlight() {
+        return remote != null && remote.isPairingInFlight();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(BG_ROOT);
+        getWindow().setNavigationBarColor(BG_ROOT);
         try {
             remote = SomewhereRemote.get(this);
         } catch (Throwable e) {
@@ -67,10 +100,28 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (remote != null) {
+            remote.setPairingListener(pairingListener);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        if (remote != null) {
+            remote.setPairingListener(null);
+        }
+        super.onStop();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         renderHost();
-        refresh(false);
+        if (!isPairingInFlight()) {
+            refresh(false);
+        }
     }
 
     @Override
@@ -80,94 +131,251 @@ public final class MainActivity extends Activity {
         handleIntent(intent);
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (isPairingInFlight()) {
+            return;
+        }
+        if (requestCode == REQ_SCAN_QR && resultCode == RESULT_OK && data != null) {
+            String scanned = data.getStringExtra(QrScannerActivity.EXTRA_SCANNED_URI);
+            if (scanned != null && !scanned.isEmpty()) {
+                pairInput.setText(scanned);
+                checkPairLink();
+                if (pendingPair != null) {
+                    redeemPair();
+                }
+            }
+        }
+    }
+
     private void handleIntent(Intent intent) {
-        Uri data = intent == null ? null : intent.getData();
-        if (data != null && "sw".equals(data.getScheme())) {
+        if (isPairingInFlight() || intent == null) {
+            return;
+        }
+        Uri data = intent.getData();
+        if (data != null && "sw".equals(data.getScheme())
+                && (data.getHost() == null || "pair".equals(data.getHost()))) {
             pairInput.setText(data.toString());
             checkPairLink();
         }
     }
 
     private View buildLayout() {
-        int pad = dp(16);
+        final int pad = dp(16);
+        final int cardGap = dp(14);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG_ROOT);
         root.setPadding(pad, pad, pad, pad);
+
+        // Header with official brand mark + title.
+        LinearLayout header = row();
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_somewhere_mark);
+        logo.setContentDescription("Somewhere logo");
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        logoLp.setMarginEnd(dp(10));
+        header.addView(logo, logoLp);
 
         TextView title = new TextView(this);
         title.setText("Somewhere");
+        title.setTextColor(TEXT_PRIMARY);
         title.setTextSize(26f);
-        root.addView(title);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(title);
+        root.addView(header);
 
         TextView build = new TextView(this);
-        build.setText("Somewhere " + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE
+        build.setText("v" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE
                 + ", " + BuildConfig.SW_BUILD_SHA + ") · "
                 + (remote == null ? "no controller (" + remoteError + ")" : remote.controllerSummary()));
+        build.setTextColor(TEXT_SECONDARY);
         build.setTextSize(12f);
-        root.addView(build);
+        LinearLayout.LayoutParams buildLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        buildLp.topMargin = dp(4);
+        buildLp.bottomMargin = dp(16);
+        root.addView(build, buildLp);
 
-        root.addView(section("Pair this device"));
+        // Card 1: Pair this device.
+        LinearLayout pairCard = card();
+        pairCard.addView(cardTitle("Pair this device"));
         TextView hint = new TextView(this);
-        hint.setText("On a machine that can reach the host, run:\n  ssh <host> sw admin seat pair\n"
-                + "then open, paste or scan the single-use sw://pair link it prints.");
+        hint.setText("Open Somewhere Desktop → Devices → Pair a device, then tap Scan QR or paste the link.");
+        hint.setTextColor(TEXT_SECONDARY);
         hint.setTextSize(13f);
-        hint.setTypeface(android.graphics.Typeface.MONOSPACE);
-        root.addView(hint);
-        pairInput = new EditText(this);
-        pairInput.setHint("sw://pair?daemon=…&token=…&tls_pin=…&addrs=…");
-        pairInput.setSingleLine(false);
-        root.addView(pairInput);
-        LinearLayout pairRow = row();
-        pairRow.addView(button("Paste", v -> pasteLink()));
-        pairRow.addView(button("Check", v -> checkPairLink()));
-        pairRow.addView(button("Pair", v -> redeemPair()));
-        root.addView(pairRow);
-        pairStatus = new TextView(this);
-        root.addView(pairStatus);
+        hint.setLineSpacing(dp(2), 1.0f);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(6);
+        hintLp.bottomMargin = dp(10);
+        pairCard.addView(hint, hintLp);
 
-        root.addView(section("Host"));
+        pairInput = new EditText(this);
+        pairInput.setHint("sw://pair?daemon=…&token=…");
+        pairInput.setTextColor(TEXT_PRIMARY);
+        pairInput.setHintTextColor(TEXT_HINT);
+        pairInput.setTextSize(13f);
+        pairInput.setTypeface(Typeface.MONOSPACE);
+        pairInput.setSingleLine(false);
+        pairInput.setMaxLines(3);
+        pairInput.setMinHeight(dp(48));
+        pairInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable inputBg = roundedRect(BG_INPUT, BORDER_BTN, 12);
+        pairInput.setBackground(inputBg);
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        inputLp.bottomMargin = dp(10);
+        pairCard.addView(pairInput, inputLp);
+
+        LinearLayout pairRow = row();
+        scanBtn = accentButton("Scan QR", v -> openQrScanner());
+        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f);
+        scanLp.setMarginEnd(dp(8));
+        pairRow.addView(scanBtn, scanLp);
+
+        pasteBtn = secondaryButton("Paste", v -> pasteLink());
+        LinearLayout.LayoutParams pasteLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        pasteLp.setMarginEnd(dp(8));
+        pairRow.addView(pasteBtn, pasteLp);
+
+        pairBtn = secondaryButton("Pair", v -> redeemPair());
+        LinearLayout.LayoutParams pairLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f);
+        pairRow.addView(pairBtn, pairLp);
+        pairCard.addView(pairRow);
+
+        pairStatus = new TextView(this);
+        pairStatus.setTextSize(13f);
+        pairStatus.setVisibility(View.GONE);
+        LinearLayout.LayoutParams psLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        psLp.topMargin = dp(8);
+        pairCard.addView(pairStatus, psLp);
+        addCard(root, pairCard, cardGap);
+
+        // Card 2: Host.
+        LinearLayout hostCard = card();
+        hostCard.addView(cardTitle("Host"));
         hostBox = new LinearLayout(this);
         hostBox.setOrientation(LinearLayout.VERTICAL);
-        root.addView(hostBox);
+        LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hbLp.topMargin = dp(8);
+        hostCard.addView(hostBox, hbLp);
         routeStatus = new TextView(this);
-        root.addView(routeStatus);
+        routeStatus.setTextSize(13f);
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rsLp.topMargin = dp(6);
+        hostCard.addView(routeStatus, rsLp);
+        addCard(root, hostCard, cardGap);
 
-        root.addView(section("New sessions"));
+        // Card 3: New sessions.
+        LinearLayout sessionCard = card();
+        sessionCard.addView(cardTitle("New sessions"));
         sourceGroup = new RadioGroup(this);
         sourceGroup.setOrientation(RadioGroup.HORIZONTAL);
         String[][] modes = {{"auto", "Auto"}, {"display", "Display"}, {"virtual", "Virtual"}};
+        ColorStateList radioTint = radioColors();
         for (String[] mode : modes) {
             RadioButton rb = new RadioButton(this);
             rb.setText(mode[1]);
+            rb.setTextColor(TEXT_PRIMARY);
+            rb.setButtonTintList(radioTint);
             rb.setTag(mode[0]);
             rb.setId(View.generateViewId());
+            rb.setMinHeight(dp(48));
+            rb.setPadding(dp(4), 0, dp(12), 0);
             sourceGroup.addView(rb);
             if ("auto".equals(mode[0])) {
                 rb.setChecked(true);
             }
         }
-        root.addView(sourceGroup);
+        LinearLayout.LayoutParams sgLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sgLp.topMargin = dp(6);
+        sessionCard.addView(sourceGroup, sgLp);
+
         interactiveSwitch = new Switch(this);
         interactiveSwitch.setText("Interactive control");
+        interactiveSwitch.setTextColor(TEXT_PRIMARY);
+        interactiveSwitch.setMinHeight(dp(48));
         interactiveSwitch.setChecked(true);
-        root.addView(interactiveSwitch);
+        interactiveSwitch.setThumbTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{ACCENT, TEXT_SECONDARY}));
+        interactiveSwitch.setTrackTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{Color.argb(140, 255, 90, 54), BORDER_BTN}));
+        sessionCard.addView(interactiveSwitch);
+        addCard(root, sessionCard, cardGap);
 
-        root.addView(section("Seats & workspaces"));
+        // Card 4: Seats & workspaces.
+        LinearLayout seatsCard = card();
+        seatsCard.addView(cardTitle("Seats & workspaces"));
         seatsList = new LinearLayout(this);
         seatsList.setOrientation(LinearLayout.VERTICAL);
-        root.addView(seatsList);
-        root.addView(button("Refresh", v -> refresh(false)));
+        LinearLayout.LayoutParams slLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slLp.topMargin = dp(8);
+        slLp.bottomMargin = dp(8);
+        seatsCard.addView(seatsList, slLp);
+        seatsCard.addView(secondaryButton("Refresh", v -> refresh(false)));
+        addCard(root, seatsCard, cardGap);
 
-        Button lockdown = button("Emergency Seat Lockdown", v -> confirmLockdown());
-        lockdown.setTextColor(RED);
-        root.addView(lockdown);
+        // Emergency Seat Lockdown.
+        Button lockdown = dangerButton("Emergency Seat Lockdown", v -> confirmLockdown());
+        LinearLayout.LayoutParams lockLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lockLp.bottomMargin = dp(8);
+        root.addView(lockdown, lockLp);
 
         statusLine = new TextView(this);
+        statusLine.setTextColor(TEXT_SECONDARY);
+        statusLine.setTextSize(13f);
         root.addView(statusLine);
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(BG_ROOT);
+        scroll.setFillViewport(true);
         scroll.addView(root);
+
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            final int left;
+            final int top;
+            final int right;
+            final int bottom;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets sys = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                left = sys.left;
+                top = sys.top;
+                right = sys.right;
+                bottom = sys.bottom;
+            } else {
+                left = getLegacyInsetLeft(insets);
+                top = getLegacyInsetTop(insets);
+                right = getLegacyInsetRight(insets);
+                bottom = getLegacyInsetBottom(insets);
+            }
+            root.setPadding(pad + left, pad + top, pad + right, pad + bottom);
+            return insets;
+        });
+        scroll.requestApplyInsets();
         return scroll;
+    }
+
+    private void openQrScanner() {
+        if (isPairingInFlight()) {
+            return;
+        }
+        startActivityForResult(new Intent(this, QrScannerActivity.class), REQ_SCAN_QR);
     }
 
     private void renderHost() {
@@ -176,10 +384,15 @@ public final class MainActivity extends Activity {
         if (host == null) {
             TextView none = new TextView(this);
             none.setText("Not paired yet.");
+            none.setTextColor(TEXT_SECONDARY);
+            none.setTextSize(14f);
             hostBox.addView(none);
             return;
         }
         TextView daemon = new TextView(this);
+        daemon.setTextColor(TEXT_PRIMARY);
+        daemon.setTextSize(14f);
+        daemon.setLineSpacing(dp(2), 1.0f);
         daemon.setText("Daemon " + host.daemon
                 + (host.addrs.isEmpty() ? "" : "\nDirect: " + String.join(", ", host.addrs))
                 + (host.iroh == null ? "" : "\nIroh: " + host.iroh.substring(0, Math.min(16, host.iroh.length())) + "…")
@@ -188,11 +401,20 @@ public final class MainActivity extends Activity {
 
         RadioGroup route = new RadioGroup(this);
         route.setOrientation(RadioGroup.HORIZONTAL);
+        ColorStateList radioTint = radioColors();
         RadioButton auto = new RadioButton(this);
         auto.setText("Direct, then Iroh");
+        auto.setTextColor(TEXT_PRIMARY);
+        auto.setButtonTintList(radioTint);
+        auto.setMinHeight(dp(48));
+        auto.setPadding(dp(4), 0, dp(12), 0);
         auto.setId(View.generateViewId());
         RadioButton iroh = new RadioButton(this);
         iroh.setText("Iroh WAN only");
+        iroh.setTextColor(TEXT_PRIMARY);
+        iroh.setButtonTintList(radioTint);
+        iroh.setMinHeight(dp(48));
+        iroh.setPadding(dp(4), 0, dp(8), 0);
         iroh.setId(View.generateViewId());
         route.addView(auto);
         route.addView(iroh);
@@ -201,16 +423,28 @@ public final class MainActivity extends Activity {
             remote.setIrohOnly(id == iroh.getId());
             refresh(true);
         });
-        hostBox.addView(route);
+        LinearLayout.LayoutParams routeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        routeLp.topMargin = dp(6);
+        routeLp.bottomMargin = dp(6);
+        hostBox.addView(route, routeLp);
 
         LinearLayout actions = row();
-        actions.addView(button("Reconnect", v -> refresh(true)));
-        actions.addView(button("Forget host", v -> {
+        Button reconnectBtn = secondaryButton("Reconnect", v -> refresh(true));
+        LinearLayout.LayoutParams recLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        recLp.setMarginEnd(dp(8));
+        actions.addView(reconnectBtn, recLp);
+
+        Button forgetBtn = secondaryButton("Forget host", v -> {
             remote.forgetHost();
             seatsList.removeAllViews();
             routeStatus.setText("");
             renderHost();
-        }));
+        });
+        LinearLayout.LayoutParams forgetLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        actions.addView(forgetBtn, forgetLp);
         hostBox.addView(actions);
     }
 
@@ -220,6 +454,9 @@ public final class MainActivity extends Activity {
     }
 
     private void pasteLink() {
+        if (isPairingInFlight()) {
+            return;
+        }
         ClipboardManager cm = getSystemService(ClipboardManager.class);
         ClipData clip = cm == null ? null : cm.getPrimaryClip();
         if (clip != null && clip.getItemCount() > 0) {
@@ -231,44 +468,80 @@ public final class MainActivity extends Activity {
     private void checkPairLink() {
         try {
             pendingPair = PairUri.parse(pairInput.getText().toString());
-            pairStatus.setTextColor(GREEN);
-            pairStatus.setText("Host " + pendingPair.daemon
+            setPairStatus("Host " + pendingPair.daemon
                     + (pendingPair.tlsPin == null ? "" : " · TLS pin " + pendingPair.tlsPin.substring(0, 12) + "…")
                     + (pendingPair.addrs.isEmpty() ? "" : " · " + String.join(", ", pendingPair.addrs))
-                    + (pendingPair.iroh == null ? "" : " · iroh"));
+                    + (pendingPair.iroh == null ? "" : " · iroh"), GREEN);
         } catch (PairUri.InvalidPairUri e) {
             pendingPair = null;
-            pairStatus.setTextColor(RED);
-            pairStatus.setText(e.getMessage());
+            setPairStatus(e.getMessage(), RED);
         }
     }
 
+    private void setPairStatus(String text, int color) {
+        pairStatus.setText(text);
+        pairStatus.setTextColor(color);
+        pairStatus.setVisibility(text == null || text.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void applyPairingUiEnabled(boolean inFlight) {
+        boolean enabled = !inFlight;
+        if (pairInput != null) {
+            pairInput.setEnabled(enabled);
+        }
+        if (scanBtn != null) {
+            scanBtn.setEnabled(enabled);
+            scanBtn.setAlpha(enabled ? 1.0f : 0.45f);
+        }
+        if (pasteBtn != null) {
+            pasteBtn.setEnabled(enabled);
+            pasteBtn.setAlpha(enabled ? 1.0f : 0.45f);
+        }
+        if (pairBtn != null) {
+            pairBtn.setEnabled(enabled);
+            pairBtn.setAlpha(enabled ? 1.0f : 0.45f);
+        }
+    }
+
+    private void onPairingStateChanged(
+            boolean inFlight,
+            String daemon,
+            SomewhereRemote.PairOutcome outcome) {
+        applyPairingUiEnabled(inFlight);
+        if (inFlight) {
+            String target = daemon == null ? "host" : daemon;
+            setPairStatus("Pairing with " + target + "…", AMBER);
+            return;
+        }
+        if (outcome == null) {
+            return;
+        }
+        if (outcome.error != null) {
+            setPairStatus("Pairing failed: " + SomewhereRemote.describe(outcome.error), RED);
+            if (remote != null && remote.pairedHost() != null) {
+                routeStatus.setTextColor(AMBER);
+                routeStatus.setText("Disconnected · tap Refresh to reconnect");
+            }
+            return;
+        }
+        setPairStatus("Paired with " + outcome.daemon, GREEN);
+        pairInput.setText("");
+        pendingPair = null;
+        renderHost();
+        refresh(true);
+    }
+
     private void redeemPair() {
+        if (isPairingInFlight()) {
+            return;
+        }
         checkPairLink();
         final PairUri uri = pendingPair;
         if (uri == null || remote == null) {
             return;
         }
         final String label = "Somewhere on " + Build.MANUFACTURER + " " + Build.MODEL;
-        pairStatus.setTextColor(AMBER);
-        pairStatus.setText("Pairing with " + uri.daemon + "…");
-        remote.submit(c -> {
-            String reply = c.redeemPairUri(uri.raw, label);
-            remote.savePairedHost(uri);
-            return reply;
-        }, (reply, error) -> {
-            if (error != null) {
-                pairStatus.setTextColor(RED);
-                pairStatus.setText("Pairing failed: " + SomewhereRemote.describe(error));
-                return;
-            }
-            pairStatus.setTextColor(GREEN);
-            pairStatus.setText("Paired with " + uri.daemon);
-            pairInput.setText("");
-            pendingPair = null;
-            renderHost();
-            refresh(true);
-        });
+        remote.startPairing(uri, label);
     }
 
     /** Connect (when needed or {@code reconnect}), then load seats and machines. */
@@ -313,13 +586,25 @@ public final class MainActivity extends Activity {
         for (SeatsModel.Seat s : snapshot.seats) {
             known.add(s.daemon);
         }
+        if (snapshot.seats.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("No seats reported yet.");
+            empty.setTextColor(TEXT_SECONDARY);
+            empty.setTextSize(14f);
+            seatsList.addView(empty);
+        }
         for (SeatsModel.Seat seat : snapshot.seats) {
             String daemon = seat.isSelf && host != null ? host.daemon : seat.daemon;
             TextView name = new TextView(this);
-            name.setTextSize(18f);
+            name.setTextColor(TEXT_PRIMARY);
+            name.setTextSize(16f);
+            name.setTypeface(Typeface.DEFAULT_BOLD);
             name.setText(seat.displayName + (seat.isSelf ? " (paired host)" : "") + " · "
                     + (seat.reachable ? (seat.readiness == null ? "unknown" : seat.readiness) : "unreachable"));
-            seatsList.addView(name);
+            LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            nameLp.topMargin = dp(4);
+            seatsList.addView(name, nameLp);
             if (!seat.sources.isEmpty()) {
                 StringBuilder sb = new StringBuilder();
                 for (SeatsModel.Source src : seat.sources) {
@@ -327,14 +612,25 @@ public final class MainActivity extends Activity {
                             .append(src.tokenPersisted ? " · token kept" : "").append("   ");
                 }
                 TextView sources = new TextView(this);
+                sources.setTextColor(TEXT_SECONDARY);
+                sources.setTextSize(12f);
                 sources.setText(sb.toString().trim());
-                seatsList.addView(sources);
+                LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                srcLp.topMargin = dp(2);
+                srcLp.bottomMargin = dp(6);
+                seatsList.addView(sources, srcLp);
             }
-            LinearLayout actions = row();
-            Button view = button("View screen", v -> openViewer(daemon, "host", seat.displayName));
+            Button view = seat.reachable && !snapshot.lockedDown
+                    ? accentButton("View screen", v -> openViewer(daemon, "host", seat.displayName))
+                    : secondaryButton("View screen", v -> openViewer(daemon, "host", seat.displayName));
             view.setEnabled(seat.reachable && !snapshot.lockedDown);
-            actions.addView(view);
-            seatsList.addView(actions);
+            view.setAlpha(view.isEnabled() ? 1.0f : 0.45f);
+            LinearLayout.LayoutParams viewLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            viewLp.bottomMargin = dp(8);
+            seatsList.addView(view, viewLp);
+
             for (SeatsModel.Machine m : machines) {
                 boolean mine = m.owner != null && known.contains(m.owner) ? m.owner.equals(seat.daemon) : seat.isSelf;
                 if (!mine) {
@@ -343,14 +639,19 @@ public final class MainActivity extends Activity {
                 String detail = m.name + " · " + m.state
                         + (m.provider == null ? "" : " · " + m.provider)
                         + (m.previewUrl == null ? "" : " · " + m.previewUrl);
-                Button ws = button(detail, v -> openViewer(daemon, "machine:" + m.name, m.name));
+                Button ws = secondaryButton(detail, v -> openViewer(daemon, "machine:" + m.name, m.name));
                 ws.setEnabled("running".equals(m.state) && !snapshot.lockedDown);
-                seatsList.addView(ws);
+                ws.setAlpha(ws.isEnabled() ? 1.0f : 0.45f);
+                LinearLayout.LayoutParams wsLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                wsLp.bottomMargin = dp(6);
+                seatsList.addView(ws, wsLp);
             }
         }
         if (snapshot.lockedDown) {
             TextView locked = new TextView(this);
             locked.setTextColor(RED);
+            locked.setTextSize(13f);
             locked.setText("Seats are locked down. Clear it on the host's local socket.");
             seatsList.addView(locked);
         }
@@ -367,6 +668,7 @@ public final class MainActivity extends Activity {
 
     private void confirmLockdown() {
         if (remote == null || remote.pairedHost() == null) {
+            statusLine.setTextColor(AMBER);
             statusLine.setText("Pair with a host first");
             return;
         }
@@ -412,11 +714,28 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private TextView section(String text) {
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(16);
+        c.setPadding(p, p, p, p);
+        c.setBackground(roundedRect(BG_CARD, BORDER_CARD, 16));
+        return c;
+    }
+
+    private void addCard(LinearLayout root, View card, int bottomMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = bottomMargin;
+        root.addView(card, lp);
+    }
+
+    private TextView cardTitle(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
+        tv.setTextColor(TEXT_PRIMARY);
         tv.setTextSize(16f);
-        tv.setPadding(0, dp(16), 0, dp(4));
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
         return tv;
     }
 
@@ -426,15 +745,76 @@ public final class MainActivity extends Activity {
         return r;
     }
 
-    private Button button(String text, View.OnClickListener onClick) {
+    private Button accentButton(String text, View.OnClickListener onClick) {
+        Button b = baseButton(text, onClick);
+        b.setTextColor(Color.WHITE);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(roundedRect(ACCENT, ACCENT, 12));
+        return b;
+    }
+
+    private Button secondaryButton(String text, View.OnClickListener onClick) {
+        Button b = baseButton(text, onClick);
+        b.setTextColor(TEXT_PRIMARY);
+        b.setBackground(roundedRect(BG_SECONDARY, BORDER_BTN, 12));
+        return b;
+    }
+
+    private Button dangerButton(String text, View.OnClickListener onClick) {
+        Button b = baseButton(text, onClick);
+        b.setTextColor(RED_LIGHT);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(roundedRect(BG_LOCKDOWN, RED, 12));
+        return b;
+    }
+
+    private Button baseButton(String text, View.OnClickListener onClick) {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
+        b.setTextSize(14f);
         int minTouch = dp(48);
         b.setMinHeight(minTouch);
+        b.setMinimumHeight(minTouch);
         b.setMinWidth(minTouch);
+        b.setMinimumWidth(minTouch);
+        b.setPadding(dp(14), dp(8), dp(14), dp(8));
         b.setOnClickListener(onClick);
         return b;
+    }
+
+    private GradientDrawable roundedRect(int fill, int stroke, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        d.setStroke(Math.max(1, dp(1)), stroke);
+        return d;
+    }
+
+    private ColorStateList radioColors() {
+        return new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{ACCENT, TEXT_SECONDARY});
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetLeft(WindowInsets insets) {
+        return insets.getSystemWindowInsetLeft();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetTop(WindowInsets insets) {
+        return insets.getSystemWindowInsetTop();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetRight(WindowInsets insets) {
+        return insets.getSystemWindowInsetRight();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetBottom(WindowInsets insets) {
+        return insets.getSystemWindowInsetBottom();
     }
 
     private int dp(int v) {

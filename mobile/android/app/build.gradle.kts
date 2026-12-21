@@ -100,4 +100,6 @@ android {
 dependencies {
     // UniFFI's Kotlin bindings call libplugged_in_ffi.so through JNA.
     implementation("net.java.dev.jna:jna:5.14.0@aar")
+    // Pure Java QR decoder (zero native .so files, preserves 16 KB ELF alignment).
+    implementation("com.google.zxing:core:3.5.3")
 }

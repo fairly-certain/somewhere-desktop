@@ -34,6 +34,21 @@ final class SomewhereRemote {
         void done(T value, Exception error);
     }
 
+    /** Lifecycle-independent pairing outcome delivered to the currently attached UI activity. */
+    static final class PairOutcome {
+        final String daemon;
+        final Exception error;
+
+        PairOutcome(String daemon, Exception error) {
+            this.daemon = daemon;
+            this.error = error;
+        }
+    }
+
+    interface PairingListener {
+        void onPairingState(boolean inFlight, String daemon, PairOutcome completedOutcome);
+    }
+
     static final String PREFS = "somewhere";
     private static final String PREF_HOST = "paired_host_v2";
     private static final String PREF_IROH_ONLY = "iroh_only";
@@ -49,6 +64,10 @@ final class SomewhereRemote {
     final AndroidKeystoreP256Signer signer;
     final RemoteSomewhereController controller;
     private volatile String routeLabel;
+    private boolean pairingInFlight;
+    private String pairingDaemon;
+    private PairOutcome undeliveredPairOutcome;
+    private PairingListener pairingListener;
 
     private SomewhereRemote(Context context) throws Exception {
         prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -116,6 +135,69 @@ final class SomewhereRemote {
             c.disconnect();
             return null;
         });
+    }
+
+    /**
+     * Disconnect any active host session and invalidate the cached route before pairing so
+     * {@code redeemPairUri} always dials the host inside the new pairing URI. Does not modify
+     * the saved host if pairing fails.
+     */
+    void disconnectForPairing(RemoteSomewhereController c) {
+        routeLabel = null;
+        c.disconnect();
+    }
+
+    /** True while a single-use pairing redemption is running (survives Activity rotation). */
+    boolean isPairingInFlight() {
+        return pairingInFlight;
+    }
+
+    /**
+     * Attach or detach the foreground {@link MainActivity} pairing listener on the main thread.
+     * Reattaching after rotation immediately reconciles any in-flight state or delivers an outcome
+     * that completed while the activity was recreating.
+     */
+    void setPairingListener(PairingListener listener) {
+        pairingListener = listener;
+        if (listener != null) {
+            PairOutcome pending = undeliveredPairOutcome;
+            undeliveredPairOutcome = null;
+            listener.onPairingState(pairingInFlight, pairingDaemon, pending);
+        }
+    }
+
+    /**
+     * Start a single-use pairing redemption guarded by process-scoped {@link #pairingInFlight}.
+     * Returns {@code false} if another pairing redemption is already running.
+     */
+    boolean startPairing(PairUri uri, String label) {
+        if (pairingInFlight) {
+            return false;
+        }
+        pairingInFlight = true;
+        pairingDaemon = uri.daemon;
+        undeliveredPairOutcome = null;
+        if (pairingListener != null) {
+            pairingListener.onPairingState(true, pairingDaemon, null);
+        }
+        submit(c -> {
+            disconnectForPairing(c);
+            String reply = c.redeemPairUri(uri.raw, label);
+            savePairedHost(uri);
+            return reply;
+        }, (reply, error) -> {
+            pairingInFlight = false;
+            String finishedDaemon = pairingDaemon;
+            pairingDaemon = null;
+            PairOutcome outcome = new PairOutcome(finishedDaemon, error);
+            if (pairingListener != null) {
+                pairingListener.onPairingState(false, null, outcome);
+            } else {
+                // Activity is recreating across rotation; deliver as soon as it reattaches.
+                undeliveredPairOutcome = outcome;
+            }
+        });
+        return true;
     }
 
     boolean irohOnly() {
