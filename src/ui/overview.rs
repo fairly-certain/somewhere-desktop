@@ -344,6 +344,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .filter(|pr| pr.is_connected())
         .count();
     let any_profile_attention = state.vpn_profiles.iter().any(|pr| pr.needs_attention());
+    let any_profile_recovering = state.vpn_profiles.iter().any(|pr| pr.is_recovering());
     let any_profile_attaching = state.vpn_profiles.iter().any(|pr| pr.is_attaching());
     let primary_profile = state
         .vpn_profiles
@@ -356,6 +357,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         status_pill("Needs code", p.warning_colors(), p)
     } else if connected_profiles > 0 && any_profile_attention {
         status_pill("Needs attention", p.warning_colors(), p)
+    } else if connected_profiles > 0 && any_profile_recovering {
+        status_pill("Reconnecting…", p.info_colors(), p)
     } else if connected_profiles > 0 && any_profile_attaching {
         status_pill("Attaching…", p.info_colors(), p)
     } else if connected_profiles > 0 {
@@ -591,6 +594,29 @@ mod tests {
         let json = a11y_json(state);
         assert!(json.contains("\"Needs attention\""), "{json}");
         assert!(json.contains("\"Disconnect\""), "{json}");
+        assert!(!json.contains("\"Connected\""), "{json}");
+    }
+
+    #[test]
+    fn overview_vpn_pill_honours_recovering_and_captive_portal() {
+        let mut state = AppState {
+            section: Section::Overview,
+            ..AppState::scene_vpn()
+        };
+        if let Some(prof) = state.vpn_profiles.first_mut() {
+            prof.state = "connected".into();
+            prof.routing_mode = "split_gateway".into();
+            prof.domains = vec!["corp.example".into()];
+            prof.local_routing_state = Some("recovering".into());
+            prof.local_routing_problem = None;
+        }
+        let json = a11y_json(state.clone());
+        assert!(json.contains("\"Reconnecting…\""), "{json}");
+        assert!(!json.contains("\"Connected\""), "{json}");
+
+        state.vpn_profiles[0].local_routing_state = Some("captive_portal".into());
+        let json = a11y_json(state);
+        assert!(json.contains("\"Needs attention\""), "{json}");
         assert!(!json.contains("\"Connected\""), "{json}");
     }
 }

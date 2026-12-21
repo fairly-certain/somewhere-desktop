@@ -87,6 +87,9 @@ pub(crate) struct VpnGatewaySetupState {
     pub(crate) verify_op_meta: HashMap<String, (u64, u64)>,
     pub(crate) latest_verify_op_id: Option<String>,
     pub(crate) verify_report: Option<GatewayVerifyReportItem>,
+    pub(crate) check_target_input: TextEdit,
+    pub(crate) check_target_error: Option<String>,
+    pub(crate) last_check_target: Option<String>,
 }
 
 impl VpnGatewaySetupState {
@@ -164,6 +167,48 @@ impl VpnGatewaySetupState {
         }
         self.verify_report = Some(report);
     }
+}
+
+/// Strips URL scheme, `user:pass@`, path, `?query`, `#fragment`, and `:port`, lowercases,
+/// trims trailing `.`, and rejects empty, whitespace, or invalid hostnames so pasted URLs
+/// carrying secrets or tokens never leave the desktop UI buffer or travel over IPC.
+#[must_use]
+pub(crate) fn sanitize_check_target(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest;
+    }
+    if let Some(idx) = s.find(['/', '?', '#']) {
+        s = &s[..idx];
+    }
+    if let Some((_, host_port)) = s.rsplit_once('@') {
+        s = host_port;
+    }
+    if s.starts_with('[') {
+        return None;
+    }
+    let host = if let Some((h, port)) = s.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        s
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.contains("..") {
+        return None;
+    }
+    let valid = host
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'));
+    valid.then_some(host)
 }
 
 /// Validates a pasted Tailscale OAuth secret locally before sending it to `swd`, giving
@@ -257,6 +302,40 @@ pub(crate) fn decode_gateway_verify_result(res: &Value) -> Option<GatewayVerifyR
 
 impl AppState {
     pub(crate) fn submit_vpn_gateway_verify(&mut self) {
+        self.submit_vpn_gateway_verify_with_host(None);
+    }
+
+    pub(crate) fn submit_vpn_connection_check(&mut self) {
+        self.vpn_gateway.setup.verify_report = None;
+        let raw = self.vpn_gateway.setup.check_target_input.text.clone();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.vpn_gateway.setup.check_target_error = None;
+            self.vpn_gateway.setup.last_check_target = None;
+            self.vpn_gateway.setup.check_target_input = TextEdit::default();
+            self.submit_vpn_gateway_verify_with_host(None);
+            return;
+        }
+        match sanitize_check_target(trimmed) {
+            Some(host) => {
+                // Immediately overwrite the input buffer so credentials, paths, and query
+                // strings never remain in UI state or travel over IPC.
+                self.vpn_gateway.setup.check_target_error = None;
+                self.vpn_gateway.setup.check_target_input.text = host.clone();
+                self.vpn_gateway.setup.last_check_target = Some(host.clone());
+                self.submit_vpn_gateway_verify_with_host(Some(&host));
+            }
+            None => {
+                // Clear invalid input too so pasted secrets do not linger in memory.
+                self.vpn_gateway.setup.check_target_input = TextEdit::default();
+                self.vpn_gateway.setup.check_target_error =
+                    Some("Enter a valid hostname or URL, for example git.corp.example.".into());
+            }
+        }
+    }
+
+    pub(crate) fn submit_vpn_gateway_verify_with_host(&mut self, canary_host: Option<&str>) {
+        self.vpn_gateway.setup.verify_report = None;
         if self.is_live() && self.backend.is_some() {
             self.vpn_gateway.setup.begin_verify_request();
         }
@@ -265,10 +344,20 @@ impl AppState {
         if !oauth.is_empty() {
             payload["oauth_binding"] = Value::String(oauth.to_owned());
         }
+        if let Some(host) = canary_host
+            && let Some(clean) = sanitize_check_target(host)
+        {
+            payload["canary_host"] = Value::String(clean);
+        }
+        let summary = if canary_host.is_some() {
+            "Check VPN connection"
+        } else {
+            "Verify Split-Tunnel Gateway"
+        };
         self.submit_intent(
             CAP_VPN_GATEWAY_VERIFY,
             payload.to_string(),
-            "Verify Split-Tunnel Gateway",
+            summary,
             None,
             None,
         );
@@ -655,5 +744,101 @@ mod tests {
             queued_before,
             "offline verify submission must not enqueue a stale sequence entry"
         );
+    }
+
+    #[test]
+    fn sanitize_check_target_strips_secrets_and_rejects_invalid_hosts() {
+        assert_eq!(
+            sanitize_check_target(
+                "  https://alice:topsecret@Git.Corp.Example:8443/repo/path?token=xyz#section  "
+            )
+            .as_deref(),
+            Some("git.corp.example")
+        );
+        assert_eq!(
+            sanitize_check_target("api.corp.example.").as_deref(),
+            Some("api.corp.example")
+        );
+        assert_eq!(
+            sanitize_check_target("http://10.0.0.5:8080/health").as_deref(),
+            Some("10.0.0.5")
+        );
+        for bad in [
+            "",
+            "   ",
+            "https://?token=secret",
+            "https://user:pass@",
+            "bad host.example",
+            "corp.example:notaport",
+            "corp.example:",
+            "-bad.example",
+            "bad-.example",
+            "bad..example",
+            "https://[fd00::1]:8443/path",
+            "corp.example$bad",
+        ] {
+            assert_eq!(sanitize_check_target(bad), None, "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn submit_vpn_connection_check_clears_secrets_before_storing_or_sending() {
+        let mut state = AppState::scene_vpn();
+        state.vpn_gateway.setup.check_target_input.text =
+            "https://alice:pw@Git.Corp.Example:8443/secret/path?api_key=123#frag".into();
+        state.submit_vpn_connection_check();
+        assert_eq!(
+            state.vpn_gateway.setup.check_target_input.text,
+            "git.corp.example"
+        );
+        assert_eq!(
+            state.vpn_gateway.setup.last_check_target.as_deref(),
+            Some("git.corp.example")
+        );
+        assert_eq!(state.vpn_gateway.setup.check_target_error, None);
+
+        state.vpn_gateway.setup.check_target_input.text = "https://bad host/secret?tok=999".into();
+        state.submit_vpn_connection_check();
+        assert!(state.vpn_gateway.setup.check_target_input.text.is_empty());
+        assert!(state.vpn_gateway.setup.check_target_error.is_some());
+    }
+
+    #[test]
+    fn starting_new_check_clears_previous_verify_report_immediately() {
+        let mut state = AppState::scene_vpn();
+        state.vpn_gateway.setup.verify_report = Some(GatewayVerifyReportItem {
+            ok: true,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: None,
+            advertised_prefix: None,
+            vantage_point: None,
+            checked_at: None,
+            setup_verdict: "ok".into(),
+            local_reachability: "ok".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: Vec::new(),
+            next_action: None,
+        });
+        state.vpn_gateway.setup.check_target_input.text = "jira.corp.example".into();
+        state.submit_vpn_connection_check();
+        assert!(state.vpn_gateway.setup.verify_report.is_none());
+
+        state.vpn_gateway.setup.verify_report = Some(GatewayVerifyReportItem {
+            ok: true,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: None,
+            advertised_prefix: None,
+            vantage_point: None,
+            checked_at: None,
+            setup_verdict: "ok".into(),
+            local_reachability: "ok".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: Vec::new(),
+            next_action: None,
+        });
+        state.submit_vpn_gateway_verify_with_host(Some("wiki.corp.example"));
+        assert!(state.vpn_gateway.setup.verify_report.is_none());
     }
 }

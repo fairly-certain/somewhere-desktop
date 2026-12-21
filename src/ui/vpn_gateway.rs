@@ -231,11 +231,18 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Share work domains over Tailscale (optional)")
+                            text("Share VPN with other devices")
                                 .font(p.card_title())
                                 .color(p.text())
                                 .role("heading")
                                 .level(2),
+                        )
+                        .child(
+                            text("Optional multi-device sharing over Tailscale. This computer's local VPN works on its own even when sharing is off.")
+                                .font(p.k.ty.small)
+                                .color(p.muted())
+                                .wrap()
+                                .w_full(),
                         )
                         .child(
                             text(summary_text)

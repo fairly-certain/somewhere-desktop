@@ -27,8 +27,12 @@ fn profile_state_pill_spec(
     if !live {
         return ("Cached".into(), None);
     }
-    if prof.needs_attention() {
+    if prof.is_captive_portal() {
+        ("Captive portal".into(), Some(p.warning_colors()))
+    } else if prof.needs_attention() {
         ("Needs attention".into(), Some(p.warning_colors()))
+    } else if prof.is_recovering() {
+        ("Reconnecting…".into(), Some(p.info_colors()))
     } else if prof.is_attaching() {
         ("Attaching…".into(), Some(p.info_colors()))
     } else if prof.is_connected() && prof.local_routing_state.as_deref() == Some("proxy_only") {
@@ -430,6 +434,25 @@ mod tests {
         let json = a11y_json(attaching);
         assert!(json.contains("\"Attaching…\""));
         assert!(json.contains("Attaching local split-DNS routing..."));
+        assert!(!json.contains("\"Connected\""));
+
+        let recovering = vpn_state_with(|pr| pr.local_routing_state = Some("recovering".into()));
+        let (label, colors) = profile_state_pill_spec(&recovering.vpn_profiles[0], true, p);
+        assert_eq!(label, "Reconnecting…");
+        assert_eq!(colors.map(|c| c.fg), Some(p.info_colors().fg));
+        let json = a11y_json(recovering);
+        assert!(json.contains("\"Reconnecting…\""));
+        assert!(json.contains("Reconnecting after network change…"));
+        assert!(!json.contains("\"Connected\""));
+
+        let captive = vpn_state_with(|pr| pr.local_routing_state = Some("captive_portal".into()));
+        let (label, colors) = profile_state_pill_spec(&captive.vpn_profiles[0], true, p);
+        assert_eq!(label, "Captive portal");
+        assert_eq!(colors.map(|c| c.fg), Some(p.warning_colors().fg));
+        let json = a11y_json(captive);
+        assert!(json.contains("\"Captive portal\""));
+        assert!(json.contains("Wi-Fi captive portal detected. Sign in to Wi-Fi, then reconnect."));
+        assert!(json.contains("1/2 connected · 1 needs attention"));
         assert!(!json.contains("\"Connected\""));
 
         let proxy = vpn_state_with(|pr| pr.local_routing_state = Some("proxy_only".into()));

@@ -115,6 +115,7 @@ fn nav_pill(b: &NavBadge, p: Paint) -> El {
 fn vpn_status_badge(state: &AppState) -> Option<NavBadge> {
     let any_profile_connected = state.vpn_profiles.iter().any(|pr| pr.is_connected());
     let any_profile_attention = state.vpn_profiles.iter().any(|pr| pr.needs_attention());
+    let any_profile_recovering = state.vpn_profiles.iter().any(|pr| pr.is_recovering());
     let any_profile_attaching = state.vpn_profiles.iter().any(|pr| pr.is_attaching());
     let any_profile_needs_code = state.vpn_profiles.iter().any(|pr| pr.needs_code());
     let any_profile_problem = state.vpn_profiles.iter().any(|pr| pr.problem.is_some());
@@ -129,6 +130,13 @@ fn vpn_status_badge(state: &AppState) -> Option<NavBadge> {
     }
     if any_profile_attention {
         return badge("Issue", Tone::Warning, Some("needs attention"));
+    }
+    if any_profile_recovering {
+        return badge(
+            "Reconnecting…",
+            Tone::Neutral,
+            Some("reconnecting after network change"),
+        );
     }
     if any_profile_attaching {
         return badge("Attach", Tone::Neutral, Some("attaching local routing"));
@@ -499,6 +507,22 @@ mod tests {
         assert_eq!(
             vpn_status_badge(&state),
             badge("Issue", Tone::Warning, Some("needs attention"))
+        );
+
+        state.vpn_profiles[0].local_routing_state = Some("captive_portal".into());
+        assert_eq!(
+            vpn_status_badge(&state),
+            badge("Issue", Tone::Warning, Some("needs attention"))
+        );
+
+        state.vpn_profiles[0].local_routing_state = Some("recovering".into());
+        assert_eq!(
+            vpn_status_badge(&state),
+            badge(
+                "Reconnecting…",
+                Tone::Neutral,
+                Some("reconnecting after network change")
+            )
         );
     }
 }

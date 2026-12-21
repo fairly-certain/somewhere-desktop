@@ -84,6 +84,16 @@ impl VpnProfileItem {
     }
 
     #[must_use]
+    pub(crate) fn is_captive_portal(&self) -> bool {
+        self.is_connected() && self.local_routing_state.as_deref() == Some("captive_portal")
+    }
+
+    #[must_use]
+    pub(crate) fn is_recovering(&self) -> bool {
+        self.is_connected() && self.local_routing_state.as_deref() == Some("recovering")
+    }
+
+    #[must_use]
     pub(crate) fn needs_code(&self) -> bool {
         self.state.eq_ignore_ascii_case("needs_code")
     }
@@ -106,7 +116,7 @@ impl VpnProfileItem {
         self.is_connected()
             && (matches!(
                 self.local_routing_state.as_deref(),
-                Some("degraded" | "inactive")
+                Some("degraded" | "inactive" | "captive_portal")
             ) || self.has_empty_split_targets())
     }
 
@@ -114,6 +124,9 @@ impl VpnProfileItem {
     pub(crate) fn attention_message(&self) -> Option<String> {
         if let Some(problem) = &self.local_routing_problem {
             return Some(problem.clone());
+        }
+        if self.is_connected() && self.local_routing_state.as_deref() == Some("captive_portal") {
+            return Some("Wi-Fi captive portal detected. Sign in to Wi-Fi, then reconnect.".into());
         }
         if self.is_connected() && self.local_routing_state.as_deref() == Some("inactive") {
             return Some("Local split-DNS routing is inactive for this VPN.".into());
@@ -135,6 +148,7 @@ impl VpnProfileItem {
             Some("ready") => Some("Local split-DNS routing ready"),
             Some("proxy_only") => Some("Connected in proxy mode (local SOCKS5/HTTP proxy)"),
             Some("attaching") => Some("Attaching local split-DNS routing..."),
+            Some("recovering") => Some("Reconnecting after network change…"),
             _ => None,
         }
     }
@@ -867,6 +881,34 @@ mod tests {
         assert_eq!(
             attaching.reachability_note(),
             Some("Attaching local split-DNS routing...")
+        );
+
+        let mut recovering = connected_work();
+        recovering.local_routing_state = Some("recovering".into());
+        assert!(recovering.is_recovering());
+        assert!(!recovering.is_captive_portal());
+        assert!(!recovering.needs_attention());
+        assert_eq!(recovering.attention_message(), None);
+        assert_eq!(
+            recovering.reachability_note(),
+            Some("Reconnecting after network change…")
+        );
+
+        let mut captive = connected_work();
+        captive.local_routing_state = Some("captive_portal".into());
+        assert!(captive.is_captive_portal());
+        assert!(!captive.is_recovering());
+        assert!(captive.needs_attention());
+        assert_eq!(
+            captive.attention_message().as_deref(),
+            Some("Wi-Fi captive portal detected. Sign in to Wi-Fi, then reconnect.")
+        );
+        assert_eq!(captive.reachability_note(), None);
+
+        captive.local_routing_problem = Some("Hotel Wi-Fi intercepted DNS".into());
+        assert_eq!(
+            captive.attention_message().as_deref(),
+            Some("Hotel Wi-Fi intercepted DNS")
         );
 
         let legacy = connected_work();

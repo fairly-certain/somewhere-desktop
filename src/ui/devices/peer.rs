@@ -50,6 +50,14 @@ fn action_group(
         )
 }
 
+fn is_local_agent_rejected(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("closed connection")
+        || lower.contains("code-signature")
+        || lower.contains("unauthorized")
+        || lower.contains("permission denied")
+}
+
 /// Why Share Mouse is unavailable for this peer, or `None` when it can start.
 fn share_block_reason(state: &AppState, peer: &FederatedDevicePeer) -> Option<&'static str> {
     if state.devices.scene_preview {
@@ -61,7 +69,16 @@ fn share_block_reason(state: &AppState, peer: &FederatedDevicePeer) -> Option<&'
     if state.devices.sharing_busy {
         Some("Another request is running")
     } else if !state.devices.local_agent_running {
-        Some("Start Plugged-In Agent on this computer first")
+        if state
+            .devices
+            .local_agent_error
+            .as_deref()
+            .is_some_and(is_local_agent_rejected)
+        {
+            Some("Plugged-In Agent rejected local daemon")
+        } else {
+            Some("Start Plugged-In Agent on this computer first")
+        }
     } else if !peer.reachable {
         Some("Computer is offline")
     } else if !peer.agent_running {
@@ -455,5 +472,37 @@ mod tests {
         let ready = sample_peer(true, true, "ready");
         assert_eq!(peer_pill_label(&state, &ready, false), "Ready");
         assert_eq!(share_block_reason(&state, &ready), None);
+    }
+
+    #[test]
+    fn share_block_reason_distinguishes_rejected_daemon_from_stopped_agent() {
+        let ready = sample_peer(true, true, "ready");
+
+        for err in [
+            "plugged-in-agent closed connection without replying",
+            "peer code-signature mismatch",
+            "Unauthorized caller",
+            "Permission denied on agent socket",
+        ] {
+            let mut state = AppState::default();
+            state.devices.local_agent_running = false;
+            state.devices.local_agent_error = Some(err.into());
+            assert_eq!(
+                share_block_reason(&state, &ready),
+                Some("Plugged-In Agent rejected local daemon"),
+                "error: {err}"
+            );
+        }
+
+        for err in [None, Some("socket not found: no such file or directory")] {
+            let mut state = AppState::default();
+            state.devices.local_agent_running = false;
+            state.devices.local_agent_error = err.map(str::to_owned);
+            assert_eq!(
+                share_block_reason(&state, &ready),
+                Some("Start Plugged-In Agent on this computer first"),
+                "error: {err:?}"
+            );
+        }
     }
 }

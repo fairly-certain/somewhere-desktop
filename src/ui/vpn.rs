@@ -330,6 +330,230 @@ pub(crate) fn rules_card(state: &AppState, p: Paint) -> El {
     box_el
 }
 
+const LOCAL_CHECK_CAPABILITIES: &[&str] = &[
+    "profile_route_match",
+    "helper_v2",
+    "os_dns_precedence",
+    "native_app_dns",
+    "tls_canary",
+];
+
+fn is_relevant_check_capability(placement: &str, capability: &str) -> bool {
+    placement != "off" || LOCAL_CHECK_CAPABILITIES.contains(&capability)
+}
+
+fn human_check_step(capability: &str) -> &'static str {
+    match capability {
+        "profile_route_match" => "Profile route match",
+        "os_dns_precedence" => "OS DNS precedence",
+        "os_dns_resolution" => "DNS lookup",
+        "native_app_dns" => "Native app DNS",
+        "dns_query" => "DNS query",
+        "route_approved" => "Route approval",
+        "auth_keys" => "Sharing key permission",
+        "gateway_tag" => "Sharing node tag",
+        "tls_canary" => "HTTPS connection",
+        "helper_v2" => "Local routing helper",
+        _ => "Connection check",
+    }
+}
+
+fn check_connection_card(state: &AppState, p: Paint) -> El {
+    let live = state.is_live();
+    let setup = &state.vpn_gateway.setup;
+
+    let mut box_el = card(p)
+        .key("vpn-check-connection-card")
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Check connection")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .role("heading")
+                        .level(2),
+                )
+                .child(
+                    text("Paste a work URL or hostname to test routing through your VPN. Paths, queries and credentials are stripped before checking.")
+                        .font(p.k.ty.small)
+                        .color(p.muted())
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    TextInput::new(&setup.check_target_input)
+                        .label("Work URL or hostname")
+                        .placeholder("Paste a work URL or hostname, e.g. https://git.corp.example/...")
+                        .width(None)
+                        .disabled(!live)
+                        .on_edit(|s: &mut AppState| &mut s.vpn_gateway.setup.check_target_input)
+                        .on_submit(|s: &mut AppState, _tx: &mut Tx| {
+                            s.submit_vpn_connection_check();
+                        })
+                        .build(p.k)
+                        .key("vpn-check-target-input")
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Check")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(!live)
+                        .on_press(|s: &mut AppState| s.submit_vpn_connection_check())
+                        .build(p.k)
+                        .key("vpn-check-connection-submit"),
+                ),
+        );
+
+    if let Some(ref err) = setup.check_target_error {
+        box_el = box_el.child(
+            text(err)
+                .font(p.k.ty.small)
+                .color(p.warning_colors().fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    if let Some(ref report) = setup.verify_report {
+        let sharing_off = state.vpn_gateway.placement == "off";
+        let relevant_caps: Vec<_> = report
+            .capabilities
+            .iter()
+            .filter(|c| is_relevant_check_capability(&state.vpn_gateway.placement, &c.capability))
+            .collect();
+        let first_fail = relevant_caps.iter().copied().find(|c| c.state == "fail");
+        let native_dns = relevant_caps
+            .iter()
+            .copied()
+            .find(|c| c.capability == "native_app_dns");
+        let tls_canary = relevant_caps
+            .iter()
+            .copied()
+            .find(|c| c.capability == "tls_canary");
+        let failed = first_fail.is_some()
+            || report.local_reachability == "fail"
+            || (!sharing_off && report.setup_verdict == "fail");
+        let verified_ok = report.local_reachability == "ok"
+            || (report.local_reachability != "degraded"
+                && native_dns.is_some_and(|c| c.state == "ok")
+                && tls_canary.is_some_and(|c| c.state == "ok"));
+
+        if failed {
+            let step_detail = match first_fail {
+                Some(c) if !c.detail.is_empty() => c.detail.clone(),
+                Some(c) => format!("{} needs attention.", human_check_step(&c.capability)),
+                None => "A connection check did not pass.".into(),
+            };
+            let fix_line = first_fail
+                .and_then(|c| c.fix.as_deref())
+                .or(report.next_action.as_deref());
+            let mut detail_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
+                text(step_detail)
+                    .font(p.k.ty.small)
+                    .color(p.text())
+                    .wrap()
+                    .w_full(),
+            );
+            if let Some(fix) = fix_line {
+                detail_col = detail_col.child(
+                    text(format!("Fix: {fix}"))
+                        .font(p.k.ty.small)
+                        .color(p.muted())
+                        .wrap()
+                        .w_full(),
+                );
+            }
+            box_el = box_el.child(
+                row()
+                    .key("vpn-check-connection-verdict")
+                    .role("status")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .flex_wrap()
+                    .gap(METRICS.gap_sm)
+                    .child(status_pill("Check failed", p.warning_colors(), p))
+                    .child(detail_col),
+            );
+        } else if verified_ok {
+            let msg = match &setup.last_check_target {
+                Some(host) => format!("Connection to {host} passed."),
+                None => "Your VPN connection checks passed.".into(),
+            };
+            box_el = box_el.child(
+                row()
+                    .key("vpn-check-connection-verdict")
+                    .role("status")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .flex_wrap()
+                    .gap(METRICS.gap_sm)
+                    .child(status_pill("Connection OK", p.success_colors(), p))
+                    .child(
+                        text(msg)
+                            .font(p.k.ty.small)
+                            .color(p.text())
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        } else {
+            let reason = native_dns
+                .filter(|c| c.state != "ok" && !c.detail.is_empty())
+                .map(|c| c.detail.clone())
+                .or_else(|| {
+                    relevant_caps
+                        .iter()
+                        .copied()
+                        .find(|c| {
+                            matches!(c.state.as_str(), "warn" | "degraded" | "skip" | "skipped")
+                                && !c.detail.is_empty()
+                        })
+                        .map(|c| c.detail.clone())
+                })
+                .or_else(|| report.next_action.clone())
+                .unwrap_or_else(|| {
+                    "Connection could not be verified yet. Connect your VPN and enter a work hostname to test live DNS and HTTPS reachability."
+                        .into()
+                });
+            box_el = box_el.child(
+                row()
+                    .key("vpn-check-connection-verdict")
+                    .role("status")
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .flex_wrap()
+                    .gap(METRICS.gap_sm)
+                    .child(neutral_badge("Unverified", p))
+                    .child(
+                        text(reason)
+                            .font(p.k.ty.small)
+                            .color(p.muted())
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    }
+
+    box_el
+}
+
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
     let mut root = col().w_full().min_w(0.0).gap(METRICS.gap_md);
 
@@ -338,12 +562,16 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         root = root.child(decisions::decision_card(state, code_decision, p));
     }
 
-    // High-visibility Split-DNS drift notice with quick jump to Routing & DNS.
-    if let Some(banner) = crate::ui::vpn_gateway::drift_banner(state, p) {
+    // Only show Split-DNS drift banners when sharing is enabled or stale entries exist.
+    if (state.vpn_gateway.placement != "off" || !state.vpn_gateway.stale_domains.is_empty())
+        && let Some(banner) = crate::ui::vpn_gateway::drift_banner(state, p)
+    {
         root = root.child(banner);
     }
 
-    root = root.child(crate::ui::vpn_profiles::profiles_card(state, p));
+    root = root
+        .child(crate::ui::vpn_profiles::profiles_card(state, p))
+        .child(check_connection_card(state, p));
 
     if let Some(packs_card) = crate::ui::vpn_gateway::vpn_packs_card(state, p) {
         root = root.child(packs_card);
@@ -418,5 +646,173 @@ mod tests {
             .expect("orphaned stale domain");
         assert!(orphan.drifted);
         assert_eq!(orphan.source, "split-dns");
+    }
+
+    #[test]
+    fn drift_banner_hidden_when_sharing_off_and_no_stale_domains() {
+        use rune::{Env, Runtime};
+
+        let mut state = AppState::scene_vpn();
+        state.vpn_gateway.placement = "off".into();
+        state.vpn_gateway.stale_domains.clear();
+
+        let mut rt = Runtime::new(
+            state,
+            crate::ui::view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("vpn-split-dns-drift-banner").is_none());
+        assert!(rt.find("vpn-check-connection-card").is_some());
+    }
+
+    #[test]
+    fn check_connection_card_renders_pass_and_failure_verdicts_inline() {
+        use crate::vpn_gateway_setup::{GatewayCapabilityCheckItem, GatewayVerifyReportItem};
+        use rune::{Env, Runtime};
+
+        let mut state = AppState::scene_vpn();
+        state.vpn_gateway.setup.last_check_target = Some("git.corp.example".into());
+        state.vpn_gateway.setup.verify_report = Some(GatewayVerifyReportItem {
+            ok: true,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: None,
+            advertised_prefix: None,
+            vantage_point: None,
+            checked_at: None,
+            setup_verdict: "ok".into(),
+            local_reachability: "ok".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: Vec::new(),
+            next_action: None,
+        });
+
+        let mut rt = Runtime::new(
+            state,
+            crate::ui::view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let json = rt.a11y_json();
+        assert!(json.contains("\"Connection OK\""), "{json}");
+        assert!(json.contains("Connection to git.corp.example passed."));
+
+        rt.update(|s, _| {
+            s.vpn_gateway.setup.verify_report = Some(GatewayVerifyReportItem {
+                ok: false,
+                helper_protocol: 2,
+                helper_warning: None,
+                gateway_ip: None,
+                advertised_prefix: None,
+                vantage_point: None,
+                checked_at: None,
+                setup_verdict: "ok".into(),
+                local_reachability: "fail".into(),
+                peer_reachability: "unverified".into(),
+                capabilities: vec![GatewayCapabilityCheckItem {
+                    capability: "os_dns_resolution".into(),
+                    state: "fail".into(),
+                    detail: "DNS returned a public address instead of your VPN.".into(),
+                    fix: Some("Reconnect your VPN and try again.".into()),
+                }],
+                next_action: None,
+            });
+        });
+        rt.frame(0.0);
+        let json = rt.a11y_json();
+        assert!(json.contains("\"Check failed\""), "{json}");
+        assert!(json.contains("DNS returned a public address instead of your VPN."));
+        assert!(json.contains("Fix: Reconnect your VPN and try again."));
+    }
+
+    #[test]
+    fn check_connection_card_ignores_sharing_failures_when_off_and_marks_unverified() {
+        use crate::vpn_gateway_setup::{GatewayCapabilityCheckItem, GatewayVerifyReportItem};
+        use rune::{Env, Runtime};
+
+        let mut state = AppState::scene_vpn();
+        state.vpn_gateway.placement = "off".into();
+        state.vpn_gateway.setup.last_check_target = Some("git.corp.example".into());
+        state.vpn_gateway.setup.verify_report = Some(GatewayVerifyReportItem {
+            ok: false,
+            helper_protocol: 2,
+            helper_warning: None,
+            gateway_ip: None,
+            advertised_prefix: None,
+            vantage_point: None,
+            checked_at: None,
+            setup_verdict: "fail".into(),
+            local_reachability: "unverified".into(),
+            peer_reachability: "unverified".into(),
+            capabilities: vec![
+                GatewayCapabilityCheckItem {
+                    capability: "tailscale_oauth".into(),
+                    state: "fail".into(),
+                    detail: "Tailscale OAuth credential missing.".into(),
+                    fix: Some("Add OAuth secret.".into()),
+                },
+                GatewayCapabilityCheckItem {
+                    capability: "os_dns_precedence".into(),
+                    state: "ok".into(),
+                    detail: "Local DNS precedence OK.".into(),
+                    fix: None,
+                },
+                GatewayCapabilityCheckItem {
+                    capability: "native_app_dns".into(),
+                    state: "ok".into(),
+                    detail: "Resolved via local split DNS.".into(),
+                    fix: None,
+                },
+                GatewayCapabilityCheckItem {
+                    capability: "tls_canary".into(),
+                    state: "ok".into(),
+                    detail: "TLS handshake OK.".into(),
+                    fix: None,
+                },
+            ],
+            next_action: None,
+        });
+
+        let mut rt = Runtime::new(
+            state,
+            crate::ui::view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let json = rt.a11y_json();
+        assert!(json.contains("\"Connection OK\""), "{json}");
+        assert!(!json.contains("\"Check failed\""), "{json}");
+
+        // Unverified reachability with skipped native_app_dns must render "Unverified", NOT "Connection OK".
+        rt.update(|s, _| {
+            s.vpn_gateway.setup.verify_report = Some(GatewayVerifyReportItem {
+                ok: true,
+                helper_protocol: 2,
+                helper_warning: None,
+                gateway_ip: None,
+                advertised_prefix: None,
+                vantage_point: None,
+                checked_at: None,
+                setup_verdict: "ok".into(),
+                local_reachability: "unverified".into(),
+                peer_reachability: "unverified".into(),
+                capabilities: vec![GatewayCapabilityCheckItem {
+                    capability: "native_app_dns".into(),
+                    state: "skip".into(),
+                    detail: "Skipped because no canary host was supplied.".into(),
+                    fix: None,
+                }],
+                next_action: None,
+            });
+        });
+        rt.frame(0.0);
+        let json = rt.a11y_json();
+        assert!(json.contains("\"Unverified\""), "{json}");
+        assert!(!json.contains("\"Connection OK\""), "{json}");
+        assert!(json.contains("Skipped because no canary host was supplied."));
     }
 }
