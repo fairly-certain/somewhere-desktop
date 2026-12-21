@@ -1,15 +1,20 @@
 package dev.fairlycertain.somewhere;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,8 +23,10 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -27,7 +34,6 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.OutputStream;
-import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
@@ -38,27 +44,46 @@ import dev.pluggedin.surface.PluggedInViewerSession;
 
 /**
  * Live screen session: {@link PluggedInSurfaceView} at the display's highest refresh rate,
- * {@link PluggedInHudOverlayView} (carrier tier, {@code Relayed · Low-Bandwidth} pill, 10 Hz
- * wire / decode / present waterfall, stress presets, Flight-Recorder bundle export), signed
- * screen start / stop through {@code RemoteSomewhereController}, Wi-Fi <-> cellular rebinds,
- * and Emergency Seat Lockdown.
+ * {@link PluggedInHudOverlayView}, floating Pro Toolbar (Sound, Mic, Camera, Flip, Quality
+ * Preset, Code Keys, HUD, Emergency Seat Lockdown), Wi-Fi <-> cellular rebinds via public
+ * {@link PluggedInViewerSession#notifyNetworkChange(int, String)}, and Emergency Seat Lockdown.
  */
 public final class ScreenViewerActivity extends Activity {
     private static final long STATS_TICK_MS = 500;
+    private static final int REQ_RECORD_AUDIO = 4101;
+    private static final int REQ_CAMERA = 4102;
     private static final int GREEN = Color.rgb(34, 197, 94);
     private static final int RED = Color.rgb(239, 68, 68);
     private static final int AMBER = Color.rgb(245, 158, 11);
+    private static final int BLUE = Color.rgb(96, 165, 250);
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private SomewhereRemote remote;
     private PluggedInSurfaceView surfaceView;
     private PluggedInViewerSession session;
+    private MobileCameraCapturer cameraCapturer;
     private PluggedInHudOverlayView hud;
+    private CodeKeysBarView codeKeysBar;
     private TextView statusPill;
+    private TextView mediaNoticePill;
     private Button soundButton;
+    private Button micButton;
+    private Button cameraButton;
+    private Button flipButton;
+    private Button qualityButton;
+    private Button keysButton;
     private TextView metrics;
     private int lastSoundState = Integer.MIN_VALUE;
+    private int lastMicState = Integer.MIN_VALUE;
+    private int lastCameraState = Integer.MIN_VALUE;
+    private int lastCameraFacing = Integer.MIN_VALUE;
+    private int displayedCameraFacing = PluggedInNativeBridge.CAMERA_FACING_FRONT;
+    private int lastQualityPreset = Integer.MIN_VALUE;
+    private int permissionGeneration = 0;
+    private int pendingMicPermGen = -1;
+    private int pendingCamPermGen = -1;
+    private boolean started = false;
     private volatile String sessionId;
     private boolean ticking;
     private ConnectivityManager connectivity;
@@ -88,10 +113,10 @@ public final class ScreenViewerActivity extends Activity {
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        LinearLayout overlay = new LinearLayout(this);
-        overlay.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout topOverlay = new LinearLayout(this);
+        topOverlay.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(12 * density);
-        overlay.setPadding(pad, pad, pad, pad);
+        topOverlay.setPadding(pad, pad, pad, pad);
 
         LinearLayout pills = new LinearLayout(this);
         pills.setOrientation(LinearLayout.HORIZONTAL);
@@ -101,39 +126,133 @@ public final class ScreenViewerActivity extends Activity {
         try {
             remote = SomewhereRemote.get(this);
             if (remote.routeLabel() != null) {
-                pills.addView(pill(remote.routeLabel(), Color.rgb(96, 165, 250)));
+                pills.addView(pill(remote.routeLabel(), BLUE));
             }
         } catch (Throwable e) {
             statusPill.setText(SomewhereRemote.describe(e));
         }
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.HORIZONTAL);
-        controls.setGravity(Gravity.CENTER_VERTICAL);
-        soundButton = smallButton("Sound unavailable", v -> onSoundButtonClicked());
-        soundButton.setEnabled(false);
-        soundButton.setAlpha(0.6f);
-        controls.addView(soundButton);
-        controls.addView(smallButton("HUD", v -> hud.setVisibility(
-                hud.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE)));
-        Button lockdown = smallButton("Lockdown", v -> lockdown());
-        lockdown.setTextColor(RED);
-        controls.addView(lockdown);
-        overlay.addView(pills);
-        overlay.addView(controls);
+        topOverlay.addView(pills);
+
+        mediaNoticePill = pill("", AMBER);
+        mediaNoticePill.setVisibility(View.GONE);
+        LinearLayout.LayoutParams noticeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        noticeLp.topMargin = Math.round(4 * density);
+        topOverlay.addView(mediaNoticePill, noticeLp);
 
         metrics = new TextView(this);
         metrics.setTextColor(Color.WHITE);
-        overlay.addView(metrics);
+        topOverlay.addView(metrics);
 
         hud = new PluggedInHudOverlayView(this);
-        overlay.addView(hud, new LinearLayout.LayoutParams(Math.round(380 * density), Math.round(140 * density)));
+        topOverlay.addView(hud, new LinearLayout.LayoutParams(
+                Math.round(380 * density), Math.round(140 * density)));
 
-        root.addView(overlay, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+        root.addView(topOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START));
+
+        // Bottom floating translucent Pro Toolbar + collapsible 5-row Code Keys bar.
+        LinearLayout bottomOverlay = new LinearLayout(this);
+        bottomOverlay.setOrientation(LinearLayout.VERTICAL);
+        bottomOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
+        bottomOverlay.setPadding(pad, 0, pad, pad);
+
+        HorizontalScrollView toolbarScroll = new HorizontalScrollView(this);
+        toolbarScroll.setHorizontalScrollBarEnabled(false);
+        GradientDrawable barBg = new GradientDrawable();
+        barBg.setColor(Color.argb(195, 18, 20, 26));
+        barBg.setCornerRadius(28 * density);
+        barBg.setStroke(Math.max(1, Math.round(density)), Color.argb(55, 255, 255, 255));
+        toolbarScroll.setBackground(barBg);
+
+        LinearLayout toolbar = new LinearLayout(this);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        int barPad = Math.round(4 * density);
+        toolbar.setPadding(barPad * 2, barPad, barPad * 2, barPad);
+
+        soundButton = smallButton("Sound off", v -> onSoundButtonClicked());
+        toolbar.addView(soundButton);
+
+        micButton = smallButton("Mic off", v -> onMicButtonClicked());
+        toolbar.addView(micButton);
+
+        cameraButton = smallButton("Cam off", v -> onCameraButtonClicked());
+        toolbar.addView(cameraButton);
+
+        flipButton = smallButton("Flip", v -> onFlipButtonClicked());
+        flipButton.setContentDescription("Flip camera between front and back");
+        toolbar.addView(flipButton);
+
+        qualityButton = smallButton("Auto", v -> onQualityButtonClicked());
+        qualityButton.setContentDescription("Quality preset: Auto. Double-tap to cycle.");
+        toolbar.addView(qualityButton);
+
+        keysButton = smallButton("Keys", v -> toggleCodeKeys());
+        keysButton.setContentDescription("Show or hide programmer code keys keyboard");
+        toolbar.addView(keysButton);
+
+        Button hudButton = smallButton("HUD", v -> hud.setVisibility(
+                hud.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        hudButton.setContentDescription("Show or hide waterfall HUD");
+        toolbar.addView(hudButton);
+
+        Button lockdown = smallButton("Lockdown", v -> lockdown());
+        lockdown.setTextColor(RED);
+        lockdown.setContentDescription("Emergency Seat Lockdown. Double-tap to stop viewer and lock seat.");
+        toolbar.addView(lockdown);
+
+        toolbarScroll.addView(toolbar);
+        bottomOverlay.addView(toolbarScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        codeKeysBar = new CodeKeysBarView(this, (hid, pressed) -> {
+            if (session != null) {
+                session.sendKeyHid(hid, pressed);
+            }
+        });
+        codeKeysBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams keysLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        keysLp.topMargin = Math.round(6 * density);
+        bottomOverlay.addView(codeKeysBar, keysLp);
+
+        root.addView(bottomOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            final int left;
+            final int top;
+            final int right;
+            final int bottom;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets sys = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                left = sys.left;
+                top = sys.top;
+                right = sys.right;
+                bottom = sys.bottom;
+            } else {
+                left = getLegacyInsetLeft(insets);
+                top = getLegacyInsetTop(insets);
+                right = getLegacyInsetRight(insets);
+                bottom = getLegacyInsetBottom(insets);
+            }
+            topOverlay.setPadding(pad + left, pad + top, pad + right, pad);
+            bottomOverlay.setPadding(pad + left, 0, pad + right, pad + bottom);
+            return insets;
+        });
+
         setContentView(root);
+        root.requestApplyInsets();
 
         session = new PluggedInViewerSession(surfaceView);
-        updateSoundControl();
+        cameraCapturer = new MobileCameraCapturer(this);
+        updateAllMediaControls();
         hud.setSession(session);
         hud.setExportListener(this::exportBundle);
         String title = getIntent().getStringExtra(MainActivity.EXTRA_TITLE);
@@ -146,11 +265,24 @@ public final class ScreenViewerActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        started = true;
         registerNetworkCallback();
     }
 
     @Override
     protected void onStop() {
+        started = false;
+        permissionGeneration++;
+        pendingMicPermGen = -1;
+        pendingCamPermGen = -1;
+        if (session != null) {
+            session.setMicEnabled(false);
+            session.setCameraEnabled(false);
+        }
+        if (cameraCapturer != null) {
+            cameraCapturer.stop();
+        }
+        updateAllMediaControls();
         unregisterNetworkCallback();
         super.onStop();
     }
@@ -164,18 +296,83 @@ public final class ScreenViewerActivity extends Activity {
 
     @Override
     protected void onPause() {
+        // Disable active capture immediately on pause, while keeping `permissionGeneration`
+        // intact across a transient runtime permission dialog (actual backgrounding runs `onStop`).
         ticking = false;
         main.removeCallbacks(statsTick);
-        session.releaseAllInputs();
+        if (session != null) {
+            session.setMicEnabled(false);
+            session.setCameraEnabled(false);
+        }
+        if (cameraCapturer != null) {
+            cameraCapturer.stop();
+        }
+        if (codeKeysBar != null) {
+            codeKeysBar.releaseAllModifiers();
+        }
+        if (session != null) {
+            session.releaseAllInputs();
+        }
+        updateAllMediaControls();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        session.close();
-        surfaceView.release();
+        started = false;
+        permissionGeneration++;
+        pendingMicPermGen = -1;
+        pendingCamPermGen = -1;
+        if (session != null) {
+            session.setMicEnabled(false);
+            session.setCameraEnabled(false);
+        }
+        if (cameraCapturer != null) {
+            cameraCapturer.release();
+        }
+        if (codeKeysBar != null) {
+            codeKeysBar.releaseAllModifiers();
+        }
+        updateAllMediaControls();
+        if (session != null) {
+            session.close();
+        }
+        if (surfaceView != null) {
+            surfaceView.release();
+        }
         stopRemoteSession();
         super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean granted = grantResults != null
+                && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == REQ_RECORD_AUDIO) {
+            int pendingGen = pendingMicPermGen;
+            pendingMicPermGen = -1;
+            if (!started || isFinishing() || isDestroyed() || pendingGen != permissionGeneration) {
+                return;
+            }
+            if (granted) {
+                enableMicNow();
+            } else {
+                setMediaNotice("Microphone permission denied.");
+            }
+        } else if (requestCode == REQ_CAMERA) {
+            int pendingGen = pendingCamPermGen;
+            pendingCamPermGen = -1;
+            if (!started || isFinishing() || isDestroyed() || pendingGen != permissionGeneration) {
+                return;
+            }
+            if (granted) {
+                enableCameraNow();
+            } else {
+                setMediaNotice("Camera permission denied.");
+            }
+        }
     }
 
     @Override
@@ -190,8 +387,6 @@ public final class ScreenViewerActivity extends Activity {
         String mode = in.getStringExtra(MainActivity.EXTRA_SOURCE_MODE);
         boolean interactive = in.getBooleanExtra(MainActivity.EXTRA_INTERACTIVE, true);
 
-        // Bind the viewer's VO (control) + VI (media) endpoints; their node ids are the pins the
-        // signed 60 s seat request carries.
         PluggedInViewerSession.PreparedPinnedSession prepared = session.preparePinnedViewer();
         if (prepared == null) {
             setStatus("Could not bind viewer endpoints ("
@@ -229,10 +424,10 @@ public final class ScreenViewerActivity extends Activity {
             boolean ok = session.startPinnedViewer(prepared, started.grantJson, null, flight.getAbsolutePath());
             if (ok) {
                 setStatus("Live", GREEN);
-                updateSoundControl();
+                updateAllMediaControls();
             } else {
                 setStatus("Viewer failed to start", RED);
-                updateSoundControl();
+                updateAllMediaControls();
                 stopRemoteSession();
             }
         });
@@ -253,9 +448,23 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void lockdown() {
+        permissionGeneration++;
+        pendingMicPermGen = -1;
+        pendingCamPermGen = -1;
+        setMediaNotice(null);
+        if (session != null) {
+            session.setMicEnabled(false);
+            session.setCameraEnabled(false);
+        }
+        if (cameraCapturer != null) {
+            cameraCapturer.stop();
+        }
+        if (codeKeysBar != null) {
+            codeKeysBar.releaseAllModifiers();
+        }
         session.stop();
         sessionId = null;
-        updateSoundControl();
+        updateAllMediaControls();
         if (remote == null) {
             setStatus("Viewer stopped · lockdown unconfirmed (no host)", RED);
             return;
@@ -282,7 +491,7 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void sampleStats() {
-        updateSoundControl();
+        updateAllMediaControls();
         try {
             JSONObject stats = new JSONObject(session.getStatsJson());
             metrics.setText(String.format(Locale.ROOT, "%.0f fps · %.2f Mbps · %.1f ms RTT",
@@ -290,6 +499,14 @@ public final class ScreenViewerActivity extends Activity {
         } catch (Exception ignored) {
             // Stats JSON is best effort; the next tick retries.
         }
+    }
+
+    private void updateAllMediaControls() {
+        updateSoundControl();
+        updateMicControl();
+        updateCameraControl();
+        updateFlipControl();
+        updateQualityControl();
     }
 
     static final class SoundControl {
@@ -342,8 +559,6 @@ public final class ScreenViewerActivity extends Activity {
         if (session == null) {
             return;
         }
-        // Dispatch based on the displayed cached state rather than re-reading fresh native state
-        // so tapping Cancel while approval or timeout just landed never mutates into Mute or Retry.
         final PluggedInViewerSession active = session;
         SoundControl.dispatch(lastSoundState, new SoundControl.Target() {
             @Override
@@ -357,6 +572,161 @@ public final class ScreenViewerActivity extends Activity {
             }
         });
         updateSoundControl();
+    }
+
+    private void onMicButtonClicked() {
+        if (session == null) {
+            return;
+        }
+        // Cached-state dispatch so stale UI labels never perform the opposite action.
+        switch (lastMicState) {
+            case PluggedInNativeBridge.MIC_STATE_AWAITING_HOST:
+            case PluggedInNativeBridge.MIC_STATE_LIVE:
+                session.setMicEnabled(false);
+                setMediaNotice(null);
+                updateMicControl();
+                break;
+            case PluggedInNativeBridge.MIC_STATE_OFF:
+            case PluggedInNativeBridge.MIC_STATE_MUTED:
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    enableMicNow();
+                } else {
+                    pendingMicPermGen = permissionGeneration;
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+                }
+                break;
+            case PluggedInNativeBridge.MIC_STATE_CAPTURE_FAILED:
+            default:
+                break;
+        }
+    }
+
+    private void enableMicNow() {
+        if (session == null || !session.isRunning()) {
+            return;
+        }
+        boolean ok = session.setMicEnabled(true);
+        setMediaNotice(ok ? null : "Could not enable microphone.");
+        updateMicControl();
+    }
+
+    private void onCameraButtonClicked() {
+        if (session == null) {
+            return;
+        }
+        // Cached-state dispatch so stale UI labels never perform the opposite action.
+        switch (lastCameraState) {
+            case PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST:
+            case PluggedInNativeBridge.CAMERA_STATE_LIVE:
+                stopCameraAndDisableSession();
+                setMediaNotice(null);
+                break;
+            case PluggedInNativeBridge.CAMERA_STATE_OFF:
+            case PluggedInNativeBridge.CAMERA_STATE_MUTED:
+                if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    enableCameraNow();
+                } else {
+                    pendingCamPermGen = permissionGeneration;
+                    requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+                }
+                break;
+            case PluggedInNativeBridge.CAMERA_STATE_CAPTURE_FAILED:
+            default:
+                break;
+        }
+    }
+
+    private void enableCameraNow() {
+        if (session == null || !session.isRunning()) {
+            return;
+        }
+        boolean ok = session.setCameraEnabled(true);
+        if (!ok) {
+            cameraCapturer.stop();
+            setMediaNotice("Could not enable camera.");
+            updateCameraControl();
+            return;
+        }
+        setMediaNotice(null);
+        int facing = session.getCameraFacing();
+        displayedCameraFacing = facing;
+        cameraCapturer.start(facing, session, message ->
+                main.post(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    setMediaNotice(message);
+                    stopCameraAndDisableSession();
+                }));
+        updateCameraControl();
+        updateFlipControl();
+    }
+
+    private void stopCameraAndDisableSession() {
+        if (cameraCapturer != null) {
+            cameraCapturer.stop();
+        }
+        if (session != null) {
+            session.setCameraEnabled(false);
+        }
+        updateCameraControl();
+        updateFlipControl();
+    }
+
+    private void onFlipButtonClicked() {
+        if (session == null || !session.isRunning()) {
+            return;
+        }
+        int nativeFacing = session.getCameraFacing();
+        if (nativeFacing != displayedCameraFacing) {
+            displayedCameraFacing = nativeFacing;
+            if (cameraCapturer != null && cameraCapturer.isActive()) {
+                cameraCapturer.switchFacing(nativeFacing);
+            }
+            updateFlipControl();
+            return;
+        }
+        if (session.flipCamera()) {
+            int nextFacing = session.getCameraFacing();
+            displayedCameraFacing = nextFacing;
+            if (cameraCapturer != null && cameraCapturer.isActive()) {
+                cameraCapturer.switchFacing(nextFacing);
+            }
+            updateFlipControl();
+        }
+    }
+
+    private void onQualityButtonClicked() {
+        if (session == null || !session.isRunning()) {
+            return;
+        }
+        int next;
+        switch (lastQualityPreset) {
+            case PluggedInNativeBridge.QUALITY_PRESET_AUTO:
+                next = PluggedInNativeBridge.QUALITY_PRESET_CRISP_TEXT;
+                break;
+            case PluggedInNativeBridge.QUALITY_PRESET_CRISP_TEXT:
+                next = PluggedInNativeBridge.QUALITY_PRESET_LOW_LATENCY_MOTION;
+                break;
+            case PluggedInNativeBridge.QUALITY_PRESET_LOW_LATENCY_MOTION:
+            default:
+                next = PluggedInNativeBridge.QUALITY_PRESET_AUTO;
+                break;
+        }
+        session.setQualityPreset(next);
+        updateQualityControl();
+    }
+
+    private void toggleCodeKeys() {
+        boolean show = codeKeysBar.getVisibility() != View.VISIBLE;
+        if (!show) {
+            codeKeysBar.releaseAllModifiers();
+        }
+        codeKeysBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        keysButton.setTextColor(show ? BLUE : Color.WHITE);
+        keysButton.setContentDescription(show
+                ? "Programmer code keys keyboard shown. Double-tap to hide."
+                : "Programmer code keys keyboard hidden. Double-tap to show.");
     }
 
     private void updateSoundControl() {
@@ -392,13 +762,13 @@ public final class ScreenViewerActivity extends Activity {
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_AWAITING_HOST:
-                label = "Waiting for host · Cancel";
+                label = "Sound · Cancel";
                 description = "Waiting for host audio. Double-tap to cancel sound request.";
                 color = AMBER;
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_WAITING:
-                label = "Connecting sound · Cancel";
+                label = "Sound · Cancel";
                 description = "Connecting sound. Double-tap to cancel sound request.";
                 color = AMBER;
                 enabled = true;
@@ -410,7 +780,7 @@ public final class ScreenViewerActivity extends Activity {
                 enabled = true;
                 break;
             case PluggedInNativeBridge.SOUND_STATE_OUTPUT_FAILED:
-                label = "Audio output failed";
+                label = "Audio failed";
                 description = "Sound unavailable: audio output failed.";
                 color = RED;
                 enabled = false;
@@ -435,7 +805,7 @@ public final class ScreenViewerActivity extends Activity {
                 break;
             case PluggedInNativeBridge.SOUND_STATE_UNAVAILABLE:
             default:
-                label = "Sound unavailable";
+                label = "Sound N/A";
                 description = "Sound unavailable.";
                 color = Color.GRAY;
                 enabled = false;
@@ -448,7 +818,203 @@ public final class ScreenViewerActivity extends Activity {
         soundButton.setAlpha(enabled ? 1.0f : 0.6f);
     }
 
-    // ConnectivityManager.NetworkCallback -> PluggedInNativeBridge.notifyNetworkChange, so a
+    private void updateMicControl() {
+        if (micButton == null || session == null) {
+            return;
+        }
+        int state = session.getMicState();
+        if (state == lastMicState) {
+            return;
+        }
+        lastMicState = state;
+        final String label;
+        final String desc;
+        final int color;
+        final boolean enabled;
+        switch (state) {
+            case PluggedInNativeBridge.MIC_STATE_OFF:
+                label = "Mic off";
+                desc = "Microphone off. Double-tap to enable.";
+                color = Color.LTGRAY;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.MIC_STATE_MUTED:
+                label = "Mic muted";
+                desc = "Microphone muted. Double-tap to unmute.";
+                color = Color.LTGRAY;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.MIC_STATE_AWAITING_HOST:
+                label = "Mic · Wait";
+                desc = "Microphone waiting for host. Double-tap to turn off.";
+                color = AMBER;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.MIC_STATE_LIVE:
+                label = "Mic live";
+                desc = "Microphone live. Double-tap to turn off.";
+                color = GREEN;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.MIC_STATE_CAPTURE_FAILED:
+                label = "Mic failed";
+                desc = "Microphone capture failed. Reconnect the session to retry.";
+                color = RED;
+                enabled = false;
+                break;
+            case PluggedInNativeBridge.MIC_STATE_UNAVAILABLE:
+            default:
+                label = "Mic N/A";
+                desc = "Microphone unavailable.";
+                color = Color.GRAY;
+                enabled = false;
+                break;
+        }
+        micButton.setText(label);
+        micButton.setTextColor(color);
+        micButton.setContentDescription(desc);
+        micButton.setEnabled(enabled);
+        micButton.setAlpha(enabled ? 1.0f : 0.6f);
+    }
+
+    private void updateCameraControl() {
+        if (cameraButton == null || session == null) {
+            return;
+        }
+        int state = session.getCameraState();
+        if (state == lastCameraState) {
+            return;
+        }
+        lastCameraState = state;
+        if (state != PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST
+                && state != PluggedInNativeBridge.CAMERA_STATE_LIVE
+                && cameraCapturer != null) {
+            cameraCapturer.stop();
+        }
+        final String label;
+        final String desc;
+        final int color;
+        final boolean enabled;
+        switch (state) {
+            case PluggedInNativeBridge.CAMERA_STATE_OFF:
+                label = "Cam off";
+                desc = "Camera off. Double-tap to enable.";
+                color = Color.LTGRAY;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.CAMERA_STATE_MUTED:
+                label = "Cam muted";
+                desc = "Camera muted. Double-tap to enable.";
+                color = Color.LTGRAY;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST:
+                label = "Cam · Wait";
+                desc = "Camera waiting for host. Double-tap to turn off.";
+                color = AMBER;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.CAMERA_STATE_LIVE:
+                label = "Cam live";
+                desc = "Camera live. Double-tap to turn off.";
+                color = GREEN;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.CAMERA_STATE_CAPTURE_FAILED:
+                label = "Cam failed";
+                desc = "Camera capture failed. Reconnect the session to retry.";
+                color = RED;
+                enabled = false;
+                break;
+            case PluggedInNativeBridge.CAMERA_STATE_UNAVAILABLE:
+            default:
+                label = "Cam N/A";
+                desc = "Camera unavailable.";
+                color = Color.GRAY;
+                enabled = false;
+                break;
+        }
+        cameraButton.setText(label);
+        cameraButton.setTextColor(color);
+        cameraButton.setContentDescription(desc);
+        cameraButton.setEnabled(enabled);
+        cameraButton.setAlpha(enabled ? 1.0f : 0.6f);
+    }
+
+    private void updateFlipControl() {
+        if (flipButton == null || session == null) {
+            return;
+        }
+        boolean running = session.isRunning();
+        boolean failed = session.getCameraState() == PluggedInNativeBridge.CAMERA_STATE_CAPTURE_FAILED;
+        boolean enabled = running && !failed;
+        int nativeFacing = session.getCameraFacing();
+        if (cameraCapturer != null
+                && cameraCapturer.isActive()
+                && cameraCapturer.targetFacing() != nativeFacing) {
+            cameraCapturer.switchFacing(nativeFacing);
+        }
+        displayedCameraFacing = nativeFacing;
+        flipButton.setEnabled(enabled);
+        flipButton.setAlpha(enabled ? 1.0f : 0.6f);
+        if (nativeFacing != lastCameraFacing) {
+            lastCameraFacing = nativeFacing;
+            String name = nativeFacing == PluggedInNativeBridge.CAMERA_FACING_BACK ? "Back" : "Front";
+            flipButton.setText("Flip (" + name + ")");
+            flipButton.setContentDescription("Flip camera. Currently " + name + ". Double-tap to switch.");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetLeft(WindowInsets insets) {
+        return insets.getSystemWindowInsetLeft();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetTop(WindowInsets insets) {
+        return insets.getSystemWindowInsetTop();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetRight(WindowInsets insets) {
+        return insets.getSystemWindowInsetRight();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int getLegacyInsetBottom(WindowInsets insets) {
+        return insets.getSystemWindowInsetBottom();
+    }
+
+    private void updateQualityControl() {
+        if (qualityButton == null || session == null) {
+            return;
+        }
+        boolean running = session.isRunning();
+        int preset = session.getQualityPreset();
+        qualityButton.setEnabled(running);
+        qualityButton.setAlpha(running ? 1.0f : 0.6f);
+        if (preset == lastQualityPreset) {
+            return;
+        }
+        lastQualityPreset = preset;
+        final String label;
+        switch (preset) {
+            case PluggedInNativeBridge.QUALITY_PRESET_CRISP_TEXT:
+                label = "Crisp";
+                break;
+            case PluggedInNativeBridge.QUALITY_PRESET_LOW_LATENCY_MOTION:
+                label = "Motion";
+                break;
+            case PluggedInNativeBridge.QUALITY_PRESET_AUTO:
+            default:
+                label = "Auto";
+                break;
+        }
+        qualityButton.setText(label);
+        qualityButton.setContentDescription("Quality preset: " + label + ". Double-tap to cycle.");
+    }
+
+    // ConnectivityManager.NetworkCallback -> PluggedInViewerSession.notifyNetworkChange, so a
     // Wi-Fi <-> cellular move rebinds both the Quinn and iroh media legs at once.
 
     private void registerNetworkCallback() {
@@ -494,28 +1060,10 @@ public final class ScreenViewerActivity extends Activity {
         boolean changed = kind != lastNetworkKind || (id != null && !id.equals(lastNetworkId));
         lastNetworkKind = kind;
         lastNetworkId = id;
-        // The first callback is the current network, not a change.
-        if (first || !changed) {
+        if (first || !changed || session == null) {
             return;
         }
-        long handle = nativeHandle(session);
-        if (handle != 0L) {
-            PluggedInNativeBridge.notifyNetworkChange(handle, kind, id);
-        }
-    }
-
-    /**
-     * {@code PluggedInViewerSession} (plugged-in 3fb86fd) has no public network-change hook on
-     * Android, so read its live native handle for {@link PluggedInNativeBridge#notifyNetworkChange}.
-     */
-    private static long nativeHandle(PluggedInViewerSession session) {
-        try {
-            Field f = PluggedInViewerSession.class.getDeclaredField("nativeHandle");
-            f.setAccessible(true);
-            return f.getLong(session);
-        } catch (ReflectiveOperationException e) {
-            return 0L;
-        }
+        session.notifyNetworkChange(kind, id);
     }
 
     /** Save the SCHEMA.md flight-recorder bundle to Downloads and offer it to the share sheet. */
@@ -551,6 +1099,20 @@ public final class ScreenViewerActivity extends Activity {
         statusPill.setTextColor(color);
     }
 
+    private void setMediaNotice(String text) {
+        if (mediaNoticePill == null) {
+            return;
+        }
+        if (text == null || text.isEmpty()) {
+            mediaNoticePill.setText("");
+            mediaNoticePill.setVisibility(View.GONE);
+        } else {
+            mediaNoticePill.setText(text);
+            mediaNoticePill.setContentDescription("Media notice: " + text);
+            mediaNoticePill.setVisibility(View.VISIBLE);
+        }
+    }
+
     private TextView pill(String text, int color) {
         TextView tv = new TextView(this);
         tv.setText(text);
@@ -569,9 +1131,15 @@ public final class ScreenViewerActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
+        b.setBackgroundColor(Color.TRANSPARENT);
+        b.setTextColor(Color.WHITE);
         int minTouch = Math.round(48 * getResources().getDisplayMetrics().density);
+        int padH = Math.round(8 * getResources().getDisplayMetrics().density);
         b.setMinHeight(minTouch);
+        b.setMinimumHeight(minTouch);
         b.setMinWidth(minTouch);
+        b.setMinimumWidth(minTouch);
+        b.setPadding(padH, 0, padH, 0);
         b.setOnClickListener(onClick);
         return b;
     }

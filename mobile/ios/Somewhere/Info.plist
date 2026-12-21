@@ -37,7 +37,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Somewhere scans sw://pair QR codes to pair this device with a host.</string>
+	<string>Somewhere uses the camera to scan sw://pair QR codes and to send live camera video to the remote desktop when you enable it.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Somewhere uses the microphone to send live audio to the remote desktop when you enable it.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Somewhere connects directly to hosts on your local network for the fastest screen sessions.</string>
 	<key>UIApplicationSceneManifest</key>

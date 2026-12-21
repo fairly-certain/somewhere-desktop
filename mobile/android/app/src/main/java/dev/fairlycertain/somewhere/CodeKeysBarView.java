@@ -1,0 +1,226 @@
+package dev.fairlycertain.somewhere;
+
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Collapsible 5-row USB HID Usage Page {@code 0x07} programmer keyboard bar with sticky modifier
+ * latches ({@code Ctrl}, {@code Alt}, {@code Cmd}, {@code Shift}).
+ */
+final class CodeKeysBarView extends LinearLayout {
+    interface KeyListener {
+        void onKey(int hidUsage, boolean pressed);
+    }
+
+    private static final int HID_CTRL = 0xE0;
+    private static final int HID_SHIFT = 0xE1;
+    private static final int HID_ALT = 0xE2;
+    private static final int HID_CMD = 0xE3;
+
+    private static final int COLOR_BG_NORMAL = Color.argb(190, 28, 28, 34);
+    private static final int COLOR_BG_LATCHED = Color.rgb(59, 130, 246);
+    private static final int COLOR_STROKE_NORMAL = Color.argb(90, 255, 255, 255);
+    private static final int COLOR_STROKE_LATCHED = Color.rgb(147, 197, 253);
+
+    private static final class KeySpec {
+        final String label;
+        final String a11y;
+        final int hid;
+        final boolean shift;
+        final boolean modifier;
+
+        KeySpec(String label, int hid, String a11y, boolean shift, boolean modifier) {
+            this.label = label;
+            this.hid = hid;
+            this.a11y = a11y;
+            this.shift = shift;
+            this.modifier = modifier;
+        }
+    }
+
+    private static final KeySpec[][] ROWS = new KeySpec[][]{
+            {
+                    new KeySpec("Esc", 0x29, "Escape", false, false),
+                    new KeySpec("Tab", 0x2B, "Tab", false, false),
+                    new KeySpec("Ctrl", HID_CTRL, "Control", false, true),
+                    new KeySpec("Alt", HID_ALT, "Alt", false, true),
+                    new KeySpec("Cmd", HID_CMD, "Command", false, true),
+                    new KeySpec("Shift", HID_SHIFT, "Shift", false, true),
+                    new KeySpec("Bksp", 0x2A, "Backspace", false, false),
+                    new KeySpec("Del", 0x4C, "Delete", false, false),
+            },
+            {
+                    new KeySpec("`", 0x35, "Backtick", false, false),
+                    new KeySpec("-", 0x2D, "Minus", false, false),
+                    new KeySpec("=", 0x2E, "Equals", false, false),
+                    new KeySpec("[", 0x2F, "Left bracket", false, false),
+                    new KeySpec("]", 0x30, "Right bracket", false, false),
+                    new KeySpec("\\", 0x31, "Backslash", false, false),
+                    new KeySpec(";", 0x33, "Semicolon", false, false),
+                    new KeySpec("'", 0x34, "Apostrophe", false, false),
+            },
+            {
+                    new KeySpec("/", 0x38, "Slash", false, false),
+                    new KeySpec(".", 0x37, "Period", false, false),
+                    new KeySpec(",", 0x36, "Comma", false, false),
+                    new KeySpec("~", 0x35, "Tilde", true, false),
+                    new KeySpec("!", 0x1E, "Exclamation mark", true, false),
+                    new KeySpec("@", 0x1F, "At sign", true, false),
+                    new KeySpec("#", 0x20, "Hash", true, false),
+                    new KeySpec("$", 0x21, "Dollar sign", true, false),
+            },
+            {
+                    new KeySpec("(", 0x26, "Left parenthesis", true, false),
+                    new KeySpec(")", 0x27, "Right parenthesis", true, false),
+                    new KeySpec("{", 0x2F, "Left brace", true, false),
+                    new KeySpec("}", 0x30, "Right brace", true, false),
+                    new KeySpec("<", 0x36, "Less than", true, false),
+                    new KeySpec(">", 0x37, "Greater than", true, false),
+                    new KeySpec("|", 0x31, "Pipe", true, false),
+                    new KeySpec("_", 0x2D, "Underscore", true, false),
+            },
+            {
+                    new KeySpec("←", 0x50, "Left arrow", false, false),
+                    new KeySpec("↓", 0x51, "Down arrow", false, false),
+                    new KeySpec("↑", 0x52, "Up arrow", false, false),
+                    new KeySpec("→", 0x4F, "Right arrow", false, false),
+                    new KeySpec("Home", 0x4A, "Home", false, false),
+                    new KeySpec("End", 0x4D, "End", false, false),
+                    new KeySpec("Enter", 0x28, "Enter", false, false),
+            },
+    };
+
+    private final KeyListener listener;
+    private final Map<Integer, Boolean> latched = new LinkedHashMap<>();
+    private final Map<Integer, Button> modifierButtons = new LinkedHashMap<>();
+    private final Map<Integer, String> modifierNames = new LinkedHashMap<>();
+
+    CodeKeysBarView(Context context, KeyListener listener) {
+        super(context);
+        this.listener = listener;
+        setOrientation(VERTICAL);
+        float density = context.getResources().getDisplayMetrics().density;
+        int pad = Math.round(6 * density);
+        setPadding(pad, pad, pad, pad);
+
+        GradientDrawable panelBg = new GradientDrawable();
+        panelBg.setColor(Color.argb(215, 16, 18, 24));
+        panelBg.setCornerRadius(14 * density);
+        panelBg.setStroke(Math.max(1, Math.round(density)), Color.argb(55, 255, 255, 255));
+        setBackground(panelBg);
+
+        int gap = Math.round(4 * density);
+        int minTouch = Math.round(48 * density);
+
+        for (KeySpec[] row : ROWS) {
+            HorizontalScrollView scroller = new HorizontalScrollView(context);
+            scroller.setHorizontalScrollBarEnabled(false);
+            LinearLayout rowView = new LinearLayout(context);
+            rowView.setOrientation(HORIZONTAL);
+            rowView.setGravity(Gravity.CENTER_VERTICAL);
+
+            for (KeySpec spec : row) {
+                Button btn = new Button(context);
+                btn.setText(spec.label);
+                btn.setAllCaps(false);
+                btn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                btn.setTextColor(Color.WHITE);
+                btn.setMinWidth(minTouch);
+                btn.setMinimumWidth(minTouch);
+                btn.setMinHeight(minTouch);
+                btn.setMinimumHeight(minTouch);
+                btn.setPadding(Math.round(8 * density), 0, Math.round(8 * density), 0);
+                btn.setBackground(keyBackground(false, density));
+                btn.setContentDescription(spec.modifier ? spec.a11y + ", off" : spec.a11y);
+                btn.setOnClickListener(v -> onKeyTapped(spec));
+
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, minTouch);
+                lp.setMarginEnd(gap);
+                rowView.addView(btn, lp);
+
+                if (spec.modifier) {
+                    latched.put(spec.hid, Boolean.FALSE);
+                    modifierButtons.put(spec.hid, btn);
+                    modifierNames.put(spec.hid, spec.a11y);
+                }
+            }
+            scroller.addView(rowView);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowLp.bottomMargin = gap;
+            addView(scroller, rowLp);
+        }
+    }
+
+    private void onKeyTapped(KeySpec spec) {
+        if (spec.modifier) {
+            boolean nowLatched = !Boolean.TRUE.equals(latched.get(spec.hid));
+            latched.put(spec.hid, nowLatched);
+            updateModifierVisual(spec.hid, nowLatched);
+            if (listener != null) {
+                listener.onKey(spec.hid, nowLatched);
+            }
+            return;
+        }
+        if (listener == null) {
+            return;
+        }
+        boolean shiftWasLatched = Boolean.TRUE.equals(latched.get(HID_SHIFT));
+        boolean needsTempShift = spec.shift && !shiftWasLatched;
+        if (needsTempShift) {
+            listener.onKey(HID_SHIFT, true);
+        }
+        listener.onKey(spec.hid, true);
+        listener.onKey(spec.hid, false);
+        if (needsTempShift) {
+            listener.onKey(HID_SHIFT, false);
+        }
+        releaseAllModifiers();
+    }
+
+    /** Immediately send key-up for every latched modifier and clear latch UI state. */
+    void releaseAllModifiers() {
+        for (Map.Entry<Integer, Boolean> entry : latched.entrySet()) {
+            if (Boolean.TRUE.equals(entry.getValue())) {
+                int hid = entry.getKey();
+                entry.setValue(Boolean.FALSE);
+                updateModifierVisual(hid, false);
+                if (listener != null) {
+                    listener.onKey(hid, false);
+                }
+            }
+        }
+    }
+
+    private void updateModifierVisual(int hid, boolean isLatched) {
+        Button btn = modifierButtons.get(hid);
+        if (btn == null) {
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        btn.setBackground(keyBackground(isLatched, density));
+        String name = modifierNames.get(hid);
+        btn.setContentDescription((name != null ? name : "Modifier") + (isLatched ? ", latched" : ", off"));
+    }
+
+    private static GradientDrawable keyBackground(boolean isLatched, float density) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(isLatched ? COLOR_BG_LATCHED : COLOR_BG_NORMAL);
+        bg.setCornerRadius(8 * density);
+        bg.setStroke(
+                Math.max(1, Math.round(density)),
+                isLatched ? COLOR_STROKE_LATCHED : COLOR_STROKE_NORMAL);
+        return bg;
+    }
+}

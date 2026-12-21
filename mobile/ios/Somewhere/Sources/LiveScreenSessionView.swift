@@ -1,11 +1,14 @@
+import AVFAudio
+import AVFoundation
 import Network
 import PluggedInAppleSurface
 import SwiftUI
 
 /// Live zero-copy screen session: `PluggedInAppleSurface` video, the plugged-in Waterfall HUD
 /// (carrier tier, `Relayed · Low-Bandwidth` pill, 10 Hz encode / wire / decode / present /
-/// to-vsync waterfall, stress presets, Flight-Recorder bundle export), Wi-Fi <-> cellular rebinds,
-/// and Emergency Seat Lockdown.
+/// to-vsync waterfall, stress presets, Flight-Recorder bundle export), floating Pro Toolbar
+/// (Sound, Mic, Camera, Flip, Quality Preset, Code Keys, HUD, Emergency Seat Lockdown),
+/// Wi-Fi <-> cellular rebinds, and Emergency Seat Lockdown.
 struct LiveScreenSessionView: View {
     let target: SeatTarget
 
@@ -14,9 +17,18 @@ struct LiveScreenSessionView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var session = PluggedInViewerSession()
     @StateObject private var network = NetworkPathObserver()
+    @StateObject private var codeKeys = CodeKeysController()
+    @State private var cameraCapturer = MobileCameraCapturer()
     @State private var showHud = true
+    @State private var showCodeKeys = false
     @State private var status = "Connecting…"
     @State private var soundErrorNotice: String?
+    @State private var mediaErrorNotice: String?
+    @State private var displayedSoundState: PluggedInSoundState = .unavailable
+    @State private var displayedMicState: PluggedInMicState = .unavailable
+    @State private var displayedCameraState: PluggedInCameraState = .unavailable
+    @State private var displayedCameraFacing: PluggedInCameraFacing = .front
+    @State private var permissionGeneration: UInt64 = 0
     @State private var lockdownOutcome: LockdownOutcome?
     @State private var sessionId: String?
     @State private var bundle: URL?
@@ -38,40 +50,35 @@ struct LiveScreenSessionView: View {
                         .accessibilityValue(soundErrorNotice)
                         .accessibilityHint("Tap Sound to retry.")
                 }
+                if let mediaErrorNotice {
+                    Pill(text: mediaErrorNotice, tint: .orange)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .accessibilityLabel("Media notice")
+                        .accessibilityValue(mediaErrorNotice)
+                }
                 PluggedInWaterfallHudOverlay(session: session, isExpanded: $showHud) { json in
                     saveBundle(json)
                 }
                 .frame(maxWidth: 460, alignment: .leading)
+
+                Spacer(minLength: 0)
+
+                VStack(spacing: 8) {
+                    proToolbar
+                    if showCodeKeys {
+                        CodeKeysKeyboardBar(controller: codeKeys) { hid, pressed in
+                            session.sendKey(hidUsage: hid, pressed: pressed)
+                        }
+                        .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
             }
         }
         .navigationTitle(target.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                soundButton
-                Button {
-                    showHud.toggle()
-                } label: {
-                    Label("Waterfall", systemImage: "waveform.path.ecg")
-                }
-                Button(role: .destructive) {
-                    soundErrorNotice = nil
-                    session.stop()
-                    sessionId = nil
-                    lockdownOutcome = nil
-                    status = "Viewer stopped · lockdown pending"
-                    Task {
-                        let outcome = await model.lockdown()
-                        lockdownOutcome = outcome
-                        status = outcome.statusText
-                    }
-                } label: {
-                    Label("Emergency Seat Lockdown", systemImage: "lock.shield")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .disabled(model.lockdownBusy)
-            }
-        }
         .sheet(item: $bundle) { url in
             ShareLink(item: url) {
                 Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
@@ -79,6 +86,7 @@ struct LiveScreenSessionView: View {
             .presentationDetents([.height(160)])
         }
         .task {
+            syncDisplayedMediaStates()
             network.start { kind, interface in
                 session.notifyNetworkChange(kind, interfaceName: interface)
             }
@@ -88,10 +96,55 @@ struct LiveScreenSessionView: View {
             network.stop()
             stop()
         }
-        .onChange(of: scenePhase) { phase in session.handleScenePhase(phase) }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                // Only actual backgrounding invalidates an in-flight system permission alert;
+                // transient `.inactive` occurs while the iOS permission sheet itself is displayed.
+                if phase == .background {
+                    permissionGeneration &+= 1
+                }
+                _ = session.setMicEnabled(false)
+                _ = session.setCameraEnabled(false)
+                cameraCapturer.stop()
+                syncDisplayedMediaStates()
+                codeKeys.releaseAllModifiers { hid, pressed in
+                    session.sendKey(hidUsage: hid, pressed: pressed)
+                }
+            }
+            session.handleScenePhase(phase)
+        }
+        .onChange(of: showCodeKeys) { visible in
+            if !visible {
+                codeKeys.releaseAllModifiers { hid, pressed in
+                    session.sendKey(hidUsage: hid, pressed: pressed)
+                }
+            }
+        }
         .onChange(of: session.soundState) { state in
+            displayedSoundState = state
             if state == .receiving {
                 soundErrorNotice = nil
+            }
+        }
+        .onChange(of: session.micState) { state in
+            displayedMicState = state
+            if state == .live {
+                mediaErrorNotice = nil
+            }
+        }
+        .onChange(of: session.cameraState) { state in
+            displayedCameraState = state
+            switch state {
+            case .off, .muted, .unavailable, .captureFailed:
+                cameraCapturer.stop()
+            case .awaitingHost, .live:
+                break
+            }
+        }
+        .onChange(of: session.cameraFacing) { newFacing in
+            displayedCameraFacing = newFacing
+            if cameraCapturer.active && cameraCapturer.targetFacing != newFacing {
+                cameraCapturer.switchFacing(to: newFacing)
             }
         }
     }
@@ -104,7 +157,34 @@ struct LiveScreenSessionView: View {
     }
 
     private var soundPresentation: SoundPresentation {
-        SoundPresentation(state: session.soundState)
+        SoundPresentation(state: displayedSoundState)
+    }
+
+    private var micPresentation: MicPresentation {
+        MicPresentation(state: displayedMicState)
+    }
+
+    private var cameraPresentation: CameraPresentation {
+        CameraPresentation(state: displayedCameraState)
+    }
+
+    private var proToolbar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                soundButton
+                micButton
+                cameraButton
+                flipCameraButton
+                qualityMenu
+                keysToggleButton
+                hudToggleButton
+                lockdownButton
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
     }
 
     private var soundButton: some View {
@@ -112,9 +192,11 @@ struct LiveScreenSessionView: View {
         return Button {
             handleSoundTap()
         } label: {
-            Label(presentation.buttonTitle, systemImage: presentation.systemImage)
-                .foregroundStyle(presentation.isInteractive ? presentation.tint : .secondary)
-                .frame(minWidth: 44, minHeight: 44)
+            toolbarItemLabel(
+                title: "Sound",
+                systemImage: presentation.systemImage,
+                tint: presentation.isInteractive ? presentation.tint : .secondary
+            )
         }
         .disabled(!presentation.isInteractive)
         .accessibilityLabel("Sound")
@@ -123,7 +205,160 @@ struct LiveScreenSessionView: View {
                 ?? presentation.accessibilityValue
         )
         .accessibilityHint(presentation.accessibilityHint)
-        .animation(reduceMotion ? nil : .default, value: session.soundState)
+        .animation(reduceMotion ? nil : .default, value: displayedSoundState)
+    }
+
+    private var micButton: some View {
+        let presentation = micPresentation
+        return Button {
+            handleMicTap()
+        } label: {
+            toolbarItemLabel(
+                title: presentation.title,
+                systemImage: presentation.systemImage,
+                tint: presentation.isInteractive ? presentation.tint : .secondary
+            )
+        }
+        .disabled(!presentation.isInteractive)
+        .accessibilityLabel(presentation.accessibilityLabel)
+        .accessibilityValue(presentation.accessibilityValue)
+        .accessibilityHint(presentation.accessibilityHint)
+        .animation(reduceMotion ? nil : .default, value: displayedMicState)
+    }
+
+    private var cameraButton: some View {
+        let presentation = cameraPresentation
+        return Button {
+            handleCameraTap()
+        } label: {
+            toolbarItemLabel(
+                title: presentation.title,
+                systemImage: presentation.systemImage,
+                tint: presentation.isInteractive ? presentation.tint : .secondary
+            )
+        }
+        .disabled(!presentation.isInteractive)
+        .accessibilityLabel(presentation.accessibilityLabel)
+        .accessibilityValue(presentation.accessibilityValue)
+        .accessibilityHint(presentation.accessibilityHint)
+        .animation(reduceMotion ? nil : .default, value: displayedCameraState)
+    }
+
+    private var flipCameraButton: some View {
+        let facingText = displayedCameraFacing == .back ? "Back" : "Front"
+        let enabled = session.isRunning && displayedCameraState != .captureFailed
+        return Button {
+            handleFlipCameraTap()
+        } label: {
+            toolbarItemLabel(
+                title: "Flip",
+                systemImage: "arrow.triangle.2.circlepath.camera",
+                tint: enabled ? .white : .secondary
+            )
+        }
+        .disabled(!enabled)
+        .accessibilityLabel("Flip camera")
+        .accessibilityValue(facingText)
+        .accessibilityHint("Double-tap to switch between front and back camera.")
+    }
+
+    private var qualityMenu: some View {
+        let preset = session.qualityPreset
+        return Menu {
+            ForEach(PluggedInQualityPreset.allCases, id: \.rawValue) { option in
+                Button {
+                    _ = session.setQualityPreset(option)
+                } label: {
+                    if option == preset {
+                        Label(shortQualityLabel(option), systemImage: "checkmark")
+                    } else {
+                        Text(shortQualityLabel(option))
+                    }
+                }
+            }
+        } label: {
+            toolbarItemLabel(
+                title: shortQualityLabel(preset),
+                systemImage: "slider.horizontal.3",
+                tint: session.isRunning ? .white : .secondary
+            )
+        }
+        .disabled(!session.isRunning)
+        .accessibilityLabel("Quality preset")
+        .accessibilityValue(preset.label)
+        .accessibilityHint("Double-tap to choose Auto, Crisp, or Motion.")
+    }
+
+    private var keysToggleButton: some View {
+        Button {
+            if reduceMotion {
+                showCodeKeys.toggle()
+            } else {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showCodeKeys.toggle()
+                }
+            }
+        } label: {
+            toolbarItemLabel(
+                title: "Keys",
+                systemImage: "keyboard",
+                tint: showCodeKeys ? .accentColor : .white
+            )
+        }
+        .accessibilityLabel("Code keys keyboard")
+        .accessibilityValue(showCodeKeys ? "Shown" : "Hidden")
+        .accessibilityHint("Double-tap to show or hide programmer keys.")
+    }
+
+    private var hudToggleButton: some View {
+        Button {
+            showHud.toggle()
+        } label: {
+            toolbarItemLabel(
+                title: "HUD",
+                systemImage: "waveform.path.ecg",
+                tint: showHud ? .accentColor : .white
+            )
+        }
+        .accessibilityLabel("Waterfall HUD")
+        .accessibilityValue(showHud ? "Shown" : "Hidden")
+    }
+
+    private var lockdownButton: some View {
+        Button(role: .destructive) {
+            triggerLockdown()
+        } label: {
+            Label("Emergency Seat Lockdown", systemImage: "lock.shield")
+                .labelStyle(.iconOnly)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.red)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .disabled(model.lockdownBusy)
+        .accessibilityLabel("Emergency Seat Lockdown")
+        .accessibilityHint("Double-tap to stop the viewer and lock down the remote seat.")
+    }
+
+    private func toolbarItemLabel(title: String, systemImage: String, tint: Color) -> some View {
+        VStack(spacing: 2) {
+            Image(systemName: systemImage)
+                .font(.callout.weight(.semibold))
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func shortQualityLabel(_ preset: PluggedInQualityPreset) -> String {
+        switch preset {
+        case .auto: return "Auto"
+        case .crispText: return "Crisp"
+        case .lowLatencyMotion: return "Motion"
+        }
     }
 
     private var statusBar: some View {
@@ -156,7 +391,7 @@ struct LiveScreenSessionView: View {
             }
         }
         .animation(reduceMotion ? nil : .default, value: status)
-        .animation(reduceMotion ? nil : .default, value: session.soundState)
+        .animation(reduceMotion ? nil : .default, value: displayedSoundState)
     }
 
     private var metricsText: some View {
@@ -164,6 +399,13 @@ struct LiveScreenSessionView: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(.white.opacity(0.85))
             .lineLimit(1)
+    }
+
+    private func syncDisplayedMediaStates() {
+        displayedSoundState = session.soundState
+        displayedMicState = session.micState
+        displayedCameraState = session.cameraState
+        displayedCameraFacing = session.cameraFacing
     }
 
     private func audioSessionNoticeIfPresent() -> String? {
@@ -176,7 +418,7 @@ struct LiveScreenSessionView: View {
     }
 
     private func handleSoundTap() {
-        switch session.soundState {
+        switch displayedSoundState {
         case .off, .muted, .timedOut:
             let ok = session.setAudioMuted(false)
             if ok {
@@ -194,11 +436,154 @@ struct LiveScreenSessionView: View {
         case .unavailable, .outputFailed, .captureFailed, .interrupted, .stopped:
             break
         }
+        displayedSoundState = session.soundState
+    }
+
+    private func handleMicTap() {
+        switch displayedMicState {
+        case .awaitingHost, .live:
+            _ = session.setMicEnabled(false)
+            displayedMicState = session.micState
+        case .off, .muted:
+            let gen = permissionGeneration
+            Task { @MainActor in
+                let granted = await requestMicrophonePermission()
+                guard gen == permissionGeneration, scenePhase != .background else { return }
+                guard granted else {
+                    mediaErrorNotice = "Microphone permission denied. Enable it in Settings."
+                    return
+                }
+                guard session.isRunning else { return }
+                let ok = session.setMicEnabled(true)
+                displayedMicState = session.micState
+                mediaErrorNotice = ok ? nil : (audioSessionNoticeIfPresent() ?? "Could not enable microphone.")
+            }
+        case .unavailable, .captureFailed:
+            break
+        }
+    }
+
+    private func handleCameraTap() {
+        switch displayedCameraState {
+        case .awaitingHost, .live:
+            stopCameraCapture(disableSession: true)
+        case .off, .muted:
+            let gen = permissionGeneration
+            Task { @MainActor in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard gen == permissionGeneration, scenePhase != .background else { return }
+                guard granted else {
+                    mediaErrorNotice = "Camera permission denied. Enable it in Settings."
+                    return
+                }
+                guard session.isRunning else { return }
+                let ok = session.setCameraEnabled(true)
+                displayedCameraState = session.cameraState
+                guard ok else {
+                    cameraCapturer.stop()
+                    mediaErrorNotice = "Could not enable camera."
+                    return
+                }
+                mediaErrorNotice = nil
+                let initialFacing = session.cameraFacing
+                displayedCameraFacing = initialFacing
+                cameraCapturer.start(
+                    facing: initialFacing,
+                    onFrame: { frame in
+                        guard frame.generation == cameraCapturer.currentGeneration else { return }
+                        frame.y.withUnsafeBytes { yRaw in
+                            frame.uv.withUnsafeBytes { uvRaw in
+                                guard let yPtr = yRaw.bindMemory(to: UInt8.self).baseAddress,
+                                      let uvPtr = uvRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                                _ = session.pushCameraNv12(
+                                    y: yPtr,
+                                    yLen: frame.y.count,
+                                    uv: uvPtr,
+                                    uvLen: frame.uv.count,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    yStride: frame.yStride,
+                                    uvStride: frame.uvStride,
+                                    facing: frame.facing,
+                                    rotationDeg: frame.rotationDeg,
+                                    captureTsUs: frame.captureTsUs
+                                )
+                            }
+                        }
+                    },
+                    onError: { message in
+                        mediaErrorNotice = message
+                        stopCameraCapture(disableSession: true)
+                    }
+                )
+            }
+        case .unavailable, .captureFailed:
+            break
+        }
+    }
+
+    private func handleFlipCameraTap() {
+        guard session.isRunning else { return }
+        if displayedCameraFacing != session.cameraFacing {
+            let authoritative = session.cameraFacing
+            displayedCameraFacing = authoritative
+            if cameraCapturer.active {
+                cameraCapturer.switchFacing(to: authoritative)
+            }
+            return
+        }
+        if session.flipCamera() {
+            let nextFacing = session.cameraFacing
+            displayedCameraFacing = nextFacing
+            if cameraCapturer.active {
+                cameraCapturer.switchFacing(to: nextFacing)
+            }
+        }
+    }
+
+    private func stopCameraCapture(disableSession: Bool) {
+        cameraCapturer.stop()
+        if disableSession {
+            _ = session.setCameraEnabled(false)
+            displayedCameraState = session.cameraState
+        }
+    }
+
+    private func requestMicrophonePermission() async -> Bool {
+        if #available(iOS 17.0, *) {
+            return await AVAudioApplication.requestRecordPermission()
+        } else {
+            return await withCheckedContinuation { continuation in
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+        }
+    }
+
+    private func triggerLockdown() {
+        permissionGeneration &+= 1
+        soundErrorNotice = nil
+        mediaErrorNotice = nil
+        _ = session.setMicEnabled(false)
+        _ = session.setCameraEnabled(false)
+        cameraCapturer.stop()
+        codeKeys.releaseAllModifiers { hid, pressed in
+            session.sendKey(hidUsage: hid, pressed: pressed)
+        }
+        session.stop()
+        syncDisplayedMediaStates()
+        sessionId = nil
+        lockdownOutcome = nil
+        status = "Viewer stopped · lockdown pending"
+        Task {
+            let outcome = await model.lockdown()
+            lockdownOutcome = outcome
+            status = outcome.statusText
+        }
     }
 
     private func start() async {
-        // Bind the viewer's VO (control) + VI (media) endpoints; their node ids are the pins the
-        // signed seat request carries.
         guard let ready = session.preparePinnedViewer() else {
             status = "Could not bind viewer endpoints"
             return
@@ -213,6 +598,7 @@ struct LiveScreenSessionView: View {
             let flight = FileManager.default.temporaryDirectory.appendingPathComponent("somewhere-flight.bin").path
             if session.startPinnedViewer(grantJson: started.grantJson, flightPath: flight) {
                 status = "Live"
+                syncDisplayedMediaStates()
             } else {
                 status = "Viewer failed to start"
                 await model.stopScreen(sessionId: started.sessionId)
@@ -225,8 +611,17 @@ struct LiveScreenSessionView: View {
     }
 
     private func stop() {
+        permissionGeneration &+= 1
         soundErrorNotice = nil
+        mediaErrorNotice = nil
+        _ = session.setMicEnabled(false)
+        _ = session.setCameraEnabled(false)
+        cameraCapturer.stop()
+        codeKeys.releaseAllModifiers { hid, pressed in
+            session.sendKey(hidUsage: hid, pressed: pressed)
+        }
         session.stop()
+        syncDisplayedMediaStates()
         if let id = sessionId {
             sessionId = nil
             Task { await model.stopScreen(sessionId: id) }
@@ -276,7 +671,6 @@ final class NetworkPathObserver: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer { self.last = (kind, interface) }
-                // The first callback is the current path, not a change.
                 guard let last = self.last, last.0 != kind || last.1 != interface else { return }
                 onChange(kind, interface)
             }
@@ -294,7 +688,6 @@ final class NetworkPathObserver: ObservableObject {
 
 private struct SoundPresentation: Equatable {
     let pillText: String
-    let buttonTitle: String
     let systemImage: String
     let tint: Color
     let isInteractive: Bool
@@ -305,7 +698,6 @@ private struct SoundPresentation: Equatable {
         switch state {
         case .off:
             pillText = "Sound off"
-            buttonTitle = "Turn sound on"
             systemImage = "speaker.slash.fill"
             tint = .gray
             isInteractive = true
@@ -313,7 +705,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = "Double-tap to turn sound on."
         case .muted:
             pillText = "Sound muted"
-            buttonTitle = "Turn sound on"
             systemImage = "speaker.slash.fill"
             tint = .gray
             isInteractive = true
@@ -321,7 +712,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = "Double-tap to turn sound on."
         case .timedOut:
             pillText = "Sound timed out"
-            buttonTitle = "Retry sound"
             systemImage = "speaker.slash.fill"
             tint = .orange
             isInteractive = true
@@ -329,7 +719,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = "Double-tap to retry turning sound on."
         case .awaitingHost:
             pillText = "Waiting for host"
-            buttonTitle = "Cancel sound"
             systemImage = "xmark.circle"
             tint = .orange
             isInteractive = true
@@ -337,7 +726,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = "Double-tap to cancel sound request."
         case .waiting:
             pillText = "Connecting sound"
-            buttonTitle = "Cancel sound"
             systemImage = "xmark.circle"
             tint = .orange
             isInteractive = true
@@ -345,7 +733,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = "Double-tap to cancel sound request."
         case .receiving:
             pillText = "Sound live"
-            buttonTitle = "Mute sound"
             systemImage = "speaker.wave.2.fill"
             tint = .green
             isInteractive = true
@@ -353,7 +740,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = "Double-tap to mute sound."
         case .unavailable:
             pillText = "Sound unavailable"
-            buttonTitle = "Sound unavailable"
             systemImage = "speaker.slash"
             tint = .gray
             isInteractive = false
@@ -361,7 +747,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = ""
         case .outputFailed:
             pillText = "Audio output failed"
-            buttonTitle = "Audio output failed"
             systemImage = "speaker.slash"
             tint = .red
             isInteractive = false
@@ -369,7 +754,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = ""
         case .captureFailed:
             pillText = "Host audio failed"
-            buttonTitle = "Host audio failed"
             systemImage = "speaker.slash"
             tint = .red
             isInteractive = false
@@ -377,7 +761,6 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = ""
         case .interrupted:
             pillText = "Sound interrupted"
-            buttonTitle = "Sound interrupted"
             systemImage = "speaker.slash"
             tint = .orange
             isInteractive = false
@@ -385,11 +768,136 @@ private struct SoundPresentation: Equatable {
             accessibilityHint = ""
         case .stopped:
             pillText = "Sound stopped"
-            buttonTitle = "Sound stopped"
             systemImage = "speaker.slash"
             tint = .gray
             isInteractive = false
             accessibilityValue = "Stopped"
+            accessibilityHint = ""
+        }
+    }
+}
+
+private struct MicPresentation: Equatable {
+    let title: String
+    let systemImage: String
+    let tint: Color
+    let isInteractive: Bool
+    let accessibilityLabel: String
+    let accessibilityValue: String
+    let accessibilityHint: String
+
+    init(state: PluggedInMicState) {
+        switch state {
+        case .off:
+            title = "Mic"
+            systemImage = "mic.slash"
+            tint = .gray
+            isInteractive = true
+            accessibilityLabel = "Microphone"
+            accessibilityValue = "Off"
+            accessibilityHint = "Double-tap to turn microphone on."
+        case .muted:
+            title = "Mic"
+            systemImage = "mic.slash.fill"
+            tint = .gray
+            isInteractive = true
+            accessibilityLabel = "Microphone"
+            accessibilityValue = "Muted"
+            accessibilityHint = "Double-tap to unmute microphone."
+        case .awaitingHost:
+            title = "Mic"
+            systemImage = "mic.badge.plus"
+            tint = .orange
+            isInteractive = true
+            accessibilityLabel = "Microphone"
+            accessibilityValue = "Waiting for host"
+            accessibilityHint = "Double-tap to turn microphone off."
+        case .live:
+            title = "Mic"
+            systemImage = "mic.fill"
+            tint = .green
+            isInteractive = true
+            accessibilityLabel = "Microphone"
+            accessibilityValue = "Live"
+            accessibilityHint = "Double-tap to turn microphone off."
+        case .captureFailed:
+            title = "Mic failed"
+            systemImage = "mic.slash"
+            tint = .red
+            isInteractive = false
+            accessibilityLabel = "Microphone capture failed. Reconnect the session to retry."
+            accessibilityValue = ""
+            accessibilityHint = ""
+        case .unavailable:
+            title = "Mic"
+            systemImage = "mic.slash"
+            tint = .gray
+            isInteractive = false
+            accessibilityLabel = "Microphone"
+            accessibilityValue = "Unavailable"
+            accessibilityHint = ""
+        }
+    }
+}
+
+private struct CameraPresentation: Equatable {
+    let title: String
+    let systemImage: String
+    let tint: Color
+    let isInteractive: Bool
+    let accessibilityLabel: String
+    let accessibilityValue: String
+    let accessibilityHint: String
+
+    init(state: PluggedInCameraState) {
+        switch state {
+        case .off:
+            title = "Camera"
+            systemImage = "video.slash"
+            tint = .gray
+            isInteractive = true
+            accessibilityLabel = "Camera"
+            accessibilityValue = "Off"
+            accessibilityHint = "Double-tap to turn camera on."
+        case .muted:
+            title = "Camera"
+            systemImage = "video.slash.fill"
+            tint = .gray
+            isInteractive = true
+            accessibilityLabel = "Camera"
+            accessibilityValue = "Muted"
+            accessibilityHint = "Double-tap to turn camera on."
+        case .awaitingHost:
+            title = "Camera"
+            systemImage = "video.badge.ellipsis"
+            tint = .orange
+            isInteractive = true
+            accessibilityLabel = "Camera"
+            accessibilityValue = "Waiting for host"
+            accessibilityHint = "Double-tap to turn camera off."
+        case .live:
+            title = "Camera"
+            systemImage = "video.fill"
+            tint = .green
+            isInteractive = true
+            accessibilityLabel = "Camera"
+            accessibilityValue = "Live"
+            accessibilityHint = "Double-tap to turn camera off."
+        case .captureFailed:
+            title = "Cam failed"
+            systemImage = "video.slash"
+            tint = .red
+            isInteractive = false
+            accessibilityLabel = "Camera capture failed. Reconnect the session to retry."
+            accessibilityValue = ""
+            accessibilityHint = ""
+        case .unavailable:
+            title = "Camera"
+            systemImage = "video.slash"
+            tint = .gray
+            isInteractive = false
+            accessibilityLabel = "Camera"
+            accessibilityValue = "Unavailable"
             accessibilityHint = ""
         }
     }
