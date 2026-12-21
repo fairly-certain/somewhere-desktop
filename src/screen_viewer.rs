@@ -25,6 +25,8 @@ mod mac_tap;
 mod notices;
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
+#[cfg(any(test, feature = "plugged-in-live"))]
+pub(crate) mod push_errors;
 pub(crate) mod receiver;
 #[cfg(feature = "plugged-in-live")]
 mod recovery;
@@ -125,6 +127,11 @@ pub(crate) struct ScreenViewerState {
     pub(crate) telemetry_digest: Option<TelemetryDigest>,
     pub(crate) waiting_hint: Option<String>,
     pub(crate) error: Option<String>,
+    /// Tracks the `(seq, message)` decode-error banner currently owned by the active viewer
+    /// attempt so visibility promotion never erases an active decode warning and state
+    /// reconciliation is idempotent for already-applied notices without overwriting newer errors.
+    #[cfg(any(test, feature = "plugged-in-live"))]
+    pub(crate) displayed_decode_error: Option<(u64, String)>,
     /// Last measured logical canvas dimensions (`[width, height]`) for cursor overlay mapping.
     pub(crate) viewport_size: [f32; 2],
     /// When true (and viewing in `Section::Devices`), hides the translucent sidebar and requests
@@ -192,6 +199,8 @@ impl Default for ScreenViewerState {
             telemetry_digest: None,
             waiting_hint: None,
             error: None,
+            #[cfg(any(test, feature = "plugged-in-live"))]
+            displayed_decode_error: None,
             viewport_size: [0.0, 0.0],
             focus_view: false,
             swallowed_shortcut_key: None,
@@ -356,6 +365,7 @@ impl ScreenViewerState {
         #[cfg(any(test, feature = "plugged-in-live"))]
         {
             self.telemetry_digest = None;
+            self.displayed_decode_error = None;
         }
         self.waiting_hint = None;
         self.error = None;
@@ -408,6 +418,7 @@ impl ScreenViewerState {
         #[cfg(any(test, feature = "plugged-in-live"))]
         {
             self.telemetry_digest = None;
+            self.displayed_decode_error = None;
         }
         self.waiting_hint = None;
         self.error = None;

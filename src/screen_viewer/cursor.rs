@@ -66,6 +66,15 @@ impl ScreenViewerState {
         })
     }
 
+    /// Coarse view-rebuild key for cursor rendering: changes only when the native canvas cursor,
+    /// overlay mount state, or mounted overlay shape actually changes.
+    #[must_use]
+    pub(crate) fn viewer_cursor_render_key(&self) -> (ViewerCursorDecision, Option<CursorShape>) {
+        let decision = self.viewer_cursor_decision();
+        let overlay_shape = decision.mount_remote_overlay.then_some(self.cursor_shape);
+        (decision, overlay_shape)
+    }
+
     /// Returns `true` when `devices-screen-cursor` should be mounted in the view tree.
     #[must_use]
     pub(crate) fn cursor_overlay_mounted(&self) -> bool {

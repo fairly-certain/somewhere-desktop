@@ -8,16 +8,23 @@ use std::time::Instant;
 use arc_swap::ArcSwapOption;
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::{VideoFrame, now_monotonic_us};
-use plugged_in_protocol::CarrierTier;
 use plugged_in_session::{
     CursorUpdate, FramePresentation, PinnedViewerHandle, ScreenShareHost, SessionFlightRecorder,
-    SessionLinkStatus, SessionStats, SessionTransportKind,
+    SessionStats, SessionTransportKind,
 };
 use rune::{AppHandle, NativeSurface};
 
-use crate::link_hud::{LinkRoute, WaterfallSample, wall_clock_ms};
-use crate::screen_viewer::ScreenViewerPhase;
+use crate::link_hud::LinkRoute;
 use crate::state::AppState;
+
+#[path = "screen_viewer/host_stats.rs"]
+mod host_stats;
+#[cfg(test)]
+use crate::screen_viewer::ScreenViewerPhase;
+#[cfg(test)]
+use host_stats::stats_indicate_media_progress;
+#[cfg(test)]
+use plugged_in_session::SessionLinkStatus;
 
 pub(super) struct SomewhereScreenHost {
     /// Session flight recorder fed one 10 Hz waterfall snapshot per stats tick.
@@ -42,8 +49,45 @@ pub(super) struct SomewhereScreenHost {
     pub(super) latest_rtt_bits: AtomicU64,
     /// Submit-to-GPU-completion duration (µs) of the last validated presented frame (`0` before first).
     pub(super) last_present_us: AtomicU64,
-    /// Ensures GPU presentation or decode errors surface once without flooding UI updates.
-    pub(super) presentation_error_reported: AtomicBool,
+    /// Latest desired `(seq, message)` decode-error banner, updated under `attempt.receiver()` and
+    /// reconciled idempotently onto `ScreenViewerState` on the UI thread.
+    pub(super) desired_decode_error: Arc<Mutex<Option<(u64, String)>>>,
+}
+
+fn reconcile_decode_error_banner(
+    state: &mut AppState,
+    owner: &Arc<crate::screen_viewer::attempt::Attempt>,
+    desired: &Mutex<Option<(u64, String)>>,
+) -> bool {
+    let latest = desired
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let sv = &mut state.devices.screen_viewer;
+    if !sv.owns(owner) {
+        return false;
+    }
+    match latest {
+        Some((seq, msg)) => {
+            if sv
+                .displayed_decode_error
+                .as_ref()
+                .is_some_and(|(cur_seq, _)| *cur_seq == seq)
+            {
+                return false;
+            }
+            let changed = sv.error.as_deref() != Some(msg.as_str());
+            sv.displayed_decode_error = Some((seq, msg.clone()));
+            sv.error = Some(msg);
+            changed
+        }
+        None => {
+            let Some((_, prev)) = sv.displayed_decode_error.take() else {
+                return false;
+            };
+            state.clear_matching_screen_viewer_error(owner, &prev)
+        }
+    }
 }
 
 impl SomewhereScreenHost {
@@ -67,9 +111,86 @@ impl SomewhereScreenHost {
     }
 
     pub(super) fn confirm_presented(&self, frame_id: u32, drawn: Instant, completed: Instant) {
-        self.record_render(frame_id, |frames| {
+        let _ = self.record_render(frame_id, |frames| {
             frames.complete_with_epoch(frame_id, drawn, completed)
         });
+    }
+
+    fn take_cleared_decode_error_locked(
+        &self,
+        receiver: &mut crate::screen_viewer::receiver::Receiver,
+        presented: crate::screen_viewer::presentation::PresentedFrame,
+    ) -> bool {
+        let current_epoch = self.attempt.current_recovery_epoch();
+        if presented.epoch != current_epoch {
+            return false;
+        }
+        let Some(notice) = receiver.decode_error_notice.as_ref() else {
+            return false;
+        };
+        let clears = presented.epoch > notice.epoch
+            || (presented.epoch == notice.epoch && presented.seq > notice.after_seq);
+        if !clears {
+            return false;
+        }
+        receiver.decode_error_notice = None;
+        *self
+            .desired_decode_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        true
+    }
+
+    fn finish_presented_locked(
+        &self,
+        frame_id: u32,
+        presented: crate::screen_viewer::presentation::PresentedFrame,
+    ) -> (u64, u64, bool) {
+        let current_epoch = self.attempt.current_recovery_epoch();
+        let valid_epoch = presented.epoch == current_epoch;
+        let promoted = self
+            .attempt
+            .present_for_epoch(frame_id, presented.at_us, presented.epoch);
+        let was_occluded = valid_epoch && self.attempt.set_occluded(false);
+        if valid_epoch && self.attempt.has_submitted() {
+            self.last_present_us
+                .store(presented.present_us, Ordering::Relaxed);
+        }
+        (presented.at_us, presented.epoch, promoted || was_occluded)
+    }
+
+    fn notify_render_outcome(
+        &self,
+        frame_id: u32,
+        outcome: Option<(u64, u64, bool)>,
+        cleared_decode_error: bool,
+    ) -> Option<u64> {
+        if cleared_decode_error {
+            let owner = Arc::clone(&self.attempt);
+            let desired = Arc::clone(&self.desired_decode_error);
+            self.app
+                .update_if(move |s, _tx| reconcile_decode_error_banner(s, &owner, &desired));
+        }
+        let (at_us, frame_epoch, notify_visible) = outcome?;
+        self.reconcile_idle_cursor_if_due(at_us);
+        if let Some(viewer) = self.viewer.load().as_deref() {
+            viewer.frame_presented(frame_id, at_us);
+        }
+        if notify_visible {
+            let owner = Arc::clone(&self.attempt);
+            self.app.update(move |s, _tx| {
+                s.mark_screen_viewer_visible_frame_presented_for_epoch(&owner, frame_epoch);
+            });
+        }
+        Some(at_us)
+    }
+
+    fn clear_matching_push_error(&self, cleared_push_error: Option<String>) {
+        if let Some(expected) = cleared_push_error {
+            let owner = Arc::clone(&self.attempt);
+            self.app
+                .update_if(move |s, _tx| s.clear_matching_screen_viewer_error(&owner, &expected));
+        }
     }
 
     fn record_render(
@@ -78,53 +199,24 @@ impl SomewhereScreenHost {
         update: impl FnOnce(
             &mut crate::screen_viewer::presentation::Presentations,
         ) -> Option<crate::screen_viewer::presentation::PresentedFrame>,
-    ) {
-        let (at_us, frame_epoch, notify_visible) = {
+    ) -> Option<u64> {
+        let (outcome, cleared_decode_error) = {
             let mut receiver = self.attempt.receiver();
             if self.intentional_shutdown.load(Ordering::Acquire) || self.attempt.cancelled() {
-                return;
+                return None;
             }
-            let Some(presented) = update(&mut receiver.frames) else {
-                return;
-            };
-            let current_epoch = self.attempt.current_recovery_epoch();
-            let valid_epoch = presented.epoch == current_epoch;
-            let promoted =
-                self.attempt
-                    .present_for_epoch(frame_id, presented.at_us, presented.epoch);
-            let was_occluded = valid_epoch && self.attempt.set_occluded(false);
-            if valid_epoch && self.attempt.has_submitted() {
-                self.last_present_us
-                    .store(presented.present_us, Ordering::Relaxed);
-            }
-            (presented.at_us, presented.epoch, promoted || was_occluded)
+            let presented = update(&mut receiver.frames)?;
+            let cleared_decode_error =
+                self.take_cleared_decode_error_locked(&mut receiver, presented);
+            let outcome = self.finish_presented_locked(frame_id, presented);
+            (Some(outcome), cleared_decode_error)
         };
-        self.presentation_error_reported
-            .store(false, Ordering::Release);
-        if let Some(viewer) = self.viewer.load().as_deref() {
-            viewer.frame_presented(frame_id, at_us);
-        }
-        self.reconcile_idle_cursor_if_due(at_us);
-        if !notify_visible {
-            return;
-        }
-        let owner = Arc::clone(&self.attempt);
-        self.app.update(move |s, _tx| {
-            s.mark_screen_viewer_visible_frame_presented_for_epoch(&owner, frame_epoch);
-        });
+        self.notify_render_outcome(frame_id, outcome, cleared_decode_error)
     }
-}
-
-fn stats_indicate_media_progress(stats: &SessionStats) -> bool {
-    stats.frames_rendered > 0
 }
 
 impl ScreenShareHost for SomewhereScreenHost {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
-        let mut bridge = self
-            .bridge
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return FramePresentation::default();
         }
@@ -145,29 +237,56 @@ impl ScreenShareHost for SomewhereScreenHost {
                 clippy::disallowed_methods,
                 reason = "compare with Rune FrameTiming::submitted_at"
             )]
+            let submitted_at = Instant::now();
+            (submitted_at, start_us, frame_epoch)
+        });
+        // Register before acquiring `bridge` or waking Rune so early completions match without
+        // nesting `attempt.receiver()` inside `bridge.lock()`.
+        if let Some((submitted_at, start_us, frame_epoch)) = push_start {
             self.attempt.receiver().frames.begin_with_epoch(
                 frame.frame_id,
-                Instant::now(),
+                submitted_at,
                 start_us,
                 frame_epoch,
             );
-            start_us
-        });
+        }
+        let mut bridge = self
+            .bridge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            drop(bridge);
+            if video {
+                self.attempt.receiver().frames.failed(frame.frame_id);
+            }
+            return FramePresentation::default();
+        }
         let push_result = bridge.push_frame(&self.surface, frame);
         drop(bridge);
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            if video && push_result.is_err() {
+                self.attempt.receiver().frames.failed(frame.frame_id);
+            }
             return FramePresentation::default();
-        }
-        if let Some(start_us) = push_start {
-            self.reconcile_idle_cursor_if_due(start_us);
         }
         match push_result {
             Ok(res) => {
-                if let Some(start_us) = push_start {
+                if let Some((_, start_us, _)) = push_start {
                     let first = self.attempt.submitted(start_us);
-                    self.record_render(frame.frame_id, |frames| {
-                        frames.accepted_with_epoch(frame.frame_id)
-                    });
+                    let (outcome, cleared_push_error, cleared_decode_error) = {
+                        let mut receiver = self.attempt.receiver();
+                        let presented = receiver.frames.accepted_with_epoch(frame.frame_id);
+                        let cleared_push_error = receiver.push_errors.record_success();
+                        let cleared_decode_error = presented.is_some_and(|pres| {
+                            self.take_cleared_decode_error_locked(&mut receiver, pres)
+                        });
+                        let outcome = presented
+                            .map(|pres| self.finish_presented_locked(frame.frame_id, pres));
+                        (outcome, cleared_push_error, cleared_decode_error)
+                    };
+                    self.clear_matching_push_error(cleared_push_error);
+                    let _ =
+                        self.notify_render_outcome(frame.frame_id, outcome, cleared_decode_error);
                     if first {
                         let owner = Arc::clone(&self.attempt);
                         let w = frame.width;
@@ -186,6 +305,9 @@ impl ScreenShareHost for SomewhereScreenHost {
                             }
                         });
                     }
+                } else {
+                    let cleared_push_error = self.attempt.receiver().push_errors.record_success();
+                    self.clear_matching_push_error(cleared_push_error);
                 }
                 // The decoder treats false as a dropped push. Only the Rune callback
                 // counts towards the viewer's displayed frames and input gate.
@@ -199,25 +321,39 @@ impl ScreenShareHost for SomewhereScreenHost {
                 }
             }
             Err(e) => {
-                if video {
-                    self.attempt.receiver().frames.failed(frame.frame_id);
-                }
-                if !self
-                    .presentation_error_reported
-                    .swap(true, Ordering::AcqRel)
-                {
-                    let msg = format!("Video presentation failed: {e}");
+                let err_text = e.to_string();
+                let notice = {
+                    let mut receiver = self.attempt.receiver();
+                    if video {
+                        receiver.frames.failed(frame.frame_id);
+                    }
+                    let now = push_start.map_or_else(
+                        || {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "throttle push error notices on monotonic clock"
+                            )]
+                            Instant::now()
+                        },
+                        |(submitted_at, _, _)| submitted_at,
+                    );
+                    receiver.push_errors.record_error(&err_text, now)
+                };
+                if let Some(msg) = notice {
                     eprintln!("[somewhere-desktop] {msg}");
                     let emitted_before_present = !self.attempt.has_presented();
                     let owner = Arc::clone(&self.attempt);
-                    self.app.update(move |s, _tx| {
+                    self.app.update_if(move |s, _tx| {
                         let sv = &mut s.devices.screen_viewer;
-                        if sv.owns(&owner)
-                            && !(emitted_before_present
+                        if !sv.owns(&owner)
+                            || (emitted_before_present
                                 && (owner.has_presented() || sv.first_visible_frame_presented()))
+                            || sv.error.as_deref() == Some(msg.as_str())
                         {
-                            sv.error = Some(msg);
+                            return false;
                         }
+                        sv.error = Some(msg);
+                        true
                     });
                 }
                 FramePresentation::default()
@@ -349,180 +485,7 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_stats(&self, stats: SessionStats) {
-        if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        if stats_indicate_media_progress(&stats) {
-            let _first_media = self.attempt.record_media_progress(now_monotonic_us());
-        }
-        // The live carrier (`IrohRelay`, DERP …) wins over the transport-discovery label once
-        // the media leg reports one.
-        let live_route = self
-            .viewer
-            .load()
-            .as_deref()
-            .and_then(|h| match h.carrier_tier() {
-                CarrierTier::Idle | CarrierTier::Unavailable => None,
-                tier => Some(LinkRoute::from_carrier(tier, &h.network_path())),
-            });
-        self.attempt.route(
-            live_route.map(|r| r.tier),
-            self.recorder.stress().masked_tier(),
-        );
-        let (completed, receiver_snapshot) = {
-            let mut receiver = self.attempt.receiver();
-            if let Some(health) = receiver.health.as_mut() {
-                health.stats(
-                    stats.frames_rendered,
-                    stats.fec_recovered,
-                    stats.needs_keyframe,
-                    stats.decode_ms,
-                    stats.gpu_ms,
-                );
-            }
-            (receiver.frames.completed, receiver.snapshot())
-        };
-        let latest_rtt = receiver_snapshot
-            .and_then(|h| h.control_rtt_ms)
-            .or_else(|| self.latest_rtt_ms());
-        let recorder = Arc::clone(&self.recorder);
-        let status_label = match stats.status {
-            SessionLinkStatus::Waiting => "Awaiting capture",
-            SessionLinkStatus::Reconnecting => "Reconnecting",
-            SessionLinkStatus::Live => "Live",
-            SessionLinkStatus::IdleSkipping => "Idle",
-            SessionLinkStatus::Degraded => "Degraded",
-        };
-        let (sound_state_label, audio_snap) = {
-            let viewer_guard = self.viewer.load();
-            match viewer_guard.as_deref() {
-                Some(h) => {
-                    let s = match h.sound_state() {
-                        Some(plugged_in_session::audio::SoundState::Off) => "off",
-                        Some(plugged_in_session::audio::SoundState::Waiting) => "waiting",
-                        Some(plugged_in_session::audio::SoundState::Receiving) => "receiving",
-                        Some(plugged_in_session::audio::SoundState::Muted) => "muted",
-                        Some(plugged_in_session::audio::SoundState::Stopped) => "stopped",
-                        Some(plugged_in_session::audio::SoundState::AwaitingHost) => {
-                            "awaiting_host"
-                        }
-                        Some(plugged_in_session::audio::SoundState::TimedOut) => "timed_out",
-                        Some(plugged_in_session::audio::SoundState::Unavailable) => "unavailable",
-                        Some(plugged_in_session::audio::SoundState::OutputFailed) => {
-                            "output_failed"
-                        }
-                        Some(plugged_in_session::audio::SoundState::CaptureFailed) => {
-                            "capture_failed"
-                        }
-                        Some(plugged_in_session::audio::SoundState::Interrupted) => "interrupted",
-                        None => "none",
-                    };
-                    (s, h.audio_telemetry())
-                }
-                None => ("none", None),
-            }
-        };
-        let route_label = live_route.map_or("unknown", LinkRoute::label);
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "monotonic cadence throttle for diagnostic viewer telemetry log"
-        )]
-        let log_now = Instant::now();
-        let present_us = self.last_present_us.load(Ordering::Relaxed);
-        let present_ms = (present_us > 0).then(|| present_us as f64 / 1000.0);
-        self.media_log.maybe_log_tick(
-            log_now,
-            crate::screen_viewer::session_log::ViewerTickSnapshot {
-                attempt_id: self.attempt.id,
-                status: status_label,
-                route: route_label,
-                fps: stats.fps,
-                bitrate_mbps: stats.bitrate_mbps,
-                rtt_ms: latest_rtt,
-                decode_ms: stats.decode_ms,
-                gpu_ms: stats.gpu_ms,
-                present_ms,
-                frames_rendered: stats.frames_rendered.max(completed),
-                fec_recovered: stats.fec_recovered,
-                needs_keyframe: stats.needs_keyframe,
-                zero_copy: stats.zero_copy,
-                sound_state: sound_state_label,
-                audio: audio_snap,
-            },
-        );
-        let emitted_before_present = !self.attempt.has_presented();
-        let owner = Arc::clone(&self.attempt);
-        self.app.update_if(move |s, _tx| {
-            let telemetry_visible_before = s.telemetry_chrome_visible();
-            let sv = &mut s.devices.screen_viewer;
-            if !sv.owns(&owner) {
-                return false;
-            }
-            let cursor_rebuilt = sv.reconcile_idle_pointer(now_monotonic_us());
-            // A decoder submission or a warm-up count cannot open the input gate.
-            if sv.frames_rendered > 0 && matches!(sv.phase, ScreenViewerPhase::Live) {
-                // An older waiting tick can arrive after the only frame of a static screen.
-                if !matches!(
-                    stats.status,
-                    SessionLinkStatus::Waiting | SessionLinkStatus::Reconnecting
-                ) {
-                    sv.status_label = status_label.to_owned();
-                }
-                sv.frames_rendered = sv.frames_rendered.max(completed);
-            }
-            if stats.width > 0
-                && stats.height > 0
-                && (sv.width != stats.width || sv.height != stats.height)
-            {
-                sv.width = stats.width;
-                sv.height = stats.height;
-                let _moved = sv.sync_cursor_offset();
-            }
-            sv.fps = stats.fps;
-            sv.bitrate_mbps = stats.bitrate_mbps;
-            if let Some(rtt) = latest_rtt {
-                sv.rtt_ms = Some(rtt);
-            }
-            if let Some(route) = live_route {
-                sv.route = route;
-                sv.transport_label = route.label().to_owned();
-            }
-            let sample = WaterfallSample {
-                at_ms: wall_clock_ms(),
-                fps: stats.fps,
-                bitrate_mbps: stats.bitrate_mbps,
-                rtt_ms: sv.rtt_ms,
-                capped: sv.route.capped_recovery(),
-            };
-            let stored = sv.waterfall.record(sample);
-            let _recorded = recorder.record_waterfall(sample.snapshot(sv.route));
-            sv.zero_copy = stats.zero_copy;
-            if sv.frames_rendered > 0 {
-                sv.waiting_hint = None;
-            }
-            if let Some(note) = stats.notice {
-                let lower = note.to_ascii_lowercase();
-                if lower.starts_with("error")
-                    || lower.contains("failed")
-                    || lower.contains("timed out")
-                {
-                    if !(emitted_before_present
-                        && (owner.has_presented() || sv.first_visible_frame_presented()))
-                    {
-                        sv.error = Some(note);
-                    }
-                } else if sv.frames_rendered == 0 {
-                    sv.waiting_hint = Some(note);
-                }
-            }
-            let telemetry_visible_after = s.telemetry_chrome_visible();
-            let telemetry_rebuilt = s.devices.screen_viewer.on_stats_telemetry_check(
-                telemetry_visible_before || telemetry_visible_after,
-                receiver_snapshot,
-                stored,
-            );
-            cursor_rebuilt || telemetry_rebuilt
-        });
+        self.handle_stats(stats);
     }
 
     fn on_drop_event(
@@ -535,25 +498,47 @@ impl ScreenShareHost for SomewhereScreenHost {
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return;
         }
-        if let Some(health) = self.attempt.receiver().health.as_mut() {
-            health.record_drop(stage);
-        }
+        let decode_notice_changed = {
+            let mut receiver = self.attempt.receiver();
+            if let Some(health) = receiver.health.as_mut() {
+                health.record_drop(stage);
+            }
+            if stage == "viewer_decode_err" {
+                let msg = format!("Video decode error: {detail}");
+                let epoch = self.attempt.current_recovery_epoch();
+                let after_seq = receiver.frames.current_seq();
+                let (seq, changed) = match receiver.decode_error_notice.as_ref() {
+                    Some(prev) if prev.message == msg => (prev.seq, false),
+                    _ => {
+                        receiver.next_decode_error_seq =
+                            receiver.next_decode_error_seq.saturating_add(1);
+                        (receiver.next_decode_error_seq, true)
+                    }
+                };
+                receiver.decode_error_notice =
+                    Some(crate::screen_viewer::receiver::DecodeErrorNotice {
+                        seq,
+                        message: msg.clone(),
+                        epoch,
+                        after_seq,
+                    });
+                *self
+                    .desired_decode_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((seq, msg.clone()));
+                changed.then_some(msg)
+            } else {
+                None
+            }
+        };
         self.media_log
             .log_drop_event(self.attempt.id, stage, detail);
-        if stage == "viewer_decode_err"
-            && !self
-                .presentation_error_reported
-                .swap(true, Ordering::AcqRel)
-        {
-            let msg = format!("Video decode error: {detail}");
+        if let Some(msg) = decode_notice_changed {
             eprintln!("[somewhere-desktop] {msg}");
             let owner = Arc::clone(&self.attempt);
-            self.app.update(move |s, _tx| {
-                let sv = &mut s.devices.screen_viewer;
-                if sv.owns(&owner) {
-                    sv.error = Some(msg);
-                }
-            });
+            let desired = Arc::clone(&self.desired_decode_error);
+            self.app
+                .update_if(move |s, _tx| reconcile_decode_error_banner(s, &owner, &desired));
         }
     }
 
@@ -850,7 +835,7 @@ mod tests {
             attempt,
             latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
             last_present_us: AtomicU64::new(0),
-            presentation_error_reported: AtomicBool::new(false),
+            desired_decode_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1104,5 +1089,235 @@ mod tests {
         host.intentional_shutdown.store(true, Ordering::Release);
         host.confirm_presented(7, base_instant, base_instant + Duration::from_millis(50));
         assert_eq!(last_present(), 2_000);
+    }
+
+    #[test]
+    fn push_errors_throttle_and_clear_on_healthy_frame_without_latching() {
+        use plugged_in_media::{ColorMatrix, FrameBacking, Nv12Buffer, PixelFormat};
+
+        let attempt = Arc::new(crate::screen_viewer::attempt::Attempt::new(
+            "display".into(),
+            true,
+        ));
+        let host = test_screen_host(Arc::clone(&attempt));
+        let bad_frame = |frame_id: u32| VideoFrame {
+            frame_id,
+            width: 4,
+            height: 4,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: frame_id == 1,
+            capture_ts_us: 100,
+            decode_done_us: 200,
+            backing: FrameBacking::CpuNv12(Nv12Buffer::new(2, 2, ColorMatrix::Bt709Full)),
+        };
+        let good_frame = |frame_id: u32| VideoFrame {
+            frame_id,
+            width: 4,
+            height: 4,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: false,
+            capture_ts_us: 100,
+            decode_done_us: 200,
+            backing: FrameBacking::CpuNv12(Nv12Buffer::new(4, 4, ColorMatrix::Bt709Full)),
+        };
+
+        for id in 1..=10_u32 {
+            assert!(!host.on_video_frame(&bad_frame(id), false).presented);
+        }
+        {
+            let receiver = attempt.receiver();
+            assert_eq!(receiver.push_errors.snapshot().consecutive, 10);
+            assert_eq!(receiver.push_errors.snapshot().total, 10);
+            assert_eq!(receiver.push_errors.snapshot().notices_emitted, 2);
+        }
+
+        // Next healthy frame resets consecutive push errors without losing total count.
+        assert!(host.on_video_frame(&good_frame(11), false).presented);
+        {
+            let receiver = attempt.receiver();
+            assert_eq!(receiver.push_errors.snapshot().consecutive, 0);
+            assert_eq!(receiver.push_errors.snapshot().total, 10);
+            assert_eq!(receiver.push_errors.last_error(), None);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn decode_error_notice_ignores_stale_completions_and_reconciles_latest_state() {
+        let mut state = AppState::scene_devices();
+        let attempt = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        let host = test_screen_host(Arc::clone(&attempt));
+        let base_instant = Instant::now();
+        let base_us = now_monotonic_us();
+
+        // 1) Pre-error frame 1 completes first and promotes visibility -> must preserve active
+        //    decode error banner rather than wiping it in mark_visible_frame_presented.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(1, base_instant, base_us, 0);
+        assert!(attempt.submitted(base_us));
+        host.record_render(1, |frames| frames.accepted_with_epoch(1));
+
+        host.on_drop_event("viewer_decode_err", 0, Some(2), "error A");
+        assert!(reconcile_decode_error_banner(
+            &mut state,
+            &attempt,
+            &host.desired_decode_error
+        ));
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Video decode error: error A")
+        );
+
+        host.confirm_presented(1, base_instant, base_instant + Duration::from_millis(2));
+        assert!(
+            attempt.receiver().decode_error_notice.is_some(),
+            "pre-error frame completion must not clear newer decode error"
+        );
+        // Simulate first visibility promotion arriving from pre-error frame 1.
+        state.mark_screen_viewer_visible_frame_presented_for_epoch(&attempt, 0);
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Video decode error: error A"),
+            "visibility promotion must preserve active decode error"
+        );
+
+        // 2) Repeated errors: error A -> submit frame 2 -> error B -> complete frame 2 must NOT
+        //    clear error B because error B refreshed after_seq past frame 2.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(2, base_instant, base_us + 5_000, 0);
+        host.record_render(2, |frames| frames.accepted_with_epoch(2));
+        host.on_drop_event("viewer_decode_err", 0, Some(3), "error B");
+        host.confirm_presented(2, base_instant, base_instant + Duration::from_millis(2));
+        assert_eq!(
+            attempt
+                .receiver()
+                .decode_error_notice
+                .as_ref()
+                .map(|n| n.message.as_str()),
+            Some("Video decode error: error B"),
+            "frame submitted before repeated error B must not clear error B"
+        );
+
+        // 3) Stale epoch completion must not clear error B after recovery advances epoch.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(3, base_instant, base_us + 10_000, 0);
+        host.record_render(3, |frames| frames.accepted_with_epoch(3));
+        assert_eq!(attempt.begin_recovery(), 1);
+        host.confirm_presented(3, base_instant, base_instant + Duration::from_millis(3));
+        assert!(attempt.receiver().decode_error_notice.is_some());
+
+        // 4) Notice A is still displayed on UI while clear A / set B / clear B all happened before
+        //    UI drains: frame 4 in epoch 1 clears error B, then one UI reconcile clears A cleanly
+        //    without stranding banner A!
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(4, base_instant, base_us + 20_000, 1);
+        host.record_render(4, |frames| frames.accepted_with_epoch(4));
+        host.confirm_presented(4, base_instant, base_instant + Duration::from_millis(2));
+        assert!(attempt.receiver().decode_error_notice.is_none());
+        assert!(reconcile_decode_error_banner(
+            &mut state,
+            &attempt,
+            &host.desired_decode_error
+        ));
+        assert_eq!(state.devices.screen_viewer.error, None);
+        assert_eq!(state.devices.screen_viewer.displayed_decode_error, None);
+
+        // 5) Idempotent reconciliation: B is displayed, a newer unrelated error arrives, and a
+        //    delayed reconciliation closure runs -> must NOT restore B over the unrelated error,
+        //    and clearing B afterwards must preserve that unrelated error.
+        host.on_drop_event("viewer_decode_err", 0, Some(5), "error C");
+        assert!(reconcile_decode_error_banner(
+            &mut state,
+            &attempt,
+            &host.desired_decode_error
+        ));
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Video decode error: error C")
+        );
+        state.devices.screen_viewer.error = Some("Unrelated transport error".into());
+        // Delayed reconcile for an already-applied decode notice C must be a no-op.
+        assert!(!reconcile_decode_error_banner(
+            &mut state,
+            &attempt,
+            &host.desired_decode_error
+        ));
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Unrelated transport error"),
+            "delayed reconcile must not overwrite a newer unrelated error"
+        );
+        // Subsequent healthy frame clears decode notice C while preserving the unrelated error.
+        attempt
+            .receiver()
+            .frames
+            .begin_with_epoch(5, base_instant, base_us + 30_000, 1);
+        host.record_render(5, |frames| frames.accepted_with_epoch(5));
+        host.confirm_presented(5, base_instant, base_instant + Duration::from_millis(2));
+        assert!(!reconcile_decode_error_banner(
+            &mut state,
+            &attempt,
+            &host.desired_decode_error
+        ));
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Unrelated transport error")
+        );
+        assert_eq!(state.devices.screen_viewer.displayed_decode_error, None);
+
+        // 6) Consecutive attempts without intervening reset(): attempt 1 displays seq=1,
+        //    attempt 2 starts via begin_connecting() and also emits seq=1 -> must NOT be
+        //    suppressed by attempt 1's stale displayed_decode_error!
+        let attempt_a = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        let host_a = test_screen_host(Arc::clone(&attempt_a));
+        host_a.on_drop_event("viewer_decode_err", 0, Some(1), "attempt A err");
+        assert!(reconcile_decode_error_banner(
+            &mut state,
+            &attempt_a,
+            &host_a.desired_decode_error
+        ));
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Video decode error: attempt A err")
+        );
+
+        let attempt_b = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        assert_eq!(state.devices.screen_viewer.displayed_decode_error, None);
+        let host_b = test_screen_host(Arc::clone(&attempt_b));
+        host_b.on_drop_event("viewer_decode_err", 0, Some(1), "attempt B err");
+        assert!(reconcile_decode_error_banner(
+            &mut state,
+            &attempt_b,
+            &host_b.desired_decode_error
+        ));
+        assert_eq!(
+            state.devices.screen_viewer.error.as_deref(),
+            Some("Video decode error: attempt B err")
+        );
     }
 }

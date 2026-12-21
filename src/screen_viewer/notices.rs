@@ -71,6 +71,26 @@ impl AppState {
         }
     }
 
+    /// Clears the owning attempt's transient viewer error only when it matches `expected`,
+    /// removing `last_error` only when it matches as well (preserving unrelated errors).
+    pub(crate) fn clear_matching_screen_viewer_error(
+        &mut self,
+        owner: &Arc<Attempt>,
+        expected: &str,
+    ) -> bool {
+        if !self.devices.screen_viewer.owns(owner)
+            || self.devices.screen_viewer.error.as_deref() != Some(expected)
+        {
+            return false;
+        }
+        self.devices.screen_viewer.error = None;
+        if self.last_error.as_deref() == Some(expected) {
+            self.last_error = None;
+            self.last_error_detail = None;
+        }
+        true
+    }
+
     /// Marks the owning attempt as visibly presented on the compositor and clears `last_error`
     /// only when it matches the cleared viewer error for this attempt (preserving unrelated app
     /// errors).
@@ -219,6 +239,39 @@ mod tests {
             ScreenViewerPhase::Reconnecting { attempt: 1, .. }
         ));
         assert!(!state.devices.screen_viewer.can_send_input());
+    }
+
+    #[test]
+    fn clear_matching_screen_viewer_error_preserves_unrelated_errors() {
+        let mut state = AppState::scene_devices();
+        let attempt = state.devices.screen_viewer.begin_connecting(
+            "01MAYBEPEER0000000000000000".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+        );
+        let push_err = "Frame presentation error: surface busy";
+        state.devices.screen_viewer.error = Some(push_err.into());
+        state.set_error(push_err);
+
+        // Non-matching clear leaves both errors untouched.
+        assert!(
+            !state.clear_matching_screen_viewer_error(&attempt, "Frame presentation error: other")
+        );
+        assert_eq!(state.devices.screen_viewer.error.as_deref(), Some(push_err));
+        assert_eq!(state.last_error.as_deref(), Some(push_err));
+
+        // Matching clear removes both when they match.
+        assert!(state.clear_matching_screen_viewer_error(&attempt, push_err));
+        assert_eq!(state.devices.screen_viewer.error, None);
+        assert_eq!(state.last_error, None);
+
+        // When `last_error` holds an unrelated error, only `sv.error` is cleared.
+        state.devices.screen_viewer.error = Some(push_err.into());
+        state.set_error("Unrelated daemon error");
+        assert!(state.clear_matching_screen_viewer_error(&attempt, push_err));
+        assert_eq!(state.devices.screen_viewer.error, None);
+        assert_eq!(state.last_error.as_deref(), Some("Unrelated daemon error"));
     }
 
     #[test]

@@ -7,11 +7,13 @@ pub(crate) struct PresentedFrame {
     pub(crate) at_us: u64,
     pub(crate) epoch: u64,
     pub(crate) present_us: u64,
+    pub(crate) seq: u64,
 }
 
 #[derive(Debug)]
 struct Pending {
     id: u32,
+    seq: u64,
     start: Instant,
     start_us: u64,
     epoch: u64,
@@ -23,10 +25,16 @@ struct Pending {
 pub(crate) struct Presentations {
     // Rune can skip intermediate frames. Bound memory even if the window stays hidden.
     pending: VecDeque<Pending>,
+    next_seq: u64,
     pub(crate) completed: u64,
 }
 
 impl Presentations {
+    #[cfg(feature = "plugged-in-live")]
+    pub(crate) fn current_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     // Register before push_bytes wakes Rune. A static screen may only get one callback.
     #[cfg(test)]
     pub(crate) fn begin(&mut self, id: u32, start: Instant, start_us: u64) {
@@ -40,8 +48,10 @@ impl Presentations {
         if self.pending.len() == 128 {
             self.pending.pop_front();
         }
+        self.next_seq = self.next_seq.saturating_add(1);
         self.pending.push_back(Pending {
             id,
+            seq: self.next_seq,
             start,
             start_us,
             epoch,
@@ -100,6 +110,7 @@ impl Presentations {
             at_us,
             epoch: pending.epoch,
             present_us,
+            seq: pending.seq,
         };
         if !pending.accepted {
             pending.early.get_or_insert(presented);
@@ -156,6 +167,7 @@ mod tests {
                 at_us: 117,
                 epoch: 0,
                 present_us: 17,
+                seq: 2,
             })
         );
         assert_eq!(frames.complete(2, t, t), None);

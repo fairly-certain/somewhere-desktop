@@ -193,7 +193,7 @@ impl ActivePinnedViewer {
             attempt: Arc::clone(&attempt),
             latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
             last_present_us: AtomicU64::new(0),
-            presentation_error_reported: AtomicBool::new(false),
+            desired_decode_error: Arc::new(Mutex::new(None)),
         });
 
         let presenter = Arc::downgrade(&host);

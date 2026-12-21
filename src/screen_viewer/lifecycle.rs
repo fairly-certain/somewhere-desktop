@@ -127,7 +127,15 @@ impl ScreenViewerState {
         self.status_label = self.phase.status_label();
         self.frames_rendered = self.frames_rendered.max(1);
         self.waiting_hint = None;
-        self.error.take()
+        if self
+            .displayed_decode_error
+            .as_ref()
+            .is_some_and(|(_, msg)| self.error.as_deref() == Some(msg.as_str()))
+        {
+            None
+        } else {
+            self.error.take()
+        }
     }
 
     /// Enters bounded [`ScreenViewerPhase::Reconnecting`] recovery while keeping the viewer card

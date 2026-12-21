@@ -1,10 +1,25 @@
 //! Fixed-size per-attempt counters. Only copy the public measurements into diagnostics.
 use serde::Serialize;
 
+#[cfg(feature = "plugged-in-live")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecodeErrorNotice {
+    pub(crate) seq: u64,
+    pub(crate) message: String,
+    pub(crate) epoch: u64,
+    pub(crate) after_seq: u64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Receiver {
     #[cfg(any(test, feature = "plugged-in-live"))]
     pub(crate) frames: super::presentation::Presentations,
+    #[cfg(feature = "plugged-in-live")]
+    pub(crate) push_errors: super::push_errors::PushErrorTracker,
+    #[cfg(feature = "plugged-in-live")]
+    pub(crate) decode_error_notice: Option<DecodeErrorNotice>,
+    #[cfg(feature = "plugged-in-live")]
+    pub(crate) next_decode_error_seq: u64,
     pub(crate) health: Option<ReceiverHealth>,
 }
 

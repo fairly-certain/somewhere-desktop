@@ -520,7 +520,11 @@ pub(crate) fn attach_canvas_input_handlers(
             }
             let sv = &mut s.devices.screen_viewer;
             if sv.pointer_in_video_rect {
+                let render_before = sv.viewer_cursor_render_key();
                 sv.pointer_in_video_rect = false;
+                if sv.viewer_cursor_render_key() == render_before {
+                    tx.live_only();
+                }
             } else {
                 tx.live_only();
             }
@@ -1220,6 +1224,25 @@ mod tests {
                     0,
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn hover_leave_skips_rebuild_when_cursor_render_key_is_unchanged() {
+        let (mut rt, cx, cy) = live_screen_runtime(1920, 1080);
+        // Default Arrow cursor inside and outside fit_rect yields the same render key.
+        rt.pointer_move(cx, cy);
+        rt.frame(0.0);
+        assert!(rt.state.devices.screen_viewer.pointer_in_video_rect);
+        let rebuilds_before_leave = rt.stats.rebuilds;
+
+        // Leave the window/canvas: pointer_in_video_rect clears, zero UI rebuilds.
+        rt.pointer_move(-10.0, -10.0);
+        rt.frame(0.0);
+        assert!(!rt.state.devices.screen_viewer.pointer_in_video_rect);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds_before_leave,
+            "hover leave with unchanged viewer_cursor_render_key must stay live_only"
         );
     }
 }
