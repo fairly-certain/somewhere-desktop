@@ -58,7 +58,7 @@ pub(crate) fn format_human_error(raw: &str, reason: Option<&str>) -> String {
     let lower = clean.to_ascii_lowercase();
 
     if lower.contains("openvpn") && lower.contains("not found") {
-        return "OpenVPN was not found by the VPN helper. Install OpenVPN (`brew install openvpn`) and refresh the helper (`sudo sw admin vpn multi-helper install`).".into();
+        return "OpenVPN was not found by the VPN helper. Install OpenVPN (`brew install openvpn`) and refresh the helper (`sw admin vpn multi-helper install`).".into();
     }
     if lower.contains("no accounts configured for use with 1password")
         || lower.contains("no account found for filter")
@@ -81,7 +81,7 @@ pub(crate) fn format_human_error(raw: &str, reason: Option<&str>) -> String {
     if reason == Some("SW_VPN_HELPER_UPGRADE_REQUIRED")
         || lower.contains("sw_vpn_helper_upgrade_required")
     {
-        return "Your privileged VPN helper needs a one-time upgrade to v2. Run in Terminal: sudo sw admin vpn multi-helper install".into();
+        return "Your privileged VPN helper needs a one-time upgrade to v2. Run in Terminal: sw admin vpn multi-helper install".into();
     }
     if reason == Some("SW_VPN_SPLIT_DNS_CONFLICT") {
         return format!(
@@ -198,7 +198,8 @@ mod tests {
             "SW_VPN_HELPER_UPGRADE_REQUIRED: legacy v1",
             Some("SW_VPN_HELPER_UPGRADE_REQUIRED"),
         );
-        assert!(helper_err.contains("sudo sw admin vpn multi-helper install"));
+        assert!(helper_err.contains("sw admin vpn multi-helper install"));
+        assert!(!helper_err.contains("sudo sw "));
 
         let bridge_err = format_human_error("no ip", Some("SW_VPN_BRIDGE_NOT_READY"));
         assert!(bridge_err.contains("Tailscale IP"));
