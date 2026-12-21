@@ -63,6 +63,8 @@ pub(crate) struct VpnProfileItem {
     pub(crate) attempt_id: Option<String>,
     pub(crate) challenge_prompt: Option<String>,
     pub(crate) problem: Option<String>,
+    pub(crate) local_routing_state: Option<String>,
+    pub(crate) local_routing_problem: Option<String>,
 }
 
 impl VpnProfileItem {
@@ -77,8 +79,64 @@ impl VpnProfileItem {
     }
 
     #[must_use]
+    pub(crate) fn is_attaching(&self) -> bool {
+        self.is_connected() && self.local_routing_state.as_deref() == Some("attaching")
+    }
+
+    #[must_use]
     pub(crate) fn needs_code(&self) -> bool {
         self.state.eq_ignore_ascii_case("needs_code")
+    }
+
+    #[must_use]
+    pub(crate) fn is_split_gateway(&self) -> bool {
+        matches!(
+            self.routing_mode.as_str(),
+            "split_gateway" | "split-gateway"
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn has_empty_split_targets(&self) -> bool {
+        self.is_split_gateway() && self.domains.is_empty() && self.routes.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn needs_attention(&self) -> bool {
+        self.is_connected()
+            && (matches!(
+                self.local_routing_state.as_deref(),
+                Some("degraded" | "inactive")
+            ) || self.has_empty_split_targets())
+    }
+
+    #[must_use]
+    pub(crate) fn attention_message(&self) -> Option<String> {
+        if let Some(problem) = &self.local_routing_problem {
+            return Some(problem.clone());
+        }
+        if self.is_connected() && self.local_routing_state.as_deref() == Some("inactive") {
+            return Some("Local split-DNS routing is inactive for this VPN.".into());
+        }
+        if self.is_connected() && self.has_empty_split_targets() {
+            return Some(
+                "Connected, but no work domains are configured to route through this VPN.".into(),
+            );
+        }
+        None
+    }
+
+    #[must_use]
+    pub(crate) fn reachability_note(&self) -> Option<&'static str> {
+        if !self.is_connected() || self.needs_attention() {
+            return None;
+        }
+        match self.local_routing_state.as_deref() {
+            Some("ready") => Some("Local split-DNS routing ready"),
+            Some("proxy_only") => Some("Connected in proxy mode (local SOCKS5/HTTP proxy)"),
+            Some("attaching") => Some("Attaching local split-DNS routing..."),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -199,6 +257,8 @@ fn decode_profile_object(prof: &Value) -> Option<VpnProfileItem> {
         attempt_id: str_field(prof, "attempt_id"),
         challenge_prompt: str_field(prof, "challenge_prompt"),
         problem: str_field(prof, "problem"),
+        local_routing_state: str_field(prof, "local_routing_state"),
+        local_routing_problem: str_field(prof, "local_routing_problem"),
     })
 }
 
@@ -566,6 +626,8 @@ pub(crate) fn sample_vpn_profiles() -> Vec<VpnProfileItem> {
             attempt_id: None,
             challenge_prompt: None,
             problem: None,
+            local_routing_state: None,
+            local_routing_problem: None,
         },
         VpnProfileItem {
             id: "client-b".into(),
@@ -593,6 +655,8 @@ pub(crate) fn sample_vpn_profiles() -> Vec<VpnProfileItem> {
             attempt_id: None,
             challenge_prompt: None,
             problem: None,
+            local_routing_state: None,
+            local_routing_problem: None,
         },
     ]
 }
@@ -663,5 +727,156 @@ mod tests {
         assert_eq!(profiles[0].mfa_mode, "static_challenge");
         assert_eq!(profiles[1].id, "client-b");
         assert_eq!(profiles[1].driver, "wireguard");
+        assert_eq!(profiles[0].local_routing_state, None);
+        assert_eq!(profiles[0].local_routing_problem, None);
+    }
+
+    fn connected_work() -> VpnProfileItem {
+        let mut p = sample_vpn_profiles().remove(0);
+        p.state = "connected".into();
+        p.routing_mode = "split_gateway".into();
+        p.domains = vec!["corp.example".into()];
+        p.routes = vec!["10.0.0.0/8".into()];
+        p.local_routing_state = None;
+        p.local_routing_problem = None;
+        p
+    }
+
+    #[test]
+    fn decodes_local_routing_fields_from_view_and_operation() {
+        let page = ViewPage {
+            name: "vpn".into(),
+            body: serde_json::json!({
+                "rows": [{
+                    "key": "profile:work",
+                    "current": {
+                        "kind": "profile:work",
+                        "profile": {
+                            "id": "work",
+                            "state": "connected",
+                            "domains": ["corp.example"],
+                            "local_routing_state": "degraded",
+                            "local_routing_problem": "Local DNS listener failed to bind"
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+            cursor: None,
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        };
+        let from_view = decode_vpn_profiles(&page);
+        assert_eq!(
+            from_view[0].local_routing_state.as_deref(),
+            Some("degraded")
+        );
+        assert_eq!(
+            from_view[0].local_routing_problem.as_deref(),
+            Some("Local DNS listener failed to bind")
+        );
+
+        let op = OperationRecord {
+            id: "op_1".into(),
+            capability: Some(sw_names::VPN_PROFILE_CONNECT_V1.into()),
+            state: "succeeded".into(),
+            terminal: true,
+            cancel_requested: false,
+            cursor: None,
+            authority: None,
+            epoch: None,
+            body: serde_json::json!({
+                "result": {
+                    "profiles": [{
+                        "id": "work",
+                        "state": "connected",
+                        "domains": ["corp.example"],
+                        "local_routing_state": "ready"
+                    }]
+                }
+            })
+            .to_string(),
+        };
+        let from_op = decode_vpn_profiles_operation(&op).expect("profiles decoded");
+        assert_eq!(from_op[0].local_routing_state.as_deref(), Some("ready"));
+        assert_eq!(from_op[0].local_routing_problem, None);
+    }
+
+    #[test]
+    fn health_helpers_cover_ready_degraded_empty_domains_proxy_and_legacy() {
+        let mut ready = connected_work();
+        ready.local_routing_state = Some("ready".into());
+        assert!(!ready.needs_attention());
+        assert_eq!(ready.attention_message(), None);
+        assert_eq!(
+            ready.reachability_note(),
+            Some("Local split-DNS routing ready")
+        );
+
+        let mut inactive = connected_work();
+        inactive.local_routing_state = Some("inactive".into());
+        assert!(inactive.needs_attention());
+        assert_eq!(
+            inactive.attention_message().as_deref(),
+            Some("Local split-DNS routing is inactive for this VPN.")
+        );
+        assert_eq!(inactive.reachability_note(), None);
+
+        let mut routes_only = connected_work();
+        routes_only.domains.clear();
+        assert!(!routes_only.needs_attention());
+        assert_eq!(routes_only.attention_message(), None);
+
+        let mut degraded = connected_work();
+        degraded.local_routing_state = Some("degraded".into());
+        degraded.local_routing_problem = Some("DNS probe timed out".into());
+        assert!(degraded.needs_attention());
+        assert_eq!(
+            degraded.attention_message().as_deref(),
+            Some("DNS probe timed out")
+        );
+        assert_eq!(degraded.reachability_note(), None);
+
+        let mut empty_split = connected_work();
+        empty_split.domains.clear();
+        empty_split.routes.clear();
+        assert!(empty_split.needs_attention());
+        assert_eq!(
+            empty_split.attention_message().as_deref(),
+            Some("Connected, but no work domains are configured to route through this VPN.")
+        );
+        assert_eq!(empty_split.reachability_note(), None);
+
+        empty_split.routing_mode = "split-gateway".into();
+        assert!(empty_split.needs_attention());
+
+        let mut proxy = connected_work();
+        proxy.local_routing_state = Some("proxy_only".into());
+        assert!(!proxy.needs_attention());
+        assert_eq!(
+            proxy.reachability_note(),
+            Some("Connected in proxy mode (local SOCKS5/HTTP proxy)")
+        );
+
+        let mut attaching = connected_work();
+        attaching.local_routing_state = Some("attaching".into());
+        assert!(!attaching.needs_attention());
+        assert_eq!(attaching.attention_message(), None);
+        assert_eq!(
+            attaching.reachability_note(),
+            Some("Attaching local split-DNS routing...")
+        );
+
+        let legacy = connected_work();
+        assert!(!legacy.needs_attention());
+        assert_eq!(legacy.attention_message(), None);
+        assert_eq!(legacy.reachability_note(), None);
+
+        let mut disconnected_empty = empty_split;
+        disconnected_empty.state = "disconnected".into();
+        assert!(!disconnected_empty.needs_attention());
+        assert_eq!(disconnected_empty.attention_message(), None);
     }
 }

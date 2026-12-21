@@ -114,6 +114,8 @@ fn nav_pill(b: &NavBadge, p: Paint) -> El {
 
 fn vpn_status_badge(state: &AppState) -> Option<NavBadge> {
     let any_profile_connected = state.vpn_profiles.iter().any(|pr| pr.is_connected());
+    let any_profile_attention = state.vpn_profiles.iter().any(|pr| pr.needs_attention());
+    let any_profile_attaching = state.vpn_profiles.iter().any(|pr| pr.is_attaching());
     let any_profile_needs_code = state.vpn_profiles.iter().any(|pr| pr.needs_code());
     let any_profile_problem = state.vpn_profiles.iter().any(|pr| pr.problem.is_some());
     if state.vpn_profiles.is_empty() && !state.vpn_gateway.loaded {
@@ -124,6 +126,12 @@ fn vpn_status_badge(state: &AppState) -> Option<NavBadge> {
     }
     if state.pending_code_decision().is_some() || any_profile_needs_code {
         return badge("Code", Tone::Warning, Some("needs verification code"));
+    }
+    if any_profile_attention {
+        return badge("Issue", Tone::Warning, Some("needs attention"));
+    }
+    if any_profile_attaching {
+        return badge("Attach", Tone::Neutral, Some("attaching local routing"));
     }
     if any_profile_connected {
         return badge("On", Tone::Success, Some("connected"));
@@ -461,4 +469,36 @@ pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
         .child(header)
         .child(nav)
         .child(footer_stack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vpn_nav_badge_warns_when_connected_profile_needs_attention() {
+        let mut state = AppState::scene_vpn();
+        if let Some(prof) = state.vpn_profiles.first_mut() {
+            prof.state = "connected".into();
+            prof.routing_mode = "split_gateway".into();
+            prof.domains = vec!["corp.example".into()];
+            prof.local_routing_state = Some("ready".into());
+        }
+        assert_eq!(
+            vpn_status_badge(&state),
+            badge("On", Tone::Success, Some("connected"))
+        );
+
+        state.vpn_profiles[0].local_routing_state = Some("degraded".into());
+        assert_eq!(
+            vpn_status_badge(&state),
+            badge("Issue", Tone::Warning, Some("needs attention"))
+        );
+
+        state.vpn_profiles[0].local_routing_state = Some("inactive".into());
+        assert_eq!(
+            vpn_status_badge(&state),
+            badge("Issue", Tone::Warning, Some("needs attention"))
+        );
+    }
 }

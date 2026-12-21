@@ -343,6 +343,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .iter()
         .filter(|pr| pr.is_connected())
         .count();
+    let any_profile_attention = state.vpn_profiles.iter().any(|pr| pr.needs_attention());
+    let any_profile_attaching = state.vpn_profiles.iter().any(|pr| pr.is_attaching());
     let primary_profile = state
         .vpn_profiles
         .iter()
@@ -352,6 +354,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         neutral_badge("Cached", p)
     } else if state.pending_code_decision().is_some() {
         status_pill("Needs code", p.warning_colors(), p)
+    } else if connected_profiles > 0 && any_profile_attention {
+        status_pill("Needs attention", p.warning_colors(), p)
+    } else if connected_profiles > 0 && any_profile_attaching {
+        status_pill("Attaching…", p.info_colors(), p)
     } else if connected_profiles > 0 {
         status_pill("Connected", p.success_colors(), p)
     } else {
@@ -550,4 +556,41 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(activity_card.min_w(0.0));
 
     root.child(machines_card).child(lower_row)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+
+    fn a11y_json(state: AppState) -> String {
+        let mut rt = Runtime::new(
+            state,
+            crate::ui::view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.a11y_json()
+    }
+
+    #[test]
+    fn overview_vpn_pill_shows_needs_attention_for_degraded_connected_profile() {
+        let mut state = AppState {
+            section: Section::Overview,
+            ..AppState::scene_vpn()
+        };
+        if let Some(prof) = state.vpn_profiles.first_mut() {
+            prof.state = "connected".into();
+            prof.routing_mode = "split_gateway".into();
+            prof.domains = vec!["corp.example".into()];
+            prof.local_routing_state = Some("degraded".into());
+            prof.local_routing_problem = Some("local DNS unresponsive".into());
+        }
+        let json = a11y_json(state);
+        assert!(json.contains("\"Needs attention\""), "{json}");
+        assert!(json.contains("\"Disconnect\""), "{json}");
+        assert!(!json.contains("\"Connected\""), "{json}");
+    }
 }

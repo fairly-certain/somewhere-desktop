@@ -12,21 +12,39 @@ use crate::ui::shared::{card, neutral_badge, status_pill};
 use crate::vpn_profiles::VpnProfileItem;
 
 fn profile_state_pill(prof: &VpnProfileItem, live: bool, p: Paint) -> El {
-    if !live {
-        return neutral_badge("Cached", p);
+    let (label, colors) = profile_state_pill_spec(prof, live, p);
+    match colors {
+        Some(c) => status_pill(&label, c, p),
+        None => neutral_badge(&label, p),
     }
-    if prof.is_connected() {
-        status_pill("Connected", p.success_colors(), p)
+}
+
+fn profile_state_pill_spec(
+    prof: &VpnProfileItem,
+    live: bool,
+    p: Paint,
+) -> (String, Option<rune_kit::StateColors>) {
+    if !live {
+        return ("Cached".into(), None);
+    }
+    if prof.needs_attention() {
+        ("Needs attention".into(), Some(p.warning_colors()))
+    } else if prof.is_attaching() {
+        ("Attaching…".into(), Some(p.info_colors()))
+    } else if prof.is_connected() && prof.local_routing_state.as_deref() == Some("proxy_only") {
+        ("Proxy mode".into(), Some(p.info_colors()))
+    } else if prof.is_connected() {
+        ("Connected".into(), Some(p.success_colors()))
     } else if prof.needs_code() {
-        status_pill("Needs 2FA", p.warning_colors(), p)
+        ("Needs 2FA".into(), Some(p.warning_colors()))
     } else if prof.is_connecting() {
-        status_pill("Connecting…", p.info_colors(), p)
+        ("Connecting…".into(), Some(p.info_colors()))
     } else if prof.state.eq_ignore_ascii_case("authentication_failed")
         || prof.state.eq_ignore_ascii_case("failed")
     {
-        status_pill("Failed", p.danger_colors(), p)
+        ("Failed".into(), Some(p.danger_colors()))
     } else {
-        neutral_badge(&format_status_pill(&prof.state), p)
+        (format_status_pill(&prof.state), None)
     }
 }
 
@@ -39,6 +57,11 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
         .iter()
         .filter(|pr| pr.is_connected())
         .count();
+    let attention_count = state
+        .vpn_profiles
+        .iter()
+        .filter(|pr| pr.needs_attention())
+        .count();
 
     let mut title_row = row().w_full().items_center().gap(METRICS.gap_sm).child(
         text("VPN connections")
@@ -49,15 +72,33 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             .grow(1.0),
     );
     if !state.vpn_profiles.is_empty() {
-        title_row = title_row.child(status_pill(
-            &format!("{}/{} connected", connected_count, state.vpn_profiles.len()),
-            if connected_count > 0 {
-                p.success_colors()
+        let (label, colors) = if live && attention_count > 0 {
+            let verb = if attention_count == 1 {
+                "needs"
             } else {
-                p.info_colors()
-            },
-            p,
-        ));
+                "need"
+            };
+            (
+                format!(
+                    "{}/{} connected · {} {} attention",
+                    connected_count,
+                    state.vpn_profiles.len(),
+                    attention_count,
+                    verb,
+                ),
+                p.warning_colors(),
+            )
+        } else {
+            (
+                format!("{}/{} connected", connected_count, state.vpn_profiles.len()),
+                if connected_count > 0 {
+                    p.success_colors()
+                } else {
+                    p.info_colors()
+                },
+            )
+        };
+        title_row = title_row.child(status_pill(&label, colors, p));
     }
 
     let toolbar = row()
@@ -257,14 +298,25 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             .min_w(0.0)
             .py(METRICS.gap_xs)
             .gap(METRICS.gap_xs)
-            .child(badges)
-            .child(
-                text(subtitle)
+            .child(badges);
+
+        if let Some(note) = prof.reachability_note() {
+            item_col = item_col.child(
+                text(note)
                     .font(p.k.ty.small)
                     .color(p.muted())
                     .wrap()
                     .w_full(),
             );
+        }
+
+        item_col = item_col.child(
+            text(subtitle)
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
 
         if let Some(problem) = &prof.problem {
             item_col = item_col.child(
@@ -276,8 +328,134 @@ pub(crate) fn profiles_card(state: &AppState, p: Paint) -> El {
             );
         }
 
+        if let Some(attention) = prof.attention_message()
+            && prof.problem.as_deref() != Some(attention.as_str())
+        {
+            item_col = item_col.child(
+                text(attention)
+                    .font(p.k.ty.small)
+                    .color(p.warning_colors().fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+
         box_el = box_el.child(item_col.child(actions));
     }
 
     box_el
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::state::Section;
+
+    fn a11y_json(state: AppState) -> String {
+        let mut rt = Runtime::new(
+            state,
+            crate::ui::view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.a11y_json()
+    }
+
+    fn vpn_state_with(mutate: impl FnOnce(&mut VpnProfileItem)) -> AppState {
+        let mut state = AppState {
+            section: Section::Vpn,
+            ..AppState::scene_vpn()
+        };
+        if let Some(prof) = state.vpn_profiles.first_mut() {
+            prof.state = "connected".into();
+            prof.routing_mode = "split_gateway".into();
+            prof.domains = vec!["corp.example".into()];
+            prof.routes = vec!["10.0.0.0/8".into()];
+            prof.problem = None;
+            prof.local_routing_state = None;
+            prof.local_routing_problem = None;
+            mutate(prof);
+        }
+        state
+    }
+
+    #[test]
+    fn pill_and_card_reflect_ready_degraded_empty_domains_proxy_and_legacy() {
+        let p = Paint::new(true);
+
+        let ready = vpn_state_with(|pr| pr.local_routing_state = Some("ready".into()));
+        let (label, colors) = profile_state_pill_spec(&ready.vpn_profiles[0], true, p);
+        assert_eq!(label, "Connected");
+        assert_eq!(colors.map(|c| c.fg), Some(p.success_colors().fg));
+        let json = a11y_json(ready);
+        assert!(json.contains("\"Connected\""), "missing Connected: {json}");
+        assert!(json.contains("Local split-DNS routing ready"));
+
+        let degraded = vpn_state_with(|pr| {
+            pr.local_routing_state = Some("degraded".into());
+            pr.local_routing_problem = Some("Local DNS listener failed".into());
+        });
+        let (label, colors) = profile_state_pill_spec(&degraded.vpn_profiles[0], true, p);
+        assert_eq!(label, "Needs attention");
+        assert_eq!(colors.map(|c| c.fg), Some(p.warning_colors().fg));
+        let json = a11y_json(degraded);
+        assert!(json.contains("\"Needs attention\""));
+        assert!(json.contains("Local DNS listener failed"));
+        assert!(json.contains("1/2 connected · 1 needs attention"));
+        assert!(!json.contains("\"Connected\""));
+
+        let empty_domains = vpn_state_with(|pr| {
+            pr.domains.clear();
+            pr.routes.clear();
+        });
+        let (label, colors) = profile_state_pill_spec(&empty_domains.vpn_profiles[0], true, p);
+        assert_eq!(label, "Needs attention");
+        assert_eq!(colors.map(|c| c.fg), Some(p.warning_colors().fg));
+        let json = a11y_json(empty_domains);
+        assert!(json.contains("\"Needs attention\""));
+        assert!(
+            json.contains(
+                "Connected, but no work domains are configured to route through this VPN."
+            )
+        );
+        assert!(!json.contains("\"Connected\""));
+
+        let attaching = vpn_state_with(|pr| pr.local_routing_state = Some("attaching".into()));
+        let (label, colors) = profile_state_pill_spec(&attaching.vpn_profiles[0], true, p);
+        assert_eq!(label, "Attaching…");
+        assert_eq!(colors.map(|c| c.fg), Some(p.info_colors().fg));
+        let json = a11y_json(attaching);
+        assert!(json.contains("\"Attaching…\""));
+        assert!(json.contains("Attaching local split-DNS routing..."));
+        assert!(!json.contains("\"Connected\""));
+
+        let proxy = vpn_state_with(|pr| pr.local_routing_state = Some("proxy_only".into()));
+        let (label, colors) = profile_state_pill_spec(&proxy.vpn_profiles[0], true, p);
+        assert_eq!(label, "Proxy mode");
+        assert_eq!(colors.map(|c| c.fg), Some(p.info_colors().fg));
+        let json = a11y_json(proxy);
+        assert!(json.contains("\"Proxy mode\""));
+        assert!(json.contains("Connected in proxy mode (local SOCKS5/HTTP proxy)"));
+
+        let legacy = vpn_state_with(|_| {});
+        let (label, colors) = profile_state_pill_spec(&legacy.vpn_profiles[0], true, p);
+        assert_eq!(label, "Connected");
+        assert_eq!(colors.map(|c| c.fg), Some(p.success_colors().fg));
+        let json = a11y_json(legacy);
+        assert!(json.contains("\"Connected\""));
+    }
+
+    #[test]
+    fn identical_problem_and_attention_message_is_not_duplicated() {
+        let state = vpn_state_with(|pr| {
+            pr.problem = Some("DNS probe timed out".into());
+            pr.local_routing_state = Some("degraded".into());
+            pr.local_routing_problem = Some("DNS probe timed out".into());
+        });
+        let json = a11y_json(state);
+        assert_eq!(json.matches("DNS probe timed out").count(), 1);
+    }
 }
