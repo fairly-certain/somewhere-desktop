@@ -56,7 +56,9 @@ public final class ScreenViewerActivity extends Activity {
     private PluggedInViewerSession session;
     private PluggedInHudOverlayView hud;
     private TextView statusPill;
+    private Button soundButton;
     private TextView metrics;
+    private int lastSoundState = Integer.MIN_VALUE;
     private volatile String sessionId;
     private boolean ticking;
     private ConnectivityManager connectivity;
@@ -104,12 +106,20 @@ public final class ScreenViewerActivity extends Activity {
         } catch (Throwable e) {
             statusPill.setText(SomewhereRemote.describe(e));
         }
-        pills.addView(smallButton("HUD", v -> hud.setVisibility(
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        soundButton = smallButton("Sound unavailable", v -> onSoundButtonClicked());
+        soundButton.setEnabled(false);
+        soundButton.setAlpha(0.6f);
+        controls.addView(soundButton);
+        controls.addView(smallButton("HUD", v -> hud.setVisibility(
                 hud.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE)));
         Button lockdown = smallButton("Lockdown", v -> lockdown());
         lockdown.setTextColor(RED);
-        pills.addView(lockdown);
+        controls.addView(lockdown);
         overlay.addView(pills);
+        overlay.addView(controls);
 
         metrics = new TextView(this);
         metrics.setTextColor(Color.WHITE);
@@ -123,6 +133,7 @@ public final class ScreenViewerActivity extends Activity {
         setContentView(root);
 
         session = new PluggedInViewerSession(surfaceView);
+        updateSoundControl();
         hud.setSession(session);
         hud.setExportListener(this::exportBundle);
         String title = getIntent().getStringExtra(MainActivity.EXTRA_TITLE);
@@ -218,8 +229,10 @@ public final class ScreenViewerActivity extends Activity {
             boolean ok = session.startPinnedViewer(prepared, started.grantJson, null, flight.getAbsolutePath());
             if (ok) {
                 setStatus("Live", GREEN);
+                updateSoundControl();
             } else {
                 setStatus("Viewer failed to start", RED);
+                updateSoundControl();
                 stopRemoteSession();
             }
         });
@@ -242,6 +255,7 @@ public final class ScreenViewerActivity extends Activity {
     private void lockdown() {
         session.stop();
         sessionId = null;
+        updateSoundControl();
         if (remote == null) {
             setStatus("Viewer stopped · lockdown unconfirmed (no host)", RED);
             return;
@@ -268,6 +282,7 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void sampleStats() {
+        updateSoundControl();
         try {
             JSONObject stats = new JSONObject(session.getStatsJson());
             metrics.setText(String.format(Locale.ROOT, "%.0f fps · %.2f Mbps · %.1f ms RTT",
@@ -275,6 +290,162 @@ public final class ScreenViewerActivity extends Activity {
         } catch (Exception ignored) {
             // Stats JSON is best effort; the next tick retries.
         }
+    }
+
+    static final class SoundControl {
+        static final int ACTION_NONE = 0;
+        static final int ACTION_UNMUTE = 1;
+        static final int ACTION_CANCEL = 2;
+        static final int ACTION_MUTE = 3;
+
+        interface Target {
+            void setAudioMuted(boolean muted);
+            void cancelSoundRequest();
+        }
+
+        static int actionForDisplayedState(int displayedState) {
+            switch (displayedState) {
+                case PluggedInNativeBridge.SOUND_STATE_OFF:
+                case PluggedInNativeBridge.SOUND_STATE_MUTED:
+                case PluggedInNativeBridge.SOUND_STATE_TIMED_OUT:
+                    return ACTION_UNMUTE;
+                case PluggedInNativeBridge.SOUND_STATE_AWAITING_HOST:
+                case PluggedInNativeBridge.SOUND_STATE_WAITING:
+                    return ACTION_CANCEL;
+                case PluggedInNativeBridge.SOUND_STATE_RECEIVING:
+                    return ACTION_MUTE;
+                default:
+                    return ACTION_NONE;
+            }
+        }
+
+        static int dispatch(int displayedState, Target target) {
+            int action = actionForDisplayedState(displayedState);
+            switch (action) {
+                case ACTION_UNMUTE:
+                    target.setAudioMuted(false);
+                    break;
+                case ACTION_CANCEL:
+                    target.cancelSoundRequest();
+                    break;
+                case ACTION_MUTE:
+                    target.setAudioMuted(true);
+                    break;
+                default:
+                    break;
+            }
+            return action;
+        }
+    }
+
+    private void onSoundButtonClicked() {
+        if (session == null) {
+            return;
+        }
+        // Dispatch based on the displayed cached state rather than re-reading fresh native state
+        // so tapping Cancel while approval or timeout just landed never mutates into Mute or Retry.
+        final PluggedInViewerSession active = session;
+        SoundControl.dispatch(lastSoundState, new SoundControl.Target() {
+            @Override
+            public void setAudioMuted(boolean muted) {
+                active.setAudioMuted(muted);
+            }
+
+            @Override
+            public void cancelSoundRequest() {
+                active.cancelSoundRequest();
+            }
+        });
+        updateSoundControl();
+    }
+
+    private void updateSoundControl() {
+        if (soundButton == null || session == null) {
+            return;
+        }
+        int state = session.getSoundState();
+        if (state == lastSoundState) {
+            return;
+        }
+        lastSoundState = state;
+        final String label;
+        final String description;
+        final int color;
+        final boolean enabled;
+        switch (state) {
+            case PluggedInNativeBridge.SOUND_STATE_OFF:
+                label = "Sound off";
+                description = "Sound off. Double-tap to turn sound on.";
+                color = Color.LTGRAY;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_MUTED:
+                label = "Sound muted";
+                description = "Sound muted. Double-tap to turn sound on.";
+                color = Color.LTGRAY;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_TIMED_OUT:
+                label = "Sound timed out";
+                description = "Sound request timed out. Double-tap to retry sound.";
+                color = AMBER;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_AWAITING_HOST:
+                label = "Waiting for host · Cancel";
+                description = "Waiting for host audio. Double-tap to cancel sound request.";
+                color = AMBER;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_WAITING:
+                label = "Connecting sound · Cancel";
+                description = "Connecting sound. Double-tap to cancel sound request.";
+                color = AMBER;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_RECEIVING:
+                label = "Sound live";
+                description = "Sound live. Double-tap to mute sound.";
+                color = GREEN;
+                enabled = true;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_OUTPUT_FAILED:
+                label = "Audio output failed";
+                description = "Sound unavailable: audio output failed.";
+                color = RED;
+                enabled = false;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_CAPTURE_FAILED:
+                label = "Host audio failed";
+                description = "Sound unavailable: host audio capture failed.";
+                color = RED;
+                enabled = false;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_INTERRUPTED:
+                label = "Sound interrupted";
+                description = "Sound interrupted.";
+                color = AMBER;
+                enabled = false;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_STOPPED:
+                label = "Sound stopped";
+                description = "Sound stopped.";
+                color = Color.GRAY;
+                enabled = false;
+                break;
+            case PluggedInNativeBridge.SOUND_STATE_UNAVAILABLE:
+            default:
+                label = "Sound unavailable";
+                description = "Sound unavailable.";
+                color = Color.GRAY;
+                enabled = false;
+                break;
+        }
+        soundButton.setText(label);
+        soundButton.setTextColor(color);
+        soundButton.setContentDescription(description);
+        soundButton.setEnabled(enabled);
+        soundButton.setAlpha(enabled ? 1.0f : 0.6f);
     }
 
     // ConnectivityManager.NetworkCallback -> PluggedInNativeBridge.notifyNetworkChange, so a

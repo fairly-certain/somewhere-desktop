@@ -16,6 +16,7 @@ struct LiveScreenSessionView: View {
     @StateObject private var network = NetworkPathObserver()
     @State private var showHud = true
     @State private var status = "Connecting…"
+    @State private var soundErrorNotice: String?
     @State private var lockdownOutcome: LockdownOutcome?
     @State private var sessionId: String?
     @State private var bundle: URL?
@@ -29,6 +30,14 @@ struct LiveScreenSessionView: View {
                 statusBar
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
+                if let soundErrorNotice {
+                    Pill(text: soundErrorNotice, tint: .red)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .accessibilityLabel("Sound error")
+                        .accessibilityValue(soundErrorNotice)
+                        .accessibilityHint("Tap Sound to retry.")
+                }
                 PluggedInWaterfallHudOverlay(session: session, isExpanded: $showHud) { json in
                     saveBundle(json)
                 }
@@ -39,12 +48,14 @@ struct LiveScreenSessionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                soundButton
                 Button {
                     showHud.toggle()
                 } label: {
                     Label("Waterfall", systemImage: "waveform.path.ecg")
                 }
                 Button(role: .destructive) {
+                    soundErrorNotice = nil
                     session.stop()
                     sessionId = nil
                     lockdownOutcome = nil
@@ -78,6 +89,11 @@ struct LiveScreenSessionView: View {
             stop()
         }
         .onChange(of: scenePhase) { phase in session.handleScenePhase(phase) }
+        .onChange(of: session.soundState) { state in
+            if state == .receiving {
+                soundErrorNotice = nil
+            }
+        }
     }
 
     private var statusTint: Color {
@@ -87,18 +103,97 @@ struct LiveScreenSessionView: View {
         return session.isRunning ? .green : .orange
     }
 
+    private var soundPresentation: SoundPresentation {
+        SoundPresentation(state: session.soundState)
+    }
+
+    private var soundButton: some View {
+        let presentation = soundPresentation
+        return Button {
+            handleSoundTap()
+        } label: {
+            Label(presentation.buttonTitle, systemImage: presentation.systemImage)
+                .foregroundStyle(presentation.isInteractive ? presentation.tint : .secondary)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .disabled(!presentation.isInteractive)
+        .accessibilityLabel("Sound")
+        .accessibilityValue(
+            soundErrorNotice.map { "\(presentation.accessibilityValue). \($0)" }
+                ?? presentation.accessibilityValue
+        )
+        .accessibilityHint(presentation.accessibilityHint)
+        .animation(reduceMotion ? nil : .default, value: session.soundState)
+    }
+
     private var statusBar: some View {
-        HStack(spacing: 8) {
-            Pill(text: status, tint: statusTint)
-            if let route = model.route {
-                Pill(text: route.label, tint: .blue)
+        let sound = soundPresentation
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Pill(text: status, tint: statusTint)
+                if let route = model.route {
+                    Pill(text: route.label, tint: .blue)
+                }
+                Pill(text: sound.pillText, tint: sound.tint)
+                    .accessibilityHidden(true)
+                Spacer(minLength: 0)
+                metricsText
             }
-            Spacer(minLength: 0)
-            Text(String(format: "%.0f fps · %.2f Mbps · %.1f ms", session.stats.fps, session.stats.bitrateMbps, session.stats.rttMs))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.85))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Pill(text: status, tint: statusTint)
+                    if let route = model.route {
+                        Pill(text: route.label, tint: .blue)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    Pill(text: sound.pillText, tint: sound.tint)
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 0)
+                    metricsText
+                }
+            }
         }
         .animation(reduceMotion ? nil : .default, value: status)
+        .animation(reduceMotion ? nil : .default, value: session.soundState)
+    }
+
+    private var metricsText: some View {
+        Text(String(format: "%.0f fps · %.2f Mbps · %.1f ms", session.stats.fps, session.stats.bitrateMbps, session.stats.rttMs))
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.85))
+            .lineLimit(1)
+    }
+
+    private func audioSessionNoticeIfPresent() -> String? {
+        guard let notice = session.stats.notice,
+              notice.localizedCaseInsensitiveContains("audio session")
+        else {
+            return nil
+        }
+        return notice
+    }
+
+    private func handleSoundTap() {
+        switch session.soundState {
+        case .off, .muted, .timedOut:
+            let ok = session.setAudioMuted(false)
+            if ok {
+                soundErrorNotice = nil
+            } else {
+                soundErrorNotice = audioSessionNoticeIfPresent()
+                    ?? "Could not enable sound. Tap Sound to retry."
+            }
+        case .awaitingHost, .waiting:
+            _ = session.cancelSoundRequest()
+            soundErrorNotice = audioSessionNoticeIfPresent()
+        case .receiving:
+            _ = session.setAudioMuted(true)
+            soundErrorNotice = audioSessionNoticeIfPresent()
+        case .unavailable, .outputFailed, .captureFailed, .interrupted, .stopped:
+            break
+        }
     }
 
     private func start() async {
@@ -130,6 +225,7 @@ struct LiveScreenSessionView: View {
     }
 
     private func stop() {
+        soundErrorNotice = nil
         session.stop()
         if let id = sessionId {
             sessionId = nil
@@ -193,6 +289,109 @@ final class NetworkPathObserver: ObservableObject {
         monitor?.cancel()
         monitor = nil
         last = nil
+    }
+}
+
+private struct SoundPresentation: Equatable {
+    let pillText: String
+    let buttonTitle: String
+    let systemImage: String
+    let tint: Color
+    let isInteractive: Bool
+    let accessibilityValue: String
+    let accessibilityHint: String
+
+    init(state: PluggedInSoundState) {
+        switch state {
+        case .off:
+            pillText = "Sound off"
+            buttonTitle = "Turn sound on"
+            systemImage = "speaker.slash.fill"
+            tint = .gray
+            isInteractive = true
+            accessibilityValue = "Off"
+            accessibilityHint = "Double-tap to turn sound on."
+        case .muted:
+            pillText = "Sound muted"
+            buttonTitle = "Turn sound on"
+            systemImage = "speaker.slash.fill"
+            tint = .gray
+            isInteractive = true
+            accessibilityValue = "Muted"
+            accessibilityHint = "Double-tap to turn sound on."
+        case .timedOut:
+            pillText = "Sound timed out"
+            buttonTitle = "Retry sound"
+            systemImage = "speaker.slash.fill"
+            tint = .orange
+            isInteractive = true
+            accessibilityValue = "Timed out"
+            accessibilityHint = "Double-tap to retry turning sound on."
+        case .awaitingHost:
+            pillText = "Waiting for host"
+            buttonTitle = "Cancel sound"
+            systemImage = "xmark.circle"
+            tint = .orange
+            isInteractive = true
+            accessibilityValue = "Waiting for host"
+            accessibilityHint = "Double-tap to cancel sound request."
+        case .waiting:
+            pillText = "Connecting sound"
+            buttonTitle = "Cancel sound"
+            systemImage = "xmark.circle"
+            tint = .orange
+            isInteractive = true
+            accessibilityValue = "Connecting sound"
+            accessibilityHint = "Double-tap to cancel sound request."
+        case .receiving:
+            pillText = "Sound live"
+            buttonTitle = "Mute sound"
+            systemImage = "speaker.wave.2.fill"
+            tint = .green
+            isInteractive = true
+            accessibilityValue = "Live"
+            accessibilityHint = "Double-tap to mute sound."
+        case .unavailable:
+            pillText = "Sound unavailable"
+            buttonTitle = "Sound unavailable"
+            systemImage = "speaker.slash"
+            tint = .gray
+            isInteractive = false
+            accessibilityValue = "Unavailable"
+            accessibilityHint = ""
+        case .outputFailed:
+            pillText = "Audio output failed"
+            buttonTitle = "Audio output failed"
+            systemImage = "speaker.slash"
+            tint = .red
+            isInteractive = false
+            accessibilityValue = "Audio output failed"
+            accessibilityHint = ""
+        case .captureFailed:
+            pillText = "Host audio failed"
+            buttonTitle = "Host audio failed"
+            systemImage = "speaker.slash"
+            tint = .red
+            isInteractive = false
+            accessibilityValue = "Host audio capture failed"
+            accessibilityHint = ""
+        case .interrupted:
+            pillText = "Sound interrupted"
+            buttonTitle = "Sound interrupted"
+            systemImage = "speaker.slash"
+            tint = .orange
+            isInteractive = false
+            accessibilityValue = "Interrupted"
+            accessibilityHint = ""
+        case .stopped:
+            pillText = "Sound stopped"
+            buttonTitle = "Sound stopped"
+            systemImage = "speaker.slash"
+            tint = .gray
+            isInteractive = false
+            accessibilityValue = "Stopped"
+            accessibilityHint = ""
+        }
     }
 }
 
