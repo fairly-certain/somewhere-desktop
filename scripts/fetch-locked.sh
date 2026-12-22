@@ -31,4 +31,9 @@ for repo in somewhere plugged-in plugged-in-desktop; do
 done
 printf -v GIT_SSH_COMMAND 'ssh -F %q' "$ssh_dir/config"
 export GIT_SSH_COMMAND
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked
+manifest_args=()
+if [[ "${1:-}" == "--manifest-path" ]]; then
+    manifest_args=("--manifest-path" "${2:?missing manifest path}")
+    shift 2
+fi
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch "${manifest_args[@]}" --locked

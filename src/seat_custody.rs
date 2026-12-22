@@ -27,6 +27,8 @@ use crate::plugged_in::FederatedDevicePeer;
 
 #[path = "seat_custody_federated.rs"]
 mod federated;
+#[cfg(test)]
+pub(crate) use federated::verification_code_for_spki;
 pub(crate) use federated::{
     KnownPeerController, PendingAccessRequest, access_request_submit_json,
     dismiss_access_request_json, grant_device_request_json,
@@ -1088,6 +1090,8 @@ mod tests {
         assert_eq!(req.requested_by_label, "MacBook");
         assert_eq!(req.requested_at_unix_s, 1_000);
         assert_eq!(req.expires_at_unix_s, 87_400);
+        assert!(!req.controller_signed);
+        assert_eq!(req.verification_code, "");
 
         let mut custody = SeatCustodyState::default();
         assert!(custody.apply_seat_list_decoded(decoded.clone()));
@@ -1224,5 +1228,66 @@ mod tests {
         );
         assert_eq!(personal_ctrl.status.label(), "Unattended · 90 days");
         assert_eq!(personal_ctrl.lease_expires_at_unix_s, Some(6_000));
+    }
+
+    #[test]
+    fn access_request_and_known_controller_decode_verification_code_and_signed_flag() {
+        let identity =
+            sw_client_core::seat_auth::SoftwareP256Identity::generate().expect("identity");
+        let valid_spki =
+            sw_client_core::seat_auth::ControllerKey::new(std::sync::Arc::new(identity))
+                .expect("controller key")
+                .spki_b64();
+        let expected_code = verification_code_for_spki(&valid_spki);
+        assert_eq!(expected_code.len(), 9);
+        assert_eq!(expected_code.as_bytes()[4], b'-');
+        assert_eq!(verification_code_for_spki("not-valid-spki"), "");
+
+        // Fallback derives verification_code from SPKI when omitted; controller_signed defaults false.
+        let fallback_req = PendingAccessRequest::from_row(&json!({
+            "controller_key_id": "p256:fallback00112233",
+            "controller_spki_b64": valid_spki,
+            "label": "Fallback Phone",
+            "requested_by_daemon": "dmn_peer",
+            "requested_by_label": "Studio Mac",
+            "requested_at_unix_s": 100,
+            "expires_at_unix_s": 900
+        }))
+        .expect("fallback pending request");
+        assert!(!fallback_req.controller_signed);
+        assert_eq!(fallback_req.verification_code, expected_code);
+
+        // Explicit wire values are preserved verbatim.
+        let signed_req = PendingAccessRequest::from_row(&json!({
+            "controller_key_id": "p256:signed0011223344",
+            "controller_spki_b64": valid_spki,
+            "label": "Signed Phone",
+            "requested_by_daemon": "dmn_peer",
+            "requested_by_label": "Studio Mac",
+            "requested_at_unix_s": 100,
+            "expires_at_unix_s": 900,
+            "controller_signed": true,
+            "verification_code": "ABCD-2345"
+        }))
+        .expect("signed pending request");
+        assert!(signed_req.controller_signed);
+        assert_eq!(signed_req.verification_code, "ABCD-2345");
+
+        let known_fallback = KnownPeerController::from_row(&json!({
+            "controller_key_id": "p256:known00112233445",
+            "controller_spki_b64": valid_spki,
+            "label": "Known Tablet"
+        }))
+        .expect("known fallback");
+        assert_eq!(known_fallback.verification_code, expected_code);
+
+        let known_explicit = KnownPeerController::from_row(&json!({
+            "controller_key_id": "p256:known00112233446",
+            "controller_spki_b64": valid_spki,
+            "label": "Known Phone",
+            "verification_code": "WXYZ-6789"
+        }))
+        .expect("known explicit");
+        assert_eq!(known_explicit.verification_code, "WXYZ-6789");
     }
 }

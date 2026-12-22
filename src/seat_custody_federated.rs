@@ -2,6 +2,23 @@
 
 use serde_json::{Value, json};
 
+/// Derives the `XXXX-XXXX` Crockford Base32 verification code for a base64-encoded SPKI DER key.
+#[must_use]
+pub(crate) fn verification_code_for_spki(spki_b64: &str) -> String {
+    sw_client_core::seat_auth::controller_short_code(spki_b64).unwrap_or_default()
+}
+
+fn decode_verification_code(row: &Value, controller_spki_b64: &str) -> String {
+    row.get("verification_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || verification_code_for_spki(controller_spki_b64),
+            str::to_owned,
+        )
+}
+
 /// One pending seat access request waiting for local approval on this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingAccessRequest {
@@ -12,6 +29,8 @@ pub(crate) struct PendingAccessRequest {
     pub(crate) requested_by_label: String,
     pub(crate) requested_at_unix_s: i64,
     pub(crate) expires_at_unix_s: i64,
+    pub(crate) controller_signed: bool,
+    pub(crate) verification_code: String,
 }
 
 impl PendingAccessRequest {
@@ -44,6 +63,11 @@ impl PendingAccessRequest {
             .filter(|s| !s.is_empty())
             .unwrap_or(&requested_by_daemon)
             .to_owned();
+        let controller_signed = row
+            .get("controller_signed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let verification_code = decode_verification_code(row, &controller_spki_b64);
         Some(Self {
             controller_key_id,
             controller_spki_b64,
@@ -58,6 +82,8 @@ impl PendingAccessRequest {
                 .get("expires_at_unix_s")
                 .and_then(Value::as_i64)
                 .unwrap_or_default(),
+            controller_signed,
+            verification_code,
         })
     }
 }
@@ -69,6 +95,7 @@ pub(crate) struct KnownPeerController {
     pub(crate) controller_spki_b64: String,
     pub(crate) label: String,
     pub(crate) lease_expires_at_unix_s: Option<u64>,
+    pub(crate) verification_code: String,
 }
 
 impl KnownPeerController {
@@ -91,11 +118,13 @@ impl KnownPeerController {
             .unwrap_or_default()
             .to_owned();
         let lease_expires_at_unix_s = row.get("lease_expires_at_unix_s").and_then(Value::as_u64);
+        let verification_code = decode_verification_code(row, &controller_spki_b64);
         Some(Self {
             controller_key_id,
             controller_spki_b64,
             label,
             lease_expires_at_unix_s,
+            verification_code,
         })
     }
 }

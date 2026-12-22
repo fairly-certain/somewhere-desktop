@@ -15,9 +15,14 @@ from urllib.parse import parse_qs, urlparse
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "Cargo.toml"
 LOCKFILE = ROOT / "Cargo.lock"
+MOBILE_MANIFEST = ROOT / "mobile" / "ffi" / "Cargo.toml"
 REPOS = {
     "plugged-in": "https://github.com/fairly-certain/plugged-in.git",
     "plugged-in-desktop": "https://github.com/fairly-certain/plugged-in-desktop.git",
+}
+MOBILE_REPOS = {
+    "plugged-in": "https://github.com/fairly-certain/plugged-in.git",
+    "somewhere": "https://github.com/fairly-certain/somewhere.git",
 }
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DEP_KEYS = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -30,6 +35,8 @@ def expected_repo_for_crate(package_name: object) -> str | None:
         return "plugged-in-desktop"
     if package_name == "plugged-in" or package_name.startswith("plugged-in-"):
         return "plugged-in"
+    if package_name in ("sw-client-core", "sw-client-remote", "sw-names"):
+        return "somewhere"
     return None
 
 
@@ -44,6 +51,8 @@ def match_repo_url(url: object) -> str | None:
         return "plugged-in"
     if path == "/fairly-certain/plugged-in-desktop":
         return "plugged-in-desktop"
+    if path == "/fairly-certain/somewhere":
+        return "somewhere"
     return None
 
 
@@ -68,33 +77,35 @@ def iter_dep_specs(data: dict) -> list[tuple[str, str, object]]:
     return out
 
 
-def verify_toml_texts(
-    manifest_text: str, lock_text: str
-) -> tuple[list[str], dict[str, str], dict[str, int]]:
+def collect_manifest_pins(
+    manifest_text: str,
+    manifest_label: str,
+    repos: dict[str, str],
+) -> tuple[list[str], dict[str, str]]:
     errors: list[str] = []
     manifest_data = tomllib.loads(manifest_text)
-    pins: dict[str, set[str]] = {name: set() for name in REPOS}
+    pins: dict[str, set[str]] = {name: set() for name in repos}
 
     for section, crate, spec in iter_dep_specs(manifest_data):
         package_name = spec.get("package", crate) if isinstance(spec, dict) else crate
         repo_by_name = expected_repo_for_crate(package_name)
         repo_by_url = match_repo_url(spec.get("git")) if isinstance(spec, dict) else None
-        if repo_by_name is None and repo_by_url is None:
+        if repo_by_name not in repos and repo_by_url not in repos:
             continue
-        where = f"Cargo.toml [{section}].{crate}"
+        where = f"{manifest_label} [{section}].{crate}"
+        repo = repo_by_name if repo_by_name in repos else repo_by_url
+        assert repo is not None
         if not isinstance(spec, dict):
             errors.append(
-                f"{where} (package {package_name!r}): must be a git table pinned to {REPOS[repo_by_name]!r}"
+                f"{where} (package {package_name!r}): must be a git table pinned to {repos[repo]!r}"
             )
             continue
-        repo = repo_by_name or repo_by_url
-        assert repo is not None
         if repo_by_name is not None and repo_by_url is not None and repo_by_name != repo_by_url:
             errors.append(
-                f"{where} (package {package_name!r}): git URL {spec.get('git')!r} belongs to {repo_by_url}, expected {REPOS[repo_by_name]!r}"
+                f"{where} (package {package_name!r}): git URL {spec.get('git')!r} belongs to {repo_by_url}, expected {repos[repo_by_name]!r}"
             )
-        if spec.get("git") != REPOS[repo]:
-            errors.append(f"{where}: git URL {spec.get('git')!r} != canonical {REPOS[repo]!r}")
+        if spec.get("git") != repos[repo]:
+            errors.append(f"{where}: git URL {spec.get('git')!r} != canonical {repos[repo]!r}")
         for forbidden in ("branch", "tag", "path", "version"):
             if forbidden in spec:
                 errors.append(f"{where}: must pin `git` + `rev`, not `{forbidden}`")
@@ -107,11 +118,35 @@ def verify_toml_texts(
     want: dict[str, str] = {}
     for repo, revs in pins.items():
         if not revs:
-            errors.append(f"Cargo.toml has no {repo} git dependencies")
+            errors.append(f"{manifest_label} has no {repo} git dependencies")
         elif len(revs) > 1:
-            errors.append(f"Cargo.toml has mismatched {repo} revisions: {sorted(revs)}")
+            errors.append(f"{manifest_label} has mismatched {repo} revisions: {sorted(revs)}")
         else:
             want[repo] = next(iter(revs))
+    return errors, want
+
+
+def verify_mobile_ffi_pins(
+    root_manifest_text: str,
+    mobile_manifest_text: str,
+) -> tuple[list[str], dict[str, str]]:
+    root_errors, root_pins = collect_manifest_pins(root_manifest_text, "Cargo.toml", MOBILE_REPOS)
+    mobile_errors, mobile_pins = collect_manifest_pins(
+        mobile_manifest_text, "mobile/ffi/Cargo.toml", MOBILE_REPOS
+    )
+    errors = root_errors + mobile_errors
+    for repo in MOBILE_REPOS:
+        if repo in root_pins and repo in mobile_pins and root_pins[repo] != mobile_pins[repo]:
+            errors.append(
+                f"mobile/ffi/Cargo.toml {repo} rev {mobile_pins[repo]} != root Cargo.toml rev {root_pins[repo]}"
+            )
+    return sorted(set(errors)), mobile_pins
+
+
+def verify_toml_texts(
+    manifest_text: str, lock_text: str
+) -> tuple[list[str], dict[str, str], dict[str, int]]:
+    errors, want = collect_manifest_pins(manifest_text, "Cargo.toml", REPOS)
 
     lock_data = tomllib.loads(lock_text)
     locked_counts: dict[str, int] = {name: 0 for name in REPOS}
@@ -127,9 +162,9 @@ def verify_toml_texts(
             if isinstance(source, str) and source.startswith("git+")
             else None
         )
-        if repo_by_name is None and repo_by_url is None:
+        if repo_by_name not in REPOS and repo_by_url not in REPOS:
             continue
-        repo = repo_by_name or repo_by_url
+        repo = repo_by_name if repo_by_name in REPOS else repo_by_url
         assert repo is not None
         if not isinstance(source, str) or not source.startswith("git+"):
             errors.append(
@@ -231,6 +266,58 @@ name = "plugged-in-session"
         for e in errs_path_lock
     ), f"expected path lockfile error, got {errs_path_lock}"
 
+    # Mobile FFI pin parity with root Cargo.toml (plugged-in + somewhere).
+    sha_s = "e" * 40
+    sha_s2 = "f" * 40
+    root_with_sw = good_manifest + f"""
+sw-client-core = {{ git = "https://github.com/fairly-certain/somewhere.git", rev = "{sha_s}" }}
+"""
+    good_mobile = f"""
+[dependencies]
+sw-client-core = {{ git = "https://github.com/fairly-certain/somewhere.git", rev = "{sha_s}" }}
+sw-client-remote = {{ git = "https://github.com/fairly-certain/somewhere.git", rev = "{sha_s}" }}
+plugged-in-ffi = {{ git = "https://github.com/fairly-certain/plugged-in.git", rev = "{sha_a}" }}
+"""
+    errs_mob, _ = verify_mobile_ffi_pins(root_with_sw, good_mobile)
+    assert not errs_mob, f"expected clean mobile pin parity, got {errs_mob}"
+
+    errs_mob_pi, _ = verify_mobile_ffi_pins(root_with_sw, good_mobile.replace(sha_a, sha_b))
+    assert any(
+        "plugged-in rev" in e and "!= root Cargo.toml rev" in e for e in errs_mob_pi
+    ), f"expected mobile plugged-in mismatch error, got {errs_mob_pi}"
+
+    errs_mob_sw, _ = verify_mobile_ffi_pins(root_with_sw, good_mobile.replace(sha_s, sha_s2, 1))
+    assert any(
+        "mismatched somewhere revisions" in e or "!= root Cargo.toml rev" in e for e in errs_mob_sw
+    ), f"expected mobile somewhere mismatch error, got {errs_mob_sw}"
+
+    errs_mob_sw_all, _ = verify_mobile_ffi_pins(root_with_sw, good_mobile.replace(sha_s, sha_s2))
+    assert any(
+        "somewhere rev" in e and "!= root Cargo.toml rev" in e for e in errs_mob_sw_all
+    ), f"expected mobile somewhere drift error, got {errs_mob_sw_all}"
+
+    errs_mob_path, _ = verify_mobile_ffi_pins(
+        root_with_sw,
+        good_mobile.replace(
+            f'{{ git = "https://github.com/fairly-certain/plugged-in.git", rev = "{sha_a}" }}',
+            '{ path = "../plugged-in/crates/plugged-in-ffi" }',
+        ),
+    )
+    assert any("not `path`" in e for e in errs_mob_path), (
+        f"expected mobile path override error, got {errs_mob_path}"
+    )
+
+    errs_mob_missing, _ = verify_mobile_ffi_pins(
+        root_with_sw,
+        f"""
+[dependencies]
+sw-client-core = {{ git = "https://github.com/fairly-certain/somewhere.git", rev = "{sha_s}" }}
+""",
+    )
+    assert any("no plugged-in git dependencies" in e for e in errs_mob_missing), (
+        f"expected missing mobile plugged-in error, got {errs_mob_missing}"
+    )
+
     print("check-plugged-in-pins: self-test ok")
     return 0
 
@@ -238,15 +325,24 @@ name = "plugged-in-session"
 def main() -> int:
     if "--self-test" in sys.argv[1:]:
         return self_test()
+    manifest_text = MANIFEST.read_text(encoding="utf-8")
     errors, want, locked = verify_toml_texts(
-        MANIFEST.read_text(encoding="utf-8"),
+        manifest_text,
         LOCKFILE.read_text(encoding="utf-8"),
     )
+    mobile_errors, mobile_want = verify_mobile_ffi_pins(
+        manifest_text,
+        MOBILE_MANIFEST.read_text(encoding="utf-8"),
+    )
+    errors = sorted(set(errors + mobile_errors))
     if errors:
         for err in errors:
             print(f"check-plugged-in-pins: {err}", file=sys.stderr)
         return 1
     parts = [f"{repo} @ {want[repo]} ({locked[repo]} locked)" for repo in REPOS]
+    parts.append(
+        f"mobile/ffi matches (plugged-in @ {mobile_want['plugged-in'][:8]}, somewhere @ {mobile_want['somewhere'][:8]})"
+    )
     print(f"check-plugged-in-pins: ok ({'; '.join(parts)})")
     return 0
 

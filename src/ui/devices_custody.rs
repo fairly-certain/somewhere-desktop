@@ -316,7 +316,7 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
         .key("devices-seat-custody")
         .child(header)
         .child(
-            text("Pair devices before they can control this computer. Signing in to the same account is not enough. Each use renews unattended access for 90 days on personal devices or 30 days on organisation devices.")
+            text("Pair devices before they can control this computer. Signing in to the same account is not enough. Allowing a device grants remote screen and seat access only (never full owner API or intents access). Each use renews unattended access for 90 days on personal devices or 30 days on organisation devices. Revoking or locking down removes its enrolment.")
                 .font(p.k.ty.ui)
                 .color(p.muted())
                 .wrap()

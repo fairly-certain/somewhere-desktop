@@ -22,7 +22,7 @@ jobs:
 
   check:
     # Only trusted main runs may use private dependency keys.
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: guards
     environment: private-core-read
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -47,3 +47,30 @@ jobs:
       - run: mbx test --locked --offline
       - run: mbx clippy --locked --offline --all-targets --features plugged-in-live -- -D warnings
       - run: mbx test --locked --offline --features plugged-in-live
+
+  mobile-check:
+    # Only trusted main runs may use private dependency keys.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: guards
+    environment: private-core-read
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 mobile/scripts/check-mobile-shells.py
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config cmake mold
+      - name: Ensure rust-toolchain.toml toolchain is installed
+        run: rustc -vV
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          save-on-workflow-dispatch: true
+      - name: Fetch locked mobile FFI dependencies
+        shell: bash
+        env:
+          CORE_READ_DEPLOY_KEY: ${{ secrets.CORE_READ_DEPLOY_KEY }}
+          PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
+          PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
+        run: bash scripts/fetch-locked.sh --manifest-path mobile/ffi/Cargo.toml
+      - run: mbx check --manifest-path mobile/ffi/Cargo.toml --locked --offline
+      - run: mbx test --manifest-path mobile/ffi/Cargo.toml --locked --offline -p somewhere-app-ffi-bindgen

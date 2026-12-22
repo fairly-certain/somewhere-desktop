@@ -24,6 +24,7 @@ pub(crate) struct DiscoveredPeerController {
     pub(crate) controller_spki_b64: String,
     pub(crate) label: String,
     pub(crate) peer_names: Vec<String>,
+    pub(crate) verification_code: String,
 }
 
 /// Formats a `p256:<hex>` controller key ID as `p256:xxxxxxxx…` for compact display.
@@ -114,9 +115,13 @@ pub(crate) fn collect_discovered_controllers(
                     controller_spki_b64: ctrl.controller_spki_b64.clone(),
                     label: ctrl.label.clone(),
                     peer_names: Vec::new(),
+                    verification_code: ctrl.verification_code.clone(),
                 });
             if entry.label.is_empty() && !ctrl.label.is_empty() {
                 entry.label = ctrl.label.clone();
+            }
+            if entry.verification_code.is_empty() && !ctrl.verification_code.is_empty() {
+                entry.verification_code = ctrl.verification_code.clone();
             }
             if !entry.peer_names.iter().any(|n| n == &peer.display_name) {
                 entry.peer_names.push(peer.display_name.clone());
@@ -247,7 +252,48 @@ fn dispatch_request_peer_access(
     }
 }
 
-fn controller_info_block(title: &str, subtitle: String, key_id: &str, p: Paint) -> El {
+fn verification_code_pill(code: &str, key_id: &str, p: Paint) -> El {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return text(short_key_id(key_id))
+            .font(p.k.ty.mono)
+            .color(p.muted());
+    }
+    row()
+        .h_fit()
+        .self_center()
+        .px(METRICS.gap_sm)
+        .py(METRICS.gap_xs)
+        .items_center()
+        .radius(p.k.radius.sm)
+        .fill(p.bg_subtle())
+        .border(1.0, p.border())
+        .child(
+            text(format!("Code: {trimmed}"))
+                .font(p.k.ty.mono)
+                .color(p.text()),
+        )
+}
+
+fn controller_info_block(
+    title: &str,
+    subtitle: String,
+    key_id: &str,
+    verification_code: &str,
+    provenance: Option<El>,
+    p: Paint,
+) -> El {
+    let mut meta = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_xs)
+        .child(text(subtitle).font(p.k.ty.small).color(p.muted()).wrap())
+        .child(verification_code_pill(verification_code, key_id, p));
+    if let Some(badge) = provenance {
+        meta = meta.child(badge);
+    }
     col()
         .grow(1.0)
         .min_w(0.0)
@@ -259,20 +305,7 @@ fn controller_info_block(title: &str, subtitle: String, key_id: &str, p: Paint) 
                 .wrap()
                 .w_full(),
         )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .flex_wrap()
-                .gap(METRICS.gap_xs)
-                .child(text(subtitle).font(p.k.ty.small).color(p.muted()).wrap())
-                .child(
-                    text(short_key_id(key_id))
-                        .font(p.k.ty.mono)
-                        .color(p.muted()),
-                ),
-        )
+        .child(meta)
 }
 
 fn allow_and_view_buttons(
@@ -292,10 +325,16 @@ fn allow_and_view_buttons(
         let key_id = controller_key_id.to_owned();
         let spki = controller_spki_b64.to_owned();
         let lbl = label.to_owned();
-        let a11y = if preset == "view" {
-            format!("Allow {title} view-only access")
+        let (a11y, help_text) = if preset == "view" {
+            (
+                format!("Allow {title} view-only access"),
+                "Grants remote screen view access only (no input control, owner API, or intents access). Revoking or locking down removes its enrolment.",
+            )
         } else {
-            format!("Allow {title} interactive access for 90 days")
+            (
+                format!("Allow {title} interactive access for 90 days"),
+                "Grants remote screen and seat access only (never full owner API or intents access). Revoking or locking down removes its enrolment.",
+            )
         };
         Button::new(text_label)
             .variant(variant)
@@ -305,6 +344,7 @@ fn allow_and_view_buttons(
             .build(p.k)
             .key(format!("{key_prefix}-{suffix}-{controller_key_id}"))
             .label(a11y)
+            .help(help_text)
     };
     row()
         .items_center()
@@ -373,6 +413,11 @@ pub(super) fn pending_access_requests_section(
                 ))
                 .label(format!("Dismiss access request from {title}")),
         );
+        let provenance = if req.controller_signed {
+            status_pill("Signed by device", p.success_colors(), p)
+        } else {
+            status_pill(&format!("Suggested by {from_label}"), p.warning_colors(), p)
+        };
         let item = row()
             .key(format!("devices-access-request-{}", req.controller_key_id))
             .w_full()
@@ -388,6 +433,8 @@ pub(super) fn pending_access_requests_section(
                 &title,
                 format!("Requested from {from_label}"),
                 &req.controller_key_id,
+                &req.verification_code,
+                Some(provenance),
                 p,
             ))
             .child(buttons);
@@ -518,6 +565,8 @@ pub(super) fn discovered_controllers_section(
                 &title,
                 format!("Paired on {}", ctrl.peer_names.join(", ")),
                 &ctrl.controller_key_id,
+                &ctrl.verification_code,
+                None,
                 p,
             ))
             .child(allow_and_view_buttons(
@@ -571,12 +620,19 @@ mod tests {
         }
     }
 
-    fn ctrl(key: &str, spki: &str, label: &str, exp: Option<u64>) -> KnownPeerController {
+    fn ctrl(
+        key: &str,
+        spki: &str,
+        label: &str,
+        exp: Option<u64>,
+        code: &str,
+    ) -> KnownPeerController {
         KnownPeerController {
             controller_key_id: key.into(),
             controller_spki_b64: spki.into(),
             label: label.into(),
             lease_expires_at_unix_s: exp,
+            verification_code: code.into(),
         }
     }
 
@@ -633,6 +689,8 @@ mod tests {
             requested_by_label: "macbook".into(),
             requested_at_unix_s: (NOW - 60) as i64,
             expires_at_unix_s: (NOW + 3600) as i64,
+            controller_signed: true,
+            verification_code: "PEND-1234".into(),
         });
         // Expired pending request -> NOT active, so discovery still surfaces it
         custody.pending_access_requests.push(PendingAccessRequest {
@@ -643,6 +701,8 @@ mod tests {
             requested_by_label: "macbook".into(),
             requested_at_unix_s: (NOW - 7200) as i64,
             expires_at_unix_s: (NOW - 10) as i64,
+            controller_signed: false,
+            verification_code: "EXPP-5678".into(),
         });
 
         let peers = vec![
@@ -656,26 +716,42 @@ mod tests {
                         "SPKI_A",
                         "My Phone",
                         Some(NOW + 500),
+                        "AAAA-1111",
                     ),
                     ctrl(
                         "p256:pend111122223333",
                         "SPKI_PEND",
                         "Pending Phone",
                         Some(NOW + 500),
+                        "PEND-1234",
                     ),
                     ctrl(
                         "p256:expired11223344",
                         "SPKI_OLD",
                         "Old Phone",
                         Some(NOW - 1),
+                        "OLD1-2345",
                     ),
-                    ctrl("p256:shared1122334455", "SPKI_SH", "", Some(NOW + 500)),
-                    ctrl("p256:revoked00112233", "SPKI_REV", "Revoked Tablet", None),
+                    ctrl(
+                        "p256:shared1122334455",
+                        "SPKI_SH",
+                        "",
+                        Some(NOW + 500),
+                        "SHAR-9999",
+                    ),
+                    ctrl(
+                        "p256:revoked00112233",
+                        "SPKI_REV",
+                        "Revoked Tablet",
+                        None,
+                        "REV0-1122",
+                    ),
                     ctrl(
                         "p256:exppend11223344",
                         "SPKI_EXPPEND",
                         "Expired Pending",
                         Some(NOW + 10),
+                        "EXPP-5678",
                     ),
                 ],
             ),
@@ -688,6 +764,7 @@ mod tests {
                     "SPKI_SH",
                     "iPad Mini",
                     Some(NOW + 900),
+                    "SHAR-9999",
                 )],
             ),
         ];
@@ -733,7 +810,7 @@ mod tests {
                 lease_expires_at_unix_s: Some(future_s),
             },
         );
-        // Active + expired pending access requests.
+        // Active (signed + peer-suggested) + expired pending access requests.
         state.devices.custody.pending_access_requests = vec![
             PendingAccessRequest {
                 controller_key_id: "p256:reqactive112233".into(),
@@ -743,6 +820,19 @@ mod tests {
                 requested_by_label: "maybe".into(),
                 requested_at_unix_s: past_i64,
                 expires_at_unix_s: future_i64,
+                controller_signed: true,
+                verification_code: "ABCD-2345".into(),
+            },
+            PendingAccessRequest {
+                controller_key_id: "p256:reqsuggested112".into(),
+                controller_spki_b64: "SPKI_SUGG".into(),
+                label: "Relay Phone".into(),
+                requested_by_daemon: "01MAYBEPEER0000000000000000".into(),
+                requested_by_label: "maybe".into(),
+                requested_at_unix_s: past_i64,
+                expires_at_unix_s: future_i64,
+                controller_signed: false,
+                verification_code: "WXYZ-6789".into(),
             },
             PendingAccessRequest {
                 controller_key_id: "p256:reqstale1122334".into(),
@@ -752,6 +842,8 @@ mod tests {
                 requested_by_label: "maybe".into(),
                 requested_at_unix_s: past_i64 - 100,
                 expires_at_unix_s: past_i64,
+                controller_signed: false,
+                verification_code: "STAL-0000".into(),
             },
         ];
         // Peer 0 (`maybe`, reachable): already allows local phone + advertises discovered tablet.
@@ -761,12 +853,14 @@ mod tests {
                 "SPKI_LOCAL",
                 "iPhone 17",
                 Some(future_s),
+                "LOCA-1111",
             ),
             ctrl(
                 "p256:discovered112233",
                 "SPKI_DISC",
                 "Travel iPad",
                 Some(future_s),
+                "DISC-4321",
             ),
         ];
         // Peer 1 (`studio-mac`, reachable, no access for local phone).
@@ -790,13 +884,23 @@ mod tests {
         let a11y = rt.a11y_json();
         assert!(a11y.contains("Access requests"));
         assert!(a11y.contains("Requested from maybe"));
+        assert!(a11y.contains("Code: ABCD-2345"));
+        assert!(a11y.contains("Signed by device"));
+        assert!(a11y.contains("Code: WXYZ-6789"));
+        assert!(a11y.contains("Suggested by maybe"));
         assert!(a11y.contains("Devices on your other computers"));
         assert!(a11y.contains("Paired on maybe"));
+        assert!(a11y.contains("Code: DISC-4321"));
+        assert!(a11y.contains("remote screen and seat access only"));
         assert!(a11y.contains("maybe · Allowed"));
         assert!(a11y.contains("studio-mac · No access"));
         assert!(a11y.contains("offline-box · Offline"));
         assert!(
             rt.find("devices-access-request-p256:reqactive112233")
+                .is_some()
+        );
+        assert!(
+            rt.find("devices-access-request-p256:reqsuggested112")
                 .is_some()
         );
         assert!(
@@ -816,7 +920,7 @@ mod tests {
                 .is_some_and(|t| t.contains("Requested access on studio-mac for iPhone 17"))
         );
 
-        // Allow pending request (90d).
+        // Allow signed pending request (90d) and dismiss peer-suggested pending request.
         click(&mut rt, "devices-access-request-allow-p256:reqactive112233");
         assert!(
             rt.state
@@ -824,6 +928,14 @@ mod tests {
                 .custody
                 .grants
                 .contains_key("p256:reqactive112233")
+        );
+        assert!(
+            rt.find("devices-access-request-p256:reqsuggested112")
+                .is_some()
+        );
+        click(
+            &mut rt,
+            "devices-access-request-dismiss-p256:reqsuggested112",
         );
         assert!(rt.find("devices-access-requests").is_none());
 
@@ -840,6 +952,8 @@ mod tests {
                     requested_by_label: "maybe".into(),
                     requested_at_unix_s: past_i64,
                     expires_at_unix_s: future_i64,
+                    controller_signed: false,
+                    verification_code: "DISM-0001".into(),
                 });
         });
         rt.frame(0.0);
