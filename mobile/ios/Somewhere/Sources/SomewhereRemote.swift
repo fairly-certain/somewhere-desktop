@@ -57,7 +57,7 @@ final class SomewhereRemote: @unchecked Sendable {
     /// `p256:<sha256(SPKI)>`, as the host enrols it.
     var controllerKeyId: String { controller.controllerKeyId() }
 
-    /// Deterministic 8-character Crockford Base32 verification code (`XXXX-XXXX`).
+    /// Deterministic 12-character Crockford Base32 verification code (`XXXX-XXXX-XXXX`, 60 bits).
     var controllerShortCode: String { controller.controllerShortCode() }
 
     func run<T>(_ body: @escaping (RemoteSomewhereController) throws -> T) async throws -> T {

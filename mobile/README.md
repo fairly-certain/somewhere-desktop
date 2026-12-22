@@ -42,7 +42,7 @@ which has its own `[workspace]` and `Cargo.lock`, and `make check` runs
 | Contract item | iOS / iPadOS | Android |
 | --- | --- | --- |
 | Pairing `sw://pair?daemon&token&tls_pin&addrs&iroh&relays` | `redeemPairUri(pairUri:label:)`; hint `ssh <host> sw admin seat pair` | same |
-| Verification code | `controllerShortCode()` (`XXXX-XXXX`) | same |
+| Verification code | `controllerShortCode()` (`XXXX-XXXX-XXXX`, 60 bits) | same |
 | Hardware signer | `SecureEnclaveP256Signer: HardwareP256SignerFfi` | `AndroidKeystoreP256Signer implements HardwareP256SignerFfi` (StrongBox, else TEE) |
 | Host store & failover | `savedHostsJson()`, `importLegacyHostsJson(...)`, `forgetHost(...)`, `forgetAllHosts()`, `connectWithFailover(irohOnly:)`, `refreshWithFailover(forceRefresh:irohOnly:)` (parallel-raced direct HTTPS, sovereign iroh fallback, never fails over on `AuthRefused`) | same |
 | Network change | `NWPathMonitor` → `PluggedInViewerSession.notifyNetworkChange` | `ConnectivityManager.NetworkCallback` → `PluggedInViewerSession.notifyNetworkChange` |

@@ -54,7 +54,7 @@ final class AppModel: ObservableObject {
     /// Primary paired host (or first saved host).
     var pairedHost: PairedHost? { savedHosts.first }
 
-    /// Deterministic 8-character Crockford Base32 verification code (`XXXX-XXXX`).
+    /// Deterministic 12-character Crockford Base32 verification code (`XXXX-XXXX-XXXX`, 60 bits).
     var controllerShortCode: String { remote?.controllerShortCode ?? "—" }
 
     var routeDisplayLabel: String? {

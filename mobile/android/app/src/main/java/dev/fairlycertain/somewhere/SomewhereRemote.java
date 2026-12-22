@@ -667,7 +667,7 @@ final class SomewhereRemote {
         return true;
     }
 
-    /** Deterministic 8-character Crockford Base32 verification code ({@code XXXX-XXXX}). */
+    /** Deterministic 12-character Crockford Base32 verification code ({@code XXXX-XXXX-XXXX}, 60 bits). */
     String controllerShortCode() {
         return controller.controllerShortCode();
     }
