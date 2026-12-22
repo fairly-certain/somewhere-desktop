@@ -68,6 +68,8 @@ def check_ios(version: str) -> list[str]:
         errors.append(f"{rel}: missing SWBuildSHA")
     if info.get("UIRequiresFullScreen") is not False:
         errors.append(f"{rel}: UIRequiresFullScreen must be false for Stage Manager / Split View")
+    if info.get("CADisableMinimumFrameDurationOnPhone") is not True:
+        errors.append(f"{rel}: CADisableMinimumFrameDurationOnPhone must be true for 120 Hz ProMotion")
     if set(info.get("UISupportedInterfaceOrientations~ipad", [])) != IPAD_ORIENTATIONS:
         errors.append(f"{rel}: UISupportedInterfaceOrientations~ipad must list all 4 orientations")
     if "UIApplicationSceneManifest" not in info:
@@ -107,6 +109,8 @@ def check_ios(version: str) -> list[str]:
         errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: must respect accessibilityReduceMotion")
     if "minWidth: 44, minHeight: 44" not in live_view:
         errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: emergency lockdown control must keep >= 44 pt touch target")
+    if "touchModeButton" not in live_view or "toggleZoom()" not in live_view:
+        errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: must expose pointer mode toggle and zoom toggle")
     return errors
 
 
@@ -150,6 +154,8 @@ def check_android(version: str) -> list[str]:
             errors.append(f"mobile/android/.../{fname}: buttons must enforce >= 48dp minimum touch targets")
     if "Viewer stopped · lockdown pending" not in screen_viewer:
         errors.append("mobile/android/.../ScreenViewerActivity.java: must show pending state while awaiting lockdown confirmation")
+    if "toggleTouchMode" not in screen_viewer or "toggleZoom()" not in screen_viewer:
+        errors.append("mobile/android/.../ScreenViewerActivity.java: must expose pointer mode toggle and zoom toggle")
     return errors
 
 

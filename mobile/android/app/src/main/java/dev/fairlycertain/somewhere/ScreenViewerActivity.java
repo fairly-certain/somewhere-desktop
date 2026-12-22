@@ -6,7 +6,9 @@ import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
@@ -26,11 +28,15 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONObject;
 
@@ -54,8 +60,14 @@ import dev.pluggedin.surface.PluggedInViewerSession;
 public final class ScreenViewerActivity extends Activity {
     private static final long STATS_TICK_MS = 500;
     private static final long INFO_TOAST_MS = 2500;
+    private static final long ZOOM_BADGE_MS = 1200;
     private static final int REQ_RECORD_AUDIO = 4101;
     private static final int REQ_CAMERA = 4102;
+    private static final String PREFS_NAME = "somewhere_viewer_prefs";
+    private static final String PREF_TOUCH_MODE = "touch_mode";
+    private static final int A11Y_ACTION_ZOOM_IN = 0x7F0A0001;
+    private static final int A11Y_ACTION_ZOOM_OUT = 0x7F0A0002;
+    private static final int A11Y_ACTION_ZOOM_RESET = 0x7F0A0003;
 
     private static final int GREEN_TEXT = Color.rgb(34, 197, 94);
     private static final int GREEN_FILL = Color.rgb(21, 128, 61);     // #15803D
@@ -84,9 +96,16 @@ public final class ScreenViewerActivity extends Activity {
     private TextView statusPill;
     private TextView mediaNoticePill;
     private TextView infoToastPill;
+    private TextView zoomBadgePill;
     private TextView metrics;
+    private LinearLayout topOverlay;
+    private LinearLayout bottomOverlay;
     private LinearLayout toolbarContainer;
     private Button expandControlsPill;
+    private Button touchModeButton;
+    private Button zoomButton;
+    private String lastZoomButtonLabel = "";
+    private boolean lastZoomButtonZoomed = false;
     private Button soundButton;
     private Button micButton;
     private Button cameraButton;
@@ -97,6 +116,13 @@ public final class ScreenViewerActivity extends Activity {
     private Button lockdownButton;
     private Button hideButton;
     private float density;
+    private int sysInsetLeft = 0;
+    private int sysInsetTop = 0;
+    private int sysInsetRight = 0;
+    private int sysInsetBottom = 0;
+    private int imeInsetBottom = 0;
+    private boolean backExitConfirmed = false;
+    private OnBackInvokedCallback backInvokedCallback;
 
     private int lastSoundState = Integer.MIN_VALUE;
     private int lastMicState = Integer.MIN_VALUE;
@@ -132,6 +158,12 @@ public final class ScreenViewerActivity extends Activity {
         }
     };
 
+    private final Runnable dismissZoomBadge = () -> {
+        if (zoomBadgePill != null) {
+            zoomBadgePill.setVisibility(View.GONE);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -141,16 +173,59 @@ public final class ScreenViewerActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         surfaceView = new PluggedInSurfaceView(this);
+        surfaceView.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_ZOOM_IN, "Zoom in"));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_ZOOM_OUT, "Zoom out"));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_ZOOM_RESET, "Reset zoom"));
+            }
+
+            @Override
+            public boolean performAccessibilityAction(View host, int action, Bundle args) {
+                if (action == A11Y_ACTION_ZOOM_IN) {
+                    surfaceView.zoomBy(1.5f);
+                    return true;
+                }
+                if (action == A11Y_ACTION_ZOOM_OUT) {
+                    surfaceView.zoomBy(1.0f / 1.5f);
+                    return true;
+                }
+                if (action == A11Y_ACTION_ZOOM_RESET) {
+                    surfaceView.resetZoom();
+                    return true;
+                }
+                return super.performAccessibilityAction(host, action, args);
+            }
+        });
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Non-interactive transient zoom badge (top-centre, fades after 1.2 s).
+        zoomBadgePill = overlayPill("Fit", Color.WHITE);
+        zoomBadgePill.setTextSize(14f);
+        zoomBadgePill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        zoomBadgePill.setClickable(false);
+        zoomBadgePill.setFocusable(false);
+        zoomBadgePill.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        zoomBadgePill.setVisibility(View.GONE);
+        FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        badgeLp.topMargin = Math.round(52 * density);
+        root.addView(zoomBadgePill, badgeLp);
+
         // Top-left compact status pill + transient notice/info pills + hidden-by-default stats/HUD.
-        LinearLayout topOverlay = new LinearLayout(this);
+        topOverlay = new LinearLayout(this);
         topOverlay.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(12 * density);
         topOverlay.setPadding(pad, pad, pad, pad);
 
         statusPill = overlayPill("● Connecting…", AMBER_TEXT);
+        // Consume taps on status pill so touching it never clicks the remote desktop.
+        statusPill.setClickable(true);
         topOverlay.addView(statusPill);
         try {
             remote = SomewhereRemote.get(this);
@@ -200,15 +275,19 @@ public final class ScreenViewerActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START));
 
-        // Bottom floating translucent Pro Toolbar + collapsible 5-row Code Keys bar.
-        LinearLayout bottomOverlay = new LinearLayout(this);
+        // Bottom floating translucent Pro Toolbar + collapsible Code Keys bar.
+        bottomOverlay = new LinearLayout(this);
         bottomOverlay.setOrientation(LinearLayout.VERTICAL);
         bottomOverlay.setGravity(Gravity.CENTER_HORIZONTAL);
+        // Consume touches in the gap between toolbar and Code Keys so taps never leak through.
+        bottomOverlay.setClickable(true);
         bottomOverlay.setPadding(pad, 0, pad, pad);
 
         toolbarContainer = new LinearLayout(this);
         toolbarContainer.setOrientation(LinearLayout.HORIZONTAL);
         toolbarContainer.setGravity(Gravity.CENTER_VERTICAL);
+        // Consume touches in gaps between toolbar pills so taps never leak to the remote desktop.
+        toolbarContainer.setClickable(true);
         toolbarContainer.setBackground(roundedDrawable(BAR_BG, Color.argb(51, 255, 255, 255), 24));
         int barPad = Math.round(4 * density);
         toolbarContainer.setPadding(barPad * 2, barPad, barPad * 2, barPad);
@@ -219,6 +298,15 @@ public final class ScreenViewerActivity extends Activity {
         LinearLayout toolbar = new LinearLayout(this);
         toolbar.setOrientation(LinearLayout.HORIZONTAL);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
+
+        touchModeButton = pillButton("Trackpad", v -> toggleTouchMode(),
+                "Pointer mode: Trackpad moves cursor relatively; Touch taps directly");
+        toolbar.addView(touchModeButton);
+
+        zoomButton = pillButton("Fit", v -> onZoomButtonClicked(),
+                "Zoom: switches between Fit and your last zoom level");
+        zoomButton.setContentDescription("Viewport zoom: Fit to screen. Double-tap to zoom in.");
+        toolbar.addView(zoomButton);
 
         soundButton = pillButton("Audio Off", v -> onSoundButtonClicked(),
                 "Audio: plays remote computer sound on your phone");
@@ -278,6 +366,7 @@ public final class ScreenViewerActivity extends Activity {
                 session.sendKeyHid(hid, pressed);
             }
         });
+        codeKeysBar.setCompact(isCompactLandscapePhone());
         codeKeysBar.setVisibility(View.GONE);
         LinearLayout.LayoutParams keysLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -311,29 +400,49 @@ public final class ScreenViewerActivity extends Activity {
             final int top;
             final int right;
             final int bottom;
+            final int imeBottom;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Insets sys = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 left = sys.left;
                 top = sys.top;
                 right = sys.right;
                 bottom = sys.bottom;
+                imeBottom = ime.bottom;
             } else {
                 left = getLegacyInsetLeft(insets);
                 top = getLegacyInsetTop(insets);
                 right = getLegacyInsetRight(insets);
                 bottom = getLegacyInsetBottom(insets);
+                imeBottom = 0;
             }
+            sysInsetLeft = left;
+            sysInsetTop = top;
+            sysInsetRight = right;
+            sysInsetBottom = bottom;
+            imeInsetBottom = imeBottom;
             topOverlay.setPadding(pad + left, pad + top, pad + right, pad);
-            bottomOverlay.setPadding(pad + left, 0, pad + right, pad + bottom);
-            collapsedHost.setPadding(pad + left, 0, pad + right, pad + bottom);
+            bottomOverlay.setPadding(pad + left, 0, pad + right, pad + Math.max(bottom, imeBottom));
+            collapsedHost.setPadding(pad + left, 0, pad + right, pad + Math.max(bottom, imeBottom));
+            updateViewportInsets();
             return insets;
         });
 
+        statusPill.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
+        bottomOverlay.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
+        expandControlsPill.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
+
         setContentView(root);
+        applyImmersiveSystemBars();
         root.requestApplyInsets();
 
         session = new PluggedInViewerSession(surfaceView);
+        int initialMode = loadSavedTouchMode();
+        session.setTouchMode(initialMode);
+        updateTouchModeButton(initialMode);
+        surfaceView.setOnViewportChangeListener(this::onViewportChanged);
+        registerBackHandler();
         cameraCapturer = new MobileCameraCapturer(this);
         updateAllMediaControls();
         hud.setSession(session);
@@ -359,6 +468,10 @@ public final class ScreenViewerActivity extends Activity {
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
         clearInfoToast();
+        main.removeCallbacks(dismissZoomBadge);
+        if (surfaceView != null) {
+            surfaceView.cancelViewportGesture();
+        }
         if (session != null) {
             session.setMicEnabled(false);
             session.setCameraEnabled(false);
@@ -385,6 +498,7 @@ public final class ScreenViewerActivity extends Activity {
         ticking = false;
         main.removeCallbacks(statsTick);
         clearInfoToast();
+        main.removeCallbacks(dismissZoomBadge);
         if (session != null) {
             session.setMicEnabled(false);
             session.setCameraEnabled(false);
@@ -394,6 +508,9 @@ public final class ScreenViewerActivity extends Activity {
         }
         if (codeKeysBar != null) {
             codeKeysBar.releaseAllModifiers();
+        }
+        if (surfaceView != null) {
+            surfaceView.cancelViewportGesture();
         }
         if (session != null) {
             session.releaseAllInputs();
@@ -409,6 +526,11 @@ public final class ScreenViewerActivity extends Activity {
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
         clearInfoToast();
+        main.removeCallbacks(dismissZoomBadge);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
+            backInvokedCallback = null;
+        }
         if (session != null) {
             session.setMicEnabled(false);
             session.setCameraEnabled(false);
@@ -858,6 +980,7 @@ public final class ScreenViewerActivity extends Activity {
         if (!show) {
             codeKeysBar.releaseAllModifiers();
         }
+        codeKeysBar.setCompact(isCompactLandscapePhone());
         codeKeysBar.setVisibility(show ? View.VISIBLE : View.GONE);
         stylePillButton(keysButton,
                 show ? CORAL : SLATE_FILL,
@@ -866,6 +989,182 @@ public final class ScreenViewerActivity extends Activity {
         keysButton.setContentDescription(show
                 ? "Programmer code keys keyboard shown. Double-tap to hide."
                 : "Programmer code keys keyboard hidden. Double-tap to show.");
+        bottomOverlay.post(this::updateViewportInsets);
+    }
+
+    private boolean isCompactLandscapePhone() {
+        Configuration cfg = getResources().getConfiguration();
+        return cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
+                && cfg.smallestScreenWidthDp < 600;
+    }
+
+    private int loadSavedTouchMode() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        int defaultMode = getResources().getConfiguration().smallestScreenWidthDp < 600
+                ? PluggedInNativeBridge.TOUCH_MODE_TRACKPAD
+                : PluggedInNativeBridge.TOUCH_MODE_DIRECT;
+        int raw = prefs.getInt(PREF_TOUCH_MODE, defaultMode);
+        return raw == PluggedInNativeBridge.TOUCH_MODE_TRACKPAD
+                ? PluggedInNativeBridge.TOUCH_MODE_TRACKPAD
+                : PluggedInNativeBridge.TOUCH_MODE_DIRECT;
+    }
+
+    private void saveTouchMode(int mode) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putInt(PREF_TOUCH_MODE, mode)
+                .apply();
+    }
+
+    private void toggleTouchMode() {
+        if (session == null) {
+            return;
+        }
+        int next = session.isTrackpadMode()
+                ? PluggedInNativeBridge.TOUCH_MODE_DIRECT
+                : PluggedInNativeBridge.TOUCH_MODE_TRACKPAD;
+        session.setTouchMode(next);
+        saveTouchMode(next);
+        updateTouchModeButton(next);
+        showInfoToast(next == PluggedInNativeBridge.TOUCH_MODE_TRACKPAD
+                ? "Trackpad mode: drag to move cursor, tap to click"
+                : "Touch mode: tap directly, drag to pan when zoomed");
+    }
+
+    private void updateTouchModeButton(int mode) {
+        if (touchModeButton == null) {
+            return;
+        }
+        boolean trackpad = mode == PluggedInNativeBridge.TOUCH_MODE_TRACKPAD;
+        touchModeButton.setText(trackpad ? "Trackpad" : "Touch");
+        stylePillButton(touchModeButton,
+                trackpad ? BLUE_FILL : SLATE_FILL,
+                trackpad ? BLUE_FILL : SLATE_BORDER,
+                trackpad ? Color.WHITE : TEXT_LIGHT);
+        touchModeButton.setContentDescription(trackpad
+                ? "Pointer mode: Trackpad. Double-tap to switch to direct touch."
+                : "Pointer mode: Direct touch. Double-tap to switch to trackpad.");
+    }
+
+    private void onZoomButtonClicked() {
+        if (surfaceView == null) {
+            return;
+        }
+        surfaceView.toggleZoom();
+        showZoomBadge(surfaceView.getZoomScale(), surfaceView.isZoomed(), false);
+    }
+
+    private void onViewportChanged(float zoom, boolean zoomed, boolean pinching) {
+        if (zoomButton != null) {
+            String label = zoomed ? String.format(Locale.ROOT, "%.1f×", zoom) : "Fit";
+            if (!label.equals(lastZoomButtonLabel)) {
+                lastZoomButtonLabel = label;
+                zoomButton.setText(label);
+                zoomButton.setContentDescription(zoomed
+                        ? String.format(Locale.ROOT, "Viewport zoom: %.1f times. Double-tap to reset to fit.", zoom)
+                        : "Viewport zoom: Fit to screen. Double-tap to zoom in.");
+            }
+            if (zoomed != lastZoomButtonZoomed) {
+                lastZoomButtonZoomed = zoomed;
+                stylePillButton(zoomButton,
+                        zoomed ? BLUE_FILL : SLATE_FILL,
+                        zoomed ? BLUE_FILL : SLATE_BORDER,
+                        zoomed ? Color.WHITE : TEXT_LIGHT);
+            }
+        }
+        if (pinching || (zoomBadgePill != null && zoomBadgePill.getVisibility() == View.VISIBLE)) {
+            showZoomBadge(zoom, zoomed, pinching);
+        }
+    }
+
+    private void showZoomBadge(float zoom, boolean zoomed, boolean keepOpen) {
+        if (zoomBadgePill == null) {
+            return;
+        }
+        main.removeCallbacks(dismissZoomBadge);
+        zoomBadgePill.setText(zoomed ? String.format(Locale.ROOT, "%.1f×", zoom) : "Fit");
+        zoomBadgePill.setVisibility(View.VISIBLE);
+        if (!keepOpen) {
+            main.postDelayed(dismissZoomBadge, ZOOM_BADGE_MS);
+        }
+    }
+
+    private void updateViewportInsets() {
+        if (surfaceView == null) {
+            return;
+        }
+        // Measure only the persistent status pill (not transient toasts or stats HUD) so
+        // info toasts never shift the desktop viewport.
+        int padPx = Math.round(12 * density);
+        int statusBottom = (statusPill != null && statusPill.getVisibility() == View.VISIBLE)
+                ? sysInsetTop + padPx + statusPill.getHeight() + padPx
+                : sysInsetTop;
+        int topInset = Math.max(sysInsetTop, statusBottom);
+        int bottomChrome = 0;
+        if (toolbarContainer != null && toolbarContainer.getVisibility() == View.VISIBLE) {
+            bottomChrome = bottomOverlay != null ? bottomOverlay.getHeight() : 0;
+        } else if (expandControlsPill != null && expandControlsPill.getVisibility() == View.VISIBLE) {
+            bottomChrome = expandControlsPill.getHeight() + padPx + Math.max(sysInsetBottom, imeInsetBottom);
+        }
+        int bottomInset = Math.max(Math.max(sysInsetBottom, imeInsetBottom), bottomChrome);
+        surfaceView.setViewportInsetsPx(topInset, bottomInset, sysInsetLeft, sysInsetRight);
+    }
+
+    private void applyImmersiveSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.systemBars());
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        }
+    }
+
+    private void registerBackHandler() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback = this::handleBackNavigation;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backInvokedCallback);
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        handleBackNavigation();
+    }
+
+    private void handleBackNavigation() {
+        if (codeKeysBar != null && codeKeysBar.getVisibility() == View.VISIBLE) {
+            toggleCodeKeys();
+            return;
+        }
+        if (backExitConfirmed || session == null || !session.isRunning()) {
+            finish();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Leave screen session?")
+                .setMessage("Close the live screen viewer and return to the host list.")
+                .setPositiveButton("Leave", (d, w) -> {
+                    backExitConfirmed = true;
+                    finish();
+                })
+                .setNegativeButton("Stay", null)
+                .show();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (codeKeysBar != null) {
+            codeKeysBar.setCompact(isCompactLandscapePhone());
+        }
+        applyImmersiveSystemBars();
+        if (bottomOverlay != null) {
+            bottomOverlay.post(this::updateViewportInsets);
+        }
     }
 
     private void toggleStats() {
@@ -904,6 +1203,9 @@ public final class ScreenViewerActivity extends Activity {
         } else {
             expandControlsPill.setVisibility(View.GONE);
             toolbarContainer.setVisibility(View.VISIBLE);
+        }
+        if (bottomOverlay != null) {
+            bottomOverlay.post(this::updateViewportInsets);
         }
     }
 

@@ -123,16 +123,23 @@ struct CodeKeyItem: Identifiable {
             CodeKeyItem("Enter", hid: 0x28, a11y: "Enter"),
         ],
     ]
+    /// Compact 2-row layout for landscape phones so the desktop remains visible.
+    static let compactRows: [[CodeKeyItem]] = [
+        rows[0] + rows[4],
+        rows[1] + rows[2] + rows[3],
+    ]
 }
 
 struct CodeKeysKeyboardBar: View {
     @ObservedObject var controller: CodeKeysController
+    var compact: Bool = false
     let sendKey: (UInt16, Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let activeRows = compact ? CodeKeyItem.compactRows : CodeKeyItem.rows
         VStack(spacing: 4) {
-            ForEach(Array(CodeKeyItem.rows.enumerated()), id: \.offset) { _, row in
+            ForEach(Array(activeRows.enumerated()), id: \.offset) { _, row in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
                         ForEach(row) { key in

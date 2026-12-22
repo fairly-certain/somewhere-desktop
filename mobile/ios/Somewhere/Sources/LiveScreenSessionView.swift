@@ -13,13 +13,15 @@ struct LiveScreenSessionView: View {
     let target: SeatTarget
 
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var session = PluggedInViewerSession()
     @StateObject private var network = NetworkPathObserver()
     @StateObject private var codeKeys = CodeKeysController()
     @State private var cameraCapturer = MobileCameraCapturer()
-    @State private var showHud = true
+    @State private var showHud = false
     @State private var showCodeKeys = false
     @State private var status = "Connecting…"
     @State private var soundErrorNotice: String?
@@ -33,53 +35,217 @@ struct LiveScreenSessionView: View {
     @State private var lockdownTarget: PairedHost?
     @State private var sessionId: String?
     @State private var bundle: URL?
+    @State private var topChromeHeight: CGFloat = 56
+    @State private var bottomChromeHeight: CGFloat = 76
+    @State private var keyboardHeight: CGFloat = 0
+    @State private var safeAreaInsets: EdgeInsets = EdgeInsets()
+    @State private var showZoomBadge = false
+    @State private var zoomBadgeHideTask: Task<Void, Never>?
 
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            Color.black.ignoresSafeArea()
-            PluggedInVideoSurface(session: session)
-                .ignoresSafeArea(edges: .bottom)
-            VStack(alignment: .leading, spacing: 0) {
-                statusBar
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-                if let soundErrorNotice {
-                    Pill(text: soundErrorNotice, tint: .red)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 4)
-                        .accessibilityLabel("Sound error")
-                        .accessibilityValue(soundErrorNotice)
-                        .accessibilityHint("Tap Sound to retry.")
-                }
-                if let mediaErrorNotice {
-                    Pill(text: mediaErrorNotice, tint: .orange)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 4)
-                        .accessibilityLabel("Media notice")
-                        .accessibilityValue(mediaErrorNotice)
-                }
-                PluggedInWaterfallHudOverlay(session: session, isExpanded: $showHud) { json in
-                    saveBundle(json)
-                }
-                .frame(maxWidth: 460, alignment: .leading)
+    private static let touchModeDefaultsKey = "somewhere.mobile.touchMode"
 
-                Spacer(minLength: 0)
+    private static func savedTouchMode() -> PluggedInTouchMode {
+        if let raw = UserDefaults.standard.object(forKey: touchModeDefaultsKey) as? Int {
+            return raw == Int(PluggedInTouchMode.trackpad.rawValue) ? .trackpad : .direct
+        }
+        // Default Trackpad on phones (fingertips cannot hit 16 px targets at fit); Direct on iPad.
+        return UIDevice.current.userInterfaceIdiom == .phone ? .trackpad : .direct
+    }
 
-                VStack(spacing: 8) {
-                    proToolbar
-                    if showCodeKeys {
-                        CodeKeysKeyboardBar(controller: codeKeys) { hid, pressed in
-                            session.sendKey(hidUsage: hid, pressed: pressed)
-                        }
-                        .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
-                    }
+    private func saveTouchMode(_ mode: PluggedInTouchMode) {
+        UserDefaults.standard.set(Int(mode.rawValue), forKey: Self.touchModeDefaultsKey)
+    }
+
+    private func updateViewportInsets() {
+        let topInset = max(safeAreaInsets.top, topChromeHeight)
+        let bottomInset = max(safeAreaInsets.bottom, max(bottomChromeHeight, keyboardHeight))
+        session.setViewportInsets(
+            top: topInset,
+            bottom: bottomInset,
+            left: safeAreaInsets.leading,
+            right: safeAreaInsets.trailing
+        )
+    }
+
+    private func flashZoomBadge() {
+        zoomBadgeHideTask?.cancel()
+        if !showZoomBadge {
+            if reduceMotion {
+                showZoomBadge = true
+            } else {
+                withAnimation(.easeOut(duration: 0.12)) {
+                    showZoomBadge = true
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
             }
         }
-        .navigationTitle(target.title)
-        .navigationBarTitleDisplayMode(.inline)
+        guard !session.isPinching else { return }
+        zoomBadgeHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, !session.isPinching else { return }
+            if reduceMotion {
+                showZoomBadge = false
+            } else {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    showZoomBadge = false
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .topLeading) {
+                Color.black.ignoresSafeArea()
+                PluggedInVideoSurface(session: session)
+                    .ignoresSafeArea()
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Remote desktop \(target.title)")
+                    .accessibilityValue(
+                        session.isZoomed
+                            ? String(format: "Zoom %.1fx", session.viewportZoom)
+                            : "Fit to screen"
+                    )
+                    .accessibilityAction(named: "Zoom In") {
+                        session.zoomBy(1.5)
+                        flashZoomBadge()
+                    }
+                    .accessibilityAction(named: "Zoom Out") {
+                        session.zoomBy(1.0 / 1.5)
+                        flashZoomBadge()
+                    }
+                    .accessibilityAction(named: "Reset Zoom") {
+                        session.resetZoom()
+                        flashZoomBadge()
+                    }
+                    .accessibilityAction(named: "Pan Left") { session.panBy(dx: 120, dy: 0) }
+                    .accessibilityAction(named: "Pan Right") { session.panBy(dx: -120, dy: 0) }
+                    .accessibilityAction(named: "Pan Up") { session.panBy(dx: 0, dy: 120) }
+                    .accessibilityAction(named: "Pan Down") { session.panBy(dx: 0, dy: -120) }
+
+                if showZoomBadge {
+                    HStack {
+                        Spacer()
+                        Text(session.isZoomed ? String(format: "%.1f×", session.viewportZoom) : "Fit")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 1))
+                            .padding(.top, max(safeAreaInsets.top, topChromeHeight) + 8)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(reduceMotion ? .identity : .opacity)
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        statusBar
+                            .padding(.horizontal, 12)
+                            .padding(.top, 8)
+                        if let soundErrorNotice {
+                            Pill(text: soundErrorNotice, tint: .red)
+                                .padding(.horizontal, 12)
+                                .accessibilityLabel("Sound error")
+                                .accessibilityValue(soundErrorNotice)
+                                .accessibilityHint("Tap Sound to retry.")
+                        }
+                        if let mediaErrorNotice {
+                            Pill(text: mediaErrorNotice, tint: .orange)
+                                .padding(.horizontal, 12)
+                                .accessibilityLabel("Media notice")
+                                .accessibilityValue(mediaErrorNotice)
+                        }
+                    }
+                    .background(
+                        GeometryReader { barProxy in
+                            Color.clear.preference(
+                                key: TopChromeHeightKey.self,
+                                value: barProxy.size.height + proxy.safeAreaInsets.top
+                            )
+                        }
+                    )
+
+                    if showHud {
+                        PluggedInWaterfallHudOverlay(session: session, isExpanded: $showHud) { json in
+                            saveBundle(json)
+                        }
+                        .frame(maxWidth: 460, alignment: .leading)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    VStack(spacing: 8) {
+                        proToolbar
+                        if showCodeKeys {
+                            CodeKeysKeyboardBar(
+                                controller: codeKeys,
+                                compact: verticalSizeClass == .compact
+                            ) { hid, pressed in
+                                session.sendKey(hidUsage: hid, pressed: pressed)
+                            }
+                            .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                    .background(
+                        GeometryReader { barProxy in
+                            Color.clear.preference(
+                                key: BottomChromeHeightKey.self,
+                                value: barProxy.size.height + proxy.safeAreaInsets.bottom
+                            )
+                        }
+                    )
+                }
+            }
+            .onAppear {
+                safeAreaInsets = proxy.safeAreaInsets
+                updateViewportInsets()
+            }
+            .onChange(of: proxy.safeAreaInsets) { newInsets in
+                safeAreaInsets = newInsets
+                updateViewportInsets()
+            }
+        }
+        .onPreferenceChange(TopChromeHeightKey.self) { height in
+            topChromeHeight = height
+            updateViewportInsets()
+        }
+        .onPreferenceChange(BottomChromeHeightKey.self) { height in
+            bottomChromeHeight = height
+            updateViewportInsets()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                let screenH = UIScreen.main.bounds.height
+                keyboardHeight = max(0, screenH - frame.minY)
+                updateViewportInsets()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardHeight = 0
+            updateViewportInsets()
+        }
+        .onChange(of: session.isPinching) { pinching in
+            if pinching {
+                flashZoomBadge()
+            } else if showZoomBadge {
+                flashZoomBadge()
+            }
+        }
+        .onChange(of: session.viewportZoom) { _ in
+            if session.isPinching {
+                flashZoomBadge()
+            }
+        }
+        .onChange(of: reduceMotion) { enabled in
+            session.setReduceMotion(enabled)
+        }
+        .defersSystemGestures(on: .all)
+        .statusBarHidden(verticalSizeClass == .compact)
         .sheet(item: $bundle) { url in
             ShareLink(item: url) {
                 Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
@@ -110,6 +276,8 @@ struct LiveScreenSessionView: View {
             }
         }
         .task {
+            session.touchMode = Self.savedTouchMode()
+            session.setReduceMotion(reduceMotion)
             syncDisplayedMediaStates()
             network.start { kind, interface in
                 session.notifyNetworkChange(kind, interfaceName: interface)
@@ -117,6 +285,7 @@ struct LiveScreenSessionView: View {
             await start()
         }
         .onDisappear {
+            zoomBadgeHideTask?.cancel()
             network.stop()
             stop()
         }
@@ -195,6 +364,8 @@ struct LiveScreenSessionView: View {
     private var proToolbar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                touchModeButton
+                zoomButton
                 soundButton
                 micButton
                 cameraButton
@@ -209,6 +380,42 @@ struct LiveScreenSessionView: View {
         }
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+    }
+
+    private var touchModeButton: some View {
+        let isTrackpad = session.touchMode == .trackpad
+        return Button {
+            let next: PluggedInTouchMode = isTrackpad ? .direct : .trackpad
+            session.touchMode = next
+            saveTouchMode(next)
+        } label: {
+            toolbarItemLabel(
+                title: isTrackpad ? "Trackpad" : "Touch",
+                systemImage: isTrackpad ? "rectangle.and.hand.point.up.left.filled" : "hand.tap",
+                tint: isTrackpad ? .accentColor : .white
+            )
+        }
+        .accessibilityLabel("Pointer mode")
+        .accessibilityValue(isTrackpad ? "Trackpad" : "Direct touch")
+        .accessibilityHint("Double-tap to switch between Trackpad and Direct touch.")
+    }
+
+    private var zoomButton: some View {
+        let zoomed = session.isZoomed
+        let label = zoomed ? String(format: "%.1f×", session.viewportZoom) : "Fit"
+        return Button {
+            session.toggleZoom()
+            flashZoomBadge()
+        } label: {
+            toolbarItemLabel(
+                title: label,
+                systemImage: zoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass",
+                tint: zoomed ? .accentColor : .white
+            )
+        }
+        .accessibilityLabel("Viewport zoom")
+        .accessibilityValue(zoomed ? String(format: "%.1f times", session.viewportZoom) : "Fit to screen")
+        .accessibilityHint(zoomed ? "Double-tap to reset to fit." : "Double-tap to zoom in.")
     }
 
     private var soundButton: some View {
@@ -391,6 +598,7 @@ struct LiveScreenSessionView: View {
         let sound = soundPresentation
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
+                closeButton
                 Pill(text: status, tint: statusTint)
                 if let route = model.route {
                     Pill(text: route.label, tint: .blue)
@@ -402,6 +610,7 @@ struct LiveScreenSessionView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
+                    closeButton
                     Pill(text: status, tint: statusTint)
                     if let route = model.route {
                         Pill(text: route.label, tint: .blue)
@@ -418,6 +627,21 @@ struct LiveScreenSessionView: View {
         }
         .animation(reduceMotion ? nil : .default, value: status)
         .animation(reduceMotion ? nil : .default, value: displayedSoundState)
+    }
+
+    private var closeButton: some View {
+        Button {
+            dismiss()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(minWidth: 44, minHeight: 44)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
+        }
+        .accessibilityLabel("Close screen session")
+        .accessibilityHint("Double-tap to return to the host list.")
     }
 
     private var metricsText: some View {
@@ -926,6 +1150,20 @@ private struct CameraPresentation: Equatable {
             accessibilityValue = "Unavailable"
             accessibilityHint = ""
         }
+    }
+}
+
+private struct TopChromeHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 56
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct BottomChromeHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 76
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 

@@ -654,10 +654,12 @@ struct Machine: Identifiable, Hashable, Sendable {
 }
 
 /// What a screen session opens: the host itself (`target_seat: "host"`) or a workspace on it.
-struct SeatTarget: Hashable, Sendable {
+struct SeatTarget: Hashable, Identifiable, Sendable {
     let daemon: String
     let seat: String
     let title: String
+
+    var id: String { "\(daemon)/\(seat)" }
 
     static func host(_ seat: Seat, daemonOverride: String? = nil) -> SeatTarget {
         SeatTarget(daemon: daemonOverride ?? seat.daemon, seat: "host", title: seat.displayName)

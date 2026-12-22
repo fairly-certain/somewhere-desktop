@@ -8,6 +8,7 @@ struct WorkspaceAndSeatPickerView: View {
     @State private var pairing = false
     @State private var lockdownTarget: PairedHost?
     @State private var confirmForgetHosts = false
+    @State private var activeSessionTarget: SeatTarget?
 
     var body: some View {
         List {
@@ -96,6 +97,10 @@ struct WorkspaceAndSeatPickerView: View {
         }
         .sheet(isPresented: $pairing) {
             NavigationStack { PairUriScannerView() }
+        }
+        .fullScreenCover(item: $activeSessionTarget) { target in
+            LiveScreenSessionView(target: target)
+                .environmentObject(model)
         }
         .confirmationDialog(
             lockdownTarget.map { "Lock down \($0.label) (\($0.daemon))?" } ?? "Emergency Seat Lockdown",
@@ -235,20 +240,22 @@ struct WorkspaceAndSeatPickerView: View {
                 }
                 .disabled(model.seats?.lockedDown == true || inFlight || pending)
             } else {
-                NavigationLink {
-                    LiveScreenSessionView(target: .host(seat, daemonOverride: model.targetDaemon(for: seat)))
+                Button {
+                    activeSessionTarget = .host(seat, daemonOverride: model.targetDaemon(for: seat))
                 } label: {
                     SeatRow(seat: seat)
+                        .foregroundStyle(.primary)
                 }
                 .disabled(!seat.reachable || model.seats?.lockedDown == true)
             }
 
             ForEach(model.workspaces(on: seat)) { machine in
-                NavigationLink {
-                    LiveScreenSessionView(target: .workspace(machine, on: model.targetDaemon(for: seat)))
+                Button {
+                    activeSessionTarget = .workspace(machine, on: model.targetDaemon(for: seat))
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Label(machine.name, systemImage: "shippingbox")
+                            .foregroundStyle(.primary)
                         Text([machine.provider, machine.platform, machine.previewURL].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
                             .foregroundStyle(.secondary)

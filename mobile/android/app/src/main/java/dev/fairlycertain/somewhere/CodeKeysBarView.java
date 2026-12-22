@@ -100,15 +100,64 @@ final class CodeKeysBarView extends LinearLayout {
             },
     };
 
+    private static final KeySpec[][] COMPACT_ROWS = new KeySpec[][]{
+            {
+                    new KeySpec("Esc", 0x29, "Escape", false, false),
+                    new KeySpec("Tab", 0x2B, "Tab", false, false),
+                    new KeySpec("Ctrl", HID_CTRL, "Control", false, true),
+                    new KeySpec("Alt", HID_ALT, "Alt", false, true),
+                    new KeySpec("Cmd", HID_CMD, "Command", false, true),
+                    new KeySpec("Shift", HID_SHIFT, "Shift", false, true),
+                    new KeySpec("Bksp", 0x2A, "Backspace", false, false),
+                    new KeySpec("Del", 0x4C, "Delete", false, false),
+                    new KeySpec("←", 0x50, "Left arrow", false, false),
+                    new KeySpec("↓", 0x51, "Down arrow", false, false),
+                    new KeySpec("↑", 0x52, "Up arrow", false, false),
+                    new KeySpec("→", 0x4F, "Right arrow", false, false),
+                    new KeySpec("Home", 0x4A, "Home", false, false),
+                    new KeySpec("End", 0x4D, "End", false, false),
+                    new KeySpec("Enter", 0x28, "Enter", false, false),
+            },
+            {
+                    new KeySpec("`", 0x35, "Backtick", false, false),
+                    new KeySpec("-", 0x2D, "Minus", false, false),
+                    new KeySpec("=", 0x2E, "Equals", false, false),
+                    new KeySpec("[", 0x2F, "Left bracket", false, false),
+                    new KeySpec("]", 0x30, "Right bracket", false, false),
+                    new KeySpec("\\", 0x31, "Backslash", false, false),
+                    new KeySpec(";", 0x33, "Semicolon", false, false),
+                    new KeySpec("'", 0x34, "Apostrophe", false, false),
+                    new KeySpec("/", 0x38, "Slash", false, false),
+                    new KeySpec(".", 0x37, "Period", false, false),
+                    new KeySpec(",", 0x36, "Comma", false, false),
+                    new KeySpec("~", 0x35, "Tilde", true, false),
+                    new KeySpec("!", 0x1E, "Exclamation mark", true, false),
+                    new KeySpec("@", 0x1F, "At sign", true, false),
+                    new KeySpec("#", 0x20, "Hash", true, false),
+                    new KeySpec("$", 0x21, "Dollar sign", true, false),
+                    new KeySpec("(", 0x26, "Left parenthesis", true, false),
+                    new KeySpec(")", 0x27, "Right parenthesis", true, false),
+                    new KeySpec("{", 0x2F, "Left brace", true, false),
+                    new KeySpec("}", 0x30, "Right brace", true, false),
+                    new KeySpec("<", 0x36, "Less than", true, false),
+                    new KeySpec(">", 0x37, "Greater than", true, false),
+                    new KeySpec("|", 0x31, "Pipe", true, false),
+                    new KeySpec("_", 0x2D, "Underscore", true, false),
+            },
+    };
+
     private final KeyListener listener;
     private final Map<Integer, Boolean> latched = new LinkedHashMap<>();
     private final Map<Integer, Button> modifierButtons = new LinkedHashMap<>();
     private final Map<Integer, String> modifierNames = new LinkedHashMap<>();
+    private boolean compactMode = false;
 
     CodeKeysBarView(Context context, KeyListener listener) {
         super(context);
         this.listener = listener;
         setOrientation(VERTICAL);
+        // Consume touches in gaps between key buttons so taps never leak to the remote desktop.
+        setClickable(true);
         float density = context.getResources().getDisplayMetrics().density;
         int pad = Math.round(6 * density);
         setPadding(pad, pad, pad, pad);
@@ -119,10 +168,27 @@ final class CodeKeysBarView extends LinearLayout {
         panelBg.setStroke(Math.max(1, Math.round(density)), Color.argb(55, 255, 255, 255));
         setBackground(panelBg);
 
+        rebuildRows(context);
+    }
+
+    /** Switch between compact 2-row landscape layout and full 5-row portrait layout. */
+    void setCompact(boolean compact) {
+        if (this.compactMode == compact) {
+            return;
+        }
+        this.compactMode = compact;
+        rebuildRows(getContext());
+    }
+
+    private void rebuildRows(Context context) {
+        removeAllViews();
+        modifierButtons.clear();
+        float density = context.getResources().getDisplayMetrics().density;
         int gap = Math.round(4 * density);
         int minTouch = Math.round(48 * density);
+        KeySpec[][] activeRows = compactMode ? COMPACT_ROWS : ROWS;
 
-        for (KeySpec[] row : ROWS) {
+        for (KeySpec[] row : activeRows) {
             HorizontalScrollView scroller = new HorizontalScrollView(context);
             scroller.setHorizontalScrollBarEnabled(false);
             LinearLayout rowView = new LinearLayout(context);
@@ -140,8 +206,11 @@ final class CodeKeysBarView extends LinearLayout {
                 btn.setMinHeight(minTouch);
                 btn.setMinimumHeight(minTouch);
                 btn.setPadding(Math.round(8 * density), 0, Math.round(8 * density), 0);
-                btn.setBackground(keyBackground(false, density));
-                btn.setContentDescription(spec.modifier ? spec.a11y + ", off" : spec.a11y);
+                boolean isLatched = spec.modifier && Boolean.TRUE.equals(latched.get(spec.hid));
+                btn.setBackground(keyBackground(isLatched, density));
+                btn.setContentDescription(spec.modifier
+                        ? spec.a11y + (isLatched ? ", latched" : ", off")
+                        : spec.a11y);
                 btn.setOnClickListener(v -> onKeyTapped(spec));
 
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -150,7 +219,9 @@ final class CodeKeysBarView extends LinearLayout {
                 rowView.addView(btn, lp);
 
                 if (spec.modifier) {
-                    latched.put(spec.hid, Boolean.FALSE);
+                    if (!latched.containsKey(spec.hid)) {
+                        latched.put(spec.hid, Boolean.FALSE);
+                    }
                     modifierButtons.put(spec.hid, btn);
                     modifierNames.put(spec.hid, spec.a11y);
                 }
