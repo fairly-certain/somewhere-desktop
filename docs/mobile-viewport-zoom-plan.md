@@ -51,5 +51,13 @@ Put all viewport maths and multi-touch gesture arbitration in **Rust (`plugged-i
 - Build & test iOS (`build-mobile-deps.sh --ios`, `build-ios.sh --simulator`, Swift XCTest) on Mac (`ssh mac`).
 - Run final adversarial code review with Claude Opus 5.6 across all changes, fix any findings, and push `somewhere-desktop` `main`.
 
-## What's Next (Phase 6 — Follow-up)
-- Native on-screen software keyboard integration (hidden `UITextField` / `InputConnection` bridge) so users can type full prose and terminal commands on phones without a hardware keyboard.
+### Phase 6: Native On-Screen Software Keyboard (`somewhere-desktop/mobile/`)
+- **Android (`SoftKeyboardMapper.java`, `RemoteKeyboardInputView.java`, `CodeKeysBarView.java`, `ScreenViewerActivity.java`, `AndroidManifest.xml`):**
+  - Hidden 1×1 IME anchor (`NO_SUGGESTIONS | VISIBLE_PASSWORD`, `NO_FULLSCREEN | NO_EXTRACT_UI | NO_PERSONALIZED_LEARNING`), `setDecorFitsSystemWindows(false)` + `stateAlwaysHidden|adjustResize`, `insets.isVisible(WindowInsets.Type.ime())` detection, single-row modifier + arrow + `Done` accessory strip above the IME (main toolbar hidden while typing), host-projected `ComposingBuffer` diffing (handling unmapped characters, UTF-16 vs code-point deletions, long compositions, and latched modifiers cleanly), and pure-JVM `routeKeyEvent` fallback forwarding without premature `restartInput()`.
+- **iOS (`RemoteSoftwareKeyboard.swift`, `LiveScreenSessionView.swift`):**
+  - Invisible 1×1 `UIKeyInput` proxy (`asciiCapable`, terminal-safe `UITextInputTraits`), self-sizing `UIInputView` accessory bar (`Esc`, `Tab`, `Ctrl`, `Alt`, `Cmd`, `Shift`, arrows, `Home`, `End`, `Del`, `Done`, 44 pt touch targets, safe-area inset aware), focus hold so touching/panning the remote desktop does not dismiss the keyboard, automatic first-responder handback to `PluggedInMetalVideoView` on dismiss/foreground return, and floating/undocked keyboard height filtering.
+- **Testable outcome:** `check-mobile-shells.py`, Android `:app:testDebugUnitTest :app:assembleRelease` (including `SoftKeyboardMapperTest` host-sim and AOSP deactivation regression tests), iOS Simulator build (`build-ios.sh --simulator`), and Claude Opus 5.6 adversarial sign-off all pass.
+
+## What's Next (Device Checks & Follow-ups)
+- Confirm iPad hardware-keyboard-only accessory bar safe-area layout and iPadOS built-in keyboard dismiss key on a physical iPad.
+- Optional future enhancement: Unicode text injection channel for non-ASCII accented characters (such as Irish fadas) beyond US-ANSI USB HID.

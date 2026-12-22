@@ -93,6 +93,10 @@ public final class ScreenViewerActivity extends Activity {
     private FrameLayout hudContainer;
     private PluggedInHudOverlayView hud;
     private CodeKeysBarView codeKeysBar;
+    private RemoteKeyboardInputView keyboardInputView;
+    private boolean userOpenedCodeKeys = false;
+    private boolean imeVisible = false;
+    private boolean toolbarCollapsed = false;
     private TextView statusPill;
     private TextView mediaNoticePill;
     private TextView infoToastPill;
@@ -104,6 +108,7 @@ public final class ScreenViewerActivity extends Activity {
     private Button expandControlsPill;
     private Button touchModeButton;
     private Button zoomButton;
+    private Button typeButton;
     private String lastZoomButtonLabel = "";
     private boolean lastZoomButtonZoomed = false;
     private Button soundButton;
@@ -201,6 +206,46 @@ public final class ScreenViewerActivity extends Activity {
         });
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Hidden 1x1 IME anchor view bridging Android's native software keyboard to USB HID.
+        keyboardInputView = new RemoteKeyboardInputView(this, new RemoteKeyboardInputView.Bridge() {
+            @Override
+            public void emitHid(int hidUsage, boolean pressed) {
+                if (session != null) {
+                    session.sendKeyHid(hidUsage, pressed);
+                }
+            }
+
+            @Override
+            public boolean isShiftLatched() {
+                return codeKeysBar != null && codeKeysBar.isShiftLatched();
+            }
+
+            @Override
+            public boolean hasNonShiftModifierLatched() {
+                return codeKeysBar != null && codeKeysBar.hasNonShiftModifierLatched();
+            }
+
+            @Override
+            public void releaseNonShiftModifiers() {
+                if (codeKeysBar != null) {
+                    codeKeysBar.releaseNonShiftModifiers();
+                }
+            }
+
+            @Override
+            public void consumeLatchedModifiers() {
+                if (codeKeysBar != null) {
+                    codeKeysBar.releaseAllModifiers();
+                }
+            }
+
+            @Override
+            public boolean fallbackKeyEvent(KeyEvent event) {
+                return surfaceView != null && surfaceView.handleKeyEvent(event);
+            }
+        });
+        root.addView(keyboardInputView, new FrameLayout.LayoutParams(1, 1));
 
         // Non-interactive transient zoom badge (top-centre, fades after 1.2 s).
         zoomBadgePill = overlayPill("Fit", Color.WHITE);
@@ -308,6 +353,12 @@ public final class ScreenViewerActivity extends Activity {
         zoomButton.setContentDescription("Viewport zoom: Fit to screen. Double-tap to zoom in.");
         toolbar.addView(zoomButton);
 
+        typeButton = pillButton("Type", v -> toggleSoftKeyboard(),
+                "Type: opens the phone keyboard for ASCII text and terminal commands");
+        typeButton.setContentDescription("Show or hide software keyboard (ASCII text and symbols)");
+        stylePillButton(typeButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
+        toolbar.addView(typeButton);
+
         soundButton = pillButton("Audio Off", v -> onSoundButtonClicked(),
                 "Audio: plays remote computer sound on your phone");
         toolbar.addView(soundButton);
@@ -366,6 +417,16 @@ public final class ScreenViewerActivity extends Activity {
                 session.sendKeyHid(hid, pressed);
             }
         });
+        codeKeysBar.setOnAccessoryDoneListener(() -> {
+            if (keyboardInputView != null) {
+                keyboardInputView.hideKeyboard();
+            }
+        });
+        codeKeysBar.setOnNonModifierKeySentListener(() -> {
+            if (keyboardInputView != null) {
+                keyboardInputView.resetComposingAndRestartInput();
+            }
+        });
         codeKeysBar.setCompact(isCompactLandscapePhone());
         codeKeysBar.setVisibility(View.GONE);
         LinearLayout.LayoutParams keysLp = new LinearLayout.LayoutParams(
@@ -401,6 +462,7 @@ public final class ScreenViewerActivity extends Activity {
             final int right;
             final int bottom;
             final int imeBottom;
+            final boolean nextImeVisible;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Insets sys = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -410,18 +472,24 @@ public final class ScreenViewerActivity extends Activity {
                 right = sys.right;
                 bottom = sys.bottom;
                 imeBottom = ime.bottom;
+                nextImeVisible = insets.isVisible(WindowInsets.Type.ime());
             } else {
                 left = getLegacyInsetLeft(insets);
                 top = getLegacyInsetTop(insets);
                 right = getLegacyInsetRight(insets);
                 bottom = getLegacyInsetBottom(insets);
                 imeBottom = 0;
+                nextImeVisible = false;
             }
             sysInsetLeft = left;
             sysInsetTop = top;
             sysInsetRight = right;
             sysInsetBottom = bottom;
             imeInsetBottom = imeBottom;
+            if (nextImeVisible != imeVisible) {
+                imeVisible = nextImeVisible;
+                onImeVisibilityChanged(nextImeVisible);
+            }
             topOverlay.setPadding(pad + left, pad + top, pad + right, pad);
             bottomOverlay.setPadding(pad + left, 0, pad + right, pad + Math.max(bottom, imeBottom));
             collapsedHost.setPadding(pad + left, 0, pad + right, pad + Math.max(bottom, imeBottom));
@@ -433,6 +501,9 @@ public final class ScreenViewerActivity extends Activity {
         bottomOverlay.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
         expandControlsPill.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            getWindow().setDecorFitsSystemWindows(false);
+        }
         setContentView(root);
         applyImmersiveSystemBars();
         root.requestApplyInsets();
@@ -471,6 +542,9 @@ public final class ScreenViewerActivity extends Activity {
         main.removeCallbacks(dismissZoomBadge);
         if (surfaceView != null) {
             surfaceView.cancelViewportGesture();
+        }
+        if (keyboardInputView != null) {
+            keyboardInputView.hideKeyboard();
         }
         if (session != null) {
             session.setMicEnabled(false);
@@ -511,6 +585,9 @@ public final class ScreenViewerActivity extends Activity {
         }
         if (surfaceView != null) {
             surfaceView.cancelViewportGesture();
+        }
+        if (keyboardInputView != null) {
+            keyboardInputView.hideKeyboard();
         }
         if (session != null) {
             session.releaseAllInputs();
@@ -585,7 +662,18 @@ public final class ScreenViewerActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        return surfaceView.handleKeyEvent(event) || super.dispatchKeyEvent(event);
+        // Virtual IME key events are intercepted directly inside RemoteKeyboardInputView's
+        // InputConnection before reaching Activity.dispatchKeyEvent, so physical keyboards and
+        // injected key events (e.g. adb shell input) both flow cleanly to surfaceView.
+        if (event != null && surfaceView.handleKeyEvent(event)) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !KeyEvent.isModifierKey(event.getKeyCode())) {
+                if (codeKeysBar != null) {
+                    codeKeysBar.releaseAllModifiers();
+                }
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void startSession() {
@@ -704,6 +792,9 @@ public final class ScreenViewerActivity extends Activity {
         }
         if (codeKeysBar != null) {
             codeKeysBar.releaseAllModifiers();
+        }
+        if (keyboardInputView != null) {
+            keyboardInputView.hideKeyboard();
         }
         session.stop();
         sessionId = null;
@@ -975,13 +1066,92 @@ public final class ScreenViewerActivity extends Activity {
         updateQualityControl();
     }
 
-    private void toggleCodeKeys() {
-        boolean show = codeKeysBar.getVisibility() != View.VISIBLE;
-        if (!show) {
-            codeKeysBar.releaseAllModifiers();
+    private void toggleSoftKeyboard() {
+        if (keyboardInputView == null) {
+            return;
         }
-        codeKeysBar.setCompact(isCompactLandscapePhone());
-        codeKeysBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (imeVisible) {
+            keyboardInputView.hideKeyboard();
+        } else {
+            if (userOpenedCodeKeys) {
+                userOpenedCodeKeys = false;
+                if (codeKeysBar != null) {
+                    codeKeysBar.releaseAllModifiers();
+                    codeKeysBar.setVisibility(View.GONE);
+                }
+                if (keysButton != null) {
+                    stylePillButton(keysButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
+                    keysButton.setContentDescription("Programmer code keys keyboard hidden. Double-tap to show.");
+                }
+                if (bottomOverlay != null) {
+                    bottomOverlay.post(this::updateViewportInsets);
+                }
+            }
+            keyboardInputView.showKeyboard();
+        }
+    }
+
+    private void onImeVisibilityChanged(boolean visible) {
+        if (!visible && keyboardInputView != null) {
+            keyboardInputView.resetComposing();
+        }
+        if (typeButton != null) {
+            stylePillButton(typeButton,
+                    visible ? BLUE_FILL : SLATE_FILL,
+                    visible ? BLUE_FILL : SLATE_BORDER,
+                    visible ? Color.WHITE : TEXT_LIGHT);
+            typeButton.setContentDescription(visible
+                    ? "Software keyboard shown. Double-tap to hide."
+                    : "Software keyboard hidden. Double-tap to show.");
+        }
+        if (toolbarContainer != null && expandControlsPill != null) {
+            if (visible) {
+                // Hide the main toolbar while typing so portrait and landscape keep maximum
+                // visible desktop above the IME; the accessory bar's Done pill closes it.
+                toolbarContainer.setVisibility(View.GONE);
+                expandControlsPill.setVisibility(View.GONE);
+            } else {
+                toolbarContainer.setVisibility(toolbarCollapsed ? View.GONE : View.VISIBLE);
+                expandControlsPill.setVisibility(toolbarCollapsed ? View.VISIBLE : View.GONE);
+            }
+        }
+        if (codeKeysBar != null) {
+            if (visible) {
+                codeKeysBar.setAccessoryMode(true);
+                codeKeysBar.setVisibility(View.VISIBLE);
+            } else {
+                codeKeysBar.releaseAllModifiers();
+                codeKeysBar.setAccessoryMode(false);
+                if (userOpenedCodeKeys && !toolbarCollapsed) {
+                    codeKeysBar.setCompact(isCompactLandscapePhone());
+                    codeKeysBar.setVisibility(View.VISIBLE);
+                } else {
+                    codeKeysBar.setVisibility(View.GONE);
+                }
+            }
+        }
+        if (bottomOverlay != null) {
+            bottomOverlay.post(this::updateViewportInsets);
+        }
+    }
+
+    private void toggleCodeKeys() {
+        boolean show = !userOpenedCodeKeys;
+        userOpenedCodeKeys = show;
+        if (show) {
+            codeKeysBar.setAccessoryMode(false);
+            codeKeysBar.setCompact(isCompactLandscapePhone());
+            codeKeysBar.setVisibility(View.VISIBLE);
+        } else {
+            codeKeysBar.releaseAllModifiers();
+            if (imeVisible) {
+                codeKeysBar.setAccessoryMode(true);
+                codeKeysBar.setVisibility(View.VISIBLE);
+            } else {
+                codeKeysBar.setAccessoryMode(false);
+                codeKeysBar.setVisibility(View.GONE);
+            }
+        }
         stylePillButton(keysButton,
                 show ? CORAL : SLATE_FILL,
                 show ? CORAL : SLATE_BORDER,
@@ -1101,7 +1271,10 @@ public final class ScreenViewerActivity extends Activity {
                 : sysInsetTop;
         int topInset = Math.max(sysInsetTop, statusBottom);
         int bottomChrome = 0;
-        if (toolbarContainer != null && toolbarContainer.getVisibility() == View.VISIBLE) {
+        boolean bottomOverlayActive =
+                (toolbarContainer != null && toolbarContainer.getVisibility() == View.VISIBLE)
+                || (codeKeysBar != null && codeKeysBar.getVisibility() == View.VISIBLE);
+        if (bottomOverlayActive) {
             bottomChrome = bottomOverlay != null ? bottomOverlay.getHeight() : 0;
         } else if (expandControlsPill != null && expandControlsPill.getVisibility() == View.VISIBLE) {
             bottomChrome = expandControlsPill.getHeight() + padPx + Math.max(sysInsetBottom, imeInsetBottom);
@@ -1136,7 +1309,11 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void handleBackNavigation() {
-        if (codeKeysBar != null && codeKeysBar.getVisibility() == View.VISIBLE) {
+        if (imeVisible && keyboardInputView != null) {
+            keyboardInputView.hideKeyboard();
+            return;
+        }
+        if (userOpenedCodeKeys) {
             toggleCodeKeys();
             return;
         }
@@ -1193,8 +1370,14 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void setToolbarCollapsed(boolean collapsed) {
+        toolbarCollapsed = collapsed;
         if (collapsed) {
+            userOpenedCodeKeys = false;
+            if (keyboardInputView != null) {
+                keyboardInputView.hideKeyboard();
+            }
             codeKeysBar.releaseAllModifiers();
+            codeKeysBar.setAccessoryMode(false);
             codeKeysBar.setVisibility(View.GONE);
             stylePillButton(keysButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
             keysButton.setContentDescription("Programmer code keys keyboard hidden. Double-tap to show.");

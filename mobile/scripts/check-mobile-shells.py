@@ -111,6 +111,8 @@ def check_ios(version: str) -> list[str]:
         errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: emergency lockdown control must keep >= 44 pt touch target")
     if "touchModeButton" not in live_view or "toggleZoom()" not in live_view:
         errors.append("mobile/ios/Somewhere/Sources/LiveScreenSessionView.swift: must expose pointer mode toggle and zoom toggle")
+    if "typeKeyboardButton" not in live_view or not (ios_sources / "RemoteSoftwareKeyboard.swift").is_file():
+        errors.append("mobile/ios/Somewhere/Sources: must expose native software keyboard (RemoteSoftwareKeyboard.swift)")
     return errors
 
 
@@ -156,6 +158,8 @@ def check_android(version: str) -> list[str]:
         errors.append("mobile/android/.../ScreenViewerActivity.java: must show pending state while awaiting lockdown confirmation")
     if "toggleTouchMode" not in screen_viewer or "toggleZoom()" not in screen_viewer:
         errors.append("mobile/android/.../ScreenViewerActivity.java: must expose pointer mode toggle and zoom toggle")
+    if "toggleSoftKeyboard" not in screen_viewer or not (src / "RemoteKeyboardInputView.java").is_file():
+        errors.append("mobile/android/...: must expose native software keyboard (RemoteKeyboardInputView.java)")
     return errors
 
 

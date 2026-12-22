@@ -1,0 +1,322 @@
+package dev.fairlycertain.somewhere;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Test;
+
+public final class SoftKeyboardMapperTest {
+    /** Minimal simulated remote text buffer driven purely by HID key-down events. */
+    private static final class HostSim {
+        final StringBuilder text;
+        boolean shiftDown = false;
+        boolean ctrlDown = false;
+
+        HostSim(String initial) {
+            this.text = new StringBuilder(initial);
+        }
+
+        void onHid(int hid, boolean down) {
+            if (hid == SoftKeyboardMapper.HID_LEFT_SHIFT) {
+                shiftDown = down;
+                return;
+            }
+            if (hid == 0xE0) {
+                ctrlDown = down;
+                return;
+            }
+            if (!down) {
+                return;
+            }
+            if (hid == SoftKeyboardMapper.HID_BACKSPACE) {
+                if (ctrlDown) {
+                    // Simulate word-delete on Ctrl+Backspace so tests catch accidental Ctrl+Bksp!
+                    while (text.length() > 0 && text.charAt(text.length() - 1) == ' ') {
+                        text.setLength(text.length() - 1);
+                    }
+                    while (text.length() > 0 && text.charAt(text.length() - 1) != ' ') {
+                        text.setLength(text.length() - 1);
+                    }
+                } else if (text.length() > 0) {
+                    text.setLength(text.length() - 1);
+                }
+                return;
+            }
+            if (hid == SoftKeyboardMapper.HID_SPACE) {
+                text.append(' ');
+                return;
+            }
+            if (hid >= 0x04 && hid <= 0x1D) {
+                char base = (char) ((shiftDown ? 'A' : 'a') + (hid - 0x04));
+                if (!ctrlDown) {
+                    text.append(base);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void mapsAsciiLettersDigitsSymbolsAndSmartQuotes() {
+        SoftKeyboardMapper.HidStroke a = SoftKeyboardMapper.mapChar('a');
+        assertNotNull(a);
+        assertEquals(0x04, a.hid);
+        assertFalse(a.shift);
+
+        SoftKeyboardMapper.HidStroke upperZ = SoftKeyboardMapper.mapChar('Z');
+        assertNotNull(upperZ);
+        assertEquals(0x1D, upperZ.hid);
+        assertTrue(upperZ.shift);
+
+        SoftKeyboardMapper.HidStroke smartQuote = SoftKeyboardMapper.mapChar('\u201C');
+        assertNotNull(smartQuote);
+        assertEquals(0x34, smartQuote.hid);
+        assertTrue(smartQuote.shift);
+
+        SoftKeyboardMapper.HidStroke pipe = SoftKeyboardMapper.mapChar('|');
+        assertNotNull(pipe);
+        assertEquals(0x31, pipe.hid);
+        assertTrue(pipe.shift);
+
+        assertNull(SoftKeyboardMapper.mapChar('\u2603'));
+    }
+
+    @Test
+    public void composingBufferDiffsAutocorrectWithoutDuplicatingPrefix() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> log = new ArrayList<>();
+        SoftKeyboardMapper.KeyEmitter emitter = (hid, down) ->
+                log.add((down ? "D:" : "U:") + Integer.toHexString(hid));
+
+        // User types "teh" via composing IME.
+        buf.setComposing("teh", false, emitter, null);
+        // IME autocorrects "teh" -> "the " on commit: common prefix "t", deletes 2 ("eh"), types "he ".
+        log.clear();
+        buf.commit("the ", false, emitter, null);
+
+        // Expect: 2 backspaces (0x2a) + 'h' (0x0b) + 'e' (0x08) + space (0x2c) = 5 key taps = 10 events.
+        assertEquals(10, log.size());
+        assertEquals("D:2a", log.get(0));
+        assertEquals("U:2a", log.get(1));
+        assertEquals("D:2a", log.get(2));
+        assertEquals("U:2a", log.get(3));
+        assertEquals("D:b", log.get(4));
+        assertEquals("D:8", log.get(6));
+        assertEquals("D:2c", log.get(8));
+        assertEquals("", buf.currentComposing());
+    }
+
+    @Test
+    public void latchedModifierConsumesOnlyOnFirstTypedCharAndClampsDeleteBurst() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<Integer> downs = new ArrayList<>();
+        int[] consumed = {0};
+
+        buf.commit("cd", true, (hid, down) -> {
+            if (down) downs.add(hid);
+        }, () -> consumed[0]++);
+
+        assertEquals(List.of(0x06, 0x07), downs);
+        assertEquals(2, consumed[0]);
+
+        downs.clear();
+        buf.deleteBefore(500, (hid, down) -> {
+            if (down) downs.add(hid);
+        });
+        assertEquals(SoftKeyboardMapper.MAX_DELETE_BURST, downs.size());
+    }
+
+    @Test
+    public void uppercaseCommitWithLatchedShiftInjectsTempShiftForSecondCharAndCollapsesCrlf() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> events = new ArrayList<>();
+        int[] consumed = {0};
+
+        buf.commit("CD\r\n", true, (hid, down) ->
+                events.add((down ? "D:" : "U:") + Integer.toHexString(hid)),
+                () -> consumed[0]++);
+
+        // 'C' uses already-latched Shift (no temp Shift); callback consumes Shift; 'D' wraps in
+        // temp Shift (0xe1); "\r\n" collapses to a single Enter (0x28).
+        assertEquals(
+                List.of("D:6", "U:6", "D:e1", "D:7", "U:7", "U:e1", "D:28", "U:28"),
+                events);
+        assertEquals(3, consumed[0]);
+    }
+
+    @Test
+    public void unmappedComposingCharsNeverOverDeleteRemoteText() {
+        // Case 1: Compose "café", commit "cafe" -> host shows "cafe" (not "cae").
+        HostSim host1 = new HostSim("");
+        SoftKeyboardMapper.ComposingBuffer buf1 = new SoftKeyboardMapper.ComposingBuffer();
+        buf1.setComposing("caf\u00E9", false, host1::onHid, null);
+        assertEquals("caf", host1.text.toString());
+        buf1.commit("cafe", false, host1::onHid, null);
+        assertEquals("cafe", host1.text.toString());
+
+        // Case 2: Host has "ls x", compose emoji, cancel -> host still shows "ls x".
+        HostSim host2 = new HostSim("ls x");
+        SoftKeyboardMapper.ComposingBuffer buf2 = new SoftKeyboardMapper.ComposingBuffer();
+        buf2.setComposing("\uD83D\uDE00", false, host2::onHid, null);
+        buf2.commit("", false, host2::onHid, null);
+        assertEquals("ls x", host2.text.toString());
+
+        // Case 3: Host has "ls x", compose "é", Backspace -> host still shows "ls x".
+        HostSim host3 = new HostSim("ls x");
+        SoftKeyboardMapper.ComposingBuffer buf3 = new SoftKeyboardMapper.ComposingBuffer();
+        buf3.setComposing("\u00E9", false, host3::onHid, null);
+        buf3.deleteBefore(1, host3::onHid);
+        assertEquals("ls x", host3.text.toString());
+
+        // Case 4: Host has "ls x", compose emoji (surrogate pair):
+        //   - deleteBeforeCodePoints(1) removes the whole emoji (0 host deletes), then next deletes 'x'.
+        //   - deleteBefore(2) (UTF-16 units from deleteSurroundingText(2, 0)) removes emoji with 0 host deletes.
+        HostSim host4 = new HostSim("ls x");
+        SoftKeyboardMapper.ComposingBuffer buf4 = new SoftKeyboardMapper.ComposingBuffer();
+        buf4.setComposing("\uD83D\uDE00", false, host4::onHid, null);
+        buf4.deleteBeforeCodePoints(1, host4::onHid);
+        assertEquals("ls x", host4.text.toString());
+        buf4.deleteBeforeCodePoints(1, host4::onHid);
+        assertEquals("ls ", host4.text.toString());
+
+        HostSim host5 = new HostSim("ls x");
+        SoftKeyboardMapper.ComposingBuffer buf5 = new SoftKeyboardMapper.ComposingBuffer();
+        buf5.setComposing("\uD83D\uDE00", false, host5::onHid, null);
+        buf5.deleteBefore(2, host5::onHid);
+        assertEquals("ls x", host5.text.toString());
+    }
+
+    @Test
+    public void longCompositionCorrectionExceeding64CharsDoesNotDuplicateSuffix() {
+        HostSim host = new HostSim("");
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        String longInitial = "teh " + "a".repeat(96);
+        String longCorrected = "the " + "a".repeat(96);
+
+        buf.setComposing(longInitial, false, host::onHid, null);
+        assertEquals(longInitial, host.text.toString());
+
+        buf.commit(longCorrected, false, host::onHid, null);
+        assertEquals(longCorrected, host.text.toString());
+    }
+
+    @Test
+    public void latchedCtrlReleasesBeforeAutocorrectDeleteAndFlagsShortcutCommit() {
+        HostSim host = new HostSim("git ");
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        buf.setComposing("teh", false, host::onHid, null);
+
+        // Latch Ctrl while composing, then IME corrects "teh" -> "the": Ctrl must release before
+        // backspaces so Ctrl+Backspace never wipes "git ".
+        host.onHid(0xE0, true);
+        boolean[] ctrlLatched = {true};
+        boolean shortcut = buf.commit(
+                "the",
+                false,
+                ctrlLatched[0],
+                host::onHid,
+                () -> {
+                    if (ctrlLatched[0]) {
+                        host.onHid(0xE0, false);
+                        ctrlLatched[0] = false;
+                    }
+                },
+                () -> {
+                    if (ctrlLatched[0]) {
+                        host.onHid(0xE0, false);
+                        ctrlLatched[0] = false;
+                    }
+                });
+        assertFalse(shortcut);
+        assertEquals("git the", host.text.toString());
+
+        // Latch Ctrl on empty composition, type "c" -> fires Ctrl+C shortcut without keeping "c"
+        // in composing buffer.
+        host.onHid(0xE0, true);
+        ctrlLatched[0] = true;
+        boolean shortcut2 = buf.setComposing(
+                "c",
+                false,
+                ctrlLatched[0],
+                host::onHid,
+                () -> {
+                    if (ctrlLatched[0]) {
+                        host.onHid(0xE0, false);
+                        ctrlLatched[0] = false;
+                    }
+                },
+                null);
+        assertTrue(shortcut2);
+        assertEquals("", buf.currentComposing());
+    }
+
+    @Test
+    public void fallbackNavAndCtrlChordNeverDeactivateInputConnectionOrStickKeys() {
+        // Model AOSP RemoteInputConnectionImpl: once restartInput() is called, the current
+        // InputConnection is deactivated and drops all subsequent sendKeyEvent calls.
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        java.util.Set<Integer> heldKeys = new java.util.HashSet<>();
+        boolean[] connectionActive = {true};
+        int[] restartCount = {0};
+        int[] consumeCount = {0};
+
+        java.util.function.BiConsumer<Integer, Boolean> sendEvent = (keyCode, isDown) -> {
+            if (!connectionActive[0]) {
+                return; // Dropped by deactivated AOSP InputConnection!
+            }
+            int action = isDown ? SoftKeyboardMapper.ACTION_DOWN : SoftKeyboardMapper.ACTION_UP;
+            boolean isCtrl = keyCode == 113; // KEYCODE_CTRL_LEFT
+            boolean ctrlHeld = isCtrl ? isDown : heldKeys.contains(113);
+            int unicode = (keyCode == 31 && !ctrlHeld) ? 'c' : 0; // KEYCODE_C
+            SoftKeyboardMapper.routeKeyEvent(
+                    buf,
+                    action,
+                    keyCode,
+                    isCtrl,
+                    ctrlHeld,
+                    unicode,
+                    null,
+                    new SoftKeyboardMapper.KeyRouteHost() {
+                        @Override public void emitHid(int hidUsage, boolean pressed) {}
+                        @Override public boolean isShiftLatched() { return false; }
+                        @Override public boolean hasNonShiftModifierLatched() { return false; }
+                        @Override public void releaseNonShiftModifiers() {}
+                        @Override public void consumeLatchedModifiers() { consumeCount[0]++; }
+                        @Override public void restartInput() {
+                            restartCount[0]++;
+                            connectionActive[0] = false;
+                        }
+                        @Override public boolean fallbackKeyEvent() {
+                            if (isDown) {
+                                heldKeys.add(keyCode);
+                            } else {
+                                heldKeys.remove(keyCode);
+                            }
+                            return true;
+                        }
+                    });
+        };
+
+        // Sequence 1: DPAD_RIGHT down then up while composing -> must finish cleanly with 0 held.
+        buf.setComposing("abc", false, (h, d) -> {}, null);
+        sendEvent.accept(22, true);  // KEYCODE_DPAD_RIGHT down
+        sendEvent.accept(22, false); // KEYCODE_DPAD_RIGHT up
+        assertTrue("DPAD down/up must leave zero keys held", heldKeys.isEmpty());
+        assertEquals(0, restartCount[0]);
+        assertEquals(1, consumeCount[0]);
+        assertEquals("", buf.currentComposing());
+
+        // Sequence 2: Ctrl down -> C down -> C up -> Ctrl up -> must leave zero keys held.
+        sendEvent.accept(113, true);  // KEYCODE_CTRL_LEFT down
+        sendEvent.accept(31, true);   // KEYCODE_C down
+        sendEvent.accept(31, false);  // KEYCODE_C up
+        sendEvent.accept(113, false); // KEYCODE_CTRL_LEFT up
+        assertTrue("Ctrl+C sequence must leave zero keys held", heldKeys.isEmpty());
+        assertEquals(0, restartCount[0]);
+        assertEquals(2, consumeCount[0]);
+    }
+}

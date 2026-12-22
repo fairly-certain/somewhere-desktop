@@ -146,11 +146,32 @@ final class CodeKeysBarView extends LinearLayout {
             },
     };
 
+    private static final KeySpec[][] ACCESSORY_ROWS = new KeySpec[][]{
+            {
+                    new KeySpec("Esc", 0x29, "Escape", false, false),
+                    new KeySpec("Tab", 0x2B, "Tab", false, false),
+                    new KeySpec("Ctrl", HID_CTRL, "Control", false, true),
+                    new KeySpec("Alt", HID_ALT, "Alt", false, true),
+                    new KeySpec("Cmd", HID_CMD, "Command", false, true),
+                    new KeySpec("Shift", HID_SHIFT, "Shift", false, true),
+                    new KeySpec("←", 0x50, "Left arrow", false, false),
+                    new KeySpec("↓", 0x51, "Down arrow", false, false),
+                    new KeySpec("↑", 0x52, "Up arrow", false, false),
+                    new KeySpec("→", 0x4F, "Right arrow", false, false),
+                    new KeySpec("Home", 0x4A, "Home", false, false),
+                    new KeySpec("End", 0x4D, "End", false, false),
+                    new KeySpec("Del", 0x4C, "Delete", false, false),
+            },
+    };
+
     private final KeyListener listener;
     private final Map<Integer, Boolean> latched = new LinkedHashMap<>();
     private final Map<Integer, Button> modifierButtons = new LinkedHashMap<>();
     private final Map<Integer, String> modifierNames = new LinkedHashMap<>();
+    private Runnable accessoryDoneListener;
+    private Runnable nonModifierKeySentListener;
     private boolean compactMode = false;
+    private boolean accessoryMode = false;
 
     CodeKeysBarView(Context context, KeyListener listener) {
         super(context);
@@ -180,13 +201,57 @@ final class CodeKeysBarView extends LinearLayout {
         rebuildRows(getContext());
     }
 
+    /** Switch to a single-row modifier + arrow accessory strip above the software keyboard. */
+    void setAccessoryMode(boolean accessory) {
+        if (this.accessoryMode == accessory) {
+            return;
+        }
+        this.accessoryMode = accessory;
+        rebuildRows(getContext());
+    }
+
+    void setOnAccessoryDoneListener(Runnable listener) {
+        this.accessoryDoneListener = listener;
+        if (accessoryMode) {
+            rebuildRows(getContext());
+        }
+    }
+
+    void setOnNonModifierKeySentListener(Runnable listener) {
+        this.nonModifierKeySentListener = listener;
+    }
+
+    boolean isShiftLatched() {
+        return Boolean.TRUE.equals(latched.get(HID_SHIFT));
+    }
+
+    boolean hasNonShiftModifierLatched() {
+        return Boolean.TRUE.equals(latched.get(HID_CTRL))
+                || Boolean.TRUE.equals(latched.get(HID_ALT))
+                || Boolean.TRUE.equals(latched.get(HID_CMD));
+    }
+
+    /** Release latched Ctrl/Alt/Cmd without touching Shift (e.g. before IME autocorrect deletes). */
+    void releaseNonShiftModifiers() {
+        int[] nonShift = {HID_CTRL, HID_ALT, HID_CMD};
+        for (int hid : nonShift) {
+            if (Boolean.TRUE.equals(latched.get(hid))) {
+                latched.put(hid, Boolean.FALSE);
+                updateModifierVisual(hid, false);
+                if (listener != null) {
+                    listener.onKey(hid, false);
+                }
+            }
+        }
+    }
+
     private void rebuildRows(Context context) {
         removeAllViews();
         modifierButtons.clear();
         float density = context.getResources().getDisplayMetrics().density;
         int gap = Math.round(4 * density);
         int minTouch = Math.round(48 * density);
-        KeySpec[][] activeRows = compactMode ? COMPACT_ROWS : ROWS;
+        KeySpec[][] activeRows = accessoryMode ? ACCESSORY_ROWS : (compactMode ? COMPACT_ROWS : ROWS);
 
         for (KeySpec[] row : activeRows) {
             HorizontalScrollView scroller = new HorizontalScrollView(context);
@@ -227,10 +292,45 @@ final class CodeKeysBarView extends LinearLayout {
                 }
             }
             scroller.addView(rowView);
-            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rowLp.bottomMargin = gap;
-            addView(scroller, rowLp);
+            if (accessoryMode && accessoryDoneListener != null) {
+                LinearLayout accessoryRow = new LinearLayout(context);
+                accessoryRow.setOrientation(HORIZONTAL);
+                accessoryRow.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                accessoryRow.addView(scroller, scrollLp);
+
+                Button doneBtn = new Button(context);
+                doneBtn.setText("Done");
+                doneBtn.setAllCaps(false);
+                doneBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                doneBtn.setTextColor(Color.WHITE);
+                doneBtn.setMinWidth(minTouch);
+                doneBtn.setMinimumWidth(minTouch);
+                doneBtn.setMinHeight(minTouch);
+                doneBtn.setMinimumHeight(minTouch);
+                doneBtn.setPadding(Math.round(10 * density), 0, Math.round(10 * density), 0);
+                doneBtn.setBackground(keyBackground(true, density));
+                doneBtn.setContentDescription("Hide keyboard");
+                doneBtn.setOnClickListener(v -> {
+                    releaseAllModifiers();
+                    if (accessoryDoneListener != null) {
+                        accessoryDoneListener.run();
+                    }
+                });
+                LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, minTouch);
+                doneLp.setMarginStart(gap);
+                accessoryRow.addView(doneBtn, doneLp);
+
+                addView(accessoryRow, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            } else {
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rowLp.bottomMargin = gap;
+                addView(scroller, rowLp);
+            }
         }
     }
 
@@ -258,6 +358,9 @@ final class CodeKeysBarView extends LinearLayout {
             listener.onKey(HID_SHIFT, false);
         }
         releaseAllModifiers();
+        if (nonModifierKeySentListener != null) {
+            nonModifierKeySentListener.run();
+        }
     }
 
     /** Immediately send key-up for every latched modifier and clear latch UI state. */

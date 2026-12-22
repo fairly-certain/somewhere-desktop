@@ -23,6 +23,7 @@ struct LiveScreenSessionView: View {
     @State private var cameraCapturer = MobileCameraCapturer()
     @State private var showHud = false
     @State private var showCodeKeys = false
+    @State private var showSoftKeyboard = false
     @State private var status = "Connecting…"
     @State private var soundErrorNotice: String?
     @State private var mediaErrorNotice: String?
@@ -38,6 +39,8 @@ struct LiveScreenSessionView: View {
     @State private var topChromeHeight: CGFloat = 56
     @State private var bottomChromeHeight: CGFloat = 76
     @State private var keyboardHeight: CGFloat = 0
+    @State private var lastKeyboardFrame: CGRect = .zero
+    @State private var containerFullFrame: CGRect = .zero
     @State private var safeAreaInsets: EdgeInsets = EdgeInsets()
     @State private var showZoomBadge = false
     @State private var zoomBadgeHideTask: Task<Void, Never>?
@@ -56,9 +59,36 @@ struct LiveScreenSessionView: View {
         UserDefaults.standard.set(Int(mode.rawValue), forKey: Self.touchModeDefaultsKey)
     }
 
+    private func recomputeKeyboardHeight() {
+        guard !lastKeyboardFrame.isEmpty, containerFullFrame.height > 0 else {
+            keyboardHeight = 0
+            return
+        }
+        // Ignore floating / undocked iPad keyboards (narrow or detached from bottom edge) so they
+        // do not shrink the docked viewport safe area.
+        let isDockedWidth = lastKeyboardFrame.width >= containerFullFrame.width * 0.85
+        let isDockedBottom = lastKeyboardFrame.maxY >= containerFullFrame.maxY - 8
+        guard isDockedWidth && isDockedBottom else {
+            keyboardHeight = 0
+            return
+        }
+        keyboardHeight = max(0, containerFullFrame.maxY - lastKeyboardFrame.minY)
+    }
+
+    private func updateContainerFrame(_ proxy: GeometryProxy) {
+        let frame = proxy.frame(in: .global)
+        containerFullFrame = CGRect(
+            x: frame.minX - proxy.safeAreaInsets.leading,
+            y: frame.minY - proxy.safeAreaInsets.top,
+            width: frame.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
+            height: frame.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom
+        )
+    }
+
     private func updateViewportInsets() {
         let topInset = max(safeAreaInsets.top, topChromeHeight)
-        let bottomInset = max(safeAreaInsets.bottom, max(bottomChromeHeight, keyboardHeight))
+        let bottomChrome = showSoftKeyboard ? 0 : bottomChromeHeight
+        let bottomInset = max(safeAreaInsets.bottom, max(bottomChrome, keyboardHeight))
         session.setViewportInsets(
             top: topInset,
             bottom: bottomInset,
@@ -96,6 +126,15 @@ struct LiveScreenSessionView: View {
         GeometryReader { proxy in
             ZStack(alignment: .topLeading) {
                 Color.black.ignoresSafeArea()
+                RemoteSoftwareKeyboardBridge(
+                    isPresented: $showSoftKeyboard,
+                    isSceneActive: scenePhase == .active,
+                    codeKeys: codeKeys
+                ) { hid, pressed in
+                    session.sendKey(hidUsage: hid, pressed: pressed)
+                }
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
                 PluggedInVideoSurface(session: session)
                     .ignoresSafeArea()
                     .accessibilityElement(children: .ignore)
@@ -177,36 +216,47 @@ struct LiveScreenSessionView: View {
 
                     Spacer(minLength: 0)
 
-                    VStack(spacing: 8) {
-                        proToolbar
-                        if showCodeKeys {
-                            CodeKeysKeyboardBar(
-                                controller: codeKeys,
-                                compact: verticalSizeClass == .compact
-                            ) { hid, pressed in
-                                session.sendKey(hidUsage: hid, pressed: pressed)
+                    if !showSoftKeyboard {
+                        VStack(spacing: 8) {
+                            proToolbar
+                            if showCodeKeys {
+                                CodeKeysKeyboardBar(
+                                    controller: codeKeys,
+                                    compact: verticalSizeClass == .compact
+                                ) { hid, pressed in
+                                    session.sendKey(hidUsage: hid, pressed: pressed)
+                                }
+                                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                             }
-                            .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 10)
+                        .background(
+                            GeometryReader { barProxy in
+                                Color.clear.preference(
+                                    key: BottomChromeHeightKey.self,
+                                    value: barProxy.size.height + proxy.safeAreaInsets.bottom
+                                )
+                            }
+                        )
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
-                    .background(
-                        GeometryReader { barProxy in
-                            Color.clear.preference(
-                                key: BottomChromeHeightKey.self,
-                                value: barProxy.size.height + proxy.safeAreaInsets.bottom
-                            )
-                        }
-                    )
                 }
             }
             .onAppear {
                 safeAreaInsets = proxy.safeAreaInsets
+                updateContainerFrame(proxy)
+                recomputeKeyboardHeight()
                 updateViewportInsets()
             }
             .onChange(of: proxy.safeAreaInsets) { newInsets in
                 safeAreaInsets = newInsets
+                updateContainerFrame(proxy)
+                recomputeKeyboardHeight()
+                updateViewportInsets()
+            }
+            .onChange(of: proxy.size) { _ in
+                updateContainerFrame(proxy)
+                recomputeKeyboardHeight()
                 updateViewportInsets()
             }
         }
@@ -220,13 +270,24 @@ struct LiveScreenSessionView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
-                let screenH = UIScreen.main.bounds.height
-                keyboardHeight = max(0, screenH - frame.minY)
+                lastKeyboardFrame = frame
+                recomputeKeyboardHeight()
                 updateViewportInsets()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            // Only clear docked keyboard height here — iPadOS also posts `keyboardWillHide` when
+            // floating/undocking or rotating; actual dismissal comes from `resignFirstResponder()`.
+            lastKeyboardFrame = .zero
             keyboardHeight = 0
+            updateViewportInsets()
+        }
+        .onChange(of: showSoftKeyboard) { visible in
+            if !visible {
+                codeKeys.releaseAllModifiers { hid, pressed in
+                    session.sendKey(hidUsage: hid, pressed: pressed)
+                }
+            }
             updateViewportInsets()
         }
         .onChange(of: session.isPinching) { pinching in
@@ -291,6 +352,7 @@ struct LiveScreenSessionView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
+                showSoftKeyboard = false
                 // Only actual backgrounding invalidates an in-flight system permission alert;
                 // transient `.inactive` occurs while the iOS permission sheet itself is displayed.
                 if phase == .background {
@@ -366,6 +428,7 @@ struct LiveScreenSessionView: View {
             HStack(spacing: 6) {
                 touchModeButton
                 zoomButton
+                typeKeyboardButton
                 soundButton
                 micButton
                 cameraButton
@@ -416,6 +479,23 @@ struct LiveScreenSessionView: View {
         .accessibilityLabel("Viewport zoom")
         .accessibilityValue(zoomed ? String(format: "%.1f times", session.viewportZoom) : "Fit to screen")
         .accessibilityHint(zoomed ? "Double-tap to reset to fit." : "Double-tap to zoom in.")
+    }
+
+    private var typeKeyboardButton: some View {
+        Button {
+            showCodeKeys = false
+            showSoftKeyboard.toggle()
+            updateViewportInsets()
+        } label: {
+            toolbarItemLabel(
+                title: "Type",
+                systemImage: "character.cursor.ibeam",
+                tint: showSoftKeyboard ? .accentColor : .white
+            )
+        }
+        .accessibilityLabel("Software keyboard")
+        .accessibilityValue(showSoftKeyboard ? "Shown" : "Hidden")
+        .accessibilityHint("Double-tap to type ASCII text and symbols using the phone keyboard.")
     }
 
     private var soundButton: some View {
@@ -812,6 +892,7 @@ struct LiveScreenSessionView: View {
     }
 
     private func triggerLockdown(targetDaemon: String) {
+        showSoftKeyboard = false
         permissionGeneration &+= 1
         soundErrorNotice = nil
         mediaErrorNotice = nil
@@ -861,6 +942,7 @@ struct LiveScreenSessionView: View {
     }
 
     private func stop() {
+        showSoftKeyboard = false
         permissionGeneration &+= 1
         soundErrorNotice = nil
         mediaErrorNotice = nil
