@@ -24,6 +24,11 @@ final class RemoteKeyboardInputView extends View {
         void releaseNonShiftModifiers();
         void consumeLatchedModifiers();
         boolean fallbackKeyEvent(KeyEvent event);
+        boolean supportsTextCommit();
+        boolean sendTextCommit(String utf8Text);
+        void cancelTextCommits();
+        void onAsciiOnlySkipped();
+        void onTextCommitRejected();
     }
 
     private final Bridge bridge;
@@ -69,10 +74,24 @@ final class RemoteKeyboardInputView extends View {
         return !strokeQueue.isEmpty();
     }
 
+    void cancelPendingTextCommits() {
+        bridge.cancelTextCommits();
+    }
+
+    void cancelLegacyStrokeQueueForUnicode() {
+        if (!strokeQueue.isEmpty()) {
+            drainScheduled = false;
+            mainHandler.removeCallbacks(drainRunnable);
+            strokeQueue.cancel(null);
+            composing.reset();
+        }
+    }
+
     void cancelPendingQueue() {
         boolean hadPending = !strokeQueue.isEmpty();
         drainScheduled = false;
         mainHandler.removeCallbacks(drainRunnable);
+        bridge.cancelTextCommits();
         strokeQueue.cancel(bridge::consumeLatchedModifiers);
         if (hadPending) {
             composing.reset();
@@ -83,6 +102,7 @@ final class RemoteKeyboardInputView extends View {
         boolean hadPending = !strokeQueue.isEmpty();
         drainScheduled = false;
         mainHandler.removeCallbacks(drainRunnable);
+        bridge.cancelTextCommits();
         strokeQueue.cancel(null);
         if (hadPending) {
             // Unsent queued composing characters were discarded; reset composing and inform the
@@ -100,6 +120,7 @@ final class RemoteKeyboardInputView extends View {
     private void cancelPendingQueueForFallback() {
         drainScheduled = false;
         mainHandler.removeCallbacks(drainRunnable);
+        bridge.cancelTextCommits();
         // Do not call imm.restartInput() during ACTION_DOWN fallback so ACTION_UP still arrives.
         strokeQueue.cancel(null);
         composing.reset();
@@ -179,10 +200,34 @@ final class RemoteKeyboardInputView extends View {
 
         @Override
         public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            boolean nonShiftLatched = bridge.hasNonShiftModifierLatched();
+            boolean supportsUnicode = bridge.supportsTextCommit();
+            if (!nonShiftLatched && supportsUnicode) {
+                cancelLegacyStrokeQueueForUnicode();
+                SoftKeyboardMapper.TextCommitOutcome outcome = composing.setComposingUnicode(
+                        text,
+                        bridge.isShiftLatched(),
+                        bridge::emitHid,
+                        bridge::sendTextCommit,
+                        bridge::consumeLatchedModifiers);
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.COMMITTED) {
+                    return true;
+                }
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.REJECTED) {
+                    bridge.onTextCommitRejected();
+                    return true;
+                }
+            }
+            if (!nonShiftLatched
+                    && !supportsUnicode
+                    && text != null
+                    && SoftKeyboardMapper.containsUnmappedAsciiOnlyChars(text.toString())) {
+                bridge.onAsciiOnlySkipped();
+            }
             boolean shortcutFired = composing.setComposing(
                     text,
                     bridge.isShiftLatched(),
-                    bridge.hasNonShiftModifierLatched(),
+                    nonShiftLatched,
                     bridge::emitHid,
                     bridge::consumeLatchedModifiers,
                     bridge::releaseNonShiftModifiers,
@@ -195,10 +240,34 @@ final class RemoteKeyboardInputView extends View {
 
         @Override
         public boolean commitText(CharSequence text, int newCursorPosition) {
+            boolean nonShiftLatched = bridge.hasNonShiftModifierLatched();
+            boolean supportsUnicode = bridge.supportsTextCommit();
+            if (!nonShiftLatched && supportsUnicode) {
+                cancelLegacyStrokeQueueForUnicode();
+                SoftKeyboardMapper.TextCommitOutcome outcome = composing.commitUnicode(
+                        text,
+                        bridge.isShiftLatched(),
+                        bridge::emitHid,
+                        bridge::sendTextCommit,
+                        bridge::consumeLatchedModifiers);
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.COMMITTED) {
+                    return true;
+                }
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.REJECTED) {
+                    bridge.onTextCommitRejected();
+                    return true;
+                }
+            }
+            if (!nonShiftLatched
+                    && !supportsUnicode
+                    && text != null
+                    && SoftKeyboardMapper.containsUnmappedAsciiOnlyChars(text.toString())) {
+                bridge.onAsciiOnlySkipped();
+            }
             boolean shortcutFired = composing.commit(
                     text,
                     bridge.isShiftLatched(),
-                    bridge.hasNonShiftModifierLatched(),
+                    nonShiftLatched,
                     bridge::emitHid,
                     bridge::consumeLatchedModifiers,
                     bridge::releaseNonShiftModifiers,
@@ -222,6 +291,22 @@ final class RemoteKeyboardInputView extends View {
 
         @Override
         public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            if (!bridge.hasNonShiftModifierLatched() && bridge.supportsTextCommit()) {
+                if (beforeLength <= 0 && afterLength <= 0) {
+                    return true;
+                }
+                cancelLegacyStrokeQueueForUnicode();
+                SoftKeyboardMapper.TextCommitOutcome outcome = composing.deleteSurroundingUnicode(
+                        beforeLength, afterLength, false, bridge::sendTextCommit);
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.COMMITTED) {
+                    bridge.consumeLatchedModifiers();
+                    return true;
+                }
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.REJECTED) {
+                    bridge.onTextCommitRejected();
+                    return true;
+                }
+            }
             boolean wasQueued = !strokeQueue.isEmpty();
             if (wasQueued && (beforeLength > 0 || afterLength > 0)) {
                 bridge.consumeLatchedModifiers();
@@ -243,6 +328,22 @@ final class RemoteKeyboardInputView extends View {
 
         @Override
         public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+            if (!bridge.hasNonShiftModifierLatched() && bridge.supportsTextCommit()) {
+                if (beforeLength <= 0 && afterLength <= 0) {
+                    return true;
+                }
+                cancelLegacyStrokeQueueForUnicode();
+                SoftKeyboardMapper.TextCommitOutcome outcome = composing.deleteSurroundingUnicode(
+                        beforeLength, afterLength, true, bridge::sendTextCommit);
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.COMMITTED) {
+                    bridge.consumeLatchedModifiers();
+                    return true;
+                }
+                if (outcome == SoftKeyboardMapper.TextCommitOutcome.REJECTED) {
+                    bridge.onTextCommitRejected();
+                    return true;
+                }
+            }
             boolean wasQueued = !strokeQueue.isEmpty();
             if (wasQueued && (beforeLength > 0 || afterLength > 0)) {
                 bridge.consumeLatchedModifiers();
@@ -264,6 +365,16 @@ final class RemoteKeyboardInputView extends View {
 
         @Override
         public boolean performEditorAction(int editorAction) {
+            if (!bridge.hasNonShiftModifierLatched() && bridge.supportsTextCommit()) {
+                cancelLegacyStrokeQueueForUnicode();
+                if (bridge.sendTextCommit("\n")) {
+                    composing.finishComposing();
+                    bridge.consumeLatchedModifiers();
+                    return true;
+                }
+                bridge.onTextCommitRejected();
+                return true;
+            }
             composing.finishComposing();
             if (!strokeQueue.isEmpty()) {
                 bridge.consumeLatchedModifiers();
@@ -340,6 +451,26 @@ final class RemoteKeyboardInputView extends View {
                         @Override
                         public void onFallbackKeyCancelQueue() {
                             cancelPendingQueueForFallback();
+                        }
+
+                        @Override
+                        public boolean supportsTextCommit() {
+                            return bridge.supportsTextCommit();
+                        }
+
+                        @Override
+                        public boolean sendTextCommit(String utf8Text) {
+                            return bridge.sendTextCommit(utf8Text);
+                        }
+
+                        @Override
+                        public void onUnicodeKeyCancelLegacyQueue() {
+                            cancelLegacyStrokeQueueForUnicode();
+                        }
+
+                        @Override
+                        public void onTextCommitRejected() {
+                            bridge.onTextCommitRejected();
                         }
                     });
         }

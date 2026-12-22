@@ -46,6 +46,7 @@ struct LiveScreenSessionView: View {
     @State private var showZoomBadge = false
     @State private var zoomBadgeHideTask: Task<Void, Never>?
     @State private var keyboardCancelBus = RemoteKeyboardCancelBus()
+    @State private var shownAsciiOnlyNotice = false
 
     private static let touchModeDefaultsKey = "somewhere.mobile.touchMode"
 
@@ -132,10 +133,25 @@ struct LiveScreenSessionView: View {
                     isPresented: $showSoftKeyboard,
                     isSceneActive: scenePhase == .active,
                     codeKeys: codeKeys,
-                    cancelBus: keyboardCancelBus
-                ) { hid, pressed in
-                    session.sendKey(hidUsage: hid, pressed: pressed)
-                }
+                    cancelBus: keyboardCancelBus,
+                    sendKey: { hid, pressed in
+                        session.sendKey(hidUsage: hid, pressed: pressed)
+                    },
+                    supportsTextCommit: {
+                        session.supportsTextCommit
+                    },
+                    sendTextCommit: { text in
+                        session.sendTextCommit(text)
+                    },
+                    cancelTextCommits: {
+                        session.cancelPendingTextCommits()
+                    },
+                    onAsciiOnlySkipped: {
+                        guard !shownAsciiOnlyNotice else { return }
+                        shownAsciiOnlyNotice = true
+                        mediaErrorNotice = "This host supports ASCII keyboard input only"
+                    }
+                )
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
                 PluggedInVideoSurface(session: session)
@@ -518,7 +534,7 @@ struct LiveScreenSessionView: View {
         }
         .accessibilityLabel("Software keyboard")
         .accessibilityValue(showSoftKeyboard ? "Shown" : "Hidden")
-        .accessibilityHint("Double-tap to type ASCII text and symbols using the phone keyboard.")
+        .accessibilityHint("Double-tap to type using the phone keyboard.")
     }
 
     private var soundButton: some View {

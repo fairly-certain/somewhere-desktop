@@ -22,6 +22,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -60,6 +61,7 @@ import dev.pluggedin.surface.PluggedInViewerSession;
 public final class ScreenViewerActivity extends Activity {
     private static final long STATS_TICK_MS = 500;
     private static final long INFO_TOAST_MS = 2500;
+    private static final long TEXT_COMMIT_REJECTED_THROTTLE_MS = 1500;
     private static final long ZOOM_BADGE_MS = 1200;
     private static final int REQ_RECORD_AUDIO = 4101;
     private static final int REQ_CAMERA = 4102;
@@ -101,6 +103,9 @@ public final class ScreenViewerActivity extends Activity {
     private boolean userOpenedCodeKeys = false;
     private boolean imeVisible = false;
     private boolean toolbarCollapsed = false;
+    private boolean shownAsciiOnlyNotice = false;
+    private long lastTextCommitRejectedToastMs = 0L;
+    private int routedAccessoryTextCommitHid = 0;
     private TextView statusPill;
     private TextView relayWarningPill;
     private TextView mediaNoticePill;
@@ -277,6 +282,37 @@ public final class ScreenViewerActivity extends Activity {
             public boolean fallbackKeyEvent(KeyEvent event) {
                 return surfaceView != null && surfaceView.handleKeyEvent(event);
             }
+
+            @Override
+            public boolean supportsTextCommit() {
+                return session != null && session.supportsTextCommit();
+            }
+
+            @Override
+            public boolean sendTextCommit(String utf8Text) {
+                return session != null && session.sendTextCommit(utf8Text);
+            }
+
+            @Override
+            public void cancelTextCommits() {
+                if (session != null) {
+                    session.cancelPendingTextCommits();
+                }
+            }
+
+            @Override
+            public void onAsciiOnlySkipped() {
+                if (shownAsciiOnlyNotice) {
+                    return;
+                }
+                shownAsciiOnlyNotice = true;
+                showInfoToast("This host supports ASCII typing only");
+            }
+
+            @Override
+            public void onTextCommitRejected() {
+                notifyTextCommitRejected();
+            }
         });
         root.addView(keyboardInputView, new FrameLayout.LayoutParams(1, 1));
 
@@ -399,8 +435,8 @@ public final class ScreenViewerActivity extends Activity {
         toolbar.addView(zoomButton);
 
         typeButton = pillButton("Type", v -> toggleSoftKeyboard(),
-                "Type: opens the phone keyboard for ASCII text and terminal commands");
-        typeButton.setContentDescription("Show or hide software keyboard (ASCII text and symbols)");
+                "Type: opens the phone keyboard for text and terminal commands");
+        typeButton.setContentDescription("Show or hide software keyboard");
         stylePillButton(typeButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
         toolbar.addView(typeButton);
 
@@ -458,17 +494,63 @@ public final class ScreenViewerActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         codeKeysBar = new CodeKeysBarView(this, (hid, pressed) -> {
-            if (session != null) {
-                session.sendKeyHid(hid, pressed);
+            if (session == null) {
+                return false;
             }
+            if (hid == SoftKeyboardMapper.HID_TAB
+                    || hid == SoftKeyboardMapper.HID_ENTER
+                    || hid == SoftKeyboardMapper.HID_BACKSPACE
+                    || hid == SoftKeyboardMapper.HID_DELETE) {
+                if (!pressed && routedAccessoryTextCommitHid == hid) {
+                    routedAccessoryTextCommitHid = 0;
+                    return true;
+                }
+                boolean anyModLatched =
+                        codeKeysBar != null && codeKeysBar.hasAnyModifierLatched();
+                if (pressed && !anyModLatched && session.supportsTextCommit()) {
+                    final String payload;
+                    if (hid == SoftKeyboardMapper.HID_TAB) {
+                        payload = "\t";
+                    } else if (hid == SoftKeyboardMapper.HID_ENTER) {
+                        payload = "\n";
+                    } else if (hid == SoftKeyboardMapper.HID_BACKSPACE) {
+                        payload = "\b";
+                    } else {
+                        payload = "\u007f";
+                    }
+                    if (!session.sendTextCommit(payload)) {
+                        notifyTextCommitRejected();
+                        return false;
+                    }
+                    routedAccessoryTextCommitHid = hid;
+                    return true;
+                }
+            }
+            session.sendKeyHid(hid, pressed);
+            return true;
         });
         codeKeysBar.setOnAccessoryDoneListener(() -> {
             if (keyboardInputView != null) {
                 keyboardInputView.hideKeyboard();
             }
         });
-        codeKeysBar.setOnAnyKeyTappedListener(() -> {
-            if (keyboardInputView != null) {
+        codeKeysBar.setOnAnyKeyTappedListener((hid, isModifier, needsShift) -> {
+            if (keyboardInputView == null) {
+                return;
+            }
+            boolean orderedTextKey = !isModifier
+                    && !needsShift
+                    && (hid == SoftKeyboardMapper.HID_TAB
+                            || hid == SoftKeyboardMapper.HID_ENTER
+                            || hid == SoftKeyboardMapper.HID_BACKSPACE
+                            || hid == SoftKeyboardMapper.HID_DELETE)
+                    && codeKeysBar != null
+                    && !codeKeysBar.hasAnyModifierLatched()
+                    && session != null
+                    && session.supportsTextCommit();
+            if (orderedTextKey) {
+                keyboardInputView.cancelLegacyStrokeQueueForUnicode();
+            } else {
                 keyboardInputView.cancelPendingQueueWithoutReleasingModifiers();
             }
         });
@@ -747,9 +829,12 @@ public final class ScreenViewerActivity extends Activity {
         if (event != null
                 && event.getAction() == KeyEvent.ACTION_DOWN
                 && !isLocalSystemKey(event.getKeyCode())
-                && keyboardInputView != null
-                && keyboardInputView.hasPendingQueue()) {
-            keyboardInputView.cancelPendingQueue();
+                && keyboardInputView != null) {
+            if (keyboardInputView.hasPendingQueue()) {
+                keyboardInputView.cancelPendingQueue();
+            } else {
+                keyboardInputView.cancelPendingTextCommits();
+            }
         }
         if (event != null && surfaceView.handleKeyEvent(event)) {
             if (!KeyEvent.isModifierKey(event.getKeyCode())) {
@@ -1989,6 +2074,16 @@ public final class ScreenViewerActivity extends Activity {
             infoToastPill.setText("");
             infoToastPill.setVisibility(View.GONE);
         }
+    }
+
+    private void notifyTextCommitRejected() {
+        long now = SystemClock.uptimeMillis();
+        if (lastTextCommitRejectedToastMs != 0L
+                && now - lastTextCommitRejectedToastMs < TEXT_COMMIT_REJECTED_THROTTLE_MS) {
+            return;
+        }
+        lastTextCommitRejectedToastMs = now;
+        showInfoToast("Couldn't send text (queue full or paste too large)");
     }
 
     private void showInfoToast(String text) {

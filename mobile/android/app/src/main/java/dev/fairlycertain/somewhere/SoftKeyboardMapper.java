@@ -26,6 +26,10 @@ final class SoftKeyboardMapper {
     static final int IMMEDIATE_STROKE_LIMIT = 16;
     /** Maximum characters/strokes accepted from a single bulk commit/paste. */
     static final int MAX_BULK_COMMIT_CHARS = 4096;
+    /** Maximum UTF-8 byte budget accepted for a single Unicode text commit/paste (16 * 512). */
+    static final int MAX_TEXT_COMMIT_UTF8_BYTES = 16 * 512;
+    /** Hard cap on raw UTF-16 code units before copying/normalising a Unicode commit (allows 8,192 CRLF pairs). */
+    static final int MAX_RAW_TEXT_COMMIT_CHARS = MAX_TEXT_COMMIT_UTF8_BYTES * 2;
     /** Maximum total strokes retained in a pending bulk queue. */
     static final int MAX_QUEUED_STROKES = MAX_BULK_COMMIT_CHARS * 2;
     /** Maximum strokes emitted per paced drain tick. */
@@ -40,10 +44,21 @@ final class SoftKeyboardMapper {
     static final int KEYCODE_TAB = 61;
     static final int KEYCODE_ENTER = 66;
     static final int KEYCODE_DEL = 67;
+    static final int KEYCODE_FORWARD_DEL = 112;
     static final int KEYCODE_NUMPAD_ENTER = 160;
 
     interface KeyEmitter {
         void emit(int hidUsage, boolean pressed);
+    }
+
+    enum TextCommitOutcome {
+        COMMITTED,
+        UNSUPPORTED,
+        REJECTED
+    }
+
+    interface TextCommitEmitter {
+        boolean emitText(String utf8Text);
     }
 
     interface KeyRouteHost {
@@ -59,6 +74,14 @@ final class SoftKeyboardMapper {
         }
         /** Called before forwarding an IME fallback ACTION_DOWN when queued paste strokes exist. */
         default void onFallbackKeyCancelQueue() {}
+        default boolean supportsTextCommit() {
+            return false;
+        }
+        default boolean sendTextCommit(String utf8Text) {
+            return false;
+        }
+        default void onUnicodeKeyCancelLegacyQueue() {}
+        default void onTextCommitRejected() {}
     }
 
     /**
@@ -79,6 +102,20 @@ final class SoftKeyboardMapper {
             StrokeQueue queue = host.strokeQueue();
             boolean queueActive = queue != null && !queue.isEmpty();
             if (keyCode == KEYCODE_DEL) {
+                if (!host.hasNonShiftModifierLatched() && host.supportsTextCommit()) {
+                    host.onUnicodeKeyCancelLegacyQueue();
+                    TextCommitOutcome outcome =
+                            composing.deleteBeforeCodePointsUnicode(1, host::sendTextCommit);
+                    if (outcome == TextCommitOutcome.COMMITTED) {
+                        host.consumeLatchedModifiers();
+                        return true;
+                    }
+                    if (outcome == TextCommitOutcome.REJECTED) {
+                        host.onTextCommitRejected();
+                        return true;
+                    }
+                    queueActive = queue != null && !queue.isEmpty();
+                }
                 if (queueActive) {
                     host.consumeLatchedModifiers();
                 }
@@ -89,6 +126,16 @@ final class SoftKeyboardMapper {
                 return true;
             }
             if (keyCode == KEYCODE_ENTER || keyCode == KEYCODE_NUMPAD_ENTER) {
+                if (!host.hasNonShiftModifierLatched() && host.supportsTextCommit()) {
+                    host.onUnicodeKeyCancelLegacyQueue();
+                    if (host.sendTextCommit("\n")) {
+                        composing.finishComposing();
+                        host.consumeLatchedModifiers();
+                        return true;
+                    }
+                    host.onTextCommitRejected();
+                    return true;
+                }
                 composing.finishComposing();
                 if (queueActive) {
                     host.consumeLatchedModifiers();
@@ -101,6 +148,16 @@ final class SoftKeyboardMapper {
                 return true;
             }
             if (keyCode == KEYCODE_TAB) {
+                if (!host.hasNonShiftModifierLatched() && host.supportsTextCommit()) {
+                    host.onUnicodeKeyCancelLegacyQueue();
+                    if (host.sendTextCommit("\t")) {
+                        composing.finishComposing();
+                        host.consumeLatchedModifiers();
+                        return true;
+                    }
+                    host.onTextCommitRejected();
+                    return true;
+                }
                 composing.finishComposing();
                 if (queueActive) {
                     host.consumeLatchedModifiers();
@@ -111,6 +168,35 @@ final class SoftKeyboardMapper {
                     host.consumeLatchedModifiers();
                 }
                 return true;
+            }
+            if (keyCode == KEYCODE_FORWARD_DEL) {
+                if (!chordModifierHeld
+                        && !host.hasNonShiftModifierLatched()
+                        && !host.isShiftLatched()
+                        && host.supportsTextCommit()) {
+                    host.onUnicodeKeyCancelLegacyQueue();
+                    composing.markSyntheticDown(keyCode);
+                    if (host.sendTextCommit("\u007f")) {
+                        composing.finishComposing();
+                        host.consumeLatchedModifiers();
+                        return true;
+                    }
+                    host.onTextCommitRejected();
+                    return true;
+                }
+                if (!chordModifierHeld) {
+                    composing.finishComposing();
+                    if (queueActive) {
+                        host.consumeLatchedModifiers();
+                        queue.enqueueStroke(new HidStroke(HID_DELETE, false));
+                    } else {
+                        host.emitHid(HID_DELETE, true);
+                        host.emitHid(HID_DELETE, false);
+                        host.consumeLatchedModifiers();
+                    }
+                    composing.markSyntheticDown(keyCode);
+                    return true;
+                }
             }
             int unicode = chordModifierHeld ? 0 : unicodeChar;
             if (unicode > 0 && unicode < 0x10000) {
@@ -299,6 +385,106 @@ final class SoftKeyboardMapper {
         return out.toString();
     }
 
+    /**
+     * Project raw IME text for Unicode-capable hosts: strip NUL bytes, collapse CRLF and standalone
+     * CR to LF, and preserve all Unicode scalars (accents, Irish fadas, Polish, emoji, CJK).
+     */
+    static String projectToUnicodeHostText(CharSequence raw) {
+        if (raw == null || raw.length() == 0) {
+            return "";
+        }
+        if (raw.length() > MAX_RAW_TEXT_COMMIT_CHARS) {
+            return null;
+        }
+        int len = raw.length();
+        StringBuilder out = new StringBuilder(Math.min(len, MAX_TEXT_COMMIT_UTF8_BYTES));
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c == '\0') {
+                continue;
+            }
+            if (c == '\r') {
+                if (i + 1 < len && raw.charAt(i + 1) == '\n') {
+                    continue;
+                }
+                out.append('\n');
+                continue;
+            }
+            out.append(c);
+        }
+        return out.toString();
+    }
+
+    /**
+     * Return {@code true} if projecting {@code raw} for Unicode hosts (stripping NULs and
+     * collapsing CRLF/CR to LF) would exceed {@code maxBytes} UTF-8 bytes, without allocating a
+     * normalised copy.
+     */
+    static boolean exceedsUnicodeUtf8Budget(CharSequence raw, int maxBytes) {
+        if (raw == null || raw.length() == 0) {
+            return false;
+        }
+        if (raw.length() > MAX_RAW_TEXT_COMMIT_CHARS) {
+            return true;
+        }
+        int len = raw.length();
+        int bytes = 0;
+        for (int i = 0; i < len; ) {
+            char c = raw.charAt(i);
+            if (c == '\0') {
+                i++;
+                continue;
+            }
+            if (c == '\r') {
+                if (i + 1 < len && raw.charAt(i + 1) == '\n') {
+                    i++;
+                    continue;
+                }
+                bytes += 1;
+                i++;
+            } else if (c < 0x80) {
+                bytes += 1;
+                i++;
+            } else if (c < 0x800) {
+                bytes += 2;
+                i++;
+            } else if (Character.isHighSurrogate(c)
+                    && i + 1 < len
+                    && Character.isLowSurrogate(raw.charAt(i + 1))) {
+                bytes += 4;
+                i += 2;
+            } else {
+                bytes += 3;
+                i++;
+            }
+            if (bytes > maxBytes) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Return {@code true} if {@code raw} contains any non-control character that the US-ANSI
+     * ASCII-only HID mapper drops.
+     */
+    static boolean containsUnmappedAsciiOnlyChars(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < raw.length(); ) {
+            int cp = raw.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp < 0x20 || cp == 0x7F) {
+                continue;
+            }
+            if (cp > 0xFFFF || mapChar((char) cp) == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Emit a single HID key tap, optionally wrapping with temporary Left Shift. */
     static void emitStroke(HidStroke stroke, boolean shiftAlreadyLatched, KeyEmitter emitter) {
         if (stroke == null || emitter == null) {
@@ -425,6 +611,7 @@ final class SoftKeyboardMapper {
     static final class ComposingBuffer {
         private String rawComposing = "";
         private String hostComposing = "";
+        private boolean hostReceivedUnicode = false;
         private final HashSet<Integer> syntheticDownKeyCodes = new HashSet<>();
 
         String currentComposing() {
@@ -448,6 +635,7 @@ final class SoftKeyboardMapper {
         void reset() {
             rawComposing = "";
             hostComposing = "";
+            hostReceivedUnicode = false;
             syntheticDownKeyCodes.clear();
         }
 
@@ -511,6 +699,66 @@ final class SoftKeyboardMapper {
             return s.substring(0, end);
         }
 
+        private static int commonPrefixCodePointSafe(String a, String b) {
+            int i = 0;
+            int minLen = Math.min(a.length(), b.length());
+            while (i < minLen) {
+                int cpA = a.codePointAt(i);
+                int cpB = b.codePointAt(i);
+                if (cpA != cpB) {
+                    break;
+                }
+                i += Character.charCount(cpA);
+            }
+            return i;
+        }
+
+        private static String applyShiftToFirstCodePoint(String text, boolean shiftLatched) {
+            if (!shiftLatched || text.isEmpty()) {
+                return text;
+            }
+            int cp = text.codePointAt(0);
+            int upperCp = Character.toUpperCase(cp);
+            if (upperCp == cp) {
+                return text;
+            }
+            return new String(Character.toChars(upperCp)) + text.substring(Character.charCount(cp));
+        }
+
+        private static String trimTrailingCodePoints(String s, int count) {
+            if (count <= 0 || s.isEmpty()) {
+                return s;
+            }
+            int end = s.length();
+            int remaining = count;
+            while (remaining > 0 && end > 0) {
+                end = Character.offsetByCodePoints(s, end, -1);
+                remaining--;
+            }
+            return s.substring(0, end);
+        }
+
+        private static int offsetByCodePointsClamped(String s, int codePointCount) {
+            if (codePointCount <= 0 || s.isEmpty()) {
+                return 0;
+            }
+            int idx = 0;
+            int remaining = codePointCount;
+            while (remaining > 0 && idx < s.length()) {
+                idx = Character.offsetByCodePoints(s, idx, 1);
+                remaining--;
+            }
+            return idx;
+        }
+
+        private String prevUnicodeComparablePrefix() {
+            return hostReceivedUnicode ? projectToUnicodeHostText(rawComposing) : hostComposing;
+        }
+
+        private String projectForCurrentMode(String raw) {
+            return hostReceivedUnicode ? projectToUnicodeHostText(raw) : projectToHostText(raw);
+        }
+
         boolean setComposing(
                 CharSequence rawText,
                 boolean shiftLatched,
@@ -535,6 +783,7 @@ final class SoftKeyboardMapper {
             if (result.shortcutFired) {
                 rawComposing = "";
                 hostComposing = "";
+                hostReceivedUnicode = false;
                 return true;
             }
             // If the queue truncated deletes or inserts, align rawComposing to the exact accepted
@@ -546,7 +795,114 @@ final class SoftKeyboardMapper {
                 rawComposing = nextRaw;
                 hostComposing = nextHost;
             }
+            hostReceivedUnicode = false;
             return false;
+        }
+
+        /**
+         * Handle {@code InputConnection.setComposingText} on Unicode-capable hosts: diff raw IME
+         * text against {@code rawComposing} on Unicode code-point boundaries (preserving any
+         * previously shifted prefix in {@code hostComposing}) and send
+         * {@code "\b".repeat(deletes) + effectiveSuffix} in one atomic {@code textEmitter} call.
+         * On rejection, leaves {@code hostComposing} and {@code rawComposing} completely unchanged.
+         */
+        TextCommitOutcome setComposingUnicode(
+                CharSequence rawText,
+                boolean shiftLatched,
+                KeyEmitter keyEmitter,
+                TextCommitEmitter textEmitter,
+                Runnable onConsumedShift) {
+            if (textEmitter == null) {
+                return TextCommitOutcome.UNSUPPORTED;
+            }
+            if (rawText != null
+                    && (rawText.length() > MAX_RAW_TEXT_COMMIT_CHARS
+                            || exceedsUnicodeUtf8Budget(rawText, MAX_TEXT_COMMIT_UTF8_BYTES))) {
+                return TextCommitOutcome.REJECTED;
+            }
+            String nextRaw = rawText != null ? rawText.toString() : "";
+            if (nextRaw.length() > MAX_COMPOSING_CHARS) {
+                nextRaw = truncateCodeUnitsSafe(nextRaw, MAX_COMPOSING_CHARS);
+            }
+            String nextProjected = projectToUnicodeHostText(nextRaw);
+            if (nextProjected == null) {
+                return TextCommitOutcome.REJECTED;
+            }
+            String prevComparable = prevUnicodeComparablePrefix();
+            int common = commonPrefixCodePointSafe(prevComparable, nextProjected);
+            int keptCodePoints = prevComparable.codePointCount(0, common);
+            int hostPrefixEnd = offsetByCodePointsClamped(hostComposing, keptCodePoints);
+            int deletes = hostComposing.codePointCount(hostPrefixEnd, hostComposing.length());
+            String hostPrefix = hostComposing.substring(0, hostPrefixEnd);
+            String rawSuffix = nextProjected.substring(common);
+            String effectiveSuffix = applyShiftToFirstCodePoint(rawSuffix, shiftLatched);
+            if (exceedsUnicodeUtf8Budget(effectiveSuffix, MAX_TEXT_COMMIT_UTF8_BYTES - deletes)) {
+                return TextCommitOutcome.REJECTED;
+            }
+            String combined = (deletes > 0 ? "\b".repeat(deletes) : "") + effectiveSuffix;
+            if (combined.isEmpty()) {
+                return TextCommitOutcome.COMMITTED;
+            }
+            if (!textEmitter.emitText(combined)) {
+                return TextCommitOutcome.REJECTED;
+            }
+            if (!effectiveSuffix.isEmpty() && shiftLatched && onConsumedShift != null) {
+                onConsumedShift.run();
+            }
+            hostComposing = hostPrefix + effectiveSuffix;
+            rawComposing = hostComposing.isEmpty() ? "" : nextRaw;
+            hostReceivedUnicode = !hostComposing.isEmpty();
+            return TextCommitOutcome.COMMITTED;
+        }
+
+        /**
+         * Handle {@code InputConnection.commitText} on Unicode-capable hosts: reject oversized
+         * inputs before allocating a normalised copy, diff against {@code rawComposing} on Unicode
+         * code-point boundaries, and send {@code "\b".repeat(deletes) + effectiveSuffix} in one
+         * atomic {@code textEmitter} call. On rejection, leaves {@code hostComposing} and
+         * {@code rawComposing} unchanged.
+         */
+        TextCommitOutcome commitUnicode(
+                CharSequence rawText,
+                boolean shiftLatched,
+                KeyEmitter keyEmitter,
+                TextCommitEmitter textEmitter,
+                Runnable onConsumedShift) {
+            if (textEmitter == null) {
+                return TextCommitOutcome.UNSUPPORTED;
+            }
+            if (rawText != null
+                    && (rawText.length() > MAX_RAW_TEXT_COMMIT_CHARS
+                            || exceedsUnicodeUtf8Budget(rawText, MAX_TEXT_COMMIT_UTF8_BYTES))) {
+                return TextCommitOutcome.REJECTED;
+            }
+            String nextProjected = projectToUnicodeHostText(rawText);
+            if (nextProjected == null) {
+                return TextCommitOutcome.REJECTED;
+            }
+            String prevComparable = prevUnicodeComparablePrefix();
+            int common = commonPrefixCodePointSafe(prevComparable, nextProjected);
+            int keptCodePoints = prevComparable.codePointCount(0, common);
+            int hostPrefixEnd = offsetByCodePointsClamped(hostComposing, keptCodePoints);
+            int deletes = hostComposing.codePointCount(hostPrefixEnd, hostComposing.length());
+            String rawSuffix = nextProjected.substring(common);
+            String effectiveSuffix = applyShiftToFirstCodePoint(rawSuffix, shiftLatched);
+            if (exceedsUnicodeUtf8Budget(effectiveSuffix, MAX_TEXT_COMMIT_UTF8_BYTES - deletes)) {
+                return TextCommitOutcome.REJECTED;
+            }
+            String combined = (deletes > 0 ? "\b".repeat(deletes) : "") + effectiveSuffix;
+            if (!combined.isEmpty()) {
+                if (!textEmitter.emitText(combined)) {
+                    return TextCommitOutcome.REJECTED;
+                }
+                if (!effectiveSuffix.isEmpty() && shiftLatched && onConsumedShift != null) {
+                    onConsumedShift.run();
+                }
+            }
+            rawComposing = "";
+            hostComposing = "";
+            hostReceivedUnicode = false;
+            return TextCommitOutcome.COMMITTED;
         }
 
         /** Convenience overload without non-Shift modifier awareness (used by unit tests). */
@@ -600,10 +956,12 @@ final class SoftKeyboardMapper {
             if (result.acceptedDeletes < result.expectedDeletes) {
                 rawComposing = result.resultingHost;
                 hostComposing = result.resultingHost;
+                hostReceivedUnicode = false;
                 return false;
             }
             rawComposing = "";
             hostComposing = "";
+            hostReceivedUnicode = false;
             return result.shortcutFired;
         }
 
@@ -611,6 +969,7 @@ final class SoftKeyboardMapper {
         void finishComposing() {
             rawComposing = "";
             hostComposing = "";
+            hostReceivedUnicode = false;
         }
 
         /**
@@ -641,18 +1000,78 @@ final class SoftKeyboardMapper {
             applyDeleteBefore(count, true, emitter, queue);
         }
 
-        private void applyDeleteBefore(
-                int count,
+        /**
+         * Delete {@code beforeLength} UTF-16 code units before the caret on a Unicode-capable
+         * host by emitting exact {@code "\b"} control characters in one atomic
+         * {@code textEmitter} call. Only mutates composing state when emission succeeds.
+         */
+        TextCommitOutcome deleteBeforeUnicode(int beforeLength, TextCommitEmitter textEmitter) {
+            return deleteSurroundingUnicode(beforeLength, 0, false, textEmitter);
+        }
+
+        /**
+         * Delete {@code beforeCodePoints} Unicode code points before the caret on a
+         * Unicode-capable host by emitting exact {@code "\b"} control characters in one atomic
+         * {@code textEmitter} call. Only mutates composing state when emission succeeds.
+         */
+        TextCommitOutcome deleteBeforeCodePointsUnicode(
+                int beforeCodePoints, TextCommitEmitter textEmitter) {
+            return deleteSurroundingUnicode(beforeCodePoints, 0, true, textEmitter);
+        }
+
+        /**
+         * Delete {@code beforeLength} units before the caret and {@code afterLength} units after
+         * the caret on a Unicode-capable host in ONE ordered {@code textEmitter} call containing
+         * {@code "\b".repeat(backspaces) + "\u007f".repeat(after)}. Only mutates composing state
+         * when emission succeeds.
+         */
+        TextCommitOutcome deleteSurroundingUnicode(
+                int beforeLength,
+                int afterLength,
                 boolean codePoints,
-                KeyEmitter emitter,
-                StrokeQueue queue) {
-            if (count <= 0) {
-                return;
+                TextCommitEmitter textEmitter) {
+            int before = Math.min(Math.max(0, beforeLength), MAX_DELETE_BURST);
+            int after = Math.min(Math.max(0, afterLength), MAX_DELETE_BURST);
+            if (before <= 0 && after <= 0) {
+                return TextCommitOutcome.COMMITTED;
             }
+            if (textEmitter == null) {
+                return TextCommitOutcome.UNSUPPORTED;
+            }
+            DeletePlan plan = before > 0 ? computeDeleteBefore(before, codePoints) : null;
+            int backspaces = plan != null ? plan.hostDeletes : 0;
+            if (backspaces > 0 || after > 0) {
+                String payload = (backspaces > 0 ? "\b".repeat(backspaces) : "")
+                        + (after > 0 ? "\u007f".repeat(after) : "");
+                if (!textEmitter.emitText(payload)) {
+                    return TextCommitOutcome.REJECTED;
+                }
+            }
+            if (plan != null && !rawComposing.isEmpty()) {
+                rawComposing = plan.remainingRaw;
+                hostComposing = plan.remainingHost;
+                if (hostComposing.isEmpty()) {
+                    hostReceivedUnicode = false;
+                }
+            }
+            return TextCommitOutcome.COMMITTED;
+        }
+
+        private static final class DeletePlan {
             final String remainingRaw;
             final String remainingHost;
             final int hostInside;
             final int hostDeletes;
+
+            DeletePlan(String remainingRaw, String remainingHost, int hostInside, int hostDeletes) {
+                this.remainingRaw = remainingRaw;
+                this.remainingHost = remainingHost;
+                this.hostInside = hostInside;
+                this.hostDeletes = hostDeletes;
+            }
+        }
+
+        private DeletePlan computeDeleteBefore(int count, boolean codePoints) {
             if (!rawComposing.isEmpty()) {
                 if (codePoints) {
                     String trimmed = rawComposing;
@@ -662,45 +1081,83 @@ final class SoftKeyboardMapper {
                         trimmed = trimmed.substring(0, prevIdx);
                         remainingToDelete--;
                     }
-                    remainingRaw = trimmed;
-                    remainingHost = projectToHostText(remainingRaw);
-                    hostInside = Math.max(0, hostComposing.length() - remainingHost.length());
-                    hostDeletes = Math.min(hostInside + remainingToDelete, MAX_DELETE_BURST);
+                    String remainingProjected = projectForCurrentMode(trimmed);
+                    int remainingCp = Character.codePointCount(
+                            remainingProjected, 0, remainingProjected.length());
+                    String remainingHost = hostReceivedUnicode
+                            ? hostComposing.substring(
+                                    0, offsetByCodePointsClamped(hostComposing, remainingCp))
+                            : remainingProjected;
+                    int hostInside = Math.max(
+                            0,
+                            Character.codePointCount(hostComposing, 0, hostComposing.length())
+                                    - Character.codePointCount(remainingHost, 0, remainingHost.length()));
+                    int hostDeletes = Math.min(hostInside + remainingToDelete, MAX_DELETE_BURST);
+                    return new DeletePlan(trimmed, remainingHost, hostInside, hostDeletes);
                 } else {
                     int trimRaw = Math.min(count, rawComposing.length());
-                    remainingRaw = rawComposing.substring(0, rawComposing.length() - trimRaw);
-                    remainingHost = projectToHostText(remainingRaw);
-                    hostInside = Math.max(0, hostComposing.length() - remainingHost.length());
+                    int cut = rawComposing.length() - trimRaw;
+                    if (cut > 0
+                            && cut < rawComposing.length()
+                            && Character.isLowSurrogate(rawComposing.charAt(cut))) {
+                        cut--;
+                    }
+                    String remainingRaw = rawComposing.substring(0, cut);
+                    String remainingProjected = projectForCurrentMode(remainingRaw);
+                    int remainingCp = Character.codePointCount(
+                            remainingProjected, 0, remainingProjected.length());
+                    String remainingHost = hostReceivedUnicode
+                            ? hostComposing.substring(
+                                    0, offsetByCodePointsClamped(hostComposing, remainingCp))
+                            : remainingProjected;
+                    int hostInside = Math.max(
+                            0,
+                            Character.codePointCount(hostComposing, 0, hostComposing.length())
+                                    - Character.codePointCount(remainingHost, 0, remainingHost.length()));
                     int outside = count - trimRaw;
-                    hostDeletes = Math.min(hostInside + outside, MAX_DELETE_BURST);
+                    int hostDeletes = Math.min(hostInside + outside, MAX_DELETE_BURST);
+                    return new DeletePlan(remainingRaw, remainingHost, hostInside, hostDeletes);
                 }
-            } else {
-                remainingRaw = "";
-                remainingHost = "";
-                hostInside = 0;
-                hostDeletes = count;
             }
+            return new DeletePlan("", "", 0, count);
+        }
+
+        private void applyDeleteBefore(
+                int count,
+                boolean codePoints,
+                KeyEmitter emitter,
+                StrokeQueue queue) {
+            if (count <= 0) {
+                return;
+            }
+            DeletePlan plan = computeDeleteBefore(count, codePoints);
             if (queue != null && !queue.isEmpty()) {
-                int accepted = hostDeletes > 0
-                        ? queue.enqueueRepeated(HID_BACKSPACE, false, hostDeletes)
+                int accepted = plan.hostDeletes > 0
+                        ? queue.enqueueRepeated(HID_BACKSPACE, false, plan.hostDeletes)
                         : 0;
                 if (!rawComposing.isEmpty()) {
-                    if (accepted >= hostInside) {
-                        rawComposing = remainingRaw;
-                        hostComposing = remainingHost;
+                    if (accepted >= plan.hostInside) {
+                        rawComposing = plan.remainingRaw;
+                        hostComposing = plan.remainingHost;
                     } else {
-                        String nextHost = hostComposing.substring(0, hostComposing.length() - accepted);
+                        String nextHost = trimTrailingCodePoints(hostComposing, accepted);
                         rawComposing = nextHost;
                         hostComposing = nextHost;
+                    }
+                    if (hostComposing.isEmpty()) {
+                        hostReceivedUnicode = false;
                     }
                 }
                 return;
             }
             if (!rawComposing.isEmpty()) {
-                rawComposing = remainingRaw;
-                hostComposing = remainingHost;
+                rawComposing = plan.remainingRaw;
+                hostComposing = plan.remainingHost;
+                if (hostComposing.isEmpty()) {
+                    hostReceivedUnicode = false;
+                }
             }
-            for (int i = 0; i < hostDeletes; i++) {
+            for (int i = 0; i < plan.hostDeletes; i++) {
                 emitter.emit(HID_BACKSPACE, true);
                 emitter.emit(HID_BACKSPACE, false);
             }
@@ -734,14 +1191,10 @@ final class SoftKeyboardMapper {
                 Runnable onCommittedChar,
                 Runnable onReleaseNonShiftModifiers,
                 StrokeQueue queue) {
-            int common = 0;
-            int minLen = Math.min(hostComposing.length(), nextHost.length());
-            while (common < minLen && hostComposing.charAt(common) == nextHost.charAt(common)) {
-                common++;
-            }
+            int common = commonPrefixCodePointSafe(hostComposing, nextHost);
             // Deletions here are strictly bounded by what we actually sent to the host, so never
             // clamp to MAX_DELETE_BURST (clamping would leave a stale prefix and duplicate text).
-            int deletes = hostComposing.length() - common;
+            int deletes = hostComposing.codePointCount(common, hostComposing.length());
             int insertions = nextHost.length() - common;
             if (queue != null && (!queue.isEmpty() || deletes + insertions > IMMEDIATE_STROKE_LIMIT)) {
                 // Queued bulk operations never combine with live modifiers: release all latched
@@ -759,7 +1212,7 @@ final class SoftKeyboardMapper {
                 int acceptedInserts = (acceptedDeletes == deletes && insertions > 0)
                         ? queue.enqueueText(nextHost, common)
                         : 0;
-                String resultingHost = hostComposing.substring(0, hostComposing.length() - acceptedDeletes)
+                String resultingHost = trimTrailingCodePoints(hostComposing, acceptedDeletes)
                         + nextHost.substring(common, common + acceptedInserts);
                 return new DeltaResult(false, acceptedDeletes, deletes, resultingHost);
             }

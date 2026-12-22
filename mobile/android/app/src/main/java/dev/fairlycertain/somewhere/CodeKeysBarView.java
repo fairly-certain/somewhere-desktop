@@ -19,7 +19,11 @@ import java.util.Map;
  */
 final class CodeKeysBarView extends LinearLayout {
     interface KeyListener {
-        void onKey(int hidUsage, boolean pressed);
+        boolean onKey(int hidUsage, boolean pressed);
+    }
+
+    interface KeyTapObserver {
+        void onKeyTapped(int hidUsage, boolean isModifier, boolean needsShift);
     }
 
     private static final int HID_CTRL = 0xE0;
@@ -169,7 +173,7 @@ final class CodeKeysBarView extends LinearLayout {
     private final Map<Integer, Button> modifierButtons = new LinkedHashMap<>();
     private final Map<Integer, String> modifierNames = new LinkedHashMap<>();
     private Runnable accessoryDoneListener;
-    private Runnable anyKeyTappedListener;
+    private KeyTapObserver keyTapObserver;
     private Runnable nonModifierKeySentListener;
     private boolean compactMode = false;
     private boolean accessoryMode = false;
@@ -218,8 +222,8 @@ final class CodeKeysBarView extends LinearLayout {
         }
     }
 
-    void setOnAnyKeyTappedListener(Runnable listener) {
-        this.anyKeyTappedListener = listener;
+    void setOnAnyKeyTappedListener(KeyTapObserver listener) {
+        this.keyTapObserver = listener;
     }
 
     void setOnNonModifierKeySentListener(Runnable listener) {
@@ -234,6 +238,10 @@ final class CodeKeysBarView extends LinearLayout {
         return Boolean.TRUE.equals(latched.get(HID_CTRL))
                 || Boolean.TRUE.equals(latched.get(HID_ALT))
                 || Boolean.TRUE.equals(latched.get(HID_CMD));
+    }
+
+    boolean hasAnyModifierLatched() {
+        return isShiftLatched() || hasNonShiftModifierLatched();
     }
 
     /** Release latched Ctrl/Alt/Cmd without touching Shift (e.g. before IME autocorrect deletes). */
@@ -340,8 +348,8 @@ final class CodeKeysBarView extends LinearLayout {
     }
 
     private void onKeyTapped(KeySpec spec) {
-        if (anyKeyTappedListener != null) {
-            anyKeyTappedListener.run();
+        if (keyTapObserver != null) {
+            keyTapObserver.onKeyTapped(spec.hid, spec.modifier, spec.shift);
         }
         if (spec.modifier) {
             boolean nowLatched = !Boolean.TRUE.equals(latched.get(spec.hid));
@@ -360,7 +368,13 @@ final class CodeKeysBarView extends LinearLayout {
         if (needsTempShift) {
             listener.onKey(HID_SHIFT, true);
         }
-        listener.onKey(spec.hid, true);
+        boolean accepted = listener.onKey(spec.hid, true);
+        if (!accepted) {
+            if (needsTempShift) {
+                listener.onKey(HID_SHIFT, false);
+            }
+            return;
+        }
         listener.onKey(spec.hid, false);
         if (needsTempShift) {
             listener.onKey(HID_SHIFT, false);

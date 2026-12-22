@@ -677,4 +677,661 @@ public final class SoftKeyboardMapperTest {
         assertTrue("Fallback key must be cleanly released", heldFallbackKeys.isEmpty());
         assertEquals(0, restartCalls[0]);
     }
+
+    @Test
+    public void unicodeCommitSendsIrishPolishEmojiAndCjkVerbatimInSingleCall() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        List<Integer> keyDowns = new ArrayList<>();
+        SoftKeyboardMapper.KeyEmitter keys = (hid, down) -> {
+            if (down) keyDowns.add(hid);
+        };
+        SoftKeyboardMapper.TextCommitEmitter text = s -> {
+            commits.add(s);
+            return true;
+        };
+
+        String irish = "Miche\u00E1l \u00D3 S\u00FAilleabh\u00E1in";
+        buf.commitUnicode(irish, false, keys, text, null);
+        assertEquals(List.of(irish), commits);
+        assertTrue(keyDowns.isEmpty());
+        assertEquals("", buf.currentComposing());
+
+        commits.clear();
+        String polish = "Za\u017C\u00F3\u0142\u0107 g\u0119\u015Bl\u0105 ja\u017A\u0144";
+        buf.commitUnicode(polish, false, keys, text, null);
+        assertEquals(List.of(polish), commits);
+
+        commits.clear();
+        String emojiAndCjk = "hello \uD83D\uDC4B\uD83C\uDF0D \u65E5\u672C\u8A9E";
+        buf.commitUnicode(emojiAndCjk, false, keys, text, null);
+        assertEquals(List.of(emojiAndCjk), commits);
+
+        commits.clear();
+        buf.commitUnicode("a\r\nb\rc\0d", false, keys, text, null);
+        assertEquals(List.of("a\nb\ncd"), commits);
+    }
+
+    @Test
+    public void unicodeComposingAutocorrectUsesCodePointBackspacesAndMinimalSuffix() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        List<Integer> backspaces = new ArrayList<>();
+        SoftKeyboardMapper.KeyEmitter keys = (hid, down) -> {
+            if (down) {
+                assertEquals(SoftKeyboardMapper.HID_BACKSPACE, hid);
+                backspaces.add(hid);
+            }
+        };
+        SoftKeyboardMapper.TextCommitEmitter text = s -> {
+            commits.add(s);
+            return true;
+        };
+
+        // "café" -> "café ": 0 backspaces, sends only " ".
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("caf\u00E9", false, keys, text, null));
+        assertEquals(List.of("caf\u00E9"), commits);
+        assertTrue(backspaces.isEmpty());
+
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.commitUnicode("caf\u00E9 ", false, keys, text, null));
+        assertEquals(List.of(" "), commits);
+        assertTrue(backspaces.isEmpty());
+        assertEquals("", buf.currentComposing());
+
+        // "teh" -> "the ": atomic single payload "\b\bhe ", 0 out-of-band HID backspaces.
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("teh", false, keys, text, null));
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.commitUnicode("the ", false, keys, text, null));
+        assertTrue(backspaces.isEmpty());
+        assertEquals(List.of("\b\bhe "), commits);
+
+        // "Micheal" -> "Micheál": atomic single payload "\b\bál", 0 out-of-band HID backspaces.
+        commits.clear();
+        backspaces.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("Micheal", false, keys, text, null));
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("Miche\u00E1l", false, keys, text, null));
+        assertTrue(backspaces.isEmpty());
+        assertEquals(List.of("\b\b\u00E1l"), commits);
+        assertEquals("Miche\u00E1l", buf.currentComposing());
+
+        // Emoji swap sharing high surrogate (\uD83D): "😀" -> "😃" emits atomic "\b😃", 0 HID backspaces.
+        buf.reset();
+        commits.clear();
+        backspaces.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("\uD83D\uDE00", false, keys, text, null));
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("\uD83D\uDE03", false, keys, text, null));
+        assertTrue(backspaces.isEmpty());
+        assertEquals(List.of("\b\uD83D\uDE03"), commits);
+        assertEquals("\uD83D\uDE03", buf.currentComposing());
+
+        // Accessory Shift uppercases first lowercase Unicode char on host while retaining raw IME text.
+        buf.reset();
+        commits.clear();
+        backspaces.clear();
+        int[] shiftConsumed = {0};
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("\u00E1b", true, keys, text, () -> shiftConsumed[0]++));
+        assertEquals(List.of("\u00C1b"), commits);
+        assertEquals(1, shiftConsumed[0]);
+        assertEquals("\u00C1b", buf.currentComposing());
+        assertEquals("\u00E1b", buf.currentRawComposing());
+    }
+
+    @Test
+    public void deletingComposedEmojiOverUnicodeEmitsSingleBackspace() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<Integer> backspaces = new ArrayList<>();
+        SoftKeyboardMapper.KeyEmitter keys = (hid, down) -> {
+            if (down) {
+                assertEquals(SoftKeyboardMapper.HID_BACKSPACE, hid);
+                backspaces.add(hid);
+            }
+        };
+        SoftKeyboardMapper.TextCommitEmitter text = s -> true;
+
+        // Unicode mode: "a😀" (3 UTF-16 units, 2 code points).
+        // deleteBefore(2) removes the surrogate pair -> emits 1 HID_BACKSPACE (not 2).
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("a\uD83D\uDE00", false, keys, text, null));
+        buf.deleteBefore(2, keys);
+        assertEquals(1, backspaces.size());
+        assertEquals("a", buf.currentComposing());
+
+        // Next deleteBefore(1) removes 'a' -> emits 1 more HID_BACKSPACE.
+        buf.deleteBefore(1, keys);
+        assertEquals(2, backspaces.size());
+        assertEquals("", buf.currentComposing());
+
+        // deleteBeforeCodePoints(1) on "a😀" also emits exactly 1 HID_BACKSPACE.
+        backspaces.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("a\uD83D\uDE00", false, keys, text, null));
+        buf.deleteBeforeCodePoints(1, keys);
+        assertEquals(1, backspaces.size());
+        assertEquals("a", buf.currentComposing());
+
+        // Unicode mode preserves accented chars when deleting a following ASCII char: "aéb" -> "aé".
+        backspaces.clear();
+        buf.reset();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("a\u00E9b", false, keys, text, null));
+        buf.deleteBefore(1, keys);
+        assertEquals(1, backspaces.size());
+        assertEquals("a\u00E9", buf.currentComposing());
+
+        // ASCII-only mode: host never received the emoji, so deleteBefore(2) emits 0 backspaces.
+        backspaces.clear();
+        buf.reset();
+        buf.setComposing("a\uD83D\uDE00", false, (hid, down) -> {}, null);
+        buf.deleteBefore(2, keys);
+        assertEquals(0, backspaces.size());
+        assertEquals("a", buf.currentComposing());
+    }
+
+    @Test
+    public void utf16DeleteBeforeSnapsToSurrogateBoundaryWithoutSplittingPair() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        List<Integer> backspaces = new ArrayList<>();
+        SoftKeyboardMapper.KeyEmitter keys = (hid, down) -> {
+            if (down) {
+                backspaces.add(hid);
+            }
+        };
+
+        // Unicode mode: "a😀" (3 UTF-16 units) with deleteBeforeUnicode(1) snaps cut from 2 to 1.
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("a\uD83D\uDE00", false, keys, s -> true, null));
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.deleteBeforeUnicode(1, s -> {
+                    commits.add(s);
+                    return true;
+                }));
+        assertTrue(backspaces.isEmpty());
+        assertEquals(List.of("\b"), commits);
+        assertEquals("a", buf.currentComposing());
+        assertEquals("a", buf.currentRawComposing());
+
+        // Failed deleteBeforeUnicode returns REJECTED and leaves composing buffer unchanged.
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.deleteBeforeUnicode(1, s -> {
+                    commits.add(s);
+                    return false;
+                }));
+        assertEquals(List.of("\b"), commits);
+        assertEquals("a", buf.currentComposing());
+        assertEquals("a", buf.currentRawComposing());
+
+        // HID mode also snaps UTF-16 deleteBefore(1) cleanly to "a" (no orphaned high surrogate).
+        buf.reset();
+        backspaces.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("a\uD83D\uDE00", false, keys, s -> true, null));
+        buf.deleteBefore(1, keys);
+        assertEquals(1, backspaces.size());
+        assertEquals("a", buf.currentComposing());
+        assertEquals("a", buf.currentRawComposing());
+    }
+
+    @Test
+    public void unicodeSetComposingPreservesShiftedHostPrefixAcrossRawContinuationAndEdits() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        int[] shiftConsumed = {0};
+        SoftKeyboardMapper.TextCommitEmitter text = s -> {
+            commits.add(s);
+            return true;
+        };
+
+        // Shift latched, IME composes "a" -> host receives "A", rawComposing stays "a".
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("a", true, null, text, () -> shiftConsumed[0]++));
+        assertEquals(List.of("A"), commits);
+        assertEquals(1, shiftConsumed[0]);
+        assertEquals("A", buf.currentComposing());
+        assertEquals("a", buf.currentRawComposing());
+
+        // Next IME sends "ab" -> common prefix with rawComposing "a" is 1 -> 0 backspaces, sends "b".
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("ab", false, null, text, () -> shiftConsumed[0]++));
+        assertEquals(List.of("b"), commits);
+        assertEquals("Ab", buf.currentComposing());
+        assertEquals("ab", buf.currentRawComposing());
+
+        // Next IME sends "abc" -> 0 backspaces, sends "c", host text is "Abc".
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("abc", false, null, text, () -> shiftConsumed[0]++));
+        assertEquals(List.of("c"), commits);
+        assertEquals("Abc", buf.currentComposing());
+        assertEquals("abc", buf.currentRawComposing());
+
+        // Backspace trims raw "c" and host "c", preserving shifted "Ab".
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.deleteBeforeCodePointsUnicode(1, text));
+        assertEquals(List.of("\b"), commits);
+        assertEquals("Ab", buf.currentComposing());
+        assertEquals("ab", buf.currentRawComposing());
+
+        // IME edits earlier char: "ab" -> "axc" deletes 1 ("b"), sends "xc", host becomes "Axc".
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("axc", false, null, text, null));
+        assertEquals(List.of("\bxc"), commits);
+        assertEquals("Axc", buf.currentComposing());
+        assertEquals("axc", buf.currentRawComposing());
+
+        // Commit extending "axc" -> "axcd" emits only "d" and clears both buffers.
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.commitUnicode("axcd", false, null, text, null));
+        assertEquals(List.of("d"), commits);
+        assertEquals("", buf.currentComposing());
+        assertEquals("", buf.currentRawComposing());
+    }
+
+    @Test
+    public void deleteSurroundingUnicodeOrdersBackspaceAndForwardDeleteAtomically() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        SoftKeyboardMapper.TextCommitEmitter text = s -> {
+            commits.add(s);
+            return true;
+        };
+
+        // Combined before=1 and after=1 emits "\b\u007f" in ONE call.
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.deleteSurroundingUnicode(1, 1, false, text));
+        assertEquals(List.of("\b\u007f"), commits);
+
+        // With composing "a😀" (2 code points), before=1 code point + after=2 emits "\b\u007f\u007f".
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("a\uD83D\uDE00", false, null, text, null));
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.deleteSurroundingUnicode(1, 2, true, text));
+        assertEquals(List.of("\b\u007f\u007f"), commits);
+        assertEquals("a", buf.currentComposing());
+        assertEquals("a", buf.currentRawComposing());
+
+        // Rejection leaves composing buffer completely intact.
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.deleteSurroundingUnicode(1, 1, true, s -> {
+                    commits.add(s);
+                    return false;
+                }));
+        assertEquals(List.of("\b\u007f"), commits);
+        assertEquals("a", buf.currentComposing());
+        assertEquals("a", buf.currentRawComposing());
+    }
+
+    @Test
+    public void oversizedUnicodePasteIsRejectedWithoutTruncationOrComposingMutation() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        int[] shiftConsumed = {0};
+        SoftKeyboardMapper.TextCommitEmitter text = s -> {
+            commits.add(s);
+            return true;
+        };
+
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("keep", false, null, text, null));
+        commits.clear();
+
+        // 8193 ASCII bytes exceeds MAX_TEXT_COMMIT_UTF8_BYTES (8192).
+        String oversizedAscii = "a".repeat(SoftKeyboardMapper.MAX_TEXT_COMMIT_UTF8_BYTES + 1);
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.commitUnicode(oversizedAscii, true, null, text, () -> shiftConsumed[0]++));
+        assertTrue(commits.isEmpty());
+        assertEquals(0, shiftConsumed[0]);
+        assertEquals("keep", buf.currentComposing());
+        assertEquals("keep", buf.currentRawComposing());
+
+        // Multi-byte UTF-8: 2049 4-byte emoji = 8196 UTF-8 bytes (< 4096 UTF-16 chars? 4098 UTF-16 units).
+        String oversizedEmoji = "\uD83D\uDE00".repeat((SoftKeyboardMapper.MAX_TEXT_COMMIT_UTF8_BYTES / 4) + 1);
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.commitUnicode(oversizedEmoji, false, null, text, null));
+        assertTrue(commits.isEmpty());
+        assertEquals("keep", buf.currentComposing());
+
+        // Exact budget (8192 bytes) after replacing "keep" would be 8196 bytes with 4 backspaces -> rejected.
+        String exactAscii = "b".repeat(SoftKeyboardMapper.MAX_TEXT_COMMIT_UTF8_BYTES);
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.commitUnicode(exactAscii, false, null, text, null));
+        assertTrue(commits.isEmpty());
+        assertEquals("keep", buf.currentComposing());
+
+        // Exact budget on empty composing succeeds verbatim with zero truncation.
+        buf.reset();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.commitUnicode(exactAscii, false, null, text, null));
+        assertEquals(List.of(exactAscii), commits);
+        assertEquals("", buf.currentComposing());
+
+        // Null emitter reports UNSUPPORTED so callers can distinguish N-1 hosts from queue rejection.
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.UNSUPPORTED,
+                buf.commitUnicode("ok", false, null, null, null));
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.UNSUPPORTED,
+                buf.setComposingUnicode("ok", false, null, null, null));
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.UNSUPPORTED,
+                buf.deleteSurroundingUnicode(1, 1, false, null));
+    }
+
+    @Test
+    public void failedUnicodeTextCommitRollsBackAtomicallyLeavingHostComposingUnchanged() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<Integer> backspaces = new ArrayList<>();
+        List<String> commits = new ArrayList<>();
+        int[] shiftConsumed = {0};
+        SoftKeyboardMapper.KeyEmitter keys = (hid, down) -> {
+            if (down) {
+                assertEquals(SoftKeyboardMapper.HID_BACKSPACE, hid);
+                backspaces.add(hid);
+            }
+        };
+
+        // Compose "Micheal", then fail when atomically replacing "al" -> "Ál".
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("Micheal", false, keys, s -> {
+                    commits.add(s);
+                    return true;
+                }, () -> shiftConsumed[0]++));
+
+        backspaces.clear();
+        commits.clear();
+        SoftKeyboardMapper.TextCommitOutcome outcome = buf.setComposingUnicode("Miche\u00E1l", true, keys, s -> {
+            commits.add(s);
+            return false;
+        }, () -> shiftConsumed[0]++);
+        assertEquals(SoftKeyboardMapper.TextCommitOutcome.REJECTED, outcome);
+        assertTrue(backspaces.isEmpty());
+        assertEquals(List.of("\b\b\u00C1l"), commits);
+        assertEquals(0, shiftConsumed[0]);
+        assertEquals("Micheal", buf.currentComposing());
+        assertEquals("Micheal", buf.currentRawComposing());
+
+        // Retry with succeeding emitter: emits atomic "\b\bál" with 0 HID backspaces.
+        backspaces.clear();
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("Miche\u00E1l", false, keys, s -> {
+                    commits.add(s);
+                    return true;
+                }, () -> shiftConsumed[0]++));
+        assertTrue(backspaces.isEmpty());
+        assertEquals(List.of("\b\b\u00E1l"), commits);
+        assertEquals("Miche\u00E1l", buf.currentComposing());
+
+        // commitUnicode failing on autocorrect returns REJECTED and leaves hostComposing unchanged.
+        backspaces.clear();
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.commitUnicode("Micheal", false, keys, s -> {
+                    commits.add(s);
+                    return false;
+                }, null));
+        assertTrue(backspaces.isEmpty());
+        assertEquals(List.of("\b\bal"), commits);
+        assertEquals("Miche\u00E1l", buf.currentComposing());
+        assertEquals("Miche\u00E1l", buf.currentRawComposing());
+
+        // Committing the exact remaining composing text clears composing cleanly with 0 emissions.
+        backspaces.clear();
+        commits.clear();
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.commitUnicode("Miche\u00E1l", false, keys, s -> {
+                    commits.add(s);
+                    return true;
+                }, null));
+        assertTrue(backspaces.isEmpty());
+        assertTrue(commits.isEmpty());
+        assertEquals("", buf.currentComposing());
+    }
+
+    @Test
+    public void routeKeyEventOrdersDelEnterAndTabThroughTextCommitWithoutHidFallbackOnRejection() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        List<Integer> hidDowns = new ArrayList<>();
+        int[] legacyCancelCalls = {0};
+        int[] rejectedCalls = {0};
+        boolean[] allowCommit = {true};
+        boolean[] supportsUnicode = {true};
+        SoftKeyboardMapper.KeyRouteHost host = new SoftKeyboardMapper.KeyRouteHost() {
+            @Override public void emitHid(int hidUsage, boolean pressed) {
+                if (pressed) {
+                    hidDowns.add(hidUsage);
+                }
+            }
+            @Override public boolean isShiftLatched() { return false; }
+            @Override public boolean hasNonShiftModifierLatched() { return false; }
+            @Override public void releaseNonShiftModifiers() {}
+            @Override public void consumeLatchedModifiers() {}
+            @Override public void restartInput() {}
+            @Override public boolean fallbackKeyEvent() { return false; }
+            @Override public boolean supportsTextCommit() { return supportsUnicode[0]; }
+            @Override public boolean sendTextCommit(String utf8Text) {
+                commits.add(utf8Text);
+                return allowCommit[0];
+            }
+            @Override public void onUnicodeKeyCancelLegacyQueue() { legacyCancelCalls[0]++; }
+            @Override public void onTextCommitRejected() { rejectedCalls[0]++; }
+        };
+
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_DEL, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_ENTER, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_NUMPAD_ENTER, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_TAB, false, false, 0, null, host));
+
+        assertEquals(List.of("\b", "\n", "\n", "\t"), commits);
+        assertEquals(4, legacyCancelCalls[0]);
+        assertEquals(0, rejectedCalls[0]);
+        assertTrue(hidDowns.isEmpty());
+
+        // When sendTextCommit rejects on a Unicode-capable host, report rejection and emit 0 HID fallback keys.
+        commits.clear();
+        allowCommit[0] = false;
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("ab", false, null, s -> true, null));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_DEL, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_ENTER, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_TAB, false, false, 0, null, host));
+        assertEquals(3, rejectedCalls[0]);
+        assertTrue("Rejected Unicode keys must never fall back to HID", hidDowns.isEmpty());
+        assertEquals("ab", buf.currentComposing());
+
+        // On an N-1 host (supportsTextCommit == false), fall back to HID key taps cleanly.
+        supportsUnicode[0] = false;
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_DEL, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_ENTER, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_TAB, false, false, 0, null, host));
+        assertEquals(
+                List.of(
+                        SoftKeyboardMapper.HID_BACKSPACE,
+                        SoftKeyboardMapper.HID_ENTER,
+                        SoftKeyboardMapper.HID_TAB),
+                hidDowns);
+    }
+
+    @Test
+    public void routeKeyEventOrdersForwardDeleteThroughTextCommitWithoutHidFallbackOnRejection() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        List<Integer> hidDowns = new ArrayList<>();
+        List<Integer> hidUps = new ArrayList<>();
+        int[] legacyCancelCalls = {0};
+        int[] rejectedCalls = {0};
+        boolean[] allowCommit = {true};
+        boolean[] supportsUnicode = {true};
+        SoftKeyboardMapper.KeyRouteHost host = new SoftKeyboardMapper.KeyRouteHost() {
+            @Override public void emitHid(int hidUsage, boolean pressed) {
+                if (pressed) {
+                    hidDowns.add(hidUsage);
+                } else {
+                    hidUps.add(hidUsage);
+                }
+            }
+            @Override public boolean isShiftLatched() { return false; }
+            @Override public boolean hasNonShiftModifierLatched() { return false; }
+            @Override public void releaseNonShiftModifiers() {}
+            @Override public void consumeLatchedModifiers() {}
+            @Override public void restartInput() {}
+            @Override public boolean fallbackKeyEvent() { return false; }
+            @Override public boolean supportsTextCommit() { return supportsUnicode[0]; }
+            @Override public boolean sendTextCommit(String utf8Text) {
+                commits.add(utf8Text);
+                return allowCommit[0];
+            }
+            @Override public void onUnicodeKeyCancelLegacyQueue() { legacyCancelCalls[0]++; }
+            @Override public void onTextCommitRejected() { rejectedCalls[0]++; }
+        };
+
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("ab", false, null, s -> true, null));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_FORWARD_DEL, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_UP, SoftKeyboardMapper.KEYCODE_FORWARD_DEL, false, false, 0, null, host));
+        assertEquals(List.of("\u007f"), commits);
+        assertEquals(1, legacyCancelCalls[0]);
+        assertEquals(0, rejectedCalls[0]);
+        assertTrue(hidDowns.isEmpty());
+        assertTrue(hidUps.isEmpty());
+        assertEquals("", buf.currentComposing());
+
+        // When sendTextCommit rejects, preserve composing state, report rejection, and emit 0 HID fallback.
+        commits.clear();
+        allowCommit[0] = false;
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("xy", false, null, s -> true, null));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_FORWARD_DEL, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_UP, SoftKeyboardMapper.KEYCODE_FORWARD_DEL, false, false, 0, null, host));
+        assertEquals(List.of("\u007f"), commits);
+        assertEquals(1, rejectedCalls[0]);
+        assertTrue("Rejected forward delete must never fall back to HID", hidDowns.isEmpty());
+        assertTrue("Rejected forward delete must never emit HID key-up", hidUps.isEmpty());
+        assertEquals("xy", buf.currentComposing());
+
+        // On an N-1 host (supportsTextCommit == false), fall back to HID_DELETE cleanly.
+        supportsUnicode[0] = false;
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, SoftKeyboardMapper.KEYCODE_FORWARD_DEL, false, false, 0, null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_UP, SoftKeyboardMapper.KEYCODE_FORWARD_DEL, false, false, 0, null, host));
+        assertEquals(List.of(SoftKeyboardMapper.HID_DELETE), hidDowns);
+        assertEquals(List.of(SoftKeyboardMapper.HID_DELETE), hidUps);
+    }
+
+    @Test
+    public void nulHeavyOversizedPasteAndComposingAreRejectedBeforeAllocation() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> commits = new ArrayList<>();
+        SoftKeyboardMapper.TextCommitEmitter text = s -> {
+            commits.add(s);
+            return true;
+        };
+
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.COMMITTED,
+                buf.setComposingUnicode("keep", false, null, text, null));
+        commits.clear();
+
+        String nulHeavy = "\0".repeat(20_000) + "hi";
+        assertTrue(SoftKeyboardMapper.exceedsUnicodeUtf8Budget(
+                nulHeavy, SoftKeyboardMapper.MAX_TEXT_COMMIT_UTF8_BYTES));
+        assertNull(SoftKeyboardMapper.projectToUnicodeHostText(nulHeavy));
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.commitUnicode(nulHeavy, false, null, text, null));
+        assertEquals(
+                SoftKeyboardMapper.TextCommitOutcome.REJECTED,
+                buf.setComposingUnicode(nulHeavy, false, null, text, null));
+        assertTrue(commits.isEmpty());
+        assertEquals("keep", buf.currentComposing());
+        assertEquals("keep", buf.currentRawComposing());
+    }
+
+    @Test
+    public void containsUnmappedAsciiOnlyCharsDetectsNonAsciiAndAllowsNormalizedPunctuation() {
+        assertTrue(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars("Miche\u00E1l"));
+        assertTrue(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars("Za\u017C\u00F3\u0142\u0107"));
+        assertTrue(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars("\uD83D\uDE00"));
+        assertTrue(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars("\u65E5\u672C\u8A9E"));
+        assertFalse(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars("hello 'world' \u2014 test"));
+        assertFalse(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars(
+                "line1\r\nline2\t\u201Cquoted\u201D\u00A0"));
+        assertFalse(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars(""));
+        assertFalse(SoftKeyboardMapper.containsUnmappedAsciiOnlyChars(null));
+    }
 }

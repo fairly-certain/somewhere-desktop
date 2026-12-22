@@ -15,6 +15,7 @@ enum SoftKeyboardHidMapper {
 
     static let immediateScalarLimit = 16
     static let maxBulkCommitScalars = 4096
+    static let maxTextCommitUtf8Bytes = 16 * 512
     static let maxQueuedStrokes = maxBulkCommitScalars * 2
     static let bulkChunkSize = 12
     static let bulkTickInterval: DispatchTimeInterval = .milliseconds(12)
@@ -91,6 +92,18 @@ enum SoftKeyboardHidMapper {
 
     static func isModifierHid(_ usage: UInt16) -> Bool {
         usage >= 0xE0 && usage <= 0xE7
+    }
+
+    static func containsUnmappedAsciiOnlyChars(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                continue
+            }
+            if mapScalar(scalar) == nil {
+                return true
+            }
+        }
+        return false
     }
 
     static func mapText(_ text: String, maxScalars: Int = maxBulkCommitScalars) -> [HidStroke] {
@@ -174,6 +187,11 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
             }
         }
     }
+    var supportsTextCommit: (() -> Bool)?
+    var sendTextCommit: ((String) -> Bool)?
+    var cancelTextCommits: (() -> Void)?
+    var onAsciiOnlySkipped: (() -> Void)?
+    var onTextCommitRejected: (() -> Void)?
     var onDidResignFirstResponder: (() -> Void)?
     weak var codeKeysController: CodeKeysController?
 
@@ -233,18 +251,65 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
         }
     }
 
-    func cancelPendingQueue(releaseModifiers: Bool = true) {
+    private func cancelLegacyHidQueue() {
         bulkDrainWorkItem?.cancel()
         bulkDrainWorkItem = nil
         pendingStrokes.removeAll(keepingCapacity: false)
         pendingHeadIndex = 0
+    }
+
+    func cancelPendingQueue(releaseModifiers: Bool = true) {
+        cancelLegacyHidQueue()
+        cancelTextCommits?()
         if releaseModifiers {
             releaseLatchedModifiers()
         }
     }
 
+    private func hasNonShiftModifierLatched() -> Bool {
+        guard let latched = codeKeysController?.latchedModifiers else { return false }
+        return latched.contains { $0 != CodeKeysController.modifierShift }
+    }
+
+    private func notifyTextCommitRejected() {
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        onTextCommitRejected?()
+    }
+
     func insertText(_ text: String) {
         guard let sendKey else { return }
+        let nonShiftLatched = hasNonShiftModifierLatched()
+        let hostSupportsTextCommit = supportsTextCommit?() ?? false
+        if !nonShiftLatched && hostSupportsTextCommit {
+            cancelLegacyHidQueue()
+            guard !text.isEmpty else { return }
+            if text.utf8.count > SoftKeyboardHidMapper.maxTextCommitUtf8Bytes {
+                notifyTextCommitRejected()
+                return
+            }
+            let shiftLatched = codeKeysController?.latchedModifiers.contains(CodeKeysController.modifierShift) ?? false
+            let effectiveText: String
+            if shiftLatched, let first = text.first, first.isLowercase {
+                effectiveText = String(first).uppercased() + text.dropFirst()
+            } else {
+                effectiveText = text
+            }
+            if effectiveText.utf8.count > SoftKeyboardHidMapper.maxTextCommitUtf8Bytes {
+                notifyTextCommitRejected()
+                return
+            }
+            if sendTextCommit?(effectiveText) == true {
+                if shiftLatched {
+                    releaseLatchedModifiers()
+                }
+                return
+            }
+            notifyTextCommitRejected()
+            return
+        }
+        if !nonShiftLatched && !hostSupportsTextCommit && SoftKeyboardHidMapper.containsUnmappedAsciiOnlyChars(text) {
+            onAsciiOnlySkipped?()
+        }
         let isShort = text.unicodeScalars
             .prefix(SoftKeyboardHidMapper.immediateScalarLimit + 1)
             .count <= SoftKeyboardHidMapper.immediateScalarLimit
@@ -275,6 +340,19 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
 
     func deleteBackward() {
         guard let sendKey else { return }
+        if !hasNonShiftModifierLatched() && (supportsTextCommit?() ?? false) {
+            cancelLegacyHidQueue()
+            if sendTextCommit?("\u{08}") == true {
+                let shiftLatched = codeKeysController?.latchedModifiers.contains(CodeKeysController.modifierShift) ?? false
+                if shiftLatched {
+                    releaseLatchedModifiers()
+                }
+                return
+            }
+            notifyTextCommitRejected()
+            return
+        }
+        cancelTextCommits?()
         if pendingHeadIndex < pendingStrokes.count {
             let queuedCount = pendingStrokes.count - pendingHeadIndex
             guard queuedCount < SoftKeyboardHidMapper.maxQueuedStrokes else { return }
@@ -497,6 +575,26 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
             let btn = makeAccessoryButton(title: item.label, accessibilityLabel: item.accessibilityLabel, accent: false)
             btn.addAction(UIAction { [weak self] _ in
                 guard let self, let sendKey = self.sendKey else { return }
+                let orderedPayload: String?
+                switch item.hidUsage {
+                case SoftKeyboardHidMapper.hidTab:
+                    orderedPayload = "\t"
+                case SoftKeyboardHidMapper.hidEnter:
+                    orderedPayload = "\n"
+                case 0x4C:
+                    orderedPayload = "\u{7F}"
+                default:
+                    orderedPayload = nil
+                }
+                if let payload = orderedPayload,
+                   (self.codeKeysController?.latchedModifiers.isEmpty ?? true),
+                   (self.supportsTextCommit?() ?? false) {
+                    self.cancelLegacyHidQueue()
+                    if self.sendTextCommit?(payload) != true {
+                        self.notifyTextCommitRejected()
+                    }
+                    return
+                }
                 self.cancelPendingQueue(releaseModifiers: false)
                 self.codeKeysController?.handleTap(item, sendKey: sendKey)
                 self.syncModifierStyles()
@@ -544,6 +642,11 @@ struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
     @ObservedObject var codeKeys: CodeKeysController
     let cancelBus: RemoteKeyboardCancelBus
     let sendKey: (UInt16, Bool) -> Void
+    let supportsTextCommit: () -> Bool
+    let sendTextCommit: (String) -> Bool
+    let cancelTextCommits: () -> Void
+    var onAsciiOnlySkipped: (() -> Void)? = nil
+    var onTextCommitRejected: (() -> Void)? = nil
 
     final class Coordinator {
         var parent: RemoteSoftwareKeyboardBridge
@@ -568,6 +671,11 @@ struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
         view.isAccessibilityElement = false
         view.codeKeysController = codeKeys
         view.sendKey = sendKey
+        view.supportsTextCommit = supportsTextCommit
+        view.sendTextCommit = sendTextCommit
+        view.cancelTextCommits = cancelTextCommits
+        view.onAsciiOnlySkipped = onAsciiOnlySkipped
+        view.onTextCommitRejected = onTextCommitRejected
         cancelBus.onCancelPendingPaste = { [weak view] in
             view?.cancelPendingQueue(releaseModifiers: false)
         }
@@ -591,6 +699,11 @@ struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
         context.coordinator.desiredPresented = isPresented
         uiView.codeKeysController = codeKeys
         uiView.sendKey = sendKey
+        uiView.supportsTextCommit = supportsTextCommit
+        uiView.sendTextCommit = sendTextCommit
+        uiView.cancelTextCommits = cancelTextCommits
+        uiView.onAsciiOnlySkipped = onAsciiOnlySkipped
+        uiView.onTextCommitRejected = onTextCommitRejected
         cancelBus.onCancelPendingPaste = { [weak uiView] in
             uiView?.cancelPendingQueue(releaseModifiers: false)
         }
@@ -637,6 +750,11 @@ struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
         coordinator.desiredPresented = false
         uiView.holdsFocus = false
         uiView.cancelPendingQueue(releaseModifiers: true)
+        uiView.supportsTextCommit = nil
+        uiView.sendTextCommit = nil
+        uiView.cancelTextCommits = nil
+        uiView.onAsciiOnlySkipped = nil
+        uiView.onTextCommitRejected = nil
         if uiView.isFirstResponder {
             _ = uiView.resignFirstResponder()
         }
