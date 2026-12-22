@@ -52,6 +52,7 @@ pub(crate) fn update_operation_record_cached(
     let vpn_profiles_update = crate::vpn_profiles::decode_vpn_profiles_operation(record);
     let vpn_discover_update = crate::vpn_discover::decode_vpn_discover_operation(record);
     let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(record);
+    let vpn_log_update = crate::vpn_profiles::decode_vpn_log_operation(record);
     let secrets_update = crate::secrets::decode_secrets_operation(record);
     let privileged_update = crate::updates::decode_operation_pending_privileged(record);
     let mutated = collect_operation_invalidated_views(
@@ -106,9 +107,11 @@ pub(crate) fn update_operation_record_cached(
             } else if capability.starts_with("vpn.") {
                 s.pending_vpn_submit = None;
             }
+            settle_vpn_operation(s, &capability, &state, formatted_error.as_deref());
             if !was_terminal
                 && (state.eq_ignore_ascii_case("failed") || state.eq_ignore_ascii_case("faulted"))
                 && let Some(err) = formatted_error
+                && capability != sw_names::VPN_PROFILE_CONNECT_V1
             {
                 s.set_error(err);
             }
@@ -140,6 +143,7 @@ pub(crate) fn update_operation_record_cached(
         }
         apply_vpn_operation_updates(s, vpn_profiles_update, vpn_discover_update);
         apply_vpn_gateway_operation_update(s, vpn_gateway_update);
+        apply_vpn_log_update(s, vpn_log_update);
         apply_secrets_operation_update(s, secrets_update);
         apply_ingress_operation_update(s, ingress_update);
         s.updates
@@ -148,6 +152,39 @@ pub(crate) fn update_operation_record_cached(
             cache.invalidate_views(&mutated);
         }
     });
+}
+
+/// Ends what the screen shows as in progress once the Operation behind it has settled. A connection
+/// shows its failure on the VPN itself, where the person is looking.
+pub(crate) fn settle_vpn_operation(
+    s: &mut AppState,
+    capability: &str,
+    state: &str,
+    error: Option<&str>,
+) {
+    let failed = state.eq_ignore_ascii_case("failed") || state.eq_ignore_ascii_case("faulted");
+    if capability == sw_names::VPN_PROFILE_CONNECT_V1 {
+        s.settle_vpn_connect(error.filter(|_| failed).map(str::to_owned));
+    } else if capability == crate::vpn_gateway::CAP_VPN_GATEWAY_RECONCILE {
+        s.vpn_ui.sharing_pending = None;
+    } else if capability == crate::vpn_profiles::CAP_VPN_PROFILE_LOG
+        && failed
+        && let Some((_, lines @ None)) = &mut s.vpn_ui.log
+    {
+        *lines = Some(Vec::new());
+    }
+}
+
+pub(crate) fn apply_vpn_log_update(
+    s: &mut AppState,
+    update: Option<(String, Vec<crate::vpn_profiles::VpnLogLine>)>,
+) {
+    if let Some((id, lines)) = update
+        && let Some((open, shown)) = &mut s.vpn_ui.log
+        && *open == id
+    {
+        *shown = Some(lines);
+    }
 }
 
 pub(crate) fn apply_vpn_operation_updates(

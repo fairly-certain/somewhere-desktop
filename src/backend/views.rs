@@ -45,6 +45,11 @@ pub(crate) const LIVE_VIEW_NAMES: [&str; 15] = [
 /// Maximum restart attempts when a live View's cursor moves mid-pagination.
 const MAX_CURSOR_RESTARTS: usize = 2;
 
+/// Asks the daemon to read every VPN's status now. The answer arrives through the `vpn` View.
+pub(crate) fn poll_vpn(core: &Arc<Core>) {
+    drop(core.submit(sw_names::VPN_PROFILES_OBSERVE_V1.into(), "{}".into(), None));
+}
+
 /// Triggers auxiliary observe capabilities when connecting to `swd`.
 pub(crate) fn trigger_auxiliary_observes(core: &Arc<Core>) {
     drop(core.submit(sw_names::VPN_PROFILES_OBSERVE_V1.into(), "{}".into(), None));

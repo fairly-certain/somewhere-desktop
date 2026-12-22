@@ -134,19 +134,21 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
     let gw = &state.vpn_gateway;
     let (labels, slugs): ([&str; 3], [&str; 3]) = match state.capabilities.os {
         HostOs::MacOs => (
-            ["Off (this Mac only)", "This Mac", "Remote VM"],
+            ["Off", "This Mac", "Another computer"],
             ["off", "local-macos", "remote"],
         ),
         HostOs::Linux => (
-            ["Off (this host only)", "This Linux host", "Remote VM"],
+            ["Off", "This computer", "Another computer"],
             ["off", "local-linux", "remote"],
         ),
         HostOs::Windows => (
-            ["Off (this PC only)", "Linux host", "Remote VM"],
+            ["Off", "Linux host", "Another computer"],
             ["off", "local-linux", "remote"],
         ),
     };
-    let current_idx = slugs.iter().position(|s| *s == gw.placement);
+    let switching = state.vpn_ui.sharing_pending.as_deref();
+    let shown = switching.unwrap_or(&gw.placement);
+    let current_idx = slugs.iter().position(|s| *s == shown);
 
     let pill = gateway_status_pill(state, live, p);
 
@@ -231,7 +233,7 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text("Share VPN with other devices")
+                            text("Advanced sharing settings")
                                 .font(p.card_title())
                                 .color(p.text())
                                 .role("heading")
@@ -258,7 +260,11 @@ pub(crate) fn split_gateway_card(state: &AppState, p: Paint) -> El {
         .child(Divider::horizontal().build(p.k))
         .child(
             field_group(
-                "Where should the split-tunnel gateway run?",
+                if switching.is_some() {
+                    "Which computer shares its VPN? Switching\u{2026}"
+                } else {
+                    "Which computer shares its VPN?"
+                },
                 SegmentedControl::new(&labels, current_idx)
                     .label("Split-tunnel gateway placement")
                     .width(None)

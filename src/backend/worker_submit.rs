@@ -8,9 +8,9 @@ use sw_client_core::{Core, Outcome, Subscription};
 use crate::backend::listeners::OpListener;
 use crate::backend::{
     BackendCommand, apply_ingress_operation_update, apply_secrets_operation_update,
-    apply_view_page_cached, apply_vpn_gateway_operation_update, apply_vpn_operation_updates,
-    collect_operation_invalidated_views, decode, decode_ingress, probe_and_refresh_cached,
-    push_notice, views,
+    apply_view_page_cached, apply_vpn_gateway_operation_update, apply_vpn_log_update,
+    apply_vpn_operation_updates, collect_operation_invalidated_views, decode, decode_ingress,
+    probe_and_refresh_cached, push_notice, settle_vpn_operation, views,
 };
 use crate::model::{MAX_OPERATIONS, OperationItem, ProxyStatusView, ResolvedPreview};
 use crate::state::AppState;
@@ -96,6 +96,8 @@ pub(super) fn handle_submit_intent(
                     let vpn_discover_update =
                         crate::vpn_discover::decode_vpn_discover_operation(&op);
                     let vpn_gateway_update = crate::vpn_gateway::decode_vpn_gateway_operation(&op);
+                    let vpn_log_update = crate::vpn_profiles::decode_vpn_log_operation(&op);
+                    let settled = op.terminal.then(|| (op.state.clone(), error.clone()));
                     let secrets_update = crate::secrets::decode_secrets_operation(&op);
                     let invalidated = collect_operation_invalidated_views(
                         vpn_profiles_update.is_some(),
@@ -129,7 +131,9 @@ pub(super) fn handle_submit_intent(
                         forward_listen,
                         open_when_ready: open_when_ready && launch_now.is_none(),
                     };
+                    // A VPN shows its own progress and result where the person pressed the button.
                     let quiet_op = capability.ends_with(".observe.v1")
+                        || crate::vpn_status::shows_its_own_progress(&capability)
                         || capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS
                         || capability.starts_with("readiness.check.");
                     let toast_msg = (!quiet_op).then(|| format!("Submitted {summary}"));
@@ -203,7 +207,9 @@ pub(super) fn handle_submit_intent(
                             if crate::ingress::open_validated_url(s, tx, &url) {
                                 s.set_toast(format!("Opened {url}"));
                             }
-                        } else if let Some(err) = op_failed_err {
+                        } else if let Some(err) = op_failed_err
+                            && capability != sw_names::VPN_PROFILE_CONNECT_V1
+                        {
                             s.set_error(err);
                         } else if let Some(msg) = toast_msg {
                             s.set_toast(msg);
@@ -217,6 +223,10 @@ pub(super) fn handle_submit_intent(
                         }
                         apply_vpn_operation_updates(s, vpn_profiles_update, vpn_discover_update);
                         apply_vpn_gateway_operation_update(s, vpn_gateway_update);
+                        apply_vpn_log_update(s, vpn_log_update);
+                        if let Some((state, error)) = settled {
+                            settle_vpn_operation(s, &capability, &state, error.as_deref());
+                        }
                         apply_secrets_operation_update(s, secrets_update);
                         apply_ingress_operation_update(s, ingress_update);
                     });
@@ -279,6 +289,8 @@ pub(super) fn clear_pending_submit(
     let is_secret_items = capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS;
     let is_vpn_discover = capability == sw_names::VPN_PROFILES_DISCOVER_V1;
     let is_vpn_verify = capability == crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY;
+    let is_vpn_connect = capability == sw_names::VPN_PROFILE_CONNECT_V1;
+    let is_vpn_sharing = capability == crate::vpn_gateway::CAP_VPN_GATEWAY_RECONCILE;
     app.update(move |s, _tx| {
         if let Some((key, _)) = enrollment_keys
             && s.network_setup.submitting.as_ref() == Some(&key)
@@ -290,6 +302,14 @@ pub(super) fn clear_pending_submit(
         }
         if is_vpn {
             s.pending_vpn_submit = None;
+        }
+        if is_vpn_connect {
+            s.settle_vpn_connect(Some(
+                "Somewhere couldn't start the connection. Try again.".into(),
+            ));
+        }
+        if is_vpn_sharing {
+            s.vpn_ui.sharing_pending = None;
         }
         if is_vpn_verify {
             s.vpn_gateway.setup.drop_queued_verify_request();

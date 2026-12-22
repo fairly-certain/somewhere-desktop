@@ -108,6 +108,18 @@ pub(super) fn schedule_view_retry(
     retries.insert(view_name, (now + view_retry_backoff(attempt), attempt));
 }
 
+/// Notes whether a VPN is mid-change, for the worker's next poll.
+pub(super) fn note_vpn_changing(
+    app: &AppHandle<AppState>,
+    changing: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    let changing = Arc::clone(changing);
+    app.update_if(move |s, _tx| {
+        changing.store(s.vpn_is_changing(), std::sync::atomic::Ordering::Relaxed);
+        false
+    });
+}
+
 pub(super) fn run_periodic_tick(
     app: &AppHandle<AppState>,
     core_opt: Option<Arc<Core>>,

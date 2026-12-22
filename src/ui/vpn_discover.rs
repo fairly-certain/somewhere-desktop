@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Loader};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
-use crate::ui::shared::{activity_strip, neutral_badge, status_pill};
+use crate::ui::shared::{neutral_badge, status_pill};
 
 /// Renders the inline discovered-VPNs panel when the user clicks "Scan existing VPNs".
 #[must_use]
@@ -177,31 +177,6 @@ pub(crate) fn discovered_panel(state: &AppState, p: Paint) -> Option<El> {
     Some(panel)
 }
 
-/// Renders an inline activity strip inside the `VPN connections` card whenever a named
-/// profile connect/disconnect operation is in progress or waiting for a 2FA code.
-#[must_use]
-pub(crate) fn profile_activity_banner(state: &AppState, p: Paint) -> Option<El> {
-    let act = state.vpn_activity()?;
-    if !act.capability.starts_with("vpn.profile.") {
-        return None;
-    }
-    let cancel = if act.cancel_requested {
-        None
-    } else {
-        act.operation_id
-            .map(|id| (id, "vpn-profile-activity-cancel"))
-    };
-    Some(activity_strip(
-        "vpn-profile-activity-strip",
-        &act.pill,
-        &act.detail,
-        act.needs_code,
-        cancel,
-        state.is_live(),
-        p,
-    ))
-}
-
 /// Mounts the Add/Edit VPN Profile and Discover Existing VPNs forms as centered modal Dialogs.
 pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) {
     let live = state.is_live();
@@ -264,5 +239,101 @@ pub(crate) fn mount_vpn_modals(state: &AppState, p: Paint, layer: &mut Vec<El>) 
             .child(disc_panel)
             .on_close(|s: &mut AppState| s.close_vpn_discover_panel())
             .build(p.k, layer);
+    } else if let Some((id, lines)) = &state.vpn_ui.log {
+        rune_kit::Dialog::new("vpn-log-dialog", format!("Connection log: {id}"))
+            .open(true)
+            .height(520.0)
+            .width(640.0)
+            .body_padded(true)
+            .child(
+                crate::ui::shared::scroll_pane(
+                    "vpn-log-scroll",
+                    "vpn-log-scroll",
+                    log_lines(lines.as_deref(), p),
+                    p,
+                )
+                .grow(1.0)
+                .min_h(0.0),
+            )
+            .footer(log_footer(state, id, lines.as_deref(), p))
+            .on_close(|s: &mut AppState| s.vpn_ui.log = None)
+            .build(p.k, layer);
     }
+}
+
+/// `12:00:01` from an RFC 3339 time.
+fn clock_time(at: &str) -> &str {
+    at.split_once('T')
+        .map_or(at, |(_, time)| time.get(..8).unwrap_or(time))
+}
+
+fn log_lines(lines: Option<&[crate::vpn_profiles::VpnLogLine]>, p: Paint) -> El {
+    let note = |message: &str| {
+        text(message)
+            .font(p.k.ty.small)
+            .color(p.muted())
+            .wrap()
+            .w_full()
+    };
+    let Some(lines) = lines else {
+        return note("Reading the log\u{2026}");
+    };
+    if lines.is_empty() {
+        return note("Nothing yet. Connect this VPN and its steps appear here.");
+    }
+    let mut out = col().w_full().min_w(0.0).gap(2.0);
+    for line in lines {
+        let color = match line.level.as_str() {
+            "error" => p.danger_colors().fg,
+            "warning" => p.warning_colors().fg,
+            _ => p.text(),
+        };
+        out = out.child(
+            text(format!("{}  {}", clock_time(&line.at), line.text))
+                .font(p.k.ty.mono)
+                .color(color)
+                .wrap()
+                .w_full(),
+        );
+    }
+    out
+}
+
+fn log_footer(
+    state: &AppState,
+    id: &str,
+    lines: Option<&[crate::vpn_profiles::VpnLogLine]>,
+    p: Paint,
+) -> El {
+    let id = id.to_owned();
+    let whole = lines
+        .unwrap_or_default()
+        .iter()
+        .map(|l| format!("{} [{}] {}", l.at, l.level, l.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    row()
+        .gap(METRICS.gap_sm)
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
+                .disabled(!state.is_live() || lines.is_none())
+                .on_press(move |s: &mut AppState| s.open_vpn_log(&id))
+                .build(p.k)
+                .key("vpn-log-refresh"),
+        )
+        .child(crate::ui::shared::copy_button(
+            state,
+            "vpn-log-copy",
+            whole,
+            p,
+        ))
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut AppState| s.vpn_ui.log = None)
+                .build(p.k)
+                .key("vpn-log-close"),
+        )
 }

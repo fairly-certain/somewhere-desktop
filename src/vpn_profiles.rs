@@ -15,6 +15,8 @@ use crate::state::AppState;
 mod otp;
 pub(crate) use otp::{OtpSource, VpnOtpGuide};
 
+pub(crate) const CAP_VPN_PROFILE_LOG: &str = sw_names::VPN_PROFILE_LOG_V1;
+
 pub(crate) const VPN_DRIVERS: &[(&str, &str)] = &[
     ("openvpn", "OpenVPN"),
     ("wireguard", "WireGuard"),
@@ -65,6 +67,16 @@ pub(crate) struct VpnProfileItem {
     pub(crate) problem: Option<String>,
     pub(crate) local_routing_state: Option<String>,
     pub(crate) local_routing_problem: Option<String>,
+    pub(crate) phase: Option<String>,
+    pub(crate) next_action: Option<String>,
+}
+
+/// One line of a VPN's connection log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VpnLogLine {
+    pub(crate) at: String,
+    pub(crate) level: String,
+    pub(crate) text: String,
 }
 
 impl VpnProfileItem {
@@ -81,11 +93,6 @@ impl VpnProfileItem {
     #[must_use]
     pub(crate) fn is_attaching(&self) -> bool {
         self.is_connected() && self.local_routing_state.as_deref() == Some("attaching")
-    }
-
-    #[must_use]
-    pub(crate) fn is_captive_portal(&self) -> bool {
-        self.is_connected() && self.local_routing_state.as_deref() == Some("captive_portal")
     }
 
     #[must_use]
@@ -137,40 +144,6 @@ impl VpnProfileItem {
             );
         }
         None
-    }
-
-    #[must_use]
-    pub(crate) fn uses_layer1_cidr_routing(&self) -> bool {
-        matches!(self.driver.as_str(), "wireguard" | "openconnect" | "proxy")
-            && !self.routes.is_empty()
-    }
-
-    #[must_use]
-    pub(crate) fn reachability_note(&self) -> Option<&'static str> {
-        if !self.is_connected() || self.needs_attention() {
-            return None;
-        }
-        match self.local_routing_state.as_deref() {
-            Some("ready") => {
-                if !self.domains.is_empty() && self.uses_layer1_cidr_routing() {
-                    Some("Local split-DNS and CIDR routing ready")
-                } else if self.domains.is_empty() && self.uses_layer1_cidr_routing() {
-                    Some("Local CIDR routing ready")
-                } else {
-                    Some("Local split-DNS routing ready")
-                }
-            }
-            Some("proxy_only") => Some("Connected in proxy mode (local SOCKS5/HTTP proxy)"),
-            Some("attaching") => {
-                if self.domains.is_empty() && self.uses_layer1_cidr_routing() {
-                    Some("Attaching local CIDR routing...")
-                } else {
-                    Some("Attaching local split-DNS routing...")
-                }
-            }
-            Some("recovering") => Some("Reconnecting after network change…"),
-            _ => None,
-        }
     }
 
     #[must_use]
@@ -293,6 +266,8 @@ fn decode_profile_object(prof: &Value) -> Option<VpnProfileItem> {
         problem: str_field(prof, "problem"),
         local_routing_state: str_field(prof, "local_routing_state"),
         local_routing_problem: str_field(prof, "local_routing_problem"),
+        phase: str_field(prof, "phase"),
+        next_action: str_field(prof, "next_action"),
     })
 }
 
@@ -352,6 +327,27 @@ pub(crate) fn decode_vpn_profiles_operation(op: &OperationRecord) -> Option<Vec<
     let mut out: Vec<VpnProfileItem> = arr.iter().filter_map(decode_profile_object).collect();
     out.sort_by(|a, b| b.default.cmp(&a.default).then_with(|| a.id.cmp(&b.id)));
     Some(out)
+}
+
+/// Decodes a settled `vpn.profile.log.v1` Operation: the VPN's ID and its lines.
+#[must_use]
+pub(crate) fn decode_vpn_log_operation(op: &OperationRecord) -> Option<(String, Vec<VpnLogLine>)> {
+    if op.capability.as_deref()? != CAP_VPN_PROFILE_LOG {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&op.body).ok()?;
+    let result = val.get("result")?;
+    let lines = result
+        .get("lines")?
+        .as_array()?
+        .iter()
+        .map(|line| VpnLogLine {
+            at: str_field(line, "at").unwrap_or_default(),
+            level: str_field(line, "level").unwrap_or_default(),
+            text: str_field(line, "text").unwrap_or_default(),
+        })
+        .collect();
+    Some((str_field(result, "id")?, lines))
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
@@ -575,6 +571,10 @@ impl AppState {
     }
 
     pub(crate) fn submit_vpn_profile_connect(&mut self, id: &str) {
+        if self.is_live() {
+            self.vpn_ui.connecting = Some(id.to_owned());
+            self.vpn_ui.failure = None;
+        }
         let args = serde_json::json!({ "id": id }).to_string();
         self.submit_intent(
             sw_names::VPN_PROFILE_CONNECT_V1,
@@ -583,6 +583,31 @@ impl AppState {
             None,
             None,
         );
+    }
+
+    /// Opens the connection log for `id` and asks for its latest lines.
+    pub(crate) fn open_vpn_log(&mut self, id: &str) {
+        self.vpn_ui.log = Some((id.to_owned(), None));
+        self.submit_intent(
+            CAP_VPN_PROFILE_LOG,
+            serde_json::json!({ "id": id }).to_string(),
+            format!("Read the connection log of {id}"),
+            None,
+            None,
+        );
+    }
+
+    /// Stops `id`, or the attempt to connect it.
+    pub(crate) fn stop_vpn(&mut self, id: &str) {
+        let attempt = self
+            .operations
+            .iter()
+            .find(|op| !op.terminal && op.capability == sw_names::VPN_PROFILE_CONNECT_V1)
+            .map(|op| op.id.clone());
+        match attempt {
+            Some(op) if self.vpn_ui.connecting.as_deref() == Some(id) => self.cancel_operation(&op),
+            _ => self.submit_vpn_profile_disconnect(id),
+        }
     }
 
     pub(crate) fn submit_vpn_profile_disconnect(&mut self, id: &str) {
@@ -616,17 +641,6 @@ impl AppState {
             None,
             None,
         );
-    }
-
-    pub(crate) fn submit_vpn_profiles_observe(&mut self) {
-        self.submit_intent(
-            sw_names::VPN_PROFILES_OBSERVE_V1,
-            "{}".into(),
-            "Refresh VPN profiles",
-            None,
-            None,
-        );
-        self.submit_vpn_packs_observe();
     }
 }
 
@@ -662,6 +676,8 @@ pub(crate) fn sample_vpn_profiles() -> Vec<VpnProfileItem> {
             problem: None,
             local_routing_state: None,
             local_routing_problem: None,
+            phase: None,
+            next_action: None,
         },
         VpnProfileItem {
             id: "client-b".into(),
@@ -691,6 +707,8 @@ pub(crate) fn sample_vpn_profiles() -> Vec<VpnProfileItem> {
             problem: None,
             local_routing_state: None,
             local_routing_problem: None,
+            phase: None,
+            next_action: None,
         },
     ]
 }
@@ -844,36 +862,6 @@ mod tests {
         ready.local_routing_state = Some("ready".into());
         assert!(!ready.needs_attention());
         assert_eq!(ready.attention_message(), None);
-        // OpenVPN routes are kernel-managed, not Layer 1 CIDR routes.
-        assert_eq!(
-            ready.reachability_note(),
-            Some("Local split-DNS routing ready")
-        );
-
-        let mut ready_wg_both = connected_work();
-        ready_wg_both.driver = "wireguard".into();
-        ready_wg_both.local_routing_state = Some("ready".into());
-        assert_eq!(
-            ready_wg_both.reachability_note(),
-            Some("Local split-DNS and CIDR routing ready")
-        );
-
-        let mut ready_domains_only = connected_work();
-        ready_domains_only.routes.clear();
-        ready_domains_only.local_routing_state = Some("ready".into());
-        assert_eq!(
-            ready_domains_only.reachability_note(),
-            Some("Local split-DNS routing ready")
-        );
-
-        let mut ready_routes_only = connected_work();
-        ready_routes_only.driver = "wireguard".into();
-        ready_routes_only.domains.clear();
-        ready_routes_only.local_routing_state = Some("ready".into());
-        assert_eq!(
-            ready_routes_only.reachability_note(),
-            Some("Local CIDR routing ready")
-        );
 
         let mut degraded_routes_only = connected_work();
         degraded_routes_only.driver = "wireguard".into();
@@ -883,7 +871,6 @@ mod tests {
             "Configured route(s) 10.0.0.0/8 were rejected or conflict with another route.".into(),
         );
         assert!(degraded_routes_only.needs_attention());
-        assert_eq!(degraded_routes_only.reachability_note(), None);
         assert_eq!(
             degraded_routes_only.attention_message().as_deref(),
             Some("Configured route(s) 10.0.0.0/8 were rejected or conflict with another route.")
@@ -896,7 +883,6 @@ mod tests {
             inactive.attention_message().as_deref(),
             Some("Local split-DNS routing is inactive for this VPN.")
         );
-        assert_eq!(inactive.reachability_note(), None);
 
         let mut routes_only = connected_work();
         routes_only.domains.clear();
@@ -911,7 +897,6 @@ mod tests {
             degraded.attention_message().as_deref(),
             Some("DNS probe timed out")
         );
-        assert_eq!(degraded.reachability_note(), None);
 
         let mut empty_split = connected_work();
         empty_split.domains.clear();
@@ -921,7 +906,6 @@ mod tests {
             empty_split.attention_message().as_deref(),
             Some("Connected, but no work domains are configured to route through this VPN.")
         );
-        assert_eq!(empty_split.reachability_note(), None);
 
         empty_split.routing_mode = "split-gateway".into();
         assert!(empty_split.needs_attention());
@@ -929,50 +913,31 @@ mod tests {
         let mut proxy = connected_work();
         proxy.local_routing_state = Some("proxy_only".into());
         assert!(!proxy.needs_attention());
-        assert_eq!(
-            proxy.reachability_note(),
-            Some("Connected in proxy mode (local SOCKS5/HTTP proxy)")
-        );
 
         let mut attaching = connected_work();
         attaching.local_routing_state = Some("attaching".into());
         assert!(!attaching.needs_attention());
         assert_eq!(attaching.attention_message(), None);
-        assert_eq!(
-            attaching.reachability_note(),
-            Some("Attaching local split-DNS routing...")
-        );
 
         let mut attaching_routes_only = connected_work();
         attaching_routes_only.driver = "wireguard".into();
         attaching_routes_only.domains.clear();
         attaching_routes_only.local_routing_state = Some("attaching".into());
-        assert_eq!(
-            attaching_routes_only.reachability_note(),
-            Some("Attaching local CIDR routing...")
-        );
 
         let mut recovering = connected_work();
         recovering.local_routing_state = Some("recovering".into());
         assert!(recovering.is_recovering());
-        assert!(!recovering.is_captive_portal());
         assert!(!recovering.needs_attention());
         assert_eq!(recovering.attention_message(), None);
-        assert_eq!(
-            recovering.reachability_note(),
-            Some("Reconnecting after network change…")
-        );
 
         let mut captive = connected_work();
         captive.local_routing_state = Some("captive_portal".into());
-        assert!(captive.is_captive_portal());
         assert!(!captive.is_recovering());
         assert!(captive.needs_attention());
         assert_eq!(
             captive.attention_message().as_deref(),
             Some("Wi-Fi captive portal detected. Sign in to Wi-Fi, then reconnect.")
         );
-        assert_eq!(captive.reachability_note(), None);
 
         captive.local_routing_problem = Some("Hotel Wi-Fi intercepted DNS".into());
         assert_eq!(
@@ -983,7 +948,6 @@ mod tests {
         let legacy = connected_work();
         assert!(!legacy.needs_attention());
         assert_eq!(legacy.attention_message(), None);
-        assert_eq!(legacy.reachability_note(), None);
 
         let mut disconnected_empty = empty_split;
         disconnected_empty.state = "disconnected".into();
@@ -1013,10 +977,5 @@ mod tests {
             assert!(!p.needs_attention());
             assert_eq!(p.attention_message(), None);
         }
-        assert_eq!(
-            alpha.reachability_note(),
-            Some("Local split-DNS and CIDR routing ready")
-        );
-        assert_eq!(beta.reachability_note(), Some("Local CIDR routing ready"));
     }
 }

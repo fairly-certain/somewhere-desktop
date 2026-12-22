@@ -38,8 +38,9 @@ use operations::merge_vpn_gateway_state;
 use operations::merge_vpn_gateway_state_changed;
 pub(crate) use operations::{
     apply_ingress_operation_update, apply_secrets_operation_update,
-    apply_vpn_gateway_operation_update, apply_vpn_operation_updates,
-    collect_operation_invalidated_views, update_operation_record, update_operation_record_cached,
+    apply_vpn_gateway_operation_update, apply_vpn_log_update, apply_vpn_operation_updates,
+    collect_operation_invalidated_views, settle_vpn_operation, update_operation_record,
+    update_operation_record_cached,
 };
 pub(crate) use updates_actions::UpdateCommand;
 

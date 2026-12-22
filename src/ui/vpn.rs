@@ -370,14 +370,14 @@ fn check_connection_card(state: &AppState, p: Paint) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text("Check connection")
+                    text("Check a work site")
                         .font(p.card_title())
                         .color(p.text())
                         .role("heading")
                         .level(2),
                 )
                 .child(
-                    text("Paste a work URL or hostname to test routing through your VPN. Paths, queries and credentials are stripped before checking.")
+                    text("See whether an address opens through your VPN. Only the site's name is used.")
                         .font(p.k.ty.small)
                         .color(p.muted())
                         .wrap()
@@ -562,15 +562,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         root = root.child(decisions::decision_card(state, code_decision, p));
     }
 
-    // Only show Split-DNS drift banners when sharing is enabled or stale entries exist.
-    if (state.vpn_gateway.placement != "off" || !state.vpn_gateway.stale_domains.is_empty())
-        && let Some(banner) = crate::ui::vpn_gateway::drift_banner(state, p)
-    {
-        root = root.child(banner);
-    }
-
     root = root
         .child(crate::ui::vpn_profiles::profiles_card(state, p))
+        .child(crate::ui::vpn_sharing::sharing_card(state, p))
         .child(check_connection_card(state, p));
 
     if let Some(packs_card) = crate::ui::vpn_gateway::vpn_packs_card(state, p) {
@@ -585,7 +579,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .flex_wrap()
             .gap(METRICS.gap_sm)
             .child(
-                Button::new("Open Routing & DNS")
+                Button::new("Advanced routing and DNS")
                     .variant(ButtonVariant::Outline)
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.set_section(Section::Routing, tx);

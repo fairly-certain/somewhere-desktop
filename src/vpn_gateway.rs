@@ -499,8 +499,11 @@ impl AppState {
     }
 
     pub(crate) fn submit_vpn_gateway_placement(&mut self, placement: &str) {
-        if self.vpn_gateway.placement == placement {
+        if self.vpn_gateway.placement == placement || self.vpn_ui.sharing_pending.is_some() {
             return;
+        }
+        if self.is_live() {
+            self.vpn_ui.sharing_pending = Some(placement.to_owned());
         }
         let mut payload = serde_json::json!({
             "placement": placement,
@@ -550,16 +553,6 @@ impl AppState {
             CAP_VPN_GATEWAY_RECONCILE,
             payload.to_string(),
             summary,
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_vpn_packs_observe(&mut self) {
-        self.submit_intent(
-            CAP_VPN_PACKS_OBSERVE,
-            "{}".into(),
-            "Refresh enrolled VPN packs",
             None,
             None,
         );

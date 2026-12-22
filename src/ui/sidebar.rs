@@ -138,8 +138,11 @@ fn vpn_status_badge(state: &AppState) -> Option<NavBadge> {
             Some("reconnecting after network change"),
         );
     }
-    if any_profile_attaching {
-        return badge("Attach", Tone::Neutral, Some("attaching local routing"));
+    if any_profile_attaching
+        || state.vpn_ui.connecting.is_some()
+        || state.vpn_profiles.iter().any(|pr| pr.is_connecting())
+    {
+        return badge("Connecting…", Tone::Neutral, Some("connecting"));
     }
     if any_profile_connected {
         return badge("On", Tone::Success, Some("connected"));

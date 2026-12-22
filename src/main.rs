@@ -56,6 +56,7 @@ mod vpn_discover;
 mod vpn_gateway;
 mod vpn_gateway_setup;
 mod vpn_profiles;
+mod vpn_status;
 
 use rune::{App, AppSpec, KeyboardDispatch, PointerDispatch};
 
@@ -94,6 +95,16 @@ fn main() {
         }),
         ("federated-mesh", |s| *s = AppState::scene_federated_mesh()),
         ("vpn", |s| *s = AppState::scene_vpn()),
+        ("vpn-connecting", |s| {
+            *s = AppState::scene_vpn_moment("connecting", Some("authenticating"), None);
+        }),
+        ("vpn-failed", |s| {
+            *s = AppState::scene_vpn_moment(
+                "failed",
+                None,
+                Some("The VPN server rejected the sign-in (username, password or one-time code)."),
+            );
+        }),
         ("vpn-form", |s| {
             let mut st = AppState::scene_vpn();
             st.open_new_vpn_profile_form();

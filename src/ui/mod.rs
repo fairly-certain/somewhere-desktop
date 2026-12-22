@@ -50,6 +50,7 @@ mod vpn_gateway_wizard;
 mod vpn_otp;
 mod vpn_profile_form;
 mod vpn_profiles;
+mod vpn_sharing;
 mod workspace_scope;
 
 use plugged_in_media::now_monotonic_us;
@@ -996,6 +997,7 @@ mod tests {
             rt.state.operations[0].capability,
             sw_names::VPN_PROFILE_CONNECT_V1
         );
+        click(&mut rt, "vpn-profile-details-1");
         click(&mut rt, "vpn-profile-default-1");
         assert_eq!(
             rt.state.operations[0].capability,
@@ -1335,11 +1337,14 @@ mod tests {
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
-        assert!(rt.find("vpn-split-dns-drift-banner").is_some());
+        // The VPN page keeps to one plain fix; the full findings live in Routing & DNS.
+        assert!(rt.find("vpn-split-dns-drift-banner").is_none());
+        assert!(rt.find("vpn-sharing-fix").is_some());
         assert!(rt.find("vpn-packs-card").is_some());
 
         // Split-Tunnel Gateway and Managed Domains & Routes live cleanly in Routing & DNS.
         click(&mut rt, "nav-routing");
+        assert!(rt.find("vpn-split-dns-drift-banner").is_some());
         assert!(rt.find("vpn-split-gateway-card").is_some());
         assert!(rt.find("vpn-managed-routes-card").is_some());
         assert!(rt.find("vpn-managed-route-0").is_some());

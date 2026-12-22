@@ -9,8 +9,8 @@ use sw_client_core::{CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 use crate::backend::listeners::{LogBatchBuffer, RawLogListener};
 pub(super) use crate::backend::worker_helpers::start_unavailable;
 use crate::backend::worker_helpers::{
-    ensure_core, flush_due_log_buffer, run_due_view_retries, run_periodic_tick, schedule_log_flush,
-    schedule_view_retry,
+    ensure_core, flush_due_log_buffer, note_vpn_changing, run_due_view_retries, run_periodic_tick,
+    schedule_log_flush, schedule_view_retry,
 };
 #[cfg(test)]
 use crate::backend::worker_helpers::{has_visible_relative_time, sweep_offline_changed};
@@ -74,6 +74,9 @@ pub(super) fn run_worker(
         Arc::clone(&view_cache),
     );
     let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
+    // A connection moves in seconds, so its status is asked for every second while it does.
+    let vpn_changing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut vpn_poll_at = now_monotonic();
     let mut presleep_woke = false;
 
     loop {
@@ -90,6 +93,14 @@ pub(super) fn run_worker(
         if now >= devices_poll_at {
             devices_poll_at = now + Duration::from_secs(2);
             run_periodic_tick(&app, core_slot.get().cloned(), &device_worker);
+            note_vpn_changing(&app, &vpn_changing);
+        }
+        let vpn_busy = vpn_changing.load(std::sync::atomic::Ordering::Relaxed);
+        if vpn_busy && now >= vpn_poll_at {
+            vpn_poll_at = now + Duration::from_secs(1);
+            if let Some(core) = core_slot.get() {
+                views::poll_vpn(core);
+            }
         }
         run_due_view_retries(&mut view_retries, now, core_slot.get(), &app, &view_cache);
         flush_due_log_buffer(active_logs.as_ref(), &mut log_flush, now, &app);
@@ -123,6 +134,7 @@ pub(super) fn run_worker(
             log_flush.as_ref().map(|(d, _)| *d),
             view_retries.values().map(|(d, _)| *d).min(),
             Some(devices_poll_at),
+            vpn_busy.then_some(vpn_poll_at),
         ]
         .into_iter()
         .flatten()
@@ -282,6 +294,10 @@ pub(super) fn run_worker(
                 forward_port,
                 open_when_ready,
             } => {
+                if capability == sw_names::VPN_PROFILE_CONNECT_V1 {
+                    vpn_changing.store(true, std::sync::atomic::Ordering::Relaxed);
+                    vpn_poll_at = now_monotonic() + Duration::from_millis(300);
+                }
                 if let Some(core) = ensure!() {
                     handle_submit_intent(
                         &core,

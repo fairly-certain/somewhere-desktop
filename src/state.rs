@@ -92,6 +92,7 @@ pub(crate) struct AppState {
     pub(crate) vpn_packs: Vec<VpnPackItem>,
     pub(crate) secrets: SecretsState,
     pub(crate) pending_vpn_submit: Option<String>,
+    pub(crate) vpn_ui: crate::vpn_status::VpnScreen,
     pub(crate) vpn_readiness: Vec<ReadinessStep>,
     pub(crate) machine_readiness: Vec<ReadinessStep>,
     pub(crate) machine_readiness_by_instance: BTreeMap<String, Vec<ReadinessStep>>,
@@ -204,6 +205,7 @@ impl Default for AppState {
             vpn_packs: Vec::new(),
             secrets: SecretsState::default(),
             pending_vpn_submit: None,
+            vpn_ui: crate::vpn_status::VpnScreen::default(),
             vpn_readiness: Vec::new(),
             machine_readiness: Vec::new(),
             machine_readiness_by_instance: BTreeMap::new(),
@@ -579,7 +581,8 @@ impl AppState {
             });
             let quiet_read = capability.ends_with(".observe.v1")
                 || capability.starts_with("readiness.check.")
-                || capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS;
+                || capability == crate::secrets::CAP_SECRETS_PROVIDER_ITEMS
+                || crate::vpn_status::shows_its_own_progress(capability);
             if !quiet_read {
                 self.set_toast(format!("Sending {summary}…"));
             }
