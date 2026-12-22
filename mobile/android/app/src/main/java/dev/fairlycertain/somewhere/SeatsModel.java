@@ -25,7 +25,7 @@ final class SeatsModel {
         }
     }
 
-    /** A host seat from {@code GET /v1/devices/seats}: the paired host or a federated peer. */
+    /** A host seat from {@code GET /v1/devices/seats}: the connected host or a federated peer. */
     static final class Seat {
         final String daemon;
         final String displayName;
@@ -33,16 +33,20 @@ final class SeatsModel {
         final boolean reachable;
         final String readiness;
         final String os;
+        final Boolean callerGranted;
+        final PairUri directRoute;
         final List<Source> sources;
 
         Seat(String daemon, String displayName, boolean isSelf, boolean reachable, String readiness,
-                String os, List<Source> sources) {
+                String os, Boolean callerGranted, PairUri directRoute, List<Source> sources) {
             this.daemon = daemon;
             this.displayName = displayName;
             this.isSelf = isSelf;
             this.reachable = reachable;
             this.readiness = readiness;
             this.os = os;
+            this.callerGranted = callerGranted;
+            this.directRoute = directRoute;
             this.sources = sources;
         }
     }
@@ -95,6 +99,28 @@ final class SeatsModel {
         }
     }
 
+    /** {@code POST /v1/devices/seat/access-request} reply: {@code { status, expires_at_unix_s? }}. */
+    static final class AccessRequestOutcome {
+        static final String STATUS_PENDING = "pending";
+        static final String STATUS_ALREADY_GRANTED = "already_granted";
+
+        final String status;
+        final Long expiresAtUnixS;
+
+        AccessRequestOutcome(String status, Long expiresAtUnixS) {
+            this.status = status;
+            this.expiresAtUnixS = expiresAtUnixS;
+        }
+
+        boolean isPending() {
+            return STATUS_PENDING.equals(status);
+        }
+
+        boolean isAlreadyGranted() {
+            return STATUS_ALREADY_GRANTED.equals(status);
+        }
+    }
+
     static Snapshot parseSeats(String json) throws JSONException {
         JSONObject root = new JSONObject(json);
         List<Seat> seats = new ArrayList<>();
@@ -120,6 +146,15 @@ final class SeatsModel {
 
     private static Seat seat(JSONObject o, boolean isSelf) {
         String daemon = o.optString("daemon", isSelf ? "local" : "?");
+        String displayName = o.optString("display_name", isSelf ? "This host" : daemon);
+        Boolean callerGranted = null;
+        if (o.has("caller_granted") && o.opt("caller_granted") instanceof Boolean) {
+            callerGranted = (Boolean) o.opt("caller_granted");
+        }
+        PairUri directRoute = PairUri.fromDirectRouteJson(o.optJSONObject("direct_route"), displayName);
+        if (directRoute != null && !daemon.equals(directRoute.daemon)) {
+            directRoute = null;
+        }
         List<Source> sources = new ArrayList<>();
         JSONArray arr = o.optJSONArray("sources");
         for (int i = 0; arr != null && i < arr.length(); i++) {
@@ -129,9 +164,10 @@ final class SeatsModel {
                         s.optBoolean("token_persisted", false)));
             }
         }
-        return new Seat(daemon, o.optString("display_name", isSelf ? "This host" : daemon),
+        return new Seat(daemon, displayName,
                 isSelf || o.optBoolean("is_self", false), o.optBoolean("reachable", isSelf),
-                label(o.opt("readiness")), o.optString("os", null), Collections.unmodifiableList(sources));
+                label(o.opt("readiness")), o.optString("os", null), callerGranted, directRoute,
+                Collections.unmodifiableList(sources));
     }
 
     static List<Machine> parseMachines(String json) throws JSONException {
@@ -183,6 +219,31 @@ final class SeatsModel {
             throw new JSONException("the daemon reply has no boolean locked field");
         }
         return root.getBoolean("locked");
+    }
+
+    /**
+     * {@code POST /v1/devices/seat/access-request} reply: accepts only {@code "pending"} (with
+     * optional {@code expires_at_unix_s}) or {@code "already_granted"}; throws on any other status.
+     */
+    static AccessRequestOutcome parseAccessRequestOutcome(String json) throws JSONException {
+        JSONObject root = new JSONObject(json);
+        String status = root.optString("status", "").trim();
+        if (!AccessRequestOutcome.STATUS_PENDING.equals(status)
+                && !AccessRequestOutcome.STATUS_ALREADY_GRANTED.equals(status)) {
+            throw new JSONException(status.isEmpty()
+                    ? "the daemon reply has no status field"
+                    : "unexpected access-request status: " + status);
+        }
+        Long expiresAtUnixS = null;
+        if (root.has("expires_at_unix_s") && !root.isNull("expires_at_unix_s")) {
+            Object rawExp = root.opt("expires_at_unix_s");
+            if (rawExp instanceof Number) {
+                expiresAtUnixS = ((Number) rawExp).longValue();
+            } else {
+                throw new JSONException("the daemon reply has an invalid expires_at_unix_s field");
+            }
+        }
+        return new AccessRequestOutcome(status, expiresAtUnixS);
     }
 
     /** A readiness-style value that may be a string or an object with {@code state}. */

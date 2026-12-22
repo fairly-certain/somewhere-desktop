@@ -28,15 +28,19 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import uniffi.sw_client_remote.RemoteSomewhereController;
+
 /**
  * Somewhere for Android home screen: {@code sw://pair?...} QR scan / deep-link / paste pairing
- * redeemed by {@code RemoteSomewhereController.redeemPairUri}, the paired host's route (direct
- * HTTPS or iroh WAN), its seats and federated peers, running {@code machines} workspaces, the
- * Auto / Display / Virtual source selector, and Emergency Seat Lockdown.
+ * redeemed by {@code RemoteSomewhereController.redeemPairUri}, multi-host direct failover
+ * (direct HTTPS or iroh WAN), seats and federated peers with request-access flow, running
+ * {@code machines} workspaces, the Auto / Display / Virtual source selector, and Emergency Seat
+ * Lockdown.
  */
 public final class MainActivity extends Activity {
     static final String EXTRA_TARGET_DAEMON = "target_daemon";
@@ -326,7 +330,7 @@ public final class MainActivity extends Activity {
         slLp.topMargin = dp(8);
         slLp.bottomMargin = dp(8);
         seatsCard.addView(seatsList, slLp);
-        seatsCard.addView(secondaryButton("Refresh", v -> refresh(false)));
+        seatsCard.addView(secondaryButton("Refresh", v -> refresh(false, true)));
         addCard(root, seatsCard, cardGap);
 
         // Emergency Seat Lockdown.
@@ -380,8 +384,8 @@ public final class MainActivity extends Activity {
 
     private void renderHost() {
         hostBox.removeAllViews();
-        PairUri host = remote == null ? null : remote.pairedHost();
-        if (host == null) {
+        List<PairUri> hosts = remote == null ? Collections.emptyList() : remote.savedHosts();
+        if (hosts.isEmpty()) {
             TextView none = new TextView(this);
             none.setText("Not paired yet.");
             none.setTextColor(TEXT_SECONDARY);
@@ -389,15 +393,55 @@ public final class MainActivity extends Activity {
             hostBox.addView(none);
             return;
         }
+
+        PairUri primary = hosts.get(0);
+        PairUri active = remote.connectedHost();
+        if (active == null) {
+            active = primary;
+        }
+
+        if (remote.isUsingFailover()) {
+            TextView failoverBadge = new TextView(this);
+            failoverBadge.setText("Failover active · connected to " + active.label()
+                    + " (primary " + primary.label() + " unavailable)");
+            failoverBadge.setTextColor(AMBER);
+            failoverBadge.setTextSize(13f);
+            failoverBadge.setTypeface(Typeface.DEFAULT_BOLD);
+            LinearLayout.LayoutParams fbLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            fbLp.bottomMargin = dp(4);
+            hostBox.addView(failoverBadge, fbLp);
+        }
+
         TextView daemon = new TextView(this);
         daemon.setTextColor(TEXT_PRIMARY);
         daemon.setTextSize(14f);
         daemon.setLineSpacing(dp(2), 1.0f);
-        daemon.setText("Daemon " + host.daemon
-                + (host.addrs.isEmpty() ? "" : "\nDirect: " + String.join(", ", host.addrs))
-                + (host.iroh == null ? "" : "\nIroh: " + host.iroh.substring(0, Math.min(16, host.iroh.length())) + "…")
-                + (host.relays.isEmpty() ? "" : "\nRelays: " + String.join(", ", host.relays)));
+        String headerLine = active.displayName != null
+                ? active.displayName + " (" + active.daemon + ")"
+                : "Daemon " + active.daemon;
+        daemon.setText(headerLine
+                + (active.addrs.isEmpty() ? "" : "\nDirect: " + String.join(", ", active.addrs))
+                + (active.iroh == null ? "" : "\nIroh: "
+                        + active.iroh.substring(0, Math.min(16, active.iroh.length())) + "…")
+                + (active.relays.isEmpty() ? "" : "\nRelays: " + String.join(", ", active.relays)));
         hostBox.addView(daemon);
+
+        if (hosts.size() > 1) {
+            List<String> labels = new ArrayList<>(hosts.size());
+            for (PairUri h : hosts) {
+                labels.add(h.label());
+            }
+            TextView failoverLine = new TextView(this);
+            failoverLine.setText("Direct failover hosts: " + String.join(", ", labels)
+                    + " (auto-connects if primary sleeps)");
+            failoverLine.setTextColor(TEXT_SECONDARY);
+            failoverLine.setTextSize(12f);
+            LinearLayout.LayoutParams flLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flLp.topMargin = dp(6);
+            hostBox.addView(failoverLine, flLp);
+        }
 
         RadioGroup route = new RadioGroup(this);
         route.setOrientation(RadioGroup.HORIZONTAL);
@@ -436,16 +480,58 @@ public final class MainActivity extends Activity {
         recLp.setMarginEnd(dp(8));
         actions.addView(reconnectBtn, recLp);
 
-        Button forgetBtn = secondaryButton("Forget host", v -> {
-            remote.forgetHost();
-            seatsList.removeAllViews();
-            routeStatus.setText("");
-            renderHost();
-        });
+        Button forgetBtn = secondaryButton(hosts.size() > 1 ? "Forget host…" : "Forget host",
+                v -> confirmForgetHosts(hosts));
         LinearLayout.LayoutParams forgetLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         actions.addView(forgetBtn, forgetLp);
         hostBox.addView(actions);
+    }
+
+    private void confirmForgetHosts(List<PairUri> hosts) {
+        if (remote == null || hosts.isEmpty()) {
+            return;
+        }
+        if (hosts.size() == 1) {
+            remote.forgetAllHosts();
+            clearSessionUi();
+            renderHost();
+            return;
+        }
+        String[] choices = new String[hosts.size() + 1];
+        for (int i = 0; i < hosts.size(); i++) {
+            PairUri h = hosts.get(i);
+            choices[i] = "Forget " + h.label() + (i == 0 ? " (primary)" : "");
+        }
+        choices[hosts.size()] = "Forget all hosts";
+        new AlertDialog.Builder(this)
+                .setTitle("Forget saved host")
+                .setItems(choices, (dialog, which) -> {
+                    if (which == hosts.size()) {
+                        remote.forgetAllHosts();
+                        clearSessionUi();
+                        renderHost();
+                    } else if (which >= 0 && which < hosts.size()) {
+                        String target = hosts.get(which).daemon;
+                        remote.forgetHost(target);
+                        clearSessionUi();
+                        renderHost();
+                        if (remote.pairedHost() != null) {
+                            refresh(true);
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void clearSessionUi() {
+        if (seatsList != null) {
+            seatsList.removeAllViews();
+        }
+        if (routeStatus != null) {
+            routeStatus.setText("");
+        }
     }
 
     private String selectedSourceMode() {
@@ -507,8 +593,12 @@ public final class MainActivity extends Activity {
             boolean inFlight,
             String daemon,
             SomewhereRemote.PairOutcome outcome) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         applyPairingUiEnabled(inFlight);
         if (inFlight) {
+            clearSessionUi();
             String target = daemon == null ? "host" : daemon;
             setPairStatus("Pairing with " + target + "…", AMBER);
             return;
@@ -540,42 +630,104 @@ public final class MainActivity extends Activity {
         if (uri == null || remote == null) {
             return;
         }
+        clearSessionUi();
         final String label = "Somewhere on " + Build.MANUFACTURER + " " + Build.MODEL;
         remote.startPairing(uri, label);
     }
 
     /** Connect (when needed or {@code reconnect}), then load seats and machines. */
     private void refresh(boolean reconnect) {
+        refresh(reconnect, reconnect);
+    }
+
+    private static Object[] fetchSeatsAndMachines(
+            RemoteSomewhereController c,
+            boolean forceSeatsRefresh) throws Exception {
+        String seatsJson = forceSeatsRefresh ? c.listSeatsRefreshJson() : c.listSeatsJson();
+        SeatsModel.Snapshot seats = SeatsModel.parseSeats(seatsJson);
+        List<SeatsModel.Machine> machines;
+        try {
+            machines = SeatsModel.parseMachines(c.listMachinesJson());
+        } catch (Exception e) {
+            if (SomewhereRemote.isTransportFailure(e)) {
+                throw e;
+            }
+            machines = new ArrayList<>();
+        }
+        return new Object[] {seats, machines};
+    }
+
+    private void refresh(boolean reconnect, boolean forceSeatsRefresh) {
         if (remote == null || remote.pairedHost() == null) {
             return;
         }
+        final long gen = reconnect ? remote.bumpSessionGeneration() : remote.sessionGeneration();
         routeStatus.setTextColor(AMBER);
         routeStatus.setText("Connecting…");
         remote.submit(c -> {
+            if (gen != remote.sessionGeneration()) {
+                return null;
+            }
+            boolean hadActiveLink = false;
             if (reconnect) {
-                remote.connectBlocking(c);
+                if (remote.connectBlocking(c, gen) == null) {
+                    return null;
+                }
             } else {
-                remote.ensureConnected(c);
+                hadActiveLink = remote.hasActiveLink(c);
+                remote.ensureConnected(c, gen);
+                if (gen != remote.sessionGeneration()) {
+                    return null;
+                }
             }
-            SeatsModel.Snapshot seats = SeatsModel.parseSeats(c.listSeatsJson());
-            List<SeatsModel.Machine> machines;
+            Object[] fetched;
             try {
-                machines = SeatsModel.parseMachines(c.listMachinesJson());
-            } catch (Exception e) {
-                machines = new ArrayList<>();
+                fetched = fetchSeatsAndMachines(c, forceSeatsRefresh);
+            } catch (Exception firstErr) {
+                if (!reconnect && hadActiveLink && SomewhereRemote.isTransportFailure(firstErr)) {
+                    if (gen != remote.sessionGeneration()) {
+                        return null;
+                    }
+                    if (remote.connectBlocking(c, gen) == null) {
+                        return null;
+                    }
+                    fetched = fetchSeatsAndMachines(c, true);
+                } else {
+                    throw firstErr;
+                }
             }
-            return new Object[] {seats, machines};
+            if (gen != remote.sessionGeneration()) {
+                return null;
+            }
+            SeatsModel.Snapshot seats = (SeatsModel.Snapshot) fetched[0];
+            if (!remote.mergeDiscoveredHosts(seats, gen)) {
+                return null;
+            }
+            return fetched;
         }, (result, error) -> {
+            if (isFinishing() || isDestroyed() || gen != remote.sessionGeneration()) {
+                return;
+            }
             if (error != null) {
                 routeStatus.setTextColor(RED);
                 routeStatus.setText(SomewhereRemote.describe(error));
                 return;
             }
-            routeStatus.setTextColor(GREEN);
-            routeStatus.setText("Connected · " + remote.routeLabel());
+            if (result == null) {
+                return;
+            }
+            SeatsModel.Snapshot snapshot = (SeatsModel.Snapshot) result[0];
             @SuppressWarnings("unchecked")
             List<SeatsModel.Machine> machines = (List<SeatsModel.Machine>) result[1];
-            renderSeats((SeatsModel.Snapshot) result[0], machines);
+            for (SeatsModel.Seat seat : snapshot.seats) {
+                if (Boolean.TRUE.equals(seat.callerGranted)) {
+                    remote.clearAccessRequestState(seat.daemon);
+                }
+            }
+            renderHost();
+            routeStatus.setTextColor(remote.isUsingFailover() ? AMBER : GREEN);
+            routeStatus.setText("Connected · " + remote.routeLabel());
+            renderSeats(snapshot, machines);
         });
     }
 
@@ -594,42 +746,181 @@ public final class MainActivity extends Activity {
             seatsList.addView(empty);
         }
         for (SeatsModel.Seat seat : snapshot.seats) {
-            String daemon = seat.isSelf && host != null ? host.daemon : seat.daemon;
+            String daemon = seat.isSelf && remote.connectedDaemon() != null
+                    ? remote.connectedDaemon()
+                    : (seat.isSelf && host != null ? host.daemon : seat.daemon);
+            boolean ungrantedPeer = !seat.isSelf && seat.reachable && Boolean.FALSE.equals(seat.callerGranted);
+            String selfLabel = remote.isUsingFailover() ? " (failover host)" : " (connected host)";
+
             TextView name = new TextView(this);
             name.setTextColor(TEXT_PRIMARY);
             name.setTextSize(16f);
             name.setTypeface(Typeface.DEFAULT_BOLD);
-            name.setText(seat.displayName + (seat.isSelf ? " (paired host)" : "") + " · "
+            name.setText(seat.displayName + (seat.isSelf ? selfLabel : "") + " · "
                     + (seat.reachable ? (seat.readiness == null ? "unknown" : seat.readiness) : "unreachable"));
             LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             nameLp.topMargin = dp(4);
             seatsList.addView(name, nameLp);
-            if (!seat.sources.isEmpty()) {
-                StringBuilder sb = new StringBuilder();
-                for (SeatsModel.Source src : seat.sources) {
-                    sb.append(src.mode).append(": ").append(src.readiness)
-                            .append(src.tokenPersisted ? " · token kept" : "").append("   ");
+
+            if (ungrantedPeer) {
+                boolean inFlight = remote.isAccessRequestInFlight(seat.daemon);
+                boolean alreadyRequested = remote.isAccessRequestPending(seat.daemon);
+                String lastRequestError = remote.accessRequestError(seat.daemon);
+
+                TextView approvalStatus = new TextView(this);
+                approvalStatus.setTextSize(12f);
+                if (inFlight) {
+                    approvalStatus.setTextColor(AMBER);
+                    approvalStatus.setText("Requesting access on " + seat.displayName + "…");
+                } else if (alreadyRequested) {
+                    approvalStatus.setTextColor(AMBER);
+                    approvalStatus.setText("Access requested · tap Allow on " + seat.displayName);
+                } else if (lastRequestError != null) {
+                    approvalStatus.setTextColor(RED);
+                    approvalStatus.setText("Access request failed: " + lastRequestError);
+                } else {
+                    approvalStatus.setTextColor(AMBER);
+                    approvalStatus.setText("Needs approval on " + seat.displayName);
                 }
-                TextView sources = new TextView(this);
-                sources.setTextColor(TEXT_SECONDARY);
-                sources.setTextSize(12f);
-                sources.setText(sb.toString().trim());
-                LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams asLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                srcLp.topMargin = dp(2);
-                srcLp.bottomMargin = dp(6);
-                seatsList.addView(sources, srcLp);
+                asLp.topMargin = dp(2);
+                asLp.bottomMargin = dp(6);
+                seatsList.addView(approvalStatus, asLp);
+
+                boolean reqEnabled = !snapshot.lockedDown && !inFlight && !alreadyRequested;
+                String btnLabel = inFlight
+                        ? "Requesting…"
+                        : (alreadyRequested ? "Access requested" : "Request access");
+                Button reqBtn = reqEnabled
+                        ? accentButton(btnLabel, null)
+                        : secondaryButton(btnLabel, null);
+                reqBtn.setEnabled(reqEnabled);
+                reqBtn.setAlpha(reqEnabled ? 1.0f : 0.45f);
+                if (alreadyRequested) {
+                    long remainingMs = remote.accessRequestRemainingMs(seat.daemon);
+                    if (remainingMs > 0L) {
+                        reqBtn.postDelayed(() -> {
+                            if (isFinishing() || isDestroyed() || remote == null) {
+                                return;
+                            }
+                            if (!remote.isAccessRequestInFlight(seat.daemon)
+                                    && !remote.isAccessRequestPending(seat.daemon)) {
+                                boolean canRetry = !snapshot.lockedDown;
+                                reqBtn.setEnabled(canRetry);
+                                reqBtn.setAlpha(canRetry ? 1.0f : 0.45f);
+                                reqBtn.setText("Request access");
+                                approvalStatus.setTextColor(AMBER);
+                                approvalStatus.setText("Needs approval on " + seat.displayName);
+                            }
+                        }, remainingMs);
+                    }
+                }
+                reqBtn.setOnClickListener(v -> {
+                    boolean started = remote.startPeerAccessRequest(seat.daemon, (outcome, error) -> {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (error != null) {
+                            boolean canRetry = !snapshot.lockedDown;
+                            reqBtn.setEnabled(canRetry);
+                            reqBtn.setAlpha(canRetry ? 1.0f : 0.45f);
+                            reqBtn.setText("Request access");
+                            approvalStatus.setTextColor(RED);
+                            approvalStatus.setText("Access request failed: " + SomewhereRemote.describe(error));
+                            return;
+                        }
+                        if (outcome == null) {
+                            return;
+                        }
+                        if (outcome.isAlreadyGranted()) {
+                            approvalStatus.setTextColor(GREEN);
+                            approvalStatus.setText("Access granted · refreshing…");
+                            refresh(true, true);
+                        } else if (outcome.isPending() && remote.isAccessRequestPending(seat.daemon)) {
+                            reqBtn.setEnabled(false);
+                            reqBtn.setAlpha(0.45f);
+                            reqBtn.setText("Access requested");
+                            approvalStatus.setTextColor(AMBER);
+                            approvalStatus.setText("Access requested · tap Allow on " + seat.displayName);
+                            long remainingMs = remote.accessRequestRemainingMs(seat.daemon);
+                            if (remainingMs > 0L) {
+                                reqBtn.postDelayed(() -> {
+                                    if (isFinishing() || isDestroyed() || remote == null) {
+                                        return;
+                                    }
+                                    if (!remote.isAccessRequestInFlight(seat.daemon)
+                                            && !remote.isAccessRequestPending(seat.daemon)) {
+                                        boolean canRetry = !snapshot.lockedDown;
+                                        reqBtn.setEnabled(canRetry);
+                                        reqBtn.setAlpha(canRetry ? 1.0f : 0.45f);
+                                        reqBtn.setText("Request access");
+                                        approvalStatus.setTextColor(AMBER);
+                                        approvalStatus.setText("Needs approval on " + seat.displayName);
+                                    }
+                                }, remainingMs);
+                            }
+                        } else {
+                            boolean canRetry = !snapshot.lockedDown;
+                            reqBtn.setEnabled(canRetry);
+                            reqBtn.setAlpha(canRetry ? 1.0f : 0.45f);
+                            reqBtn.setText("Request access");
+                            approvalStatus.setTextColor(AMBER);
+                            approvalStatus.setText("Needs approval on " + seat.displayName);
+                        }
+                    });
+                    if (!started) {
+                        return;
+                    }
+                    reqBtn.setEnabled(false);
+                    reqBtn.setAlpha(0.6f);
+                    reqBtn.setText("Requesting…");
+                    approvalStatus.setTextColor(AMBER);
+                    approvalStatus.setText("Requesting access on " + seat.displayName + "…");
+                });
+                LinearLayout.LayoutParams reqLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                reqLp.bottomMargin = dp(8);
+                seatsList.addView(reqBtn, reqLp);
+            } else {
+                StringBuilder sb = new StringBuilder();
+                if (seat.reachable) {
+                    for (SeatsModel.Source src : seat.sources) {
+                        sb.append(src.mode).append(": ").append(src.readiness)
+                                .append(src.tokenPersisted ? " · token kept" : "").append("   ");
+                    }
+                }
+                String subtitle = sb.toString().trim();
+                if (!seat.reachable) {
+                    subtitle = "Offline / unreachable";
+                } else if (seat.directRoute != null
+                        && (seat.isSelf || Boolean.TRUE.equals(seat.callerGranted))) {
+                    subtitle = subtitle.isEmpty()
+                            ? "Direct failover ready"
+                            : subtitle + " · direct failover ready";
+                }
+                if (!subtitle.isEmpty()) {
+                    TextView sources = new TextView(this);
+                    sources.setTextColor(TEXT_SECONDARY);
+                    sources.setTextSize(12f);
+                    sources.setText(subtitle);
+                    LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    srcLp.topMargin = dp(2);
+                    srcLp.bottomMargin = dp(6);
+                    seatsList.addView(sources, srcLp);
+                }
+                Button view = seat.reachable && !snapshot.lockedDown
+                        ? accentButton("View screen", v -> openViewer(daemon, "host", seat.displayName))
+                        : secondaryButton("View screen", v -> openViewer(daemon, "host", seat.displayName));
+                view.setEnabled(seat.reachable && !snapshot.lockedDown);
+                view.setAlpha(view.isEnabled() ? 1.0f : 0.45f);
+                LinearLayout.LayoutParams viewLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                viewLp.bottomMargin = dp(8);
+                seatsList.addView(view, viewLp);
             }
-            Button view = seat.reachable && !snapshot.lockedDown
-                    ? accentButton("View screen", v -> openViewer(daemon, "host", seat.displayName))
-                    : secondaryButton("View screen", v -> openViewer(daemon, "host", seat.displayName));
-            view.setEnabled(seat.reachable && !snapshot.lockedDown);
-            view.setAlpha(view.isEnabled() ? 1.0f : 0.45f);
-            LinearLayout.LayoutParams viewLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            viewLp.bottomMargin = dp(8);
-            seatsList.addView(view, viewLp);
 
             for (SeatsModel.Machine m : machines) {
                 boolean mine = m.owner != null && known.contains(m.owner) ? m.owner.equals(seat.daemon) : seat.isSelf;
@@ -640,7 +931,7 @@ public final class MainActivity extends Activity {
                         + (m.provider == null ? "" : " · " + m.provider)
                         + (m.previewUrl == null ? "" : " · " + m.previewUrl);
                 Button ws = secondaryButton(detail, v -> openViewer(daemon, "machine:" + m.name, m.name));
-                ws.setEnabled("running".equals(m.state) && !snapshot.lockedDown);
+                ws.setEnabled(seat.reachable && "running".equals(m.state) && !snapshot.lockedDown && !ungrantedPeer);
                 ws.setAlpha(ws.isEnabled() ? 1.0f : 0.45f);
                 LinearLayout.LayoutParams wsLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -667,32 +958,38 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmLockdown() {
-        if (remote == null || remote.pairedHost() == null) {
+        if (remote == null) {
+            statusLine.setTextColor(AMBER);
+            statusLine.setText("Pair with a host first");
+            return;
+        }
+        PairUri target = remote.connectedHost() != null ? remote.connectedHost() : remote.pairedHost();
+        if (target == null) {
             statusLine.setTextColor(AMBER);
             statusLine.setText("Pair with a host first");
             return;
         }
         new AlertDialog.Builder(this)
-                .setTitle("Lock down every seat on this host?")
-                .setMessage("Ends every screen session and revokes every unattended lease. "
-                        + "Only the host's local socket clears it.")
-                .setPositiveButton("Lock down", (d, w) -> lockdown())
+                .setTitle("Lock down " + target.label() + " (" + target.daemon + ")?")
+                .setMessage("This ends every screen session and revokes all unattended access on "
+                        + target.daemon + ". Only the host's local socket clears it.")
+                .setPositiveButton("Lock down", (d, w) -> lockdown(target.daemon))
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private void lockdown() {
+    private void lockdown(String expectedDaemon) {
         if (remote == null) {
             statusLine.setTextColor(RED);
             statusLine.setText("Lockdown unconfirmed: controller unavailable");
             return;
         }
         statusLine.setTextColor(AMBER);
-        statusLine.setText("Lockdown pending…");
-        remote.submit(c -> {
-            remote.ensureConnected(c);
-            return c.lockdownSeatJson();
-        }, (reply, error) -> {
+        statusLine.setText("Lockdown pending on " + expectedDaemon + "…");
+        remote.lockdownHost(expectedDaemon, (reply, error) -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
             if (error != null) {
                 statusLine.setTextColor(RED);
                 statusLine.setText("Lockdown unconfirmed: " + SomewhereRemote.describe(error));
@@ -701,8 +998,8 @@ public final class MainActivity extends Activity {
             try {
                 if (SeatsModel.parseLockdownConfirmed(reply)) {
                     statusLine.setTextColor(GREEN);
-                    statusLine.setText("Lockdown confirmed: " + reply);
-                    refresh(false);
+                    statusLine.setText("Lockdown confirmed on " + expectedDaemon + ": " + reply);
+                    refresh(false, true);
                 } else {
                     statusLine.setTextColor(RED);
                     statusLine.setText("Lockdown unconfirmed: host reported locked=false");

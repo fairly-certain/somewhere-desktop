@@ -30,6 +30,7 @@ struct LiveScreenSessionView: View {
     @State private var displayedCameraFacing: PluggedInCameraFacing = .front
     @State private var permissionGeneration: UInt64 = 0
     @State private var lockdownOutcome: LockdownOutcome?
+    @State private var lockdownTarget: PairedHost?
     @State private var sessionId: String?
     @State private var bundle: URL?
 
@@ -84,6 +85,29 @@ struct LiveScreenSessionView: View {
                 Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
             }
             .presentationDetents([.height(160)])
+        }
+        .confirmationDialog(
+            lockdownTarget.map { "Lock down \($0.label) (\($0.daemon))?" } ?? "Lock down host?",
+            isPresented: Binding(
+                get: { lockdownTarget != nil },
+                set: { if !$0 { lockdownTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let confirmed = lockdownTarget {
+                Button("Lock Down \(confirmed.label)", role: .destructive) {
+                    let targetDaemon = confirmed.daemon
+                    lockdownTarget = nil
+                    triggerLockdown(targetDaemon: targetDaemon)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                lockdownTarget = nil
+            }
+        } message: {
+            if let confirmed = lockdownTarget {
+                Text("This stops the viewer, ends every active screen session, and revokes all unattended access on \(confirmed.daemon).")
+            }
         }
         .task {
             syncDisplayedMediaStates()
@@ -326,7 +350,9 @@ struct LiveScreenSessionView: View {
 
     private var lockdownButton: some View {
         Button(role: .destructive) {
-            triggerLockdown()
+            if let active = model.connectedHost ?? model.pairedHost {
+                lockdownTarget = active
+            }
         } label: {
             Label("Emergency Seat Lockdown", systemImage: "lock.shield")
                 .labelStyle(.iconOnly)
@@ -561,7 +587,7 @@ struct LiveScreenSessionView: View {
         }
     }
 
-    private func triggerLockdown() {
+    private func triggerLockdown(targetDaemon: String) {
         permissionGeneration &+= 1
         soundErrorNotice = nil
         mediaErrorNotice = nil
@@ -577,7 +603,7 @@ struct LiveScreenSessionView: View {
         lockdownOutcome = nil
         status = "Viewer stopped · lockdown pending"
         Task {
-            let outcome = await model.lockdown()
+            let outcome = await model.lockdown(targetDaemon: targetDaemon)
             lockdownOutcome = outcome
             status = outcome.statusText
         }

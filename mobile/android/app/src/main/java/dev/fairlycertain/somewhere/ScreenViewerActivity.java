@@ -2,6 +2,7 @@ package dev.fairlycertain.somewhere;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
@@ -254,7 +255,7 @@ public final class ScreenViewerActivity extends Activity {
         stylePillButton(statsButton, SLATE_FILL, SLATE_BORDER, TEXT_LIGHT);
         toolbar.addView(statsButton);
 
-        lockdownButton = pillButton("Lockdown", v -> lockdown(),
+        lockdownButton = pillButton("Lockdown", v -> confirmLockdown(),
                 "Lockdown: stops viewer and locks every seat on the host");
         lockdownButton.setContentDescription("Emergency Seat Lockdown. Double-tap to stop viewer and lock seat.");
         stylePillButton(lockdownButton, RED_FILL, RED_TEXT, RED_LIGHT);
@@ -547,7 +548,26 @@ public final class ScreenViewerActivity extends Activity {
         }
     }
 
-    private void lockdown() {
+    private void confirmLockdown() {
+        if (remote == null) {
+            lockdown(null);
+            return;
+        }
+        PairUri target = remote.connectedHost() != null ? remote.connectedHost() : remote.pairedHost();
+        if (target == null) {
+            lockdown(null);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Lock down " + target.label() + " (" + target.daemon + ")?")
+                .setMessage("This stops the viewer, ends every screen session, and revokes all unattended access on "
+                        + target.daemon + ". Only the host's local socket clears it.")
+                .setPositiveButton("Lock down", (d, w) -> lockdown(target.daemon))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void lockdown(String expectedDaemon) {
         permissionGeneration++;
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
@@ -566,15 +586,15 @@ public final class ScreenViewerActivity extends Activity {
         session.stop();
         sessionId = null;
         updateAllMediaControls();
-        if (remote == null) {
+        if (remote == null || expectedDaemon == null || expectedDaemon.trim().isEmpty()) {
             setStatus("Viewer stopped · lockdown unconfirmed (no host)", RED_TEXT);
             return;
         }
         setStatus("Viewer stopped · lockdown pending", AMBER_TEXT);
-        remote.submit(c -> {
-            remote.ensureConnected(c);
-            return c.lockdownSeatJson();
-        }, (reply, error) -> {
+        remote.lockdownHost(expectedDaemon, (reply, error) -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
             if (error != null) {
                 setStatus("Viewer stopped · lockdown unconfirmed (" + SomewhereRemote.describe(error) + ")", RED_TEXT);
                 return;
