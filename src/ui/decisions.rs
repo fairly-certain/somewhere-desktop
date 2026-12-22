@@ -447,16 +447,33 @@ pub(crate) fn decision_card(state: &AppState, item: &DecisionItem, p: Paint) -> 
                     .build(p.k)
                     .key("vpn-code-submit");
 
+                let mut answer = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_end()
+                    .gap(METRICS.gap_sm)
+                    .child(field_group("One-time verification code", input, p).grow(1.0))
+                    .child(submit);
+                // The profile's codes come from a password manager, which was asked and gave none.
+                let saved = item.subject.strip_prefix("vpn:").and_then(|id| {
+                    state
+                        .vpn_profiles
+                        .iter()
+                        .find(|p| p.id == id && p.otp_binding.is_some())
+                });
+                if let Some(profile) = saved {
+                    let (op, id) = (item.operation.clone(), profile.id.clone());
+                    answer = answer.child(
+                        Button::new("Get code automatically")
+                            .variant(ButtonVariant::Outline)
+                            .disabled(!actionable)
+                            .on_press(move |s: &mut AppState| s.restart_vpn_sign_in(&op, &id))
+                            .build(p.k)
+                            .key("vpn-code-retry"),
+                    );
+                }
                 box_el = box_el
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .items_end()
-                            .gap(METRICS.gap_sm)
-                            .child(field_group("One-time verification code", input, p).grow(1.0))
-                            .child(submit),
-                    )
+                    .child(answer)
                     .child(
                         text("Cleared from the input field on send and never written to local SQLite or logs.")
                             .font(p.k.ty.small)

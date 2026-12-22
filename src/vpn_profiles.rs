@@ -585,6 +585,14 @@ impl AppState {
         );
     }
 
+    /// Ends the sign-in `operation` that waits for a typed code and connects `id` afresh, which asks
+    /// the password manager again after its prompt was dismissed.
+    pub(crate) fn restart_vpn_sign_in(&mut self, operation: &str, id: &str) {
+        self.cancel_operation(operation);
+        self.decisions.retain(|d| d.operation != operation);
+        self.submit_vpn_profile_connect(id);
+    }
+
     /// Opens the connection log for `id` and asks for its latest lines.
     pub(crate) fn open_vpn_log(&mut self, id: &str) {
         self.vpn_ui.log = Some((id.to_owned(), None));

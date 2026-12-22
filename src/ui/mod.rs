@@ -473,6 +473,24 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissed_password_manager_prompt_can_be_asked_for_again() {
+        let mut state = AppState::scene_vpn_code_entry();
+        state.vpn_profiles[0].otp_binding = None;
+        let size = (METRICS.window_w, METRICS.window_h);
+        let mut rt = Runtime::new(state, view, size, Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find("vpn-code-retry").is_none(),
+            "codes are typed by hand"
+        );
+        rt.update(|s, _tx| s.vpn_profiles[0].otp_binding = Some("work-otp".into()));
+        rt.frame(0.0);
+        click(&mut rt, "vpn-code-retry");
+        assert!(rt.state.decisions.is_empty(), "the old request is gone");
+        assert_eq!(rt.state.vpn_ui.connecting.as_deref(), Some("work"));
+    }
+
+    #[test]
     fn machine_url_open_and_delete_centered_modal_confirmation() {
         let mut rt = Runtime::new(
             AppState::scene_machines(),
