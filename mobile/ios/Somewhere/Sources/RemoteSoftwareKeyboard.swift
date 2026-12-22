@@ -13,6 +13,12 @@ enum SoftKeyboardHidMapper {
     static let hidSpace: UInt16 = 0x2C
     static let hidDelete: UInt16 = 0x4C
 
+    static let immediateScalarLimit = 16
+    static let maxBulkCommitScalars = 4096
+    static let maxQueuedStrokes = maxBulkCommitScalars * 2
+    static let bulkChunkSize = 12
+    static let bulkTickInterval: DispatchTimeInterval = .milliseconds(12)
+
     struct HidStroke: Equatable {
         let hid: UInt16
         let shift: Bool
@@ -87,6 +93,33 @@ enum SoftKeyboardHidMapper {
         usage >= 0xE0 && usage <= 0xE7
     }
 
+    static func mapText(_ text: String, maxScalars: Int = maxBulkCommitScalars) -> [HidStroke] {
+        var strokes: [HidStroke] = []
+        var seen = 0
+        var pendingCR = false
+        for scalar in text.unicodeScalars {
+            if pendingCR {
+                pendingCR = false
+                if scalar == "\n" {
+                    continue
+                }
+            }
+            if seen >= maxScalars {
+                break
+            }
+            seen += 1
+            if scalar == "\r" {
+                pendingCR = true
+                strokes.append(HidStroke(hid: hidEnter, shift: false))
+                continue
+            }
+            if let stroke = mapScalar(scalar) {
+                strokes.append(stroke)
+            }
+        }
+        return strokes
+    }
+
     static func emitText(
         _ text: String,
         shiftLatched: Bool,
@@ -130,13 +163,26 @@ enum SoftKeyboardHidMapper {
 /// `holdsFocus`, resigns cleanly, and hands first responder back to `PluggedInMetalVideoView` so
 /// hardware keyboards keep working immediately.
 final class RemoteKeyboardProxyView: UIView, UIKeyInput {
-    var sendKey: ((UInt16, Bool) -> Void)?
+    var sendKey: ((UInt16, Bool) -> Void)? {
+        didSet {
+            if sendKey == nil {
+                cancelPendingQueue(releaseModifiers: false)
+                if let oldSend = oldValue {
+                    codeKeysController?.releaseAllModifiers(sendKey: oldSend)
+                    syncModifierStyles()
+                }
+            }
+        }
+    }
     var onDidResignFirstResponder: (() -> Void)?
     weak var codeKeysController: CodeKeysController?
 
     /// Prevents `PluggedInMetalVideoView.touchesBegan` from stealing focus while typing.
     var holdsFocus: Bool = false
 
+    private var pendingStrokes: [SoftKeyboardHidMapper.HidStroke] = []
+    private var pendingHeadIndex = 0
+    private var bulkDrainWorkItem: DispatchWorkItem?
     private var modifierButtons: [UInt16: UIButton] = [:]
     private lazy var accessoryToolbar: UIInputView = buildAccessoryBar()
 
@@ -162,16 +208,23 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
         let resigned = super.resignFirstResponder()
         if resigned {
             holdsFocus = false
-            releaseLatchedModifiers()
+            cancelPendingQueue(releaseModifiers: true)
             restoreVideoViewFirstResponder()
             onDidResignFirstResponder?()
         }
         return resigned
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            cancelPendingQueue(releaseModifiers: true)
+        }
+    }
+
     func dismissExplicitly() {
         holdsFocus = false
-        releaseLatchedModifiers()
+        cancelPendingQueue(releaseModifiers: true)
         if isFirstResponder {
             _ = resignFirstResponder()
         } else {
@@ -180,24 +233,102 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
         }
     }
 
+    func cancelPendingQueue(releaseModifiers: Bool = true) {
+        bulkDrainWorkItem?.cancel()
+        bulkDrainWorkItem = nil
+        pendingStrokes.removeAll(keepingCapacity: false)
+        pendingHeadIndex = 0
+        if releaseModifiers {
+            releaseLatchedModifiers()
+        }
+    }
+
     func insertText(_ text: String) {
         guard let sendKey else { return }
-        let shiftLatched = codeKeysController?.latchedModifiers.contains(CodeKeysController.modifierShift) ?? false
-        SoftKeyboardHidMapper.emitText(
-            text,
-            shiftLatched: shiftLatched,
-            sendKey: sendKey,
-            onCharSent: { [weak self] in
-                self?.releaseLatchedModifiers()
-            }
-        )
+        let isShort = text.unicodeScalars
+            .prefix(SoftKeyboardHidMapper.immediateScalarLimit + 1)
+            .count <= SoftKeyboardHidMapper.immediateScalarLimit
+        let queueEmpty = pendingHeadIndex >= pendingStrokes.count
+        if queueEmpty && isShort {
+            let shiftLatched = codeKeysController?.latchedModifiers.contains(CodeKeysController.modifierShift) ?? false
+            SoftKeyboardHidMapper.emitText(
+                text,
+                shiftLatched: shiftLatched,
+                sendKey: sendKey,
+                onCharSent: { [weak self] in
+                    self?.releaseLatchedModifiers()
+                }
+            )
+            return
+        }
+        let queuedCount = pendingStrokes.count - pendingHeadIndex
+        let room = max(0, SoftKeyboardHidMapper.maxQueuedStrokes - queuedCount)
+        let cap = min(SoftKeyboardHidMapper.maxBulkCommitScalars, room)
+        guard cap > 0 else { return }
+        let mapped = SoftKeyboardHidMapper.mapText(text, maxScalars: cap)
+        guard !mapped.isEmpty else { return }
+        // Queued bulk operations never combine with live modifiers.
+        releaseLatchedModifiers()
+        pendingStrokes.append(contentsOf: mapped)
+        scheduleNextBulkDrain()
     }
 
     func deleteBackward() {
         guard let sendKey else { return }
+        if pendingHeadIndex < pendingStrokes.count {
+            let queuedCount = pendingStrokes.count - pendingHeadIndex
+            guard queuedCount < SoftKeyboardHidMapper.maxQueuedStrokes else { return }
+            releaseLatchedModifiers()
+            pendingStrokes.append(
+                SoftKeyboardHidMapper.HidStroke(hid: SoftKeyboardHidMapper.hidBackspace, shift: false)
+            )
+            scheduleNextBulkDrain()
+            return
+        }
         sendKey(SoftKeyboardHidMapper.hidBackspace, true)
         sendKey(SoftKeyboardHidMapper.hidBackspace, false)
         releaseLatchedModifiers()
+    }
+
+    private func scheduleNextBulkDrain() {
+        guard bulkDrainWorkItem == nil, pendingHeadIndex < pendingStrokes.count else { return }
+        let item = DispatchWorkItem { [weak self] in
+            self?.drainNextBulkChunk()
+        }
+        bulkDrainWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + SoftKeyboardHidMapper.bulkTickInterval, execute: item)
+    }
+
+    private func drainNextBulkChunk() {
+        bulkDrainWorkItem = nil
+        guard window != nil, let sendKey else {
+            cancelPendingQueue(releaseModifiers: true)
+            return
+        }
+        let end = min(pendingHeadIndex + SoftKeyboardHidMapper.bulkChunkSize, pendingStrokes.count)
+        // Each queued stroke is self-contained; never read live modifier state while draining.
+        while pendingHeadIndex < end {
+            let stroke = pendingStrokes[pendingHeadIndex]
+            pendingHeadIndex += 1
+            if stroke.shift {
+                sendKey(SoftKeyboardHidMapper.hidLeftShift, true)
+            }
+            sendKey(stroke.hid, true)
+            sendKey(stroke.hid, false)
+            if stroke.shift {
+                sendKey(SoftKeyboardHidMapper.hidLeftShift, false)
+            }
+        }
+        if pendingHeadIndex >= pendingStrokes.count {
+            pendingStrokes.removeAll(keepingCapacity: false)
+            pendingHeadIndex = 0
+        } else {
+            if pendingHeadIndex >= 256 {
+                pendingStrokes.removeFirst(pendingHeadIndex)
+                pendingHeadIndex = 0
+            }
+            scheduleNextBulkDrain()
+        }
     }
 
     // Forward physical hardware keyboard events directly to USB HID when this proxy is first responder.
@@ -207,6 +338,9 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
             if let key = press.key {
                 let usage = UInt16(truncatingIfNeeded: key.keyCode.rawValue)
                 if usage != 0 {
+                    if !handled {
+                        cancelPendingQueue(releaseModifiers: false)
+                    }
                     sendKey?(usage, true)
                     handled = true
                 }
@@ -363,6 +497,7 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
             let btn = makeAccessoryButton(title: item.label, accessibilityLabel: item.accessibilityLabel, accent: false)
             btn.addAction(UIAction { [weak self] _ in
                 guard let self, let sendKey = self.sendKey else { return }
+                self.cancelPendingQueue(releaseModifiers: false)
                 self.codeKeysController?.handleTap(item, sendKey: sendKey)
                 self.syncModifierStyles()
             }, for: .touchUpInside)
@@ -391,11 +526,23 @@ final class RemoteKeyboardProxyView: UIView, UIKeyInput {
     }
 }
 
+/// Synchronous main-actor cancellation channel so remote pointer clicks cancel pending bulk
+/// keyboard pastes immediately without waiting for a SwiftUI render pass.
+@MainActor
+final class RemoteKeyboardCancelBus {
+    var onCancelPendingPaste: (() -> Void)?
+
+    func cancelPendingPaste() {
+        onCancelPendingPaste?()
+    }
+}
+
 /// Invisible 1x1 SwiftUI bridge controlling `RemoteKeyboardProxyView`'s first-responder state.
 struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
     @Binding var isPresented: Bool
     var isSceneActive: Bool
     @ObservedObject var codeKeys: CodeKeysController
+    let cancelBus: RemoteKeyboardCancelBus
     let sendKey: (UInt16, Bool) -> Void
 
     final class Coordinator {
@@ -421,6 +568,9 @@ struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
         view.isAccessibilityElement = false
         view.codeKeysController = codeKeys
         view.sendKey = sendKey
+        cancelBus.onCancelPendingPaste = { [weak view] in
+            view?.cancelPendingQueue(releaseModifiers: false)
+        }
         let coordinator = context.coordinator
         view.onDidResignFirstResponder = { [weak coordinator] in
             DispatchQueue.main.async {
@@ -441,6 +591,9 @@ struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
         context.coordinator.desiredPresented = isPresented
         uiView.codeKeysController = codeKeys
         uiView.sendKey = sendKey
+        cancelBus.onCancelPendingPaste = { [weak uiView] in
+            uiView?.cancelPendingQueue(releaseModifiers: false)
+        }
         uiView.syncModifierStyles()
 
         if becameActive && !isPresented && !uiView.isFirstResponder {
@@ -483,6 +636,7 @@ struct RemoteSoftwareKeyboardBridge: UIViewRepresentable {
     static func dismantleUIView(_ uiView: RemoteKeyboardProxyView, coordinator: Coordinator) {
         coordinator.desiredPresented = false
         uiView.holdsFocus = false
+        uiView.cancelPendingQueue(releaseModifiers: true)
         if uiView.isFirstResponder {
             _ = uiView.resignFirstResponder()
         }

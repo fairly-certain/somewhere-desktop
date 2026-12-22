@@ -32,6 +32,7 @@ struct LiveScreenSessionView: View {
     @State private var displayedCameraState: PluggedInCameraState = .unavailable
     @State private var displayedCameraFacing: PluggedInCameraFacing = .front
     @State private var permissionGeneration: UInt64 = 0
+    @State private var connectGeneration: UInt64 = 0
     @State private var lockdownOutcome: LockdownOutcome?
     @State private var lockdownTarget: PairedHost?
     @State private var sessionId: String?
@@ -44,6 +45,7 @@ struct LiveScreenSessionView: View {
     @State private var safeAreaInsets: EdgeInsets = EdgeInsets()
     @State private var showZoomBadge = false
     @State private var zoomBadgeHideTask: Task<Void, Never>?
+    @State private var keyboardCancelBus = RemoteKeyboardCancelBus()
 
     private static let touchModeDefaultsKey = "somewhere.mobile.touchMode"
 
@@ -129,7 +131,8 @@ struct LiveScreenSessionView: View {
                 RemoteSoftwareKeyboardBridge(
                     isPresented: $showSoftKeyboard,
                     isSceneActive: scenePhase == .active,
-                    codeKeys: codeKeys
+                    codeKeys: codeKeys,
+                    cancelBus: keyboardCancelBus
                 ) { hid, pressed in
                     session.sendKey(hidUsage: hid, pressed: pressed)
                 }
@@ -140,9 +143,9 @@ struct LiveScreenSessionView: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Remote desktop \(target.title)")
                     .accessibilityValue(
-                        session.isZoomed
-                            ? String(format: "Zoom %.1fx", session.viewportZoom)
-                            : "Fit to screen"
+                        session.viewportZoomLabel == "Fit"
+                            ? "Fit to screen"
+                            : "Zoom \(session.viewportZoomLabel.replacingOccurrences(of: "×", with: "x"))"
                     )
                     .accessibilityAction(named: "Zoom In") {
                         session.zoomBy(1.5)
@@ -164,7 +167,7 @@ struct LiveScreenSessionView: View {
                 if showZoomBadge {
                     HStack {
                         Spacer()
-                        Text(session.isZoomed ? String(format: "%.1f×", session.viewportZoom) : "Fit")
+                        Text(session.viewportZoomLabel)
                             .font(.subheadline.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
@@ -243,6 +246,7 @@ struct LiveScreenSessionView: View {
                 }
             }
             .onAppear {
+                session.hudExpanded = showHud
                 safeAreaInsets = proxy.safeAreaInsets
                 updateContainerFrame(proxy)
                 recomputeKeyboardHeight()
@@ -297,10 +301,13 @@ struct LiveScreenSessionView: View {
                 flashZoomBadge()
             }
         }
-        .onChange(of: session.viewportZoom) { _ in
+        .onChange(of: session.viewportZoomLabel) { _ in
             if session.isPinching {
                 flashZoomBadge()
             }
+        }
+        .onChange(of: showHud) { expanded in
+            session.hudExpanded = expanded
         }
         .onChange(of: reduceMotion) { enabled in
             session.setReduceMotion(enabled)
@@ -339,6 +346,9 @@ struct LiveScreenSessionView: View {
         .task {
             session.touchMode = Self.savedTouchMode()
             session.setReduceMotion(reduceMotion)
+            session.onRemotePointerAction = { [keyboardCancelBus] in
+                keyboardCancelBus.cancelPendingPaste()
+            }
             syncDisplayedMediaStates()
             network.start { kind, interface in
                 session.notifyNetworkChange(kind, interfaceName: interface)
@@ -346,6 +356,7 @@ struct LiveScreenSessionView: View {
             await start()
         }
         .onDisappear {
+            connectGeneration &+= 1
             zoomBadgeHideTask?.cancel()
             network.stop()
             stop()
@@ -464,8 +475,8 @@ struct LiveScreenSessionView: View {
     }
 
     private var zoomButton: some View {
-        let zoomed = session.isZoomed
-        let label = zoomed ? String(format: "%.1f×", session.viewportZoom) : "Fit"
+        let label = session.viewportZoomLabel
+        let zoomed = label != "Fit"
         return Button {
             session.toggleZoom()
             flashZoomBadge()
@@ -477,7 +488,11 @@ struct LiveScreenSessionView: View {
             )
         }
         .accessibilityLabel("Viewport zoom")
-        .accessibilityValue(zoomed ? String(format: "%.1f times", session.viewportZoom) : "Fit to screen")
+        .accessibilityValue(
+            zoomed
+                ? "\(label.replacingOccurrences(of: "×", with: "")) times"
+                : "Fit to screen"
+        )
         .accessibilityHint(zoomed ? "Double-tap to reset to fit." : "Double-tap to zoom in.")
     }
 
@@ -711,6 +726,8 @@ struct LiveScreenSessionView: View {
 
     private var closeButton: some View {
         Button {
+            connectGeneration &+= 1
+            stop()
             dismiss()
         } label: {
             Image(systemName: "xmark")
@@ -892,6 +909,7 @@ struct LiveScreenSessionView: View {
     }
 
     private func triggerLockdown(targetDaemon: String) {
+        connectGeneration &+= 1
         showSoftKeyboard = false
         permissionGeneration &+= 1
         soundErrorNotice = nil
@@ -915,33 +933,45 @@ struct LiveScreenSessionView: View {
     }
 
     private func start() async {
+        connectGeneration &+= 1
+        let gen = connectGeneration
         guard let ready = session.preparePinnedViewer() else {
-            status = "Could not bind viewer endpoints"
+            if gen == connectGeneration && !Task.isCancelled {
+                status = "Could not bind viewer endpoints"
+            }
             return
         }
+        let prepId = ready.preparationId
         do {
             let started = try await model.startScreen(
                 target,
                 viewerVoPin: ready.controlNodeId,
                 viewerViPin: ready.mediaNodeId
             )
-            sessionId = started.sessionId
+            guard gen == connectGeneration, !Task.isCancelled else {
+                session.cancelPreparedPinnedViewer(preparationId: prepId)
+                Task { await model.stopScreen(sessionId: started.sessionId) }
+                return
+            }
             let flight = FileManager.default.temporaryDirectory.appendingPathComponent("somewhere-flight.bin").path
-            if session.startPinnedViewer(grantJson: started.grantJson, flightPath: flight) {
+            if session.startPinnedViewer(grantJson: started.grantJson, flightPath: flight, preparationId: prepId) {
+                sessionId = started.sessionId
                 status = "Live"
                 syncDisplayedMediaStates()
             } else {
                 status = "Viewer failed to start"
-                await model.stopScreen(sessionId: started.sessionId)
                 sessionId = nil
+                await model.stopScreen(sessionId: started.sessionId)
             }
         } catch {
-            session.cancelPreparedPinnedViewer()
+            session.cancelPreparedPinnedViewer(preparationId: prepId)
+            guard gen == connectGeneration else { return }
             status = SomewhereRemote.describe(error)
         }
     }
 
     private func stop() {
+        connectGeneration &+= 1
         showSoftKeyboard = false
         permissionGeneration &+= 1
         soundErrorNotice = nil

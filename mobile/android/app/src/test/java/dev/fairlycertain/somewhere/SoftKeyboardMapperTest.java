@@ -319,4 +319,362 @@ public final class SoftKeyboardMapperTest {
         assertEquals(0, restartCount[0]);
         assertEquals(2, consumeCount[0]);
     }
+
+    @Test
+    public void syntheticPrintableActionDownSwallowsMatchingActionUpOnly() {
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        List<String> fallbackEvents = new ArrayList<>();
+        List<String> emitted = new ArrayList<>();
+        SoftKeyboardMapper.KeyRouteHost host = new SoftKeyboardMapper.KeyRouteHost() {
+            @Override public void emitHid(int hidUsage, boolean pressed) {
+                emitted.add((pressed ? "D:" : "U:") + Integer.toHexString(hidUsage));
+            }
+            @Override public boolean isShiftLatched() { return false; }
+            @Override public boolean hasNonShiftModifierLatched() { return false; }
+            @Override public void releaseNonShiftModifiers() {}
+            @Override public void consumeLatchedModifiers() {}
+            @Override public void restartInput() {}
+            @Override public boolean fallbackKeyEvent() {
+                fallbackEvents.add("fallback");
+                return true;
+            }
+        };
+
+        // Synthetic printable 'a' (KEYCODE_A = 29): emits tap on ACTION_DOWN, swallows ACTION_UP.
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, 29, false, false, 'a', null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_UP, 29, false, false, 0, null, host));
+        assertEquals(List.of("D:4", "U:4"), emitted);
+        assertTrue("Synthetic printable ACTION_UP must not reach fallback", fallbackEvents.isEmpty());
+
+        // Subsequent genuine fallback chord (Ctrl+A) must forward both ACTION_DOWN and ACTION_UP.
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, 29, false, true, 'a', null, host));
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_UP, 29, false, true, 0, null, host));
+        assertEquals(2, fallbackEvents.size());
+
+        // Reset clears synthetic tracker so an orphaned ACTION_DOWN doesn't swallow a later UP.
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, 30, false, false, 'b', null, host));
+        buf.reset();
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_UP, 30, false, false, 0, null, host));
+        assertEquals(3, fallbackEvents.size());
+    }
+
+    @Test
+    public void bulkCommitQueuePacesChunksPreservesFifoCapsSizeAndCancelsCleanly() {
+        int[] scheduleCount = {0};
+        SoftKeyboardMapper.StrokeQueue queue = new SoftKeyboardMapper.StrokeQueue(() -> scheduleCount[0]++);
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        HostSim host = new HostSim("");
+        boolean[] shiftLatched = {false};
+        boolean[] ctrlLatched = {false};
+        Runnable consumeModifiers = () -> {
+            if (shiftLatched[0]) {
+                host.onHid(SoftKeyboardMapper.HID_LEFT_SHIFT, false);
+                shiftLatched[0] = false;
+            }
+            if (ctrlLatched[0]) {
+                host.onHid(0xE0, false);
+                ctrlLatched[0] = false;
+            }
+        };
+
+        // Short interactive typing emits immediately without queueing.
+        buf.commit("hi", false, false, host::onHid, consumeModifiers, null, queue);
+        assertEquals("hi", host.text.toString());
+        assertTrue(queue.isEmpty());
+        assertEquals(0, scheduleCount[0]);
+
+        // Bulk commit (> IMMEDIATE_STROKE_LIMIT) queues instead of emitting synchronously.
+        String bulk = "abcdefghijklmnopqrstuvwxyz";
+        buf.commit(bulk, false, false, host::onHid, consumeModifiers, null, queue);
+        assertEquals("hi", host.text.toString());
+        assertEquals(bulk.length(), queue.size());
+        assertTrue(scheduleCount[0] > 0);
+
+        // Consecutive short commit + deleteBefore stay strictly FIFO behind the pending bulk commit.
+        buf.commit("!", false, false, host::onHid, consumeModifiers, null, queue);
+        buf.deleteBefore(1, host::onHid, queue);
+        // Drain in chunks of BULK_CHUNK_SIZE (12).
+        List<Integer> downs = new ArrayList<>();
+        while (!queue.isEmpty()) {
+            int drained = queue.drainChunk(
+                    SoftKeyboardMapper.BULK_CHUNK_SIZE,
+                    (hid, pressed) -> {
+                        if (pressed) downs.add(hid);
+                    });
+            assertTrue(drained > 0 && drained <= SoftKeyboardMapper.BULK_CHUNK_SIZE);
+        }
+        // 26 letters + '!' (0x38? no 0x1E) + Backspace (0x2A) = 28 taps (plus temp Shift on '!').
+        assertEquals(SoftKeyboardMapper.HID_BACKSPACE, (int) downs.get(downs.size() - 1));
+        assertEquals(0x1E, (int) downs.get(downs.size() - 2)); // '!'
+        assertEquals(SoftKeyboardMapper.HID_LEFT_SHIFT, (int) downs.get(downs.size() - 3));
+        assertEquals(0x1D, (int) downs.get(downs.size() - 4)); // 'z'
+
+        // Runaway paste is capped at MAX_BULK_COMMIT_CHARS.
+        String huge = "a".repeat(SoftKeyboardMapper.MAX_BULK_COMMIT_CHARS + 2000);
+        buf.commit(huge, false, false, host::onHid, consumeModifiers, null, queue);
+        assertEquals(SoftKeyboardMapper.MAX_BULK_COMMIT_CHARS, queue.size());
+
+        // Cancelling clears queue and releases latched Shift/Ctrl cleanly.
+        shiftLatched[0] = true;
+        ctrlLatched[0] = true;
+        host.onHid(SoftKeyboardMapper.HID_LEFT_SHIFT, true);
+        host.onHid(0xE0, true);
+        queue.cancel(consumeModifiers);
+        assertTrue(queue.isEmpty());
+        assertFalse(shiftLatched[0]);
+        assertFalse(ctrlLatched[0]);
+        assertFalse(host.shiftDown);
+        assertFalse(host.ctrlDown);
+    }
+
+    @Test
+    public void oversizedComposingReplacementAndClearNeverDeletePreExistingHostText() {
+        // Exact Astra Round 2 Blocker #3 reproduction:
+        // pre-existing host text "keep:", compose 4,096 'a', replace with 4,096 'b' before
+        // draining, drain completely, then clear composition ("") and drain again.
+        HostSim host = new HostSim("keep:");
+        SoftKeyboardMapper.StrokeQueue queue = new SoftKeyboardMapper.StrokeQueue();
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+
+        buf.setComposing("a".repeat(4096), false, false, host::onHid, null, null, queue);
+        assertEquals(SoftKeyboardMapper.MAX_COMPOSING_CHARS, buf.currentComposing().length());
+        assertEquals(
+                SoftKeyboardMapper.projectToHostText(buf.currentRawComposing()),
+                buf.currentComposing());
+
+        buf.setComposing("b".repeat(4096), false, false, host::onHid, null, null, queue);
+        assertEquals(SoftKeyboardMapper.MAX_COMPOSING_CHARS, buf.currentComposing().length());
+        assertEquals(
+                SoftKeyboardMapper.projectToHostText(buf.currentRawComposing()),
+                buf.currentComposing());
+
+        while (!queue.isEmpty()) {
+            queue.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, host::onHid);
+        }
+        assertEquals("keep:" + "b".repeat(SoftKeyboardMapper.MAX_COMPOSING_CHARS), host.text.toString());
+
+        buf.commit("", false, false, host::onHid, null, null, queue);
+        while (!queue.isEmpty()) {
+            queue.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, host::onHid);
+        }
+        assertEquals("keep:", host.text.toString());
+        assertEquals("", buf.currentComposing());
+    }
+
+    @Test
+    public void composingAndDeleteTrackExactAcceptedQueueDeltaAtCapacity() {
+        HostSim host = new HostSim("keep:");
+        SoftKeyboardMapper.StrokeQueue queue = new SoftKeyboardMapper.StrokeQueue();
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+
+        // Fill queue leaving only 3 slots.
+        int prefill = SoftKeyboardMapper.MAX_QUEUED_STROKES - 3;
+        assertEquals(prefill, queue.enqueueRepeated(0x2C, false, prefill)); // spaces
+        assertEquals(3, queue.remainingCapacity());
+
+        // Attempt to compose 6 unmapped+mapped chars: only 3 'a'..'c' fit.
+        buf.setComposing("abcdef", false, false, host::onHid, null, null, queue);
+        assertEquals("abc", buf.currentComposing());
+        assertEquals("abc", buf.currentRawComposing());
+        assertEquals(0, queue.remainingCapacity());
+
+        // deleteBefore while full must not mutate composing state (0 backspaces accepted).
+        buf.deleteBefore(2, host::onHid, queue);
+        assertEquals("abc", buf.currentComposing());
+        assertEquals("abc", buf.currentRawComposing());
+
+        // deleteBeforeCodePoints while full must also leave composing intact.
+        buf.deleteBeforeCodePoints(1, host::onHid, queue);
+        assertEquals("abc", buf.currentComposing());
+
+        // Drain queue; host should have "keep:" + prefill spaces + "abc".
+        while (!queue.isEmpty()) {
+            queue.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, host::onHid);
+        }
+        String expectedPrefix = "keep:" + " ".repeat(prefill);
+        assertEquals(expectedPrefix + "abc", host.text.toString());
+
+        // Now clear composition -> deletes exactly 3, never touches expectedPrefix.
+        buf.commit("", false, false, host::onHid, null, null, queue);
+        while (!queue.isEmpty()) {
+            queue.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, host::onHid);
+        }
+        assertEquals(expectedPrefix, host.text.toString());
+
+        // Partial delete acceptance: fill queue leaving 8 slots, compose "abcdef" (6 queued, 2 left),
+        // then replace with "xyz" (wants 6 backspaces + 3 inserts; only 2 backspaces fit).
+        HostSim host2 = new HostSim("keep:");
+        SoftKeyboardMapper.StrokeQueue queue2 = new SoftKeyboardMapper.StrokeQueue();
+        SoftKeyboardMapper.ComposingBuffer buf2 = new SoftKeyboardMapper.ComposingBuffer();
+        int fill2 = SoftKeyboardMapper.MAX_QUEUED_STROKES - 8;
+        assertEquals(fill2, queue2.enqueueRepeated(0x2C, false, fill2));
+        buf2.setComposing("abcdef", false, false, host2::onHid, null, null, queue2);
+        assertEquals("abcdef", buf2.currentComposing());
+        assertEquals(2, queue2.remainingCapacity());
+
+        buf2.setComposing("xyz", false, false, host2::onHid, null, null, queue2);
+        assertEquals("abcd", buf2.currentComposing());
+        assertEquals("abcd", buf2.currentRawComposing());
+        assertEquals(0, queue2.remainingCapacity());
+
+        // commit("") while full must retain the 4 undeleted composing chars.
+        buf2.commit("", false, false, host2::onHid, null, null, queue2);
+        assertEquals("abcd", buf2.currentComposing());
+        assertEquals("abcd", buf2.currentRawComposing());
+
+        while (!queue2.isEmpty()) {
+            queue2.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, host2::onHid);
+        }
+        String expectedPrefix2 = "keep:" + " ".repeat(fill2);
+        assertEquals(expectedPrefix2 + "abcd", host2.text.toString());
+
+        buf2.commit("", false, false, host2::onHid, null, null, queue2);
+        while (!queue2.isEmpty()) {
+            queue2.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, host2::onHid);
+        }
+        assertEquals(expectedPrefix2, host2.text.toString());
+        assertEquals("", buf2.currentComposing());
+    }
+
+    @Test
+    public void bulkPasteReleasesLiveModifiersAndDrainIgnoresLiveShiftAndCtrl() {
+        SoftKeyboardMapper.StrokeQueue queue = new SoftKeyboardMapper.StrokeQueue();
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        HostSim host = new HostSim("");
+        boolean[] shiftLatched = {true};
+        boolean[] ctrlLatched = {true};
+        host.onHid(SoftKeyboardMapper.HID_LEFT_SHIFT, true);
+        host.onHid(0xE0, true);
+        Runnable consumeModifiers = () -> {
+            if (shiftLatched[0]) {
+                host.onHid(SoftKeyboardMapper.HID_LEFT_SHIFT, false);
+                shiftLatched[0] = false;
+            }
+            if (ctrlLatched[0]) {
+                host.onHid(0xE0, false);
+                ctrlLatched[0] = false;
+            }
+        };
+
+        // Queuing a bulk paste releases latched Shift and Ctrl BEFORE enqueueing.
+        String bulk = "a".repeat(SoftKeyboardMapper.IMMEDIATE_STROKE_LIMIT + 4);
+        buf.commit(bulk, shiftLatched[0], ctrlLatched[0], host::onHid, consumeModifiers, null, queue);
+        assertFalse(shiftLatched[0]);
+        assertFalse(ctrlLatched[0]);
+        assertFalse(host.shiftDown);
+        assertFalse(host.ctrlDown);
+
+        // Even if Shift/Ctrl are somehow asserted on the host while draining, drainChunk emits
+        // self-contained strokes (no reliance on live modifier state).
+        host.onHid(SoftKeyboardMapper.HID_LEFT_SHIFT, true);
+        host.onHid(0xE0, true);
+        List<String> events = new ArrayList<>();
+        queue.drainChunk(1, (hid, pressed) -> events.add((pressed ? "D:" : "U:") + Integer.toHexString(hid)));
+        assertEquals(List.of("D:4", "U:4"), events);
+
+        // Verify a queued lowercase 'a' on a fresh host stays lowercase 'a' (never Ctrl+A / 'A').
+        HostSim cleanHost = new HostSim("");
+        while (!queue.isEmpty()) {
+            queue.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, cleanHost::onHid);
+        }
+        assertEquals("a".repeat(bulk.length() - 1), cleanHost.text.toString());
+    }
+
+    @Test
+    public void queueCapacityEnforcedAcrossEnqueueStrokeAndEnqueueRepeated() {
+        SoftKeyboardMapper.StrokeQueue queue = new SoftKeyboardMapper.StrokeQueue();
+        int accepted = queue.enqueueRepeated(
+                SoftKeyboardMapper.HID_BACKSPACE,
+                false,
+                SoftKeyboardMapper.MAX_QUEUED_STROKES + 50);
+        assertEquals(SoftKeyboardMapper.MAX_QUEUED_STROKES, accepted);
+        assertEquals(SoftKeyboardMapper.MAX_QUEUED_STROKES, queue.size());
+        assertEquals(0, queue.remainingCapacity());
+        assertFalse(queue.enqueueStroke(new SoftKeyboardMapper.HidStroke(0x04, false)));
+        assertEquals(0, queue.enqueueRepeated(0x04, false, 10));
+        assertEquals(0, queue.enqueueText("hello", 0));
+    }
+
+    @Test
+    public void cancellingMidDrainComposingResetsBufferAndNeverErasesPreExistingText() {
+        SoftKeyboardMapper.StrokeQueue queue = new SoftKeyboardMapper.StrokeQueue();
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        HostSim host = new HostSim("0123456789abcdefghij"); // 20 pre-existing characters
+
+        // Compose 32 characters, drain only 12, then cancel queue (e.g. user tapped Shift).
+        buf.setComposing("a".repeat(32), false, false, host::onHid, null, null, queue);
+        queue.drainChunk(12, host::onHid);
+        assertEquals("0123456789abcdefghij" + "a".repeat(12), host.text.toString());
+
+        // Mirror RemoteKeyboardInputView.cancelPendingQueueWithoutReleasingModifiers:
+        if (!queue.isEmpty()) {
+            queue.cancel(null);
+            buf.reset();
+        }
+        // Subsequent empty commit must emit zero backspaces and never touch pre-existing text.
+        buf.commit("", false, false, host::onHid, null, null, queue);
+        assertEquals("0123456789abcdefghij" + "a".repeat(12), host.text.toString());
+        assertEquals("", buf.currentComposing());
+    }
+
+    @Test
+    public void imeFallbackKeyCancelsPendingBulkQueueBeforeForwardingAndPreservesActionUp() {
+        SoftKeyboardMapper.StrokeQueue queue = new SoftKeyboardMapper.StrokeQueue();
+        SoftKeyboardMapper.ComposingBuffer buf = new SoftKeyboardMapper.ComposingBuffer();
+        HostSim host = new HostSim("");
+        java.util.Set<Integer> heldFallbackKeys = new java.util.HashSet<>();
+        int[] cancelCallbacks = {0};
+        int[] restartCalls = {0};
+
+        // Enqueue a bulk paste so the queue is actively draining.
+        buf.commit("a".repeat(40), false, false, host::onHid, null, null, queue);
+        queue.drainChunk(12, host::onHid);
+        assertFalse(queue.isEmpty());
+
+        SoftKeyboardMapper.KeyRouteHost downHost = new SoftKeyboardMapper.KeyRouteHost() {
+            @Override public void emitHid(int hidUsage, boolean pressed) { host.onHid(hidUsage, pressed); }
+            @Override public boolean isShiftLatched() { return false; }
+            @Override public boolean hasNonShiftModifierLatched() { return false; }
+            @Override public void releaseNonShiftModifiers() {}
+            @Override public void consumeLatchedModifiers() {}
+            @Override public void restartInput() { restartCalls[0]++; }
+            @Override public SoftKeyboardMapper.StrokeQueue strokeQueue() { return queue; }
+            @Override public void onFallbackKeyCancelQueue() { cancelCallbacks[0]++; }
+            @Override public boolean fallbackKeyEvent() {
+                // Pending queue MUST already be empty before forwarding the fallback key.
+                assertTrue("Pending bulk queue must be cancelled before fallback key", queue.isEmpty());
+                heldFallbackKeys.add(22); // KEYCODE_DPAD_RIGHT
+                return true;
+            }
+        };
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_DOWN, 22, false, false, 0, null, downHost));
+        assertEquals(1, cancelCallbacks[0]);
+        assertEquals(0, restartCalls[0]);
+
+        // Matching ACTION_UP must still arrive and clear heldFallbackKeys cleanly.
+        SoftKeyboardMapper.KeyRouteHost upHost = new SoftKeyboardMapper.KeyRouteHost() {
+            @Override public void emitHid(int hidUsage, boolean pressed) {}
+            @Override public boolean isShiftLatched() { return false; }
+            @Override public boolean hasNonShiftModifierLatched() { return false; }
+            @Override public void releaseNonShiftModifiers() {}
+            @Override public void consumeLatchedModifiers() {}
+            @Override public void restartInput() { restartCalls[0]++; }
+            @Override public SoftKeyboardMapper.StrokeQueue strokeQueue() { return queue; }
+            @Override public boolean fallbackKeyEvent() {
+                heldFallbackKeys.remove(22);
+                return true;
+            }
+        };
+        assertTrue(SoftKeyboardMapper.routeKeyEvent(
+                buf, SoftKeyboardMapper.ACTION_UP, 22, false, false, 0, null, upHost));
+        assertTrue("Fallback key must be cleanly released", heldFallbackKeys.isEmpty());
+        assertEquals(0, restartCalls[0]);
+    }
 }

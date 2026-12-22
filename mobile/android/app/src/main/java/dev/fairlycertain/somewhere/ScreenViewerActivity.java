@@ -68,6 +68,10 @@ public final class ScreenViewerActivity extends Activity {
     private static final int A11Y_ACTION_ZOOM_IN = 0x7F0A0001;
     private static final int A11Y_ACTION_ZOOM_OUT = 0x7F0A0002;
     private static final int A11Y_ACTION_ZOOM_RESET = 0x7F0A0003;
+    private static final int A11Y_ACTION_PAN_LEFT = 0x7F0A0004;
+    private static final int A11Y_ACTION_PAN_RIGHT = 0x7F0A0005;
+    private static final int A11Y_ACTION_PAN_UP = 0x7F0A0006;
+    private static final int A11Y_ACTION_PAN_DOWN = 0x7F0A0007;
 
     private static final int GREEN_TEXT = Color.rgb(34, 197, 94);
     private static final int GREEN_FILL = Color.rgb(21, 128, 61);     // #15803D
@@ -110,6 +114,7 @@ public final class ScreenViewerActivity extends Activity {
     private Button zoomButton;
     private Button typeButton;
     private String lastZoomButtonLabel = "";
+    private String lastZoomBadgeLabel = "";
     private boolean lastZoomButtonZoomed = false;
     private Button soundButton;
     private Button micButton;
@@ -137,6 +142,7 @@ public final class ScreenViewerActivity extends Activity {
     private int lastQualityPreset = Integer.MIN_VALUE;
     private boolean statsVisible = false;
     private int permissionGeneration = 0;
+    private long startGeneration = 0L;
     private int pendingMicPermGen = -1;
     private int pendingCamPermGen = -1;
     private boolean started = false;
@@ -182,9 +188,18 @@ public final class ScreenViewerActivity extends Activity {
             @Override
             public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(host, info);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    info.setStateDescription(surfaceView.isZoomed()
+                            ? String.format(Locale.ROOT, "Zoom %.1fx", surfaceView.getZoomScale())
+                            : "Fit to screen");
+                }
                 info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_ZOOM_IN, "Zoom in"));
                 info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_ZOOM_OUT, "Zoom out"));
                 info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_ZOOM_RESET, "Reset zoom"));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_PAN_LEFT, "Pan left"));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_PAN_RIGHT, "Pan right"));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_PAN_UP, "Pan up"));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(A11Y_ACTION_PAN_DOWN, "Pan down"));
             }
 
             @Override
@@ -199,6 +214,23 @@ public final class ScreenViewerActivity extends Activity {
                 }
                 if (action == A11Y_ACTION_ZOOM_RESET) {
                     surfaceView.resetZoom();
+                    return true;
+                }
+                int panStep = Math.round(120 * density);
+                if (action == A11Y_ACTION_PAN_LEFT) {
+                    surfaceView.panByPx(panStep, 0);
+                    return true;
+                }
+                if (action == A11Y_ACTION_PAN_RIGHT) {
+                    surfaceView.panByPx(-panStep, 0);
+                    return true;
+                }
+                if (action == A11Y_ACTION_PAN_UP) {
+                    surfaceView.panByPx(0, panStep);
+                    return true;
+                }
+                if (action == A11Y_ACTION_PAN_DOWN) {
+                    surfaceView.panByPx(0, -panStep);
                     return true;
                 }
                 return super.performAccessibilityAction(host, action, args);
@@ -422,6 +454,11 @@ public final class ScreenViewerActivity extends Activity {
                 keyboardInputView.hideKeyboard();
             }
         });
+        codeKeysBar.setOnAnyKeyTappedListener(() -> {
+            if (keyboardInputView != null) {
+                keyboardInputView.cancelPendingQueueWithoutReleasingModifiers();
+            }
+        });
         codeKeysBar.setOnNonModifierKeySentListener(() -> {
             if (keyboardInputView != null) {
                 keyboardInputView.resetComposingAndRestartInput();
@@ -513,6 +550,12 @@ public final class ScreenViewerActivity extends Activity {
         session.setTouchMode(initialMode);
         updateTouchModeButton(initialMode);
         surfaceView.setOnViewportChangeListener(this::onViewportChanged);
+        surfaceView.setOnRemotePointerActionListener(() -> {
+            if (keyboardInputView != null) {
+                keyboardInputView.cancelPendingQueue();
+                keyboardInputView.resetComposingAndRestartInput();
+            }
+        });
         registerBackHandler();
         cameraCapturer = new MobileCameraCapturer(this);
         updateAllMediaControls();
@@ -580,6 +623,9 @@ public final class ScreenViewerActivity extends Activity {
         if (cameraCapturer != null) {
             cameraCapturer.stop();
         }
+        if (keyboardInputView != null) {
+            keyboardInputView.cancelPendingQueue();
+        }
         if (codeKeysBar != null) {
             codeKeysBar.releaseAllModifiers();
         }
@@ -599,6 +645,7 @@ public final class ScreenViewerActivity extends Activity {
     @Override
     protected void onDestroy() {
         started = false;
+        startGeneration++;
         permissionGeneration++;
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
@@ -614,6 +661,9 @@ public final class ScreenViewerActivity extends Activity {
         }
         if (cameraCapturer != null) {
             cameraCapturer.release();
+        }
+        if (keyboardInputView != null) {
+            keyboardInputView.cancelPendingQueue();
         }
         if (codeKeysBar != null) {
             codeKeysBar.releaseAllModifiers();
@@ -660,14 +710,38 @@ public final class ScreenViewerActivity extends Activity {
         }
     }
 
+    private static boolean isLocalSystemKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_BACK:
+            case KeyEvent.KEYCODE_HOME:
+            case KeyEvent.KEYCODE_APP_SWITCH:
+            case KeyEvent.KEYCODE_POWER:
+            case KeyEvent.KEYCODE_VOLUME_UP:
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         // Virtual IME key events are intercepted directly inside RemoteKeyboardInputView's
         // InputConnection before reaching Activity.dispatchKeyEvent, so physical keyboards and
         // injected key events (e.g. adb shell input) both flow cleanly to surfaceView.
+        if (event != null
+                && event.getAction() == KeyEvent.ACTION_DOWN
+                && !isLocalSystemKey(event.getKeyCode())
+                && keyboardInputView != null
+                && keyboardInputView.hasPendingQueue()) {
+            keyboardInputView.cancelPendingQueue();
+        }
         if (event != null && surfaceView.handleKeyEvent(event)) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !KeyEvent.isModifierKey(event.getKeyCode())) {
-                if (codeKeysBar != null) {
+            if (!KeyEvent.isModifierKey(event.getKeyCode())) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && keyboardInputView != null) {
+                    keyboardInputView.resetComposing();
+                } else if (event.getAction() == KeyEvent.ACTION_UP && codeKeysBar != null) {
                     codeKeysBar.releaseAllModifiers();
                 }
             }
@@ -677,6 +751,7 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void startSession() {
+        final long expectedStartGen = ++startGeneration;
         Intent in = getIntent();
         String daemon = in.getStringExtra(MainActivity.EXTRA_TARGET_DAEMON);
         String seat = in.getStringExtra(MainActivity.EXTRA_TARGET_SEAT);
@@ -709,10 +784,12 @@ public final class ScreenViewerActivity extends Activity {
         }, (startedSession, error) -> {
             if (error != null) {
                 prepared.cancel();
-                setStatus("● " + SomewhereRemote.describe(error), RED_TEXT);
+                if (expectedStartGen == startGeneration && !isFinishing() && !isDestroyed()) {
+                    setStatus("● " + SomewhereRemote.describe(error), RED_TEXT);
+                }
                 return;
             }
-            if (isFinishing() || isDestroyed()) {
+            if (expectedStartGen != startGeneration || isFinishing() || isDestroyed()) {
                 prepared.cancel();
                 stopRemote(startedSession.sessionId);
                 return;
@@ -778,6 +855,7 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void lockdown(String expectedDaemon) {
+        startGeneration++;
         permissionGeneration++;
         pendingMicPermGen = -1;
         pendingCamPermGen = -1;
@@ -789,6 +867,9 @@ public final class ScreenViewerActivity extends Activity {
         }
         if (cameraCapturer != null) {
             cameraCapturer.stop();
+        }
+        if (keyboardInputView != null) {
+            keyboardInputView.cancelPendingQueue();
         }
         if (codeKeysBar != null) {
             codeKeysBar.releaseAllModifiers();
@@ -826,6 +907,9 @@ public final class ScreenViewerActivity extends Activity {
 
     private void sampleStats() {
         updateAllMediaControls();
+        if (!statsVisible || session == null) {
+            return;
+        }
         try {
             JSONObject stats = new JSONObject(session.getStatsJson());
             metrics.setText(String.format(Locale.ROOT, "%.0f fps · %.2f Mbps · %.1f ms RTT",
@@ -1093,6 +1177,7 @@ public final class ScreenViewerActivity extends Activity {
 
     private void onImeVisibilityChanged(boolean visible) {
         if (!visible && keyboardInputView != null) {
+            keyboardInputView.cancelPendingQueue();
             keyboardInputView.resetComposing();
         }
         if (typeButton != null) {
@@ -1252,7 +1337,11 @@ public final class ScreenViewerActivity extends Activity {
             return;
         }
         main.removeCallbacks(dismissZoomBadge);
-        zoomBadgePill.setText(zoomed ? String.format(Locale.ROOT, "%.1f×", zoom) : "Fit");
+        String label = zoomed ? String.format(Locale.ROOT, "%.1f×", zoom) : "Fit";
+        if (!label.equals(lastZoomBadgeLabel)) {
+            lastZoomBadgeLabel = label;
+            zoomBadgePill.setText(label);
+        }
         zoomBadgePill.setVisibility(View.VISIBLE);
         if (!keepOpen) {
             main.postDelayed(dismissZoomBadge, ZOOM_BADGE_MS);

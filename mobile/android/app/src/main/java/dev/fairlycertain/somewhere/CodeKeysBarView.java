@@ -169,6 +169,7 @@ final class CodeKeysBarView extends LinearLayout {
     private final Map<Integer, Button> modifierButtons = new LinkedHashMap<>();
     private final Map<Integer, String> modifierNames = new LinkedHashMap<>();
     private Runnable accessoryDoneListener;
+    private Runnable anyKeyTappedListener;
     private Runnable nonModifierKeySentListener;
     private boolean compactMode = false;
     private boolean accessoryMode = false;
@@ -215,6 +216,10 @@ final class CodeKeysBarView extends LinearLayout {
         if (accessoryMode) {
             rebuildRows(getContext());
         }
+    }
+
+    void setOnAnyKeyTappedListener(Runnable listener) {
+        this.anyKeyTappedListener = listener;
     }
 
     void setOnNonModifierKeySentListener(Runnable listener) {
@@ -335,6 +340,9 @@ final class CodeKeysBarView extends LinearLayout {
     }
 
     private void onKeyTapped(KeySpec spec) {
+        if (anyKeyTappedListener != null) {
+            anyKeyTappedListener.run();
+        }
         if (spec.modifier) {
             boolean nowLatched = !Boolean.TRUE.equals(latched.get(spec.hid));
             latched.put(spec.hid, nowLatched);

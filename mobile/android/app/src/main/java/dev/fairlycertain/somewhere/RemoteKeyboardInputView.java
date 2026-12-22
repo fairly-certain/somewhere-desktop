@@ -1,6 +1,8 @@
 package dev.fairlycertain.somewhere;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.View;
@@ -25,15 +27,88 @@ final class RemoteKeyboardInputView extends View {
     }
 
     private final Bridge bridge;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SoftKeyboardMapper.ComposingBuffer composing = new SoftKeyboardMapper.ComposingBuffer();
+    private final SoftKeyboardMapper.StrokeQueue strokeQueue;
+    private boolean drainScheduled = false;
+
+    private final Runnable drainRunnable = new Runnable() {
+        @Override
+        public void run() {
+            drainScheduled = false;
+            if (!isAttachedToWindow()) {
+                cancelPendingQueue();
+                return;
+            }
+            strokeQueue.drainChunk(SoftKeyboardMapper.BULK_CHUNK_SIZE, bridge::emitHid);
+            if (!strokeQueue.isEmpty()) {
+                scheduleDrain();
+            }
+        }
+    };
 
     RemoteKeyboardInputView(Context context, Bridge bridge) {
         super(context);
         this.bridge = bridge;
+        this.strokeQueue = new SoftKeyboardMapper.StrokeQueue(this::scheduleDrain);
         setAlpha(0f);
         setFocusable(true);
         setFocusableInTouchMode(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+    }
+
+    private void scheduleDrain() {
+        if (drainScheduled) {
+            return;
+        }
+        drainScheduled = true;
+        mainHandler.postDelayed(drainRunnable, SoftKeyboardMapper.BULK_TICK_MS);
+    }
+
+    boolean hasPendingQueue() {
+        return !strokeQueue.isEmpty();
+    }
+
+    void cancelPendingQueue() {
+        boolean hadPending = !strokeQueue.isEmpty();
+        drainScheduled = false;
+        mainHandler.removeCallbacks(drainRunnable);
+        strokeQueue.cancel(bridge::consumeLatchedModifiers);
+        if (hadPending) {
+            composing.reset();
+        }
+    }
+
+    void cancelPendingQueueWithoutReleasingModifiers() {
+        boolean hadPending = !strokeQueue.isEmpty();
+        drainScheduled = false;
+        mainHandler.removeCallbacks(drainRunnable);
+        strokeQueue.cancel(null);
+        if (hadPending) {
+            // Unsent queued composing characters were discarded; reset composing and inform the
+            // IME so a subsequent clear/commit never backspaces through pre-existing remote text.
+            composing.reset();
+            if (hasFocus()) {
+                InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
+                if (imm != null) {
+                    imm.restartInput(this);
+                }
+            }
+        }
+    }
+
+    private void cancelPendingQueueForFallback() {
+        drainScheduled = false;
+        mainHandler.removeCallbacks(drainRunnable);
+        // Do not call imm.restartInput() during ACTION_DOWN fallback so ACTION_UP still arrives.
+        strokeQueue.cancel(null);
+        composing.reset();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        cancelPendingQueue();
+        super.onDetachedFromWindow();
     }
 
     void showKeyboard() {
@@ -47,6 +122,7 @@ final class RemoteKeyboardInputView extends View {
     }
 
     void hideKeyboard() {
+        cancelPendingQueue();
         composing.reset();
         InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
         if (imm != null) {
@@ -64,6 +140,9 @@ final class RemoteKeyboardInputView extends View {
      * modifier shortcut moved the remote caret/state.
      */
     void resetComposingAndRestartInput() {
+        if (!strokeQueue.isEmpty()) {
+            cancelPendingQueue();
+        }
         composing.reset();
         if (hasFocus()) {
             InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
@@ -106,7 +185,8 @@ final class RemoteKeyboardInputView extends View {
                     bridge.hasNonShiftModifierLatched(),
                     bridge::emitHid,
                     bridge::consumeLatchedModifiers,
-                    bridge::releaseNonShiftModifiers);
+                    bridge::releaseNonShiftModifiers,
+                    strokeQueue);
             if (shortcutFired) {
                 resetComposingAndRestartInput();
             }
@@ -121,7 +201,8 @@ final class RemoteKeyboardInputView extends View {
                     bridge.hasNonShiftModifierLatched(),
                     bridge::emitHid,
                     bridge::consumeLatchedModifiers,
-                    bridge::releaseNonShiftModifiers);
+                    bridge::releaseNonShiftModifiers,
+                    strokeQueue);
             if (shortcutFired) {
                 resetComposingAndRestartInput();
             }
@@ -141,16 +222,20 @@ final class RemoteKeyboardInputView extends View {
 
         @Override
         public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            boolean wasQueued = !strokeQueue.isEmpty();
+            if (wasQueued && (beforeLength > 0 || afterLength > 0)) {
+                bridge.consumeLatchedModifiers();
+            }
             boolean didDelete = false;
             if (beforeLength > 0) {
-                composing.deleteBefore(beforeLength, bridge::emitHid);
+                composing.deleteBefore(beforeLength, bridge::emitHid, strokeQueue);
                 didDelete = true;
             }
             if (afterLength > 0) {
-                composing.deleteAfter(afterLength, bridge::emitHid);
+                composing.deleteAfter(afterLength, bridge::emitHid, strokeQueue);
                 didDelete = true;
             }
-            if (didDelete) {
+            if (didDelete && !wasQueued) {
                 bridge.consumeLatchedModifiers();
             }
             return true;
@@ -158,16 +243,20 @@ final class RemoteKeyboardInputView extends View {
 
         @Override
         public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+            boolean wasQueued = !strokeQueue.isEmpty();
+            if (wasQueued && (beforeLength > 0 || afterLength > 0)) {
+                bridge.consumeLatchedModifiers();
+            }
             boolean didDelete = false;
             if (beforeLength > 0) {
-                composing.deleteBeforeCodePoints(beforeLength, bridge::emitHid);
+                composing.deleteBeforeCodePoints(beforeLength, bridge::emitHid, strokeQueue);
                 didDelete = true;
             }
             if (afterLength > 0) {
-                composing.deleteAfter(afterLength, bridge::emitHid);
+                composing.deleteAfter(afterLength, bridge::emitHid, strokeQueue);
                 didDelete = true;
             }
-            if (didDelete) {
+            if (didDelete && !wasQueued) {
                 bridge.consumeLatchedModifiers();
             }
             return true;
@@ -176,6 +265,12 @@ final class RemoteKeyboardInputView extends View {
         @Override
         public boolean performEditorAction(int editorAction) {
             composing.finishComposing();
+            if (!strokeQueue.isEmpty()) {
+                bridge.consumeLatchedModifiers();
+                strokeQueue.enqueueStroke(
+                        new SoftKeyboardMapper.HidStroke(SoftKeyboardMapper.HID_ENTER, false));
+                return true;
+            }
             bridge.emitHid(SoftKeyboardMapper.HID_ENTER, true);
             bridge.emitHid(SoftKeyboardMapper.HID_ENTER, false);
             bridge.consumeLatchedModifiers();
@@ -235,6 +330,16 @@ final class RemoteKeyboardInputView extends View {
                         @Override
                         public boolean fallbackKeyEvent() {
                             return bridge.fallbackKeyEvent(event);
+                        }
+
+                        @Override
+                        public SoftKeyboardMapper.StrokeQueue strokeQueue() {
+                            return strokeQueue;
+                        }
+
+                        @Override
+                        public void onFallbackKeyCancelQueue() {
+                            cancelPendingQueueForFallback();
                         }
                     });
         }
