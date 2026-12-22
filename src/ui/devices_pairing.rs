@@ -38,6 +38,8 @@ fn redeem_pairing(s: &mut AppState) {
             DeviceGrant {
                 grant_id: None,
                 controller_id: uri.daemon.clone(),
+                principal_kind: DeviceGrant::default_principal_kind(&uri.daemon),
+                principal_spki_b64: None,
                 label: "preview".into(),
                 status: GrantStatus::Interactive,
                 lease_expires_at_unix_s: None,

@@ -4,6 +4,7 @@ use plugged_in_protocol::{Edge, SeatDescriptor, SeatSourceStatus};
 use serde_json::Value;
 
 use crate::plugged_in::{PeerNetworkPath, PeerRemediationHint, parse_edge_str};
+use crate::seat_custody::KnownPeerController;
 
 /// Decodes `remediation_hints` (structured objects, or bare strings from older fakes),
 /// sorted by ascending priority.
@@ -136,6 +137,7 @@ pub(crate) struct DecodedPeerRow {
     pub(crate) form_factor: String,
     pub(crate) error: Option<String>,
     pub(crate) status: DecodedPeerStatus,
+    pub(crate) known_controllers: Vec<KnownPeerController>,
 }
 
 /// Pre-decoded `GET /v1/devices/seats` snapshot (parsed off the UI thread).
@@ -216,6 +218,15 @@ pub(crate) fn decode_daemon_seats_json(raw: &str) -> Result<DecodedDaemonSeats, 
                             .and_then(Value::as_str)
                             .unwrap_or("left"),
                     );
+                    let known_controllers = row
+                        .get("known_controllers")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(KnownPeerController::from_row)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     Some(DecodedPeerRow {
                         daemon: daemon.to_owned(),
                         display_name,
@@ -232,6 +243,7 @@ pub(crate) fn decode_daemon_seats_json(raw: &str) -> Result<DecodedDaemonSeats, 
                             .to_owned(),
                         error: row.get("error").and_then(Value::as_str).map(str::to_owned),
                         status: DecodedPeerStatus::from_row(daemon.to_owned(), row),
+                        known_controllers,
                     })
                 })
                 .collect()

@@ -51,8 +51,8 @@ macos-fast-udp = [
 ]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c21710a4f0daa5e150b76e3d015c2bf4565831f8" }
-sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c21710a4f0daa5e150b76e3d015c2bf4565831f8" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "e5ce20529873938cc9e51d309f9209b5b20f3cc7" }
+sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "e5ce20529873938cc9e51d309f9209b5b20f3cc7" }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "40cca67ec20aa1e1e6f2b10afafe892b5d59a6f9", default-features = false }
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "40cca67ec20aa1e1e6f2b10afafe892b5d59a6f9" }
 plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "40cca67ec20aa1e1e6f2b10afafe892b5d59a6f9", optional = true }
@@ -79,7 +79,7 @@ ed25519-dalek = { version = "3", default-features = false }
 rustix = { version = "1", features = ["event", "pipe"] }
 
 [dev-dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c21710a4f0daa5e150b76e3d015c2bf4565831f8", features = ["fake-daemon"] }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "e5ce20529873938cc9e51d309f9209b5b20f3cc7", features = ["fake-daemon"] }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "40cca67ec20aa1e1e6f2b10afafe892b5d59a6f9", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 

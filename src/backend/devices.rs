@@ -183,6 +183,10 @@ impl DeviceWorker {
         self.refresh.request(core);
     }
 
+    pub(super) fn refresh_after_action(&self, core: Arc<Core>) {
+        self.refresh.after_action(core);
+    }
+
     pub(super) fn enqueue_share(&self, core: Arc<Core>, peer: String, edge: String) {
         if self
             .tx

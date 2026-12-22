@@ -25,6 +25,13 @@ use sw_client_core::seat_auth::parse_seat_pair_uri;
 
 use crate::plugged_in::FederatedDevicePeer;
 
+#[path = "seat_custody_federated.rs"]
+mod federated;
+pub(crate) use federated::{
+    KnownPeerController, PendingAccessRequest, access_request_submit_json,
+    dismiss_access_request_json, grant_device_request_json,
+};
+
 /// Key for the inline copy button next to a minted pairing link.
 pub(crate) const PAIRING_COPY_MINTED_KEY: &str = "devices-pairing-copy-minted";
 
@@ -247,6 +254,7 @@ impl LeaseScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GrantStatus {
     Unattended(LeaseScope),
+    UnattendedViewOnly(LeaseScope),
     Interactive,
     ViewOnly,
     Revoked,
@@ -254,10 +262,25 @@ pub(crate) enum GrantStatus {
 
 impl GrantStatus {
     #[must_use]
+    pub(crate) const fn unattended_scope(self) -> Option<LeaseScope> {
+        match self {
+            Self::Unattended(scope) | Self::UnattendedViewOnly(scope) => Some(scope),
+            Self::Interactive | Self::ViewOnly | Self::Revoked => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_unattended(self) -> bool {
+        self.unattended_scope().is_some()
+    }
+
+    #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Unattended(LeaseScope::Personal) => "Unattended · 90 days",
             Self::Unattended(LeaseScope::Org) => "Unattended · 30 days",
+            Self::UnattendedViewOnly(LeaseScope::Personal) => "View only · 90 days",
+            Self::UnattendedViewOnly(LeaseScope::Org) => "View only · 30 days",
             Self::Interactive => "Can control",
             Self::ViewOnly => "View only",
             Self::Revoked => "Revoked",
@@ -271,6 +294,8 @@ pub(crate) struct DeviceGrant {
     /// `sgr_…` on the host, `None` for a grant this desktop only knows locally.
     pub(crate) grant_id: Option<String>,
     pub(crate) controller_id: String,
+    pub(crate) principal_kind: String,
+    pub(crate) principal_spki_b64: Option<String>,
     pub(crate) label: String,
     pub(crate) status: GrantStatus,
     pub(crate) lease_expires_at_unix_s: Option<u64>,
@@ -278,10 +303,21 @@ pub(crate) struct DeviceGrant {
 
 impl DeviceGrant {
     #[must_use]
+    pub(crate) fn default_principal_kind(controller_id: &str) -> String {
+        if controller_id.starts_with("p256:") {
+            "device".to_owned()
+        } else {
+            "daemon".to_owned()
+        }
+    }
+
+    #[must_use]
     pub(crate) fn unattended(controller_id: &str, scope: LeaseScope, now_unix_s: u64) -> Self {
         let mut g = Self {
             grant_id: None,
             controller_id: controller_id.to_owned(),
+            principal_kind: Self::default_principal_kind(controller_id),
+            principal_spki_b64: None,
             label: String::new(),
             status: GrantStatus::Unattended(scope),
             lease_expires_at_unix_s: None,
@@ -292,7 +328,7 @@ impl DeviceGrant {
 
     /// Slide an unattended lease forward to `now + window`. No-op for other grants.
     pub(crate) fn renew(&mut self, now_unix_s: u64) {
-        if let GrantStatus::Unattended(scope) = self.status {
+        if let Some(scope) = self.status.unattended_scope() {
             self.lease_expires_at_unix_s =
                 Some(now_unix_s.saturating_add(scope.window_days() * SECONDS_PER_DAY));
         }
@@ -315,7 +351,12 @@ impl DeviceGrant {
         let status = if !active || unix("revoked_at_unix_s").is_some() {
             GrantStatus::Revoked
         } else if str_of("presence") == "standing_unattended" {
-            GrantStatus::Unattended(LeaseScope::from_context(str_of("context_kind")))
+            let scope = LeaseScope::from_context(str_of("context_kind"));
+            if input {
+                GrantStatus::Unattended(scope)
+            } else {
+                GrantStatus::UnattendedViewOnly(scope)
+            }
         } else if input {
             GrantStatus::Interactive
         } else {
@@ -324,18 +365,34 @@ impl DeviceGrant {
         let hard = unix("hard_expires_at_unix_s");
         let lease_expires_at_unix_s = match status {
             GrantStatus::Revoked => None,
-            GrantStatus::Unattended(_) => match (unix("lease_expires_at_unix_s"), hard) {
-                (Some(lease), Some(hard)) => Some(lease.min(hard)),
-                (lease, hard) => lease.or(hard),
-            },
+            GrantStatus::Unattended(_) | GrantStatus::UnattendedViewOnly(_) => {
+                match (unix("lease_expires_at_unix_s"), hard) {
+                    (Some(lease), Some(hard)) => Some(lease.min(hard)),
+                    (lease, hard) => lease.or(hard),
+                }
+            }
             GrantStatus::Interactive | GrantStatus::ViewOnly => hard,
         };
+        let principal_kind = row
+            .get("principal_kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| Self::default_principal_kind(&principal), str::to_owned);
+        let principal_spki_b64 = row
+            .get("principal_spki_b64")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let grant = Self {
             grant_id: row
                 .get("grant_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             controller_id: principal.clone(),
+            principal_kind,
+            principal_spki_b64,
             label: str_of("label").to_owned(),
             status,
             lease_expires_at_unix_s,
@@ -488,6 +545,7 @@ pub(crate) struct LockdownState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecodedSeatList {
     pub(crate) grants: BTreeMap<String, DeviceGrant>,
+    pub(crate) pending_access_requests: Vec<PendingAccessRequest>,
     pub(crate) locked: Option<bool>,
 }
 
@@ -506,11 +564,24 @@ pub(crate) fn decode_seat_list_json(raw: &str) -> Result<DecodedSeatList, String
             }
         }
     }
+    let pending_access_requests = v
+        .get("pending_access_requests")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(PendingAccessRequest::from_row)
+                .collect()
+        })
+        .unwrap_or_default();
     let locked = v
         .get("locked")
         .or_else(|| v.get("locked_down"))
         .and_then(Value::as_bool);
-    Ok(DecodedSeatList { grants, locked })
+    Ok(DecodedSeatList {
+        grants,
+        pending_access_requests,
+        locked,
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -518,6 +589,8 @@ pub(crate) struct SeatCustodyState {
     pub(crate) source_mode: SourceMode,
     /// Grants keyed by principal (`p256:…` controller key ID or peer daemon ID).
     pub(crate) grants: BTreeMap<String, DeviceGrant>,
+    /// Pending access requests sent by federated peers awaiting local approval.
+    pub(crate) pending_access_requests: Vec<PendingAccessRequest>,
     pub(crate) pairing: PairingModal,
     pub(crate) lockdown: LockdownState,
 }
@@ -563,6 +636,7 @@ impl SeatCustodyState {
     }
 
     /// Fold a `GET /v1/devices/seat/list` answer: the host's grants and lockdown flag.
+    #[cfg(test)]
     pub(crate) fn apply_seat_list_json(&mut self, raw: &str) -> Result<(), String> {
         let decoded = decode_seat_list_json(raw)?;
         let _ = self.apply_seat_list_decoded(decoded);
@@ -570,11 +644,16 @@ impl SeatCustodyState {
     }
 
     /// Applies pre-decoded `GET /v1/devices/seat/list` state and returns `true` only when
-    /// grants or lockdown state actually changed.
+    /// grants, pending access requests, or lockdown state actually changed.
     pub(crate) fn apply_seat_list_decoded(&mut self, decoded: DecodedSeatList) -> bool {
-        let mut changed = self.grants != decoded.grants;
-        if changed {
+        let mut changed = false;
+        if self.grants != decoded.grants {
             self.grants = decoded.grants;
+            changed = true;
+        }
+        if self.pending_access_requests != decoded.pending_access_requests {
+            self.pending_access_requests = decoded.pending_access_requests;
+            changed = true;
         }
         if !self.lockdown.busy
             && let Some(locked) = decoded.locked
@@ -653,6 +732,7 @@ mod tests {
             network_path: PeerNetworkPath::DirectLan,
             remediation_hints: Vec::new(),
             sources: Vec::new(),
+            known_controllers: Vec::new(),
         }
     }
 
@@ -929,5 +1009,220 @@ mod tests {
         assert!(minted.uri.starts_with("sw://pair?daemon=dmn_x"));
         assert_eq!(minted.expires_at_unix_s, 600);
         assert!(MintedPair::from_answer(r#"{"pair_uri":"sw://pair?host=x"}"#).is_err());
+    }
+
+    #[test]
+    fn seat_list_decodes_pending_access_requests_principal_kind_and_spki() {
+        let raw = json!({
+            "locked": false,
+            "grants": [
+                {
+                    "grant_id": "sgr_dev",
+                    "principal_kind": "device",
+                    "principal_id": "p256:0123456789abcdef",
+                    "principal_spki_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest",
+                    "label": "iPhone 17",
+                    "presence": "standing_unattended",
+                    "context_kind": "personal",
+                    "capabilities": { "view": true, "input": true },
+                    "active": true,
+                    "lease_expires_at_unix_s": 5_000
+                },
+                {
+                    "grant_id": "sgr_legacy_dev",
+                    "principal_id": "p256:fedcba9876543210",
+                    "label": "Old Daemon Device",
+                    "presence": "ask_authority",
+                    "capabilities": { "view": true, "input": false },
+                    "active": true
+                },
+                {
+                    "grant_id": "sgr_legacy_daemon",
+                    "principal_id": "dmn_peer_1",
+                    "presence": "ephemeral",
+                    "capabilities": { "view": true, "input": true },
+                    "active": true
+                }
+            ],
+            "pending_access_requests": [
+                {
+                    "controller_key_id": "p256:aaaaaaaaaaaaaaaa",
+                    "controller_spki_b64": "SPKI_REQ_1",
+                    "label": "iPad Pro",
+                    "requested_by_daemon": "dmn_mac",
+                    "requested_by_label": "MacBook",
+                    "requested_at_unix_s": 1_000,
+                    "expires_at_unix_s": 87_400
+                },
+                {
+                    "controller_key_id": "",
+                    "controller_spki_b64": "BAD"
+                }
+            ]
+        })
+        .to_string();
+
+        let decoded = decode_seat_list_json(&raw).expect("decodes");
+        assert_eq!(decoded.grants.len(), 3);
+        let dev = decoded.grants.get("p256:0123456789abcdef").expect("dev");
+        assert_eq!(dev.principal_kind, "device");
+        assert_eq!(
+            dev.principal_spki_b64.as_deref(),
+            Some("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest")
+        );
+        let legacy_dev = decoded
+            .grants
+            .get("p256:fedcba9876543210")
+            .expect("legacy dev");
+        assert_eq!(legacy_dev.principal_kind, "device");
+        assert_eq!(legacy_dev.principal_spki_b64, None);
+        let legacy_daemon = decoded.grants.get("dmn_peer_1").expect("legacy daemon");
+        assert_eq!(legacy_daemon.principal_kind, "daemon");
+
+        assert_eq!(decoded.pending_access_requests.len(), 1);
+        let req = &decoded.pending_access_requests[0];
+        assert_eq!(req.controller_key_id, "p256:aaaaaaaaaaaaaaaa");
+        assert_eq!(req.controller_spki_b64, "SPKI_REQ_1");
+        assert_eq!(req.label, "iPad Pro");
+        assert_eq!(req.requested_by_daemon, "dmn_mac");
+        assert_eq!(req.requested_by_label, "MacBook");
+        assert_eq!(req.requested_at_unix_s, 1_000);
+        assert_eq!(req.expires_at_unix_s, 87_400);
+
+        let mut custody = SeatCustodyState::default();
+        assert!(custody.apply_seat_list_decoded(decoded.clone()));
+        assert!(
+            !custody.apply_seat_list_decoded(decoded.clone()),
+            "identical poll must report false"
+        );
+        let mut without_req = decoded;
+        without_req.pending_access_requests.clear();
+        assert!(
+            custody.apply_seat_list_decoded(without_req),
+            "removing a pending request must report true"
+        );
+    }
+
+    #[test]
+    fn federated_request_json_builders_match_wire_contract() {
+        let grant: Value = serde_json::from_str(&grant_device_request_json(
+            "p256:11223344",
+            "SPKI_B64",
+            "My Phone",
+            "interactive",
+        ))
+        .expect("grant json");
+        assert_eq!(grant["principal_kind"], "device");
+        assert_eq!(grant["principal_id"], "p256:11223344");
+        assert_eq!(grant["principal_spki_b64"], "SPKI_B64");
+        assert_eq!(grant["label"], "My Phone");
+        assert_eq!(grant["target_seat"], "host");
+        assert_eq!(grant["caps_preset"], "interactive");
+        assert_eq!(grant["presence"], "standing_unattended");
+        assert_eq!(grant["context_kind"], "personal");
+
+        let req: Value =
+            serde_json::from_str(&access_request_submit_json("dmn_peer", "p256:11223344"))
+                .expect("access request json");
+        assert_eq!(req["peer"], "dmn_peer");
+        assert_eq!(req["controller_key_id"], "p256:11223344");
+
+        let dismiss: Value = serde_json::from_str(&dismiss_access_request_json("p256:11223344"))
+            .expect("dismiss json");
+        assert_eq!(dismiss["controller_key_id"], "p256:11223344");
+    }
+
+    #[test]
+    fn standing_unattended_view_only_preserves_capability_and_sliding_lease() {
+        let day = SECONDS_PER_DAY;
+        let raw = json!({
+            "locked": false,
+            "grants": [
+                {
+                    "grant_id": "sgr_view_personal",
+                    "principal_kind": "device",
+                    "principal_id": "p256:viewpersonal",
+                    "label": "Travel iPad",
+                    "presence": "standing_unattended",
+                    "context_kind": "personal",
+                    "capabilities": { "view": true, "input": false },
+                    "active": true,
+                    "lease_expires_at_unix_s": 5_000
+                },
+                {
+                    "grant_id": "sgr_view_org",
+                    "principal_kind": "device",
+                    "principal_id": "p256:vieworg",
+                    "label": "Audit Tablet",
+                    "presence": "standing_unattended",
+                    "context_kind": "org",
+                    "capabilities": { "view": true, "input": false },
+                    "active": true,
+                    "lease_expires_at_unix_s": 4_000,
+                    "hard_expires_at_unix_s": 3_500
+                },
+                {
+                    "grant_id": "sgr_ctrl_personal",
+                    "principal_kind": "device",
+                    "principal_id": "p256:ctrlpersonal",
+                    "label": "My Phone",
+                    "presence": "standing_unattended",
+                    "context_kind": "personal",
+                    "capabilities": { "view": true, "input": true },
+                    "active": true,
+                    "lease_expires_at_unix_s": 6_000
+                }
+            ]
+        })
+        .to_string();
+
+        let decoded = decode_seat_list_json(&raw).expect("decodes");
+
+        let mut personal_view = decoded
+            .grants
+            .get("p256:viewpersonal")
+            .expect("personal view")
+            .clone();
+        assert_eq!(
+            personal_view.status,
+            GrantStatus::UnattendedViewOnly(LeaseScope::Personal)
+        );
+        assert_eq!(personal_view.status.label(), "View only · 90 days");
+        assert!(personal_view.status.is_unattended());
+        assert_eq!(personal_view.lease_expires_at_unix_s, Some(5_000));
+        personal_view.renew(NOW);
+        assert_eq!(
+            personal_view.lease_expires_at_unix_s,
+            Some(NOW + PERSONAL_LEASE_DAYS * day)
+        );
+
+        let mut org_view = decoded
+            .grants
+            .get("p256:vieworg")
+            .expect("org view")
+            .clone();
+        assert_eq!(
+            org_view.status,
+            GrantStatus::UnattendedViewOnly(LeaseScope::Org)
+        );
+        assert_eq!(org_view.status.label(), "View only · 30 days");
+        assert!(org_view.status.is_unattended());
+        assert_eq!(org_view.lease_expires_at_unix_s, Some(3_500));
+        org_view.renew(NOW);
+        assert_eq!(
+            org_view.lease_expires_at_unix_s,
+            Some(NOW + ORG_LEASE_DAYS * day)
+        );
+
+        let personal_ctrl = decoded
+            .grants
+            .get("p256:ctrlpersonal")
+            .expect("personal ctrl");
+        assert_eq!(
+            personal_ctrl.status,
+            GrantStatus::Unattended(LeaseScope::Personal)
+        );
+        assert_eq!(personal_ctrl.status.label(), "Unattended · 90 days");
+        assert_eq!(personal_ctrl.lease_expires_at_unix_s, Some(6_000));
     }
 }

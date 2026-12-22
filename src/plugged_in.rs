@@ -17,7 +17,7 @@ pub(crate) use crate::plugged_in_decode::{
     decode_daemon_status_json,
 };
 use crate::screen_viewer::ScreenViewerState;
-use crate::seat_custody::SeatCustodyState;
+use crate::seat_custody::{KnownPeerController, SeatCustodyState};
 
 /// Canonical six-state route to a peer, as `swd` projects it on `GET /v1/devices/status`
 /// (`network_path: { kind, region? }`) and `sw devices status -o json` prints it.
@@ -129,6 +129,8 @@ pub(crate) struct FederatedDevicePeer {
     /// Per-source readiness (`display` / `virtual`) from the peer's `SeatDescriptor.sources`;
     /// empty for a daemon that does not report it.
     pub(crate) sources: Vec<SeatSourceStatus>,
+    /// Paired hardware controllers currently active on this federated peer.
+    pub(crate) known_controllers: Vec<KnownPeerController>,
 }
 
 impl FederatedDevicePeer {
@@ -594,6 +596,7 @@ impl DevicesState {
                     network_path,
                     remediation_hints,
                     sources: Vec::new(),
+                    known_controllers: row.known_controllers,
                 };
                 peer.apply_decoded_status(row.status);
                 if let std::collections::btree_map::Entry::Vacant(e) =
@@ -955,5 +958,81 @@ mod tests {
         assert!(st.peer_hints_expanded("p1"));
         st.toggle_peer_hints("p1");
         assert!(!st.peer_hints_expanded("p1"));
+    }
+
+    #[test]
+    fn daemon_seats_decodes_known_controllers_and_poll_detects_changes() {
+        let seats_v1 = serde_json::json!({
+            "local": { "agent_running": false },
+            "peers": [{
+                "daemon": "dmn_mac",
+                "display_name": "macbook",
+                "reachable": true,
+                "known_controllers": [
+                    {
+                        "controller_key_id": "p256:1111222233334444",
+                        "controller_spki_b64": "SPKI_1",
+                        "label": "iPhone",
+                        "lease_expires_at_unix_s": 1_900_000_000
+                    },
+                    {
+                        "controller_key_id": "p256:missing_spki"
+                    }
+                ]
+            }]
+        })
+        .to_string();
+        let seats_v2 = serde_json::json!({
+            "local": { "agent_running": false },
+            "peers": [{
+                "daemon": "dmn_mac",
+                "display_name": "macbook",
+                "reachable": true,
+                "known_controllers": [
+                    {
+                        "controller_key_id": "p256:1111222233334444",
+                        "controller_spki_b64": "SPKI_1",
+                        "label": "iPhone",
+                        "lease_expires_at_unix_s": 1_900_000_000
+                    },
+                    {
+                        "controller_key_id": "p256:5555666677778888",
+                        "controller_spki_b64": "SPKI_2",
+                        "label": "iPad",
+                        "lease_expires_at_unix_s": 1_950_000_000
+                    }
+                ]
+            }]
+        })
+        .to_string();
+
+        let mut st = DevicesState::default();
+        let d1 = decode_daemon_seats_json(&seats_v1).expect("v1");
+        assert!(st.apply_daemon_poll_decoded(Ok(d1), None));
+        let p = peer(&st, "dmn_mac");
+        assert_eq!(p.known_controllers.len(), 1);
+        assert_eq!(
+            p.known_controllers[0].controller_key_id,
+            "p256:1111222233334444"
+        );
+        assert_eq!(p.known_controllers[0].controller_spki_b64, "SPKI_1");
+        assert_eq!(p.known_controllers[0].label, "iPhone");
+        assert_eq!(
+            p.known_controllers[0].lease_expires_at_unix_s,
+            Some(1_900_000_000)
+        );
+
+        let d1_again = decode_daemon_seats_json(&seats_v1).expect("v1 again");
+        assert!(
+            !st.apply_daemon_poll_decoded(Ok(d1_again), None),
+            "identical known_controllers poll must report false"
+        );
+
+        let d2 = decode_daemon_seats_json(&seats_v2).expect("v2");
+        assert!(
+            st.apply_daemon_poll_decoded(Ok(d2), None),
+            "updated known_controllers must report true"
+        );
+        assert_eq!(peer(&st, "dmn_mac").known_controllers.len(), 2);
     }
 }

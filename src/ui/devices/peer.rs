@@ -484,6 +484,7 @@ mod tests {
             network_path: PeerNetworkPath::TailscaleDirect,
             remediation_hints: Vec::new(),
             sources: Vec::new(),
+            known_controllers: Vec::new(),
         }
     }
 

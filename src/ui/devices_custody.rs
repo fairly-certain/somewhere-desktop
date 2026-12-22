@@ -9,9 +9,12 @@ use rune_kit::{Button, ButtonVariant};
 use crate::backend::{BackendCommand, SeatCommand};
 use crate::link_hud::LinkRoute;
 use crate::plugged_in::FederatedDevicePeer;
-use crate::seat_custody::{DeviceGrant, GrantStatus, LockdownOutcome, SourceMode};
+use crate::seat_custody::{DeviceGrant, GrantStatus, LockdownOutcome, SourceMode, now_unix_s};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+use crate::ui::devices_custody_federated::{
+    discovered_controllers_section, grant_peer_access_matrix, pending_access_requests_section,
+};
 pub(crate) use crate::ui::devices_pairing::mount_pairing_modal;
 use crate::ui::shared::{card, neutral_badge, status_pill};
 
@@ -53,7 +56,9 @@ fn grant_pill(grant: Option<&DeviceGrant>, p: Paint) -> El {
             status_pill(status.label(), p.success_colors(), p)
         }
         Some(status @ GrantStatus::Interactive) => status_pill(status.label(), p.info_colors(), p),
-        Some(status @ GrantStatus::ViewOnly) => neutral_badge(status.label(), p),
+        Some(status @ (GrantStatus::UnattendedViewOnly(_) | GrantStatus::ViewOnly)) => {
+            neutral_badge(status.label(), p)
+        }
         Some(status @ GrantStatus::Revoked) => status_pill(status.label(), p.danger_colors(), p),
     }
 }
@@ -120,7 +125,7 @@ pub(crate) fn dispatch_lockdown(s: &mut AppState) {
             .custody
             .grants
             .values()
-            .filter(|g| matches!(g.status, GrantStatus::Unattended(_)))
+            .filter(|g| g.status.is_unattended())
             .count();
         if let Some(attempt) = &s.devices.screen_viewer.attempt {
             attempt.cancel();
@@ -172,8 +177,8 @@ fn revoke_grant(s: &mut AppState, grant_id: &str) {
     }
 }
 
-/// One grant held on this host, with its revoke button.
-fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
+/// One grant held on this host, with its revoke button and per-peer access matrix.
+fn host_grant_row(state: &AppState, grant: &DeviceGrant, now_s: u64, p: Paint) -> El {
     let name = if grant.label.is_empty() {
         grant.controller_id.clone()
     } else {
@@ -208,7 +213,16 @@ fn host_grant_row(grant: &DeviceGrant, p: Paint) -> El {
                 .label(label),
         );
     }
-    line
+    if let Some(matrix) = grant_peer_access_matrix(state, grant, now_s, p) {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_xs)
+            .child(line)
+            .child(matrix)
+    } else {
+        line
+    }
 }
 
 /// "Remote control access" card (seat custody): source mode, per-device grants, pairing and
@@ -297,6 +311,7 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
                 .label("End the emergency lockdown on this computer")
         }));
 
+    let now_s = now_unix_s();
     let mut body = card(p)
         .key("devices-seat-custody")
         .child(header)
@@ -306,8 +321,10 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
                 .color(p.muted())
                 .wrap()
                 .w_full(),
-        )
-        ;
+        );
+    if let Some(pending) = pending_access_requests_section(custody, now_s, p) {
+        body = body.child(pending);
+    }
     for peer in &state.devices.federated_peers {
         body = body.child(device_custody_row(state, peer, p));
     }
@@ -337,9 +354,12 @@ pub(crate) fn custody_card(state: &AppState, p: Paint) -> El {
                     .color(p.text()),
             );
         for grant in host_grants {
-            list = list.child(host_grant_row(grant, p));
+            list = list.child(host_grant_row(state, grant, now_s, p));
         }
         body = body.child(list);
+    }
+    if let Some(discovered) = discovered_controllers_section(state, now_s, p) {
+        body = body.child(discovered);
     }
     if let Some(summary) = &custody.lockdown.summary {
         body = body.child(
@@ -466,6 +486,48 @@ mod tests {
         );
         assert_eq!(rt.state.devices.screen_viewer.active, before.active);
         assert!(!rt.state.devices.screen_viewer.connecting);
+    }
+
+    #[test]
+    fn emergency_lockdown_preview_counts_and_revokes_unattended_view_only_grants() {
+        let mut state = AppState::scene_devices_screen();
+        let _prev = state.devices.custody.grants.insert(
+            "p256:viewonlystanding".into(),
+            crate::seat_custody::DeviceGrant {
+                grant_id: Some("sgr_view_standing".into()),
+                controller_id: "p256:viewonlystanding".into(),
+                principal_kind: "device".into(),
+                principal_spki_b64: Some("SPKI_VIEW".into()),
+                label: "Observer Tablet".into(),
+                status: GrantStatus::UnattendedViewOnly(crate::seat_custody::LeaseScope::Personal),
+                lease_expires_at_unix_s: Some(1_900_000_000),
+            },
+        );
+        let mut rt = runtime(state);
+        let tree = rt.a11y_json();
+        assert!(tree.contains("View only · 90 days"), "{tree}");
+
+        click(&mut rt, "devices-seat-lockdown");
+        let summary = rt
+            .state
+            .devices
+            .custody
+            .lockdown
+            .summary
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            summary.contains("Unattended permissions revoked: 3"),
+            "{summary}"
+        );
+        let revoked = rt
+            .state
+            .devices
+            .custody
+            .grant_for("p256:viewonlystanding")
+            .expect("grant present");
+        assert_eq!(revoked.status, GrantStatus::Revoked);
+        assert_eq!(revoked.lease_expires_at_unix_s, None);
     }
 
     #[test]

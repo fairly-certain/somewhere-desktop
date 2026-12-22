@@ -48,6 +48,8 @@ fn fixture_custody() -> SeatCustodyState {
         DeviceGrant {
             grant_id: Some("sgr_studio_view".into()),
             controller_id: "p256:3f9a1c0d7be24e5a".into(),
+            principal_kind: "device".into(),
+            principal_spki_b64: None,
             label: "studio-mac".into(),
             status: GrantStatus::ViewOnly,
             lease_expires_at_unix_s: None,
@@ -175,6 +177,7 @@ impl AppState {
                         token_persisted: false,
                     })
                     .collect(),
+                known_controllers: Vec::new(),
             }],
             selected_edges,
             permissions: PermissionReport {
@@ -323,6 +326,7 @@ impl AppState {
             network_path: PeerNetworkPath::TailscaleDirect,
             remediation_hints: Vec::new(),
             sources: Vec::new(),
+            known_controllers: Vec::new(),
         });
         s.devices.federated_peers.push(FederatedDevicePeer {
             daemon: "01LINUXLAPTOP00000000000000".into(),
@@ -340,6 +344,7 @@ impl AppState {
             network_path: PeerNetworkPath::Idle,
             remediation_hints: Vec::new(),
             sources: Vec::new(),
+            known_controllers: Vec::new(),
         });
         s.devices.log_tail.push(
             "[plugged-in-agent] Zero-copy HEVC NV12 viewer streaming maybe (1920x1080 @ 60fps, Direct LAN)"

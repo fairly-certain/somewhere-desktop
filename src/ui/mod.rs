@@ -3,6 +3,7 @@
 mod decisions;
 mod devices;
 mod devices_custody;
+mod devices_custody_federated;
 mod devices_diagnostics;
 mod devices_pairing;
 mod devices_permissions;

@@ -12,7 +12,9 @@ use sw_client_core::{ControllerKey, Core, SeatPairRedeemRequest, SeatPairUri};
 use crate::backend::devices::DeviceWorker;
 use crate::errors::format_core_error;
 use crate::seat_custody::{
-    LockdownOutcome, MintedPair, now_unix_s, pair_request_json, revoke_request_json,
+    LockdownOutcome, MintedPair, access_request_submit_json, decode_seat_list_json,
+    dismiss_access_request_json, grant_device_request_json, now_unix_s, pair_request_json,
+    revoke_request_json,
 };
 use crate::state::AppState;
 
@@ -29,6 +31,22 @@ pub(crate) enum SeatCommand {
     Redeem { uri: SeatPairUri, label: String },
     /// Revoke one grant on this host (`POST /v1/devices/seat/revoke`).
     Revoke { grant_id: String },
+    /// Grant a paired controller device access on this host (`POST /v1/devices/seat/grant`).
+    GrantDevice {
+        controller_key_id: String,
+        controller_spki_b64: String,
+        label: String,
+        caps_preset: String,
+    },
+    /// Ask a federated peer to record a pending access request (`POST /v1/devices/seat/access-request`).
+    RequestPeerAccess {
+        peer_daemon: String,
+        peer_label: String,
+        controller_key_id: String,
+        label: String,
+    },
+    /// Dismiss a pending local access request (`POST /v1/devices/seat/access-request/dismiss`).
+    DismissAccessRequest { controller_key_id: String },
     /// Send a `STRS` stress directive to the live screen session's host.
     Stress(StressDirective),
     /// Write the live screen session's flight-recorder bundle to disk.
@@ -48,8 +66,58 @@ pub(super) fn handle(
         SeatCommand::Pair { caps_preset } => pair(core.as_deref(), app, &caps_preset),
         SeatCommand::Redeem { uri, label } => {
             pair_redeem(core.as_deref(), app, store_path, &uri, &label);
+            if let Some(core) = core {
+                device_worker.refresh_after_action(core);
+            }
         }
-        SeatCommand::Revoke { grant_id } => revoke(core.as_deref(), app, &grant_id),
+        SeatCommand::Revoke { grant_id } => {
+            revoke(core.as_deref(), app, &grant_id);
+            if let Some(core) = core {
+                device_worker.refresh_after_action(core);
+            }
+        }
+        SeatCommand::GrantDevice {
+            controller_key_id,
+            controller_spki_b64,
+            label,
+            caps_preset,
+        } => {
+            grant_device(
+                core.as_deref(),
+                app,
+                &controller_key_id,
+                &controller_spki_b64,
+                &label,
+                &caps_preset,
+            );
+            if let Some(core) = core {
+                device_worker.refresh_after_action(core);
+            }
+        }
+        SeatCommand::RequestPeerAccess {
+            peer_daemon,
+            peer_label,
+            controller_key_id,
+            label,
+        } => {
+            request_peer_access(
+                core.as_deref(),
+                app,
+                &peer_daemon,
+                &peer_label,
+                &controller_key_id,
+                &label,
+            );
+            if let Some(core) = core {
+                device_worker.refresh_after_action(core);
+            }
+        }
+        SeatCommand::DismissAccessRequest { controller_key_id } => {
+            dismiss_access_request(core.as_deref(), app, &controller_key_id);
+            if let Some(core) = core {
+                device_worker.refresh_after_action(core);
+            }
+        }
         SeatCommand::Stress(directive) => device_worker.enqueue_screen_stress(directive),
         SeatCommand::ExportFlightBundle => device_worker.enqueue_screen_export_flight_bundle(),
     }
@@ -171,16 +239,139 @@ fn revoke(core: Option<&Core>, app: &AppHandle<AppState>, grant_id: &str) {
             .map_err(|e| format_core_error("Couldn't remove device access", &e).0),
         None => Err(NO_DAEMON.to_owned()),
     };
-    let list = core.and_then(|c| c.devices_seat_list_json().ok());
+    let decoded_list = core
+        .and_then(|c| c.devices_seat_list_json().ok())
+        .and_then(|raw| decode_seat_list_json(&raw).ok());
     let grant_id = grant_id.to_owned();
     app.update(move |s, _tx| {
-        if let Some(list) = list {
-            drop(s.devices.custody.apply_seat_list_json(&list));
+        if let Some(list) = decoded_list {
+            let _ = s.devices.custody.apply_seat_list_decoded(list);
         }
         match result {
             Ok(_) => s.set_toast(format!("Revoked {grant_id}")),
             Err(err) => s.set_toast(err),
         }
+    });
+}
+
+fn display_device_label<'a>(label: &'a str, controller_key_id: &'a str) -> &'a str {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        controller_key_id
+    } else {
+        trimmed
+    }
+}
+
+/// Grants a paired hardware controller access on this host (`POST /v1/devices/seat/grant`).
+fn grant_device(
+    core: Option<&Core>,
+    app: &AppHandle<AppState>,
+    controller_key_id: &str,
+    controller_spki_b64: &str,
+    label: &str,
+    caps_preset: &str,
+) {
+    let result = match core {
+        Some(core) => core
+            .devices_seat_grant_json(grant_device_request_json(
+                controller_key_id,
+                controller_spki_b64,
+                label,
+                caps_preset,
+            ))
+            .map_err(|e| format_core_error("Couldn't allow device", &e).0),
+        None => Err(NO_DAEMON.to_owned()),
+    };
+    let decoded_list = core
+        .and_then(|c| c.devices_seat_list_json().ok())
+        .and_then(|raw| decode_seat_list_json(&raw).ok());
+    let toast = match result {
+        Ok(_) => {
+            let name = display_device_label(label, controller_key_id);
+            if caps_preset == "view" {
+                format!("Allowed {name} (view only)")
+            } else {
+                format!("Allowed {name} for 90 days")
+            }
+        }
+        Err(err) => err,
+    };
+    app.update(move |s, _tx| {
+        if let Some(list) = decoded_list {
+            let _ = s.devices.custody.apply_seat_list_decoded(list);
+        }
+        s.set_toast(toast);
+    });
+}
+
+/// Asks a federated peer to record a pending access request (`POST /v1/devices/seat/access-request`).
+fn request_peer_access(
+    core: Option<&Core>,
+    app: &AppHandle<AppState>,
+    peer_daemon: &str,
+    peer_label: &str,
+    controller_key_id: &str,
+    label: &str,
+) {
+    let result = match core {
+        Some(core) => core
+            .devices_seat_access_request_json(access_request_submit_json(
+                peer_daemon,
+                controller_key_id,
+            ))
+            .map_err(|e| {
+                format_core_error(&format!("Couldn't request access on {peer_label}"), &e).0
+            }),
+        None => Err(NO_DAEMON.to_owned()),
+    };
+    let toast = match result {
+        Ok(raw) => {
+            let name = display_device_label(label, controller_key_id);
+            let status = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+            if status.as_deref() == Some("already_granted") {
+                format!("{name} already has access on {peer_label}")
+            } else {
+                format!(
+                    "Requested access on {peer_label} for {name}. Approve it in Somewhere on {peer_label}."
+                )
+            }
+        }
+        Err(err) => err,
+    };
+    app.update(move |s, _tx| {
+        s.set_toast(toast);
+    });
+}
+
+/// Dismisses one pending local access request (`POST /v1/devices/seat/access-request/dismiss`).
+fn dismiss_access_request(core: Option<&Core>, app: &AppHandle<AppState>, controller_key_id: &str) {
+    let result = match core {
+        Some(core) => core
+            .devices_seat_dismiss_access_request_json(dismiss_access_request_json(
+                controller_key_id,
+            ))
+            .map_err(|e| format_core_error("Couldn't dismiss access request", &e).0),
+        None => Err(NO_DAEMON.to_owned()),
+    };
+    let decoded_list = core
+        .and_then(|c| c.devices_seat_list_json().ok())
+        .and_then(|raw| decode_seat_list_json(&raw).ok());
+    let toast = match result {
+        Ok(_) => "Dismissed access request".to_owned(),
+        Err(err) => err,
+    };
+    app.update(move |s, _tx| {
+        if let Some(list) = decoded_list {
+            let _ = s.devices.custody.apply_seat_list_decoded(list);
+        }
+        s.set_toast(toast);
     });
 }
 
@@ -332,5 +523,113 @@ mod tests {
         }
         let signed = SeatPairRedeemRequest::sign(&second, "tok", "desk", 1).expect("sign");
         signed.verify().expect("verifies");
+    }
+
+    #[test]
+    fn federated_custody_commands_round_trip_through_fake_daemon() {
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixture =
+            load_client_fixture(fixture_root.join("client-s1.yaml").display().to_string())
+                .expect("load client-s1 fixture");
+        let dir = tempfile::Builder::new()
+            .prefix("sw-seat-fed-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let sock = dir.path().join("sw.sock");
+        let store = dir.path().join("desktop-core.db");
+        let fake = FakeDaemon::start(
+            sock.display().to_string(),
+            fixture_root.display().to_string(),
+            fixture.setup,
+            Arc::new(SystemClock),
+        )
+        .expect("start fake daemon");
+        let core =
+            Core::new(make_core_config(sock.display().to_string(), &store)).expect("open core");
+
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-custody-fed",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+
+        // 1. GrantDevice interactive + view-only
+        let granted: serde_json::Value = serde_json::from_str(
+            &core
+                .devices_seat_grant_json(grant_device_request_json(
+                    "p256:0123456789abcdef",
+                    "SPKI_TEST",
+                    "iPhone",
+                    "interactive",
+                ))
+                .expect("grant"),
+        )
+        .expect("json");
+        assert_eq!(granted["request"]["principal_kind"], "device");
+        assert_eq!(granted["request"]["principal_id"], "p256:0123456789abcdef");
+        assert_eq!(granted["request"]["principal_spki_b64"], "SPKI_TEST");
+        assert_eq!(granted["request"]["caps_preset"], "interactive");
+
+        grant_device(
+            Some(&core),
+            &handle,
+            "p256:0123456789abcdef",
+            "SPKI_TEST",
+            "iPhone",
+            "interactive",
+        );
+        grant_device(
+            Some(&core),
+            &handle,
+            "p256:0123456789abcdef",
+            "SPKI_TEST",
+            "iPhone",
+            "view",
+        );
+
+        // 2. RequestPeerAccess
+        let requested: serde_json::Value = serde_json::from_str(
+            &core
+                .devices_seat_access_request_json(access_request_submit_json(
+                    "dmn_peer",
+                    "p256:0123456789abcdef",
+                ))
+                .expect("access request"),
+        )
+        .expect("json");
+        assert_eq!(requested["status"], "pending");
+        assert_eq!(requested["request"]["peer"], "dmn_peer");
+        assert_eq!(
+            requested["request"]["controller_key_id"],
+            "p256:0123456789abcdef"
+        );
+        request_peer_access(
+            Some(&core),
+            &handle,
+            "dmn_peer",
+            "studio-mac",
+            "p256:0123456789abcdef",
+            "iPhone",
+        );
+
+        // 3. DismissAccessRequest
+        let dismissed: serde_json::Value = serde_json::from_str(
+            &core
+                .devices_seat_dismiss_access_request_json(dismiss_access_request_json(
+                    "p256:0123456789abcdef",
+                ))
+                .expect("dismiss"),
+        )
+        .expect("json");
+        assert_eq!(dismissed["dismissed"], true);
+        assert_eq!(
+            dismissed["request"]["controller_key_id"],
+            "p256:0123456789abcdef"
+        );
+        dismiss_access_request(Some(&core), &handle, "p256:0123456789abcdef");
+
+        drop(fake);
     }
 }
