@@ -503,9 +503,13 @@ public final class MainActivity extends Activity {
             return;
         }
         if (hosts.size() == 1) {
-            remote.forgetAllHosts();
             clearSessionUi();
-            renderHost();
+            remote.forgetAllHosts(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                renderHost();
+            });
             return;
         }
         String[] choices = new String[hosts.size() + 1];
@@ -518,17 +522,25 @@ public final class MainActivity extends Activity {
                 .setTitle("Forget saved host")
                 .setItems(choices, (dialog, which) -> {
                     if (which == hosts.size()) {
-                        remote.forgetAllHosts();
                         clearSessionUi();
-                        renderHost();
+                        remote.forgetAllHosts(() -> {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            renderHost();
+                        });
                     } else if (which >= 0 && which < hosts.size()) {
                         String target = hosts.get(which).daemon;
-                        remote.forgetHost(target);
                         clearSessionUi();
-                        renderHost();
-                        if (remote.pairedHost() != null) {
-                            refresh(true);
-                        }
+                        remote.forgetHost(target, () -> {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            renderHost();
+                            if (remote.pairedHost() != null) {
+                                refresh(true);
+                            }
+                        });
                     }
                 })
                 .setNegativeButton("Cancel", null)

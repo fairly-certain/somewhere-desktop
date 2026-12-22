@@ -1239,11 +1239,12 @@ mod tests {
                 .expect("controller key")
                 .spki_b64();
         let expected_code = verification_code_for_spki(&valid_spki);
-        assert_eq!(expected_code.len(), 9);
+        assert_eq!(expected_code.len(), 14);
         assert_eq!(expected_code.as_bytes()[4], b'-');
+        assert_eq!(expected_code.as_bytes()[9], b'-');
         assert_eq!(verification_code_for_spki("not-valid-spki"), "");
 
-        // Fallback derives verification_code from SPKI when omitted; controller_signed defaults false.
+        // Derives verification_code from SPKI when omitted; controller_signed defaults false.
         let fallback_req = PendingAccessRequest::from_row(&json!({
             "controller_key_id": "p256:fallback00112233",
             "controller_spki_b64": valid_spki,
@@ -1257,7 +1258,7 @@ mod tests {
         assert!(!fallback_req.controller_signed);
         assert_eq!(fallback_req.verification_code, expected_code);
 
-        // Explicit wire values are preserved verbatim.
+        // Spoofed wire verification_code must be IGNORED and recomputed from controller_spki_b64.
         let signed_req = PendingAccessRequest::from_row(&json!({
             "controller_key_id": "p256:signed0011223344",
             "controller_spki_b64": valid_spki,
@@ -1267,11 +1268,12 @@ mod tests {
             "requested_at_unix_s": 100,
             "expires_at_unix_s": 900,
             "controller_signed": true,
-            "verification_code": "ABCD-2345"
+            "verification_code": "FAKE-CODE-1234"
         }))
         .expect("signed pending request");
         assert!(signed_req.controller_signed);
-        assert_eq!(signed_req.verification_code, "ABCD-2345");
+        assert_eq!(signed_req.verification_code, expected_code);
+        assert_ne!(signed_req.verification_code, "FAKE-CODE-1234");
 
         let known_fallback = KnownPeerController::from_row(&json!({
             "controller_key_id": "p256:known00112233445",
@@ -1281,13 +1283,14 @@ mod tests {
         .expect("known fallback");
         assert_eq!(known_fallback.verification_code, expected_code);
 
-        let known_explicit = KnownPeerController::from_row(&json!({
+        let known_spoofed = KnownPeerController::from_row(&json!({
             "controller_key_id": "p256:known00112233446",
             "controller_spki_b64": valid_spki,
             "label": "Known Phone",
-            "verification_code": "WXYZ-6789"
+            "verification_code": "FAKE-CODE-1234"
         }))
-        .expect("known explicit");
-        assert_eq!(known_explicit.verification_code, "WXYZ-6789");
+        .expect("known spoofed");
+        assert_eq!(known_spoofed.verification_code, expected_code);
+        assert_ne!(known_spoofed.verification_code, "FAKE-CODE-1234");
     }
 }

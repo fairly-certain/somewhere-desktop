@@ -2,21 +2,11 @@
 
 use serde_json::{Value, json};
 
-/// Derives the `XXXX-XXXX` Crockford Base32 verification code for a base64-encoded SPKI DER key.
+/// Derives the 12-char `XXXX-XXXX-XXXX` Crockford Base32 verification code for a base64-encoded
+/// SPKI DER key. Always computed locally; never trust a peer-supplied wire `verification_code`.
 #[must_use]
 pub(crate) fn verification_code_for_spki(spki_b64: &str) -> String {
     sw_client_core::seat_auth::controller_short_code(spki_b64).unwrap_or_default()
-}
-
-fn decode_verification_code(row: &Value, controller_spki_b64: &str) -> String {
-    row.get("verification_code")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || verification_code_for_spki(controller_spki_b64),
-            str::to_owned,
-        )
 }
 
 /// One pending seat access request waiting for local approval on this host.
@@ -67,7 +57,7 @@ impl PendingAccessRequest {
             .get("controller_signed")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let verification_code = decode_verification_code(row, &controller_spki_b64);
+        let verification_code = verification_code_for_spki(&controller_spki_b64);
         Some(Self {
             controller_key_id,
             controller_spki_b64,
@@ -118,7 +108,7 @@ impl KnownPeerController {
             .unwrap_or_default()
             .to_owned();
         let lease_expires_at_unix_s = row.get("lease_expires_at_unix_s").and_then(Value::as_u64);
-        let verification_code = decode_verification_code(row, &controller_spki_b64);
+        let verification_code = verification_code_for_spki(&controller_spki_b64);
         Some(Self {
             controller_key_id,
             controller_spki_b64,

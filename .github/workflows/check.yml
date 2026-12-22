@@ -60,8 +60,10 @@ jobs:
           persist-credentials: false
       - run: python3 mobile/scripts/check-mobile-shells.py
       - run: sudo apt-get update && sudo apt-get install -y pkg-config cmake mold
-      - name: Ensure rust-toolchain.toml toolchain is installed
-        run: rustc -vV
+      - name: Ensure rust-toolchain.toml toolchain and Android target are installed
+        run: |
+          rustc -vV
+          rustup target add aarch64-linux-android
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           save-on-workflow-dispatch: true
@@ -72,5 +74,33 @@ jobs:
           PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
           PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
         run: bash scripts/fetch-locked.sh --manifest-path mobile/ffi/Cargo.toml
-      - run: mbx check --manifest-path mobile/ffi/Cargo.toml --locked --offline
+      - name: Configure Android NDK toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_home="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk_home" ] || [ ! -d "$ndk_home" ]; then
+            echo "Android NDK not found (ANDROID_NDK_LATEST_HOME / ANDROID_NDK_HOME unset)" >&2
+            exit 1
+          fi
+          api_level="${ANDROID_API_LEVEL:-30}"
+          bin="$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="$bin/aarch64-linux-android${api_level}-clang"
+          if [ ! -x "$clang" ]; then
+            echo "Android NDK clang not found at $clang" >&2
+            exit 1
+          fi
+          {
+            echo "ANDROID_NDK_HOME=$ndk_home"
+            echo "CC_aarch64_linux_android=$clang"
+            echo "CXX_aarch64_linux_android=${clang}++"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=$bin/llvm-ranlib"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_AR=$bin/llvm-ar"
+            echo "CMAKE_TOOLCHAIN_FILE_aarch64_linux_android=$ndk_home/build/cmake/android.toolchain.cmake"
+            echo "ANDROID_ABI=arm64-v8a"
+            echo "ANDROID_PLATFORM=android-$api_level"
+          } >> "$GITHUB_ENV"
       - run: mbx test --manifest-path mobile/ffi/Cargo.toml --locked --offline -p somewhere-app-ffi-bindgen
+      - run: mbx check --manifest-path mobile/ffi/Cargo.toml --locked --offline -p somewhere-app-ffi --lib --target aarch64-linux-android

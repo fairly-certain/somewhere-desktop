@@ -27,9 +27,9 @@ name = "somewhere_app_ffi"
 crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
-sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "b9ceb4e5a7823b40a3d197d7f510148d7b5fd514" }
-sw-client-remote = { git = "https://github.com/fairly-certain/somewhere.git", rev = "b9ceb4e5a7823b40a3d197d7f510148d7b5fd514" }
-plugged-in-ffi = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "5d2f930567317f9a0c3a94694655d3cf023fa5df" }
+sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "b66712e55a170357215628d170a9d90b7cd033ae" }
+sw-client-remote = { git = "https://github.com/fairly-certain/somewhere.git", rev = "b66712e55a170357215628d170a9d90b7cd033ae" }
+plugged-in-ffi = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "5d43f13487d43812749b10b9e3cab3b40f253ce9" }
 # Same exact version as the somewhere workspace, so the scaffolding and bindgen agree.
 uniffi = { version = "=0.32.2", default-features = false }
 

@@ -264,40 +264,75 @@ final class SomewhereRemote {
         return failoverActive && connectedDaemon != null;
     }
 
-    /** Removes a single saved host in Rust; promotes next host if primary, disconnects if active. */
-    void forgetHost(String daemon) {
+    /**
+     * Removes a single saved host in Rust off the UI thread; promotes next host if primary,
+     * disconnects if active, then invokes {@code onDone} on the main thread.
+     */
+    void forgetHost(String daemon, Runnable onDone) {
         if (daemon == null) {
+            if (onDone != null) {
+                main.post(onDone);
+            }
             return;
         }
-        sessionGeneration.incrementAndGet();
-        boolean wasActive = daemon.equals(connectedDaemon);
-        try {
-            controller.forgetHost(daemon);
-        } catch (Exception ignored) {
-            // Best effort.
-        }
-        if (wasActive || savedHosts().isEmpty()) {
+        final long gen = sessionGeneration.incrementAndGet();
+        final boolean wasActive = daemon.equals(connectedDaemon);
+        clearAccessRequestState(daemon);
+        if (wasActive) {
             clearAllAccessRequestState();
             routeLabel = null;
             connectedDaemon = null;
             failoverActive = false;
-        } else {
-            clearAccessRequestState(daemon);
         }
+        io.execute(() -> {
+            try {
+                controller.forgetHost(daemon);
+            } catch (Exception ignored) {
+                // Best effort.
+            }
+            final boolean empty = savedHosts().isEmpty();
+            main.post(() -> {
+                if (gen == sessionGeneration.get() && (wasActive || empty)) {
+                    clearAllAccessRequestState();
+                    routeLabel = null;
+                    connectedDaemon = null;
+                    failoverActive = false;
+                }
+                if (onDone != null) {
+                    onDone.run();
+                }
+            });
+        });
     }
 
-    /** Removes all saved hosts (primary and failover) and disconnects. */
-    void forgetAllHosts() {
-        sessionGeneration.incrementAndGet();
-        try {
-            controller.forgetAllHosts();
-        } catch (Exception ignored) {
-            // Best effort.
-        }
+    /**
+     * Removes all saved hosts (primary and failover) and disconnects off the UI thread, then
+     * invokes {@code onDone} on the main thread.
+     */
+    void forgetAllHosts(Runnable onDone) {
+        final long gen = sessionGeneration.incrementAndGet();
         clearAllAccessRequestState();
         routeLabel = null;
         connectedDaemon = null;
         failoverActive = false;
+        io.execute(() -> {
+            try {
+                controller.forgetAllHosts();
+            } catch (Exception ignored) {
+                // Best effort.
+            }
+            main.post(() -> {
+                if (gen == sessionGeneration.get()) {
+                    clearAllAccessRequestState();
+                    routeLabel = null;
+                    connectedDaemon = null;
+                    failoverActive = false;
+                }
+                if (onDone != null) {
+                    onDone.run();
+                }
+            });
+        });
     }
 
     /** Disconnect active session before pairing so {@code redeemPairUri} dials the new host. */
@@ -347,8 +382,6 @@ final class SomewhereRemote {
                 c.disconnect();
                 return null;
             }
-            JSONArray hostArr = new JSONArray().put(uri.toHostJson());
-            c.importLegacyHostsJson(hostArr.toString(), uri.daemon);
             return reply;
         }, (reply, error) -> {
             pairingInFlight = false;

@@ -323,24 +323,24 @@ final class AppModel: ObservableObject {
         guard !inFlightAccessRequests.contains(seat.daemon),
               !isAccessRequestPending(for: seat.daemon)
         else { return }
-        let gen = sessionGeneration
         inFlightAccessRequests.insert(seat.daemon)
         requestAccessErrors.removeValue(forKey: seat.daemon)
         defer { inFlightAccessRequests.remove(seat.daemon) }
 
         if route == nil || connectedHost == nil {
             await connect()
-            guard gen == sessionGeneration else { return }
-            guard route != nil else {
+            guard !savedHosts.isEmpty else { return }
+            guard route != nil, connectedHost != nil else {
                 requestAccessErrors[seat.daemon] = lastError ?? "Host unreachable"
                 return
             }
         }
 
+        let requestGen = sessionGeneration
         let label = "Somewhere on \(UIDevice.current.name)"
         do {
             let reply = try await remote.requestPeerAccessSigned(peerDaemon: seat.daemon, label: label)
-            guard gen == sessionGeneration else { return }
+            guard requestGen == sessionGeneration else { return }
             let outcome = try AccessRequestOutcome.decode(reply)
             switch outcome {
             case .alreadyGranted:
@@ -352,7 +352,7 @@ final class AppModel: ObservableObject {
                 setPendingAccessRequestExpiry(expiry, for: seat.daemon)
             }
         } catch {
-            guard gen == sessionGeneration else { return }
+            guard requestGen == sessionGeneration else { return }
             requestAccessErrors[seat.daemon] = SomewhereRemote.describe(error)
         }
     }
@@ -390,7 +390,7 @@ final class AppModel: ObservableObject {
         }
         let label = "Somewhere on \(UIDevice.current.name)"
         do {
-            _ = try await remote.redeemPairUri(pairUri: uri.raw, host: uri.pairedHost, label: label)
+            _ = try await remote.redeemPairUri(pairUri: uri.raw, label: label)
             guard gen == sessionGeneration else { return }
             syncHostsState(from: remote)
             pendingPair = nil

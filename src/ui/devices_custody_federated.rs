@@ -414,7 +414,7 @@ pub(super) fn pending_access_requests_section(
                 .label(format!("Dismiss access request from {title}")),
         );
         let provenance = if req.controller_signed {
-            status_pill("Signed by device", p.success_colors(), p)
+            status_pill("Key verified · compare code", p.info_colors(), p)
         } else {
             status_pill(&format!("Suggested by {from_label}"), p.warning_colors(), p)
         };
@@ -885,7 +885,7 @@ mod tests {
         assert!(a11y.contains("Access requests"));
         assert!(a11y.contains("Requested from maybe"));
         assert!(a11y.contains("Code: ABCD-2345"));
-        assert!(a11y.contains("Signed by device"));
+        assert!(a11y.contains("Key verified · compare code"));
         assert!(a11y.contains("Code: WXYZ-6789"));
         assert!(a11y.contains("Suggested by maybe"));
         assert!(a11y.contains("Devices on your other computers"));

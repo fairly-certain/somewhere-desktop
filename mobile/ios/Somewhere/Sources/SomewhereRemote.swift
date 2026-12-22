@@ -153,14 +153,12 @@ final class SomewhereRemote: @unchecked Sendable {
         }
     }
 
-    /// Disconnects any active session, redeems a single-use pairing URI, and persists the host in Rust.
-    func redeemPairUri(pairUri: String, host: PairedHost, label: String) async throws -> String {
-        let hostsJson = try PairedHost.encodeSavedHostsJSON([host])
-        return try await run { c in
+    /// Disconnects any active session and redeems a single-use pairing URI; Rust persists the
+    /// host (replacing any prior pin) via `upsert_paired_host`.
+    func redeemPairUri(pairUri: String, label: String) async throws -> String {
+        try await run { c in
             c.disconnect()
-            let reply = try c.redeemPairUri(pairUri: pairUri, label: label)
-            _ = try c.importLegacyHostsJson(hostsJson: hostsJson, primaryDaemon: host.daemon)
-            return reply
+            return try c.redeemPairUri(pairUri: pairUri, label: label)
         }
     }
 
