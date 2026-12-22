@@ -104,3 +104,80 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: mbx test --manifest-path mobile/ffi/Cargo.toml --locked --offline -p somewhere-app-ffi-bindgen
       - run: mbx check --manifest-path mobile/ffi/Cargo.toml --locked --offline -p somewhere-app-ffi --lib --target aarch64-linux-android
+      - name: Build Android FFI library, UniFFI Kotlin bindings, and vendor surface sources
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: bash mobile/scripts/build-mobile-deps.sh --android --debug
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Ensure Android SDK platform 35 and build-tools 35.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$sdk_root"
+          export ANDROID_SDK_ROOT="$sdk_root"
+          if [ ! -d "$sdk_root/platforms/android-35" ] || [ ! -d "$sdk_root/build-tools/35.0.0" ]; then
+            sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$sdkmanager" ]; then
+              sdkmanager="$(command -v sdkmanager)"
+            fi
+            yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          fi
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+      - name: Compile and unit-test Android app (Gradle)
+        shell: bash
+        working-directory: mobile/android
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: gradle --no-daemon test assembleDebug
+
+  mobile-ios-check:
+    # Only trusted main runs may use private dependency keys.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: guards
+    environment: private-core-read
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install xcodegen and cmake if missing
+        shell: bash
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          command -v cmake >/dev/null || brew install cmake
+      - name: Ensure rust-toolchain.toml toolchain and iOS targets are installed
+        shell: bash
+        run: |
+          rustc -vV
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          save-on-workflow-dispatch: true
+      - name: Fetch locked mobile FFI dependencies
+        shell: bash
+        env:
+          CORE_READ_DEPLOY_KEY: ${{ secrets.CORE_READ_DEPLOY_KEY }}
+          PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
+          PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
+        run: bash scripts/fetch-locked.sh --manifest-path mobile/ffi/Cargo.toml
+      - name: Build iOS FFI xcframework, UniFFI Swift bindings, and vendor surface sources
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: bash mobile/scripts/build-mobile-deps.sh --ios --debug
+      - name: Compile iOS app (unsigned)
+        shell: bash
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: bash mobile/ios/scripts/build-ios.sh

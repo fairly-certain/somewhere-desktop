@@ -179,6 +179,7 @@ if [[ "$DO_ANDROID" -eq 1 ]]; then
   TARGET=aarch64-linux-android
   API_LEVEL="${ANDROID_API_LEVEL:-30}"
   ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+  ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
   if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     for candidate in 27.1.12297006 29.0.14206865 27.0.12077973; do
       if [[ -d "$ANDROID_SDK_ROOT/ndk/$candidate" ]]; then
