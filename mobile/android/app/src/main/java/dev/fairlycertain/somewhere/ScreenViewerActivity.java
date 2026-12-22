@@ -102,6 +102,7 @@ public final class ScreenViewerActivity extends Activity {
     private boolean imeVisible = false;
     private boolean toolbarCollapsed = false;
     private TextView statusPill;
+    private TextView relayWarningPill;
     private TextView mediaNoticePill;
     private TextView infoToastPill;
     private TextView zoomBadgePill;
@@ -304,6 +305,18 @@ public final class ScreenViewerActivity extends Activity {
         // Consume taps on status pill so touching it never clicks the remote desktop.
         statusPill.setClickable(true);
         topOverlay.addView(statusPill);
+
+        // ADR-006 §5 (S4): always-visible warning pill outside the collapsible HUD container.
+        relayWarningPill = overlayPill("Relayed · Low-Bandwidth", Color.rgb(254, 243, 199));
+        relayWarningPill.setBackground(roundedDrawable(Color.argb(215, 120, 53, 15), AMBER_TEXT, 16));
+        relayWarningPill.setTypeface(Typeface.DEFAULT_BOLD);
+        relayWarningPill.setClickable(true);
+        relayWarningPill.setContentDescription("Warning: Relayed low-bandwidth connection");
+        relayWarningPill.setVisibility(View.GONE);
+        LinearLayout.LayoutParams relayLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        relayLp.topMargin = Math.round(4 * density);
+        topOverlay.addView(relayWarningPill, relayLp);
         try {
             remote = SomewhereRemote.get(this);
         } catch (Throwable e) {
@@ -535,6 +548,7 @@ public final class ScreenViewerActivity extends Activity {
         });
 
         statusPill.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
+        relayWarningPill.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
         bottomOverlay.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
         expandControlsPill.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> updateViewportInsets());
 
@@ -920,11 +934,23 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void updateAllMediaControls() {
+        updateRelayWarningPill();
         updateSoundControl();
         updateMicControl();
         updateCameraControl();
         updateFlipControl();
         updateQualityControl();
+    }
+
+    private void updateRelayWarningPill() {
+        if (relayWarningPill == null) {
+            return;
+        }
+        boolean relayed = session != null && session.isRunning() && session.isRelayedLowBandwidth();
+        int nextVis = relayed ? View.VISIBLE : View.GONE;
+        if (relayWarningPill.getVisibility() != nextVis) {
+            relayWarningPill.setVisibility(nextVis);
+        }
     }
 
     static final class SoundControl {
@@ -1072,20 +1098,49 @@ public final class ScreenViewerActivity extends Activity {
             return;
         }
         setMediaNotice(null);
-        int facing = session.getCameraFacing();
-        displayedCameraFacing = facing;
-        cameraCapturer.start(facing, session, message ->
-                main.post(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        return;
-                    }
-                    clearInfoToast();
-                    setMediaNotice(message);
-                    stopCameraAndDisableSession();
-                }));
-        showInfoToast("Cam enabled: streaming phone camera to host");
+        // P4: only start hardware capture when native reports the host has granted LIVE capture.
+        reconcileCameraCapture();
+        int camState = session.getCameraState();
+        if (session.isCameraCaptureWanted() && camState == PluggedInNativeBridge.CAMERA_STATE_LIVE) {
+            showInfoToast("Phone camera live");
+        } else if (camState == PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST) {
+            showInfoToast("Waiting for host to accept camera…");
+        }
         updateCameraControl();
         updateFlipControl();
+    }
+
+    private void reconcileCameraCapture() {
+        if (session == null || !session.isRunning()) {
+            if (cameraCapturer != null && cameraCapturer.isActive()) {
+                cameraCapturer.stop();
+            }
+            return;
+        }
+        if (session.isCameraCaptureWanted()) {
+            int facing = session.getCameraFacing();
+            displayedCameraFacing = facing;
+            if (cameraCapturer != null && !cameraCapturer.isActive()) {
+                if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    cameraCapturer.start(facing, session, message ->
+                            main.post(() -> {
+                                if (isFinishing() || isDestroyed()) {
+                                    return;
+                                }
+                                clearInfoToast();
+                                setMediaNotice(message);
+                                stopCameraAndDisableSession();
+                            }));
+                } else {
+                    setMediaNotice("Camera permission required.");
+                    stopCameraAndDisableSession();
+                }
+            } else if (cameraCapturer != null && cameraCapturer.targetFacing() != facing) {
+                cameraCapturer.switchFacing(facing);
+            }
+        } else if (cameraCapturer != null && cameraCapturer.isActive()) {
+            cameraCapturer.stop();
+        }
     }
 
     private void stopCameraAndDisableSession() {
@@ -1352,11 +1407,19 @@ public final class ScreenViewerActivity extends Activity {
         if (surfaceView == null) {
             return;
         }
-        // Measure only the persistent status pill (not transient toasts or stats HUD) so
-        // info toasts never shift the desktop viewport.
+        // Measure only persistent status + relay warning pills (not transient toasts or stats
+        // HUD) so info toasts never shift the desktop viewport.
         int padPx = Math.round(12 * density);
-        int statusBottom = (statusPill != null && statusPill.getVisibility() == View.VISIBLE)
-                ? sysInsetTop + padPx + statusPill.getHeight() + padPx
+        int persistentTop = 0;
+        if (statusPill != null && statusPill.getVisibility() == View.VISIBLE) {
+            persistentTop = statusPill.getHeight();
+        }
+        if (relayWarningPill != null && relayWarningPill.getVisibility() == View.VISIBLE) {
+            int gap = persistentTop > 0 ? Math.round(4 * density) : 0;
+            persistentTop += gap + relayWarningPill.getHeight();
+        }
+        int statusBottom = persistentTop > 0
+                ? sysInsetTop + padPx + persistentTop + padPx
                 : sysInsetTop;
         int topInset = Math.max(sysInsetTop, statusBottom);
         int bottomChrome = 0;
@@ -1666,15 +1729,17 @@ public final class ScreenViewerActivity extends Activity {
         if (cameraButton == null || session == null) {
             return;
         }
+        // Reconcile hardware capture on every poll even when the state enum has not changed.
+        reconcileCameraCapture();
         int state = session.getCameraState();
         if (state == lastCameraState) {
             return;
         }
+        int prevState = lastCameraState;
         lastCameraState = state;
-        if (state != PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST
-                && state != PluggedInNativeBridge.CAMERA_STATE_LIVE
-                && cameraCapturer != null) {
-            cameraCapturer.stop();
+        if (state == PluggedInNativeBridge.CAMERA_STATE_LIVE
+                && prevState == PluggedInNativeBridge.CAMERA_STATE_AWAITING_HOST) {
+            showInfoToast("Phone camera live");
         }
         final String label;
         final String desc;

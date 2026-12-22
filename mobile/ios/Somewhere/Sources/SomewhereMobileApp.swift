@@ -19,13 +19,15 @@ struct SomewhereMobileApp: App {
     }
 }
 
-/// App-wide state: the Secure Enclave controller key, saved primary + failover hosts and active
-/// route, seats, running workspaces, peer access requests, pairing, and Emergency Seat Lockdown.
+/// App-wide state backed by `sw-client-remote` (`SomewhereRemote`). Host persistence, route
+/// validation, discovery merges, failover, signed peer access requests, and strict out-of-band
+/// lockdown live in Rust.
 @MainActor
 final class AppModel: ObservableObject {
-    @Published private(set) var savedHosts: [PairedHost] = PairedHost.loadAll()
+    @Published private(set) var savedHosts: [PairedHost] = []
     @Published private(set) var connectedHost: PairedHost?
     @Published private(set) var route: ActiveRoute?
+    @Published private(set) var isUsingFailover = false
     @Published private(set) var busy = false
     @Published private(set) var seats: SeatsSnapshot?
     @Published private(set) var machines: [Machine] = []
@@ -52,11 +54,8 @@ final class AppModel: ObservableObject {
     /// Primary paired host (or first saved host).
     var pairedHost: PairedHost? { savedHosts.first }
 
-    /// True when actively connected to a failover host instead of the primary host.
-    var isUsingFailover: Bool {
-        guard let connectedHost, let primary = pairedHost else { return false }
-        return connectedHost.daemon != primary.daemon
-    }
+    /// Deterministic 8-character Crockford Base32 verification code (`XXXX-XXXX`).
+    var controllerShortCode: String { remote?.controllerShortCode ?? "—" }
 
     var routeDisplayLabel: String? {
         guard let route else { return nil }
@@ -84,6 +83,9 @@ final class AppModel: ObservableObject {
         }
         self.signer = signer
         self.remote = remote
+        if let remote {
+            syncHostsState(from: remote)
+        }
     }
 
     var controllerSummary: String {
@@ -104,6 +106,43 @@ final class AppModel: ObservableObject {
         return machines.filter { m in
             if let owner = m.owner, known.contains(owner) { return owner == seat.daemon }
             return seat.isSelf
+        }
+    }
+
+    private func syncHostsState(from remote: SomewhereRemote) {
+        let state = remote.savedHostsState()
+        savedHosts = state.hosts
+        connectedHost = state.connectedDaemon.flatMap { id in state.hosts.first { $0.daemon == id } }
+        isUsingFailover = state.isFailover
+        route = ActiveRoute.fromRustLabel(state.routeLabel)
+    }
+
+    private func applyFailoverOutcome(
+        _ outcome: SomewhereRemote.FailoverState,
+        previousDaemon: String?,
+        remote: SomewhereRemote
+    ) throws {
+        syncHostsState(from: remote)
+        if let daemon = outcome.connectedDaemon {
+            connectedHost = savedHosts.first { $0.daemon == daemon }
+            if let prev = previousDaemon, prev != daemon {
+                clearAccessRequestState()
+            }
+        } else {
+            connectedHost = nil
+        }
+        isUsingFailover = outcome.isFailover
+        route = ActiveRoute.fromRustLabel(outcome.routeLabel)
+        let snapshot = try SeatsSnapshot.decode(outcome.seatsJson)
+        let decodedMachines = outcome.machinesJson.isEmpty
+            ? []
+            : ((try? Machine.decodeAll(outcome.machinesJson)) ?? [])
+        seats = snapshot
+        machines = decodedMachines
+        pruneExpiredAccessRequests()
+        for seat in snapshot.all where seat.callerGranted == true {
+            clearPendingAccessRequest(for: seat.daemon)
+            requestAccessErrors.removeValue(forKey: seat.daemon)
         }
     }
 
@@ -162,126 +201,64 @@ final class AppModel: ObservableObject {
     private static func isTransportFailure(_ error: Error) -> Bool {
         guard let ffiError = error as? RemoteFfiError else { return false }
         switch ffiError {
-        case .NotConnected, .Connect, .Daemon:
+        case .NotConnected, .Connect, .Transport, .Daemon:
             return true
-        case .Invalid, .Signer:
+        case .AuthRefused, .Invalid, .Signer:
             return false
         }
     }
 
     func connect() async {
-        guard !savedHosts.isEmpty else { return }
+        guard let remote, !savedHosts.isEmpty else { return }
         sessionGeneration &+= 1
         let gen = sessionGeneration
         let previousDaemon = connectedHost?.daemon
         route = nil
         connectedHost = nil
+        isUsingFailover = false
         seats = nil
         machines = []
         requestAccessErrors.removeAll()
-        await connectInternal(expectedGeneration: gen, previousDaemon: previousDaemon)
-    }
-
-    private func connectInternal(expectedGeneration gen: UInt64, previousDaemon: String? = nil) async {
-        guard let remote, !savedHosts.isEmpty else { return }
         busy = true
         defer {
             if gen == sessionGeneration {
                 busy = false
             }
         }
-        let hostsSnapshot = savedHosts
-        let pref = transport
         do {
-            let result = try await remote.connect(to: hostsSnapshot, preference: pref)
+            let outcome = try await remote.connectWithFailover(preference: transport)
             guard gen == sessionGeneration else { return }
-            if let prev = previousDaemon, prev != result.host.daemon {
-                clearAccessRequestState()
-            }
-            connectedHost = result.host
-            route = result.route
+            try applyFailoverOutcome(outcome, previousDaemon: previousDaemon, remote: remote)
             lastError = nil
         } catch {
             guard gen == sessionGeneration else { return }
             connectedHost = nil
             route = nil
+            isUsingFailover = false
             lastError = SomewhereRemote.describe(error)
         }
-    }
-
-    private func fetchSeatsAndMachines(
-        remote: SomewhereRemote,
-        refreshSeats: Bool,
-        expectedGeneration gen: UInt64
-    ) async throws -> (SeatsSnapshot, [Machine])? {
-        let seatsJson = try await remote.listSeats(refresh: refreshSeats)
-        guard gen == sessionGeneration else { return nil }
-        let snapshot = try SeatsSnapshot.decode(seatsJson)
-        let decodedMachines: [Machine]
-        do {
-            let machinesJson = try await remote.run { try $0.listMachinesJson() }
-            guard gen == sessionGeneration else { return nil }
-            decodedMachines = (try? Machine.decodeAll(machinesJson)) ?? []
-        } catch {
-            if Self.isTransportFailure(error) {
-                throw error
-            }
-            decodedMachines = []
-        }
-        return (snapshot, decodedMachines)
     }
 
     func refresh(forceRefresh: Bool = false) async {
         guard let remote, !savedHosts.isEmpty else { return }
         let gen = sessionGeneration
-        let hadExistingConnection = (route != nil && connectedHost != nil)
         let previousDaemon = connectedHost?.daemon
-        if !hadExistingConnection {
-            await connectInternal(expectedGeneration: gen, previousDaemon: previousDaemon)
-            guard gen == sessionGeneration, route != nil else { return }
+        let needsConnect = (route == nil || connectedHost == nil)
+        if needsConnect {
+            busy = true
+        }
+        defer {
+            if needsConnect && gen == sessionGeneration {
+                busy = false
+            }
         }
         do {
-            let fetched: (SeatsSnapshot, [Machine])
-            do {
-                guard let first = try await fetchSeatsAndMachines(
-                    remote: remote,
-                    refreshSeats: forceRefresh,
-                    expectedGeneration: gen
-                ) else { return }
-                fetched = first
-            } catch {
-                guard gen == sessionGeneration else { return }
-                guard hadExistingConnection, Self.isTransportFailure(error) else {
-                    throw error
-                }
-                route = nil
-                connectedHost = nil
-                let hostsSnapshot = savedHosts
-                let pref = transport
-                let failover = try await remote.connect(to: hostsSnapshot, preference: pref)
-                guard gen == sessionGeneration else { return }
-                if let prev = previousDaemon, prev != failover.host.daemon {
-                    clearAccessRequestState()
-                }
-                connectedHost = failover.host
-                route = failover.route
-                guard let retried = try await fetchSeatsAndMachines(
-                    remote: remote,
-                    refreshSeats: true,
-                    expectedGeneration: gen
-                ) else { return }
-                fetched = retried
-            }
+            let outcome = try await remote.refreshWithFailover(
+                forceRefresh: forceRefresh,
+                preference: transport
+            )
             guard gen == sessionGeneration else { return }
-            let (snapshot, decodedMachines) = fetched
-            mergeDiscoveredHosts(from: snapshot)
-            seats = snapshot
-            pruneExpiredAccessRequests()
-            for seat in snapshot.all where seat.callerGranted == true {
-                clearPendingAccessRequest(for: seat.daemon)
-                requestAccessErrors.removeValue(forKey: seat.daemon)
-            }
-            machines = decodedMachines
+            try applyFailoverOutcome(outcome, previousDaemon: previousDaemon, remote: remote)
             lastError = nil
         } catch {
             guard gen == sessionGeneration else { return }
@@ -289,89 +266,31 @@ final class AppModel: ObservableObject {
             if Self.isTransportFailure(error) {
                 route = nil
                 connectedHost = nil
-                await remote.disconnect()
+                isUsingFailover = false
             }
-        }
-    }
-
-    /// Merges `direct_route` metadata from `GET /v1/devices/seats` into `savedHosts`:
-    /// - Verifies `seat.daemon == route.daemon` and protects pinned host identities (`tlsPin` / `iroh`).
-    /// - Adds brand-new hosts only when `seat.reachable && (seat.isSelf || seat.callerGranted == true)`.
-    /// - Never evicts the primary host, the active host, or unreachable peers; evicts a saved
-    ///   failover peer only on confirmed reachable refusal (`!seat.isSelf && seat.reachable && seat.callerGranted == false`).
-    private func mergeDiscoveredHosts(from snapshot: SeatsSnapshot) {
-        var hosts = savedHosts
-        let primaryDaemon = hosts.first?.daemon
-        let activeDaemon = connectedHost?.daemon
-        var changed = false
-
-        for seat in snapshot.all {
-            guard seat.reachable else {
-                // Unreachable peer: treat callerGranted as unknown and leave saved routes untouched.
-                continue
-            }
-            if let rawRoute = seat.directRoute,
-               seat.daemon == rawRoute.daemon,
-               seat.isSelf || seat.callerGranted == true
-            {
-                if let idx = hosts.firstIndex(where: { $0.daemon == rawRoute.daemon }) {
-                    if let merged = hosts[idx].merged(withDiscovered: rawRoute, seatDisplayName: seat.displayName),
-                       !hosts[idx].hasSameRoute(as: merged)
-                    {
-                        hosts[idx] = merged
-                        changed = true
-                    }
-                } else {
-                    var incoming = rawRoute
-                    if incoming.displayName == nil && !seat.displayName.isEmpty {
-                        incoming = incoming.withDisplayName(seat.displayName)
-                    }
-                    hosts.append(incoming)
-                    changed = true
-                }
-            } else if !seat.isSelf && seat.callerGranted == false {
-                if let idx = hosts.firstIndex(where: { $0.daemon == seat.daemon }),
-                   seat.daemon != primaryDaemon,
-                   seat.daemon != activeDaemon
-                {
-                    hosts.remove(at: idx)
-                    changed = true
-                }
-            }
-        }
-
-        guard changed else { return }
-        savedHosts = hosts
-        PairedHost.saveAll(hosts)
-        if let activeDaemon, let updated = hosts.first(where: { $0.daemon == activeDaemon }) {
-            connectedHost = updated
         }
     }
 
     func forgetHost(_ daemon: String) async {
+        guard let remote else { return }
         sessionGeneration &+= 1
         let gen = sessionGeneration
         let wasConnected = connectedHost?.daemon == daemon
-        var remaining = savedHosts
-        remaining.removeAll { $0.daemon == daemon }
-        savedHosts = remaining
-        PairedHost.saveAll(remaining)
+        try? await remote.forgetHost(daemon)
+        guard gen == sessionGeneration else { return }
+        syncHostsState(from: remote)
         seats = nil
         machines = []
         requestAccessErrors.removeAll()
         clearPendingAccessRequest(for: daemon)
         inFlightAccessRequests.remove(daemon)
-
-        if remaining.isEmpty || wasConnected {
+        if savedHosts.isEmpty || wasConnected {
             connectedHost = nil
             route = nil
+            isUsingFailover = false
             clearAccessRequestState()
-            await remote?.disconnect()
-            guard gen == sessionGeneration else { return }
-            if !remaining.isEmpty {
-                await connectInternal(expectedGeneration: gen)
-                guard gen == sessionGeneration else { return }
-                await refresh(forceRefresh: true)
+            if !savedHosts.isEmpty {
+                await connect()
             }
         } else {
             await refresh(forceRefresh: true)
@@ -379,16 +298,17 @@ final class AppModel: ObservableObject {
     }
 
     func forgetAllHosts() async {
+        guard let remote else { return }
         sessionGeneration &+= 1
-        PairedHost.forgetAll()
+        try? await remote.forgetAllHosts()
         savedHosts = []
         connectedHost = nil
         route = nil
+        isUsingFailover = false
         seats = nil
         machines = []
         clearAccessRequestState()
         lastError = nil
-        await remote?.disconnect()
     }
 
     func forgetHost() async {
@@ -409,7 +329,7 @@ final class AppModel: ObservableObject {
         defer { inFlightAccessRequests.remove(seat.daemon) }
 
         if route == nil || connectedHost == nil {
-            await connectInternal(expectedGeneration: gen)
+            await connect()
             guard gen == sessionGeneration else { return }
             guard route != nil else {
                 requestAccessErrors[seat.daemon] = lastError ?? "Host unreachable"
@@ -417,8 +337,9 @@ final class AppModel: ObservableObject {
             }
         }
 
+        let label = "Somewhere on \(UIDevice.current.name)"
         do {
-            let reply = try await remote.requestPeerAccess(peerDaemon: seat.daemon)
+            let reply = try await remote.requestPeerAccessSigned(peerDaemon: seat.daemon, label: label)
             guard gen == sessionGeneration else { return }
             let outcome = try AccessRequestOutcome.decode(reply)
             switch outcome {
@@ -450,13 +371,14 @@ final class AppModel: ObservableObject {
     }
 
     /// Redeem the pending link with a signed body (`RemoteSomewhereController.redeemPairUri`),
-    /// promoting the newly paired host to primary while preserving other saved failover hosts.
+    /// promoting the newly paired host to primary in Rust's `HostStore`.
     func redeemPendingPair() async {
         guard let uri = pendingPair, let remote else { return }
         sessionGeneration &+= 1
         let gen = sessionGeneration
         connectedHost = nil
         route = nil
+        isUsingFailover = false
         seats = nil
         machines = []
         clearAccessRequestState()
@@ -468,16 +390,9 @@ final class AppModel: ObservableObject {
         }
         let label = "Somewhere on \(UIDevice.current.name)"
         do {
-            _ = try await remote.redeemPairUri(pairUri: uri.raw, label: label)
+            _ = try await remote.redeemPairUri(pairUri: uri.raw, host: uri.pairedHost, label: label)
             guard gen == sessionGeneration else { return }
-            let existing = savedHosts.first { $0.daemon == uri.daemon }
-            let host = (existing?.displayName != nil && uri.pairedHost.displayName == nil)
-                ? uri.pairedHost.withDisplayName(existing?.displayName)
-                : uri.pairedHost
-            var updated = savedHosts.filter { $0.daemon != host.daemon }
-            updated.insert(host, at: 0)
-            savedHosts = updated
-            PairedHost.saveAll(updated)
+            syncHostsState(from: remote)
             pendingPair = nil
             pairingError = nil
             await refresh(forceRefresh: true)
@@ -491,7 +406,9 @@ final class AppModel: ObservableObject {
 
     /// Signs a 60 s seat request over the viewer's `VO` / `VI` pins and starts the session.
     func startScreen(_ target: SeatTarget, viewerVoPin: String, viewerViPin: String) async throws -> ScreenStart {
-        guard let remote else { throw SomewhereRemote.Failure.unreachable([]) }
+        guard let remote else {
+            throw RemoteFfiError.NotConnected
+        }
         if route == nil { await connect() }
         let mode = sourceMode.rawValue
         let interactive = interactive
@@ -518,9 +435,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Emergency Seat Lockdown: a signed `sw-seat-lockdown-v1` request that closes every session
-    /// and revokes every unattended lease on the confirmed `targetDaemon` ONLY (never silently
-    /// failing over to another host). Only the host's local socket clears it.
+    /// Priority queue-jumping Emergency Seat Lockdown targeting strictly `targetDaemon` (never
+    /// failing over to another host).
     @discardableResult
     func lockdown(targetDaemon: String) async -> LockdownOutcome {
         guard let remote else {
@@ -533,36 +449,12 @@ final class AppModel: ObservableObject {
             lastError = "Lockdown unconfirmed: \(reason)"
             return .unconfirmed(reason: reason)
         }
-        if let active = connectedHost?.daemon, active != targetDaemon {
-            let reason = "Connected host changed to \(active). Confirm Emergency Seat Lockdown again for that host."
-            lastError = "Lockdown unconfirmed: \(reason)"
-            return .unconfirmed(reason: reason)
-        }
-        guard let target = (connectedHost?.daemon == targetDaemon ? connectedHost : nil)
-            ?? savedHosts.first(where: { $0.daemon == targetDaemon })
-        else {
-            let reason = "host \(targetDaemon) is no longer saved"
-            lastError = "Lockdown unconfirmed: \(reason)"
-            return .unconfirmed(reason: reason)
-        }
         lockdownBusy = true
         defer { lockdownBusy = false }
-        let currentlyConnected = connectedHost?.daemon
-        let pref = transport
         do {
-            let result = try await remote.lockdown(
-                targetHost: target,
-                currentlyConnectedDaemon: currentlyConnected,
-                preference: pref
-            )
-            if let establishedRoute = result.route,
-               savedHosts.contains(where: { $0.daemon == target.daemon })
-            {
-                connectedHost = target
-                route = establishedRoute
-            }
-            let outcome = LockdownOutcome.fromReplyJson(result.replyJson)
-            lockdownSummary = JSON.pretty(result.replyJson)
+            let replyJson = try await remote.lockdown(targetDaemon: targetDaemon, preference: transport)
+            let outcome = LockdownOutcome.fromReplyJson(replyJson)
+            lockdownSummary = JSON.pretty(replyJson)
             switch outcome {
             case .confirmed:
                 lastError = nil

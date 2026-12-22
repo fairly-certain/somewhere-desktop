@@ -33,8 +33,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import uniffi.sw_client_remote.RemoteSomewhereController;
-
 /**
  * Somewhere for Android home screen: {@code sw://pair?...} QR scan / deep-link / paste pairing
  * redeemed by {@code RemoteSomewhereController.redeemPairUri}, multi-host direct failover
@@ -266,6 +264,18 @@ public final class MainActivity extends Activity {
         // Card 2: Host.
         LinearLayout hostCard = card();
         hostCard.addView(cardTitle("Host"));
+        if (remote != null) {
+            TextView verifyCode = new TextView(this);
+            verifyCode.setText("Verification code: " + remote.controllerShortCode());
+            verifyCode.setTextColor(TEXT_PRIMARY);
+            verifyCode.setTextSize(14f);
+            verifyCode.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            verifyCode.setTextIsSelectable(true);
+            LinearLayout.LayoutParams vcLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            vcLp.topMargin = dp(6);
+            hostCard.addView(verifyCode, vcLp);
+        }
         hostBox = new LinearLayout(this);
         hostBox.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(
@@ -640,23 +650,6 @@ public final class MainActivity extends Activity {
         refresh(reconnect, reconnect);
     }
 
-    private static Object[] fetchSeatsAndMachines(
-            RemoteSomewhereController c,
-            boolean forceSeatsRefresh) throws Exception {
-        String seatsJson = forceSeatsRefresh ? c.listSeatsRefreshJson() : c.listSeatsJson();
-        SeatsModel.Snapshot seats = SeatsModel.parseSeats(seatsJson);
-        List<SeatsModel.Machine> machines;
-        try {
-            machines = SeatsModel.parseMachines(c.listMachinesJson());
-        } catch (Exception e) {
-            if (SomewhereRemote.isTransportFailure(e)) {
-                throw e;
-            }
-            machines = new ArrayList<>();
-        }
-        return new Object[] {seats, machines};
-    }
-
     private void refresh(boolean reconnect, boolean forceSeatsRefresh) {
         if (remote == null || remote.pairedHost() == null) {
             return;
@@ -668,42 +661,9 @@ public final class MainActivity extends Activity {
             if (gen != remote.sessionGeneration()) {
                 return null;
             }
-            boolean hadActiveLink = false;
-            if (reconnect) {
-                if (remote.connectBlocking(c, gen) == null) {
-                    return null;
-                }
-            } else {
-                hadActiveLink = remote.hasActiveLink(c);
-                remote.ensureConnected(c, gen);
-                if (gen != remote.sessionGeneration()) {
-                    return null;
-                }
-            }
-            Object[] fetched;
-            try {
-                fetched = fetchSeatsAndMachines(c, forceSeatsRefresh);
-            } catch (Exception firstErr) {
-                if (!reconnect && hadActiveLink && SomewhereRemote.isTransportFailure(firstErr)) {
-                    if (gen != remote.sessionGeneration()) {
-                        return null;
-                    }
-                    if (remote.connectBlocking(c, gen) == null) {
-                        return null;
-                    }
-                    fetched = fetchSeatsAndMachines(c, true);
-                } else {
-                    throw firstErr;
-                }
-            }
-            if (gen != remote.sessionGeneration()) {
-                return null;
-            }
-            SeatsModel.Snapshot seats = (SeatsModel.Snapshot) fetched[0];
-            if (!remote.mergeDiscoveredHosts(seats, gen)) {
-                return null;
-            }
-            return fetched;
+            return reconnect
+                    ? remote.connectWithFailoverBlocking(c, gen)
+                    : remote.refreshWithFailoverBlocking(c, forceSeatsRefresh, gen);
         }, (result, error) -> {
             if (isFinishing() || isDestroyed() || gen != remote.sessionGeneration()) {
                 return;
@@ -716,10 +676,7 @@ public final class MainActivity extends Activity {
             if (result == null) {
                 return;
             }
-            SeatsModel.Snapshot snapshot = (SeatsModel.Snapshot) result[0];
-            @SuppressWarnings("unchecked")
-            List<SeatsModel.Machine> machines = (List<SeatsModel.Machine>) result[1];
-            for (SeatsModel.Seat seat : snapshot.seats) {
+            for (SeatsModel.Seat seat : result.seats.seats) {
                 if (Boolean.TRUE.equals(seat.callerGranted)) {
                     remote.clearAccessRequestState(seat.daemon);
                 }
@@ -727,7 +684,7 @@ public final class MainActivity extends Activity {
             renderHost();
             routeStatus.setTextColor(remote.isUsingFailover() ? AMBER : GREEN);
             routeStatus.setText("Connected · " + remote.routeLabel());
-            renderSeats(snapshot, machines);
+            renderSeats(result.seats, result.machines);
         });
     }
 
@@ -894,7 +851,7 @@ public final class MainActivity extends Activity {
                 String subtitle = sb.toString().trim();
                 if (!seat.reachable) {
                     subtitle = "Offline / unreachable";
-                } else if (seat.directRoute != null
+                } else if (seat.hasDirectRoute
                         && (seat.isSelf || Boolean.TRUE.equals(seat.callerGranted))) {
                     subtitle = subtitle.isEmpty()
                             ? "Direct failover ready"

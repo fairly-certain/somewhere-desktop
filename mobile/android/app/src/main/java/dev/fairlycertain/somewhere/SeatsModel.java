@@ -34,11 +34,11 @@ final class SeatsModel {
         final String readiness;
         final String os;
         final Boolean callerGranted;
-        final PairUri directRoute;
+        final boolean hasDirectRoute;
         final List<Source> sources;
 
         Seat(String daemon, String displayName, boolean isSelf, boolean reachable, String readiness,
-                String os, Boolean callerGranted, PairUri directRoute, List<Source> sources) {
+                String os, Boolean callerGranted, boolean hasDirectRoute, List<Source> sources) {
             this.daemon = daemon;
             this.displayName = displayName;
             this.isSelf = isSelf;
@@ -46,7 +46,7 @@ final class SeatsModel {
             this.readiness = readiness;
             this.os = os;
             this.callerGranted = callerGranted;
-            this.directRoute = directRoute;
+            this.hasDirectRoute = hasDirectRoute;
             this.sources = sources;
         }
     }
@@ -151,10 +151,8 @@ final class SeatsModel {
         if (o.has("caller_granted") && o.opt("caller_granted") instanceof Boolean) {
             callerGranted = (Boolean) o.opt("caller_granted");
         }
-        PairUri directRoute = PairUri.fromDirectRouteJson(o.optJSONObject("direct_route"), displayName);
-        if (directRoute != null && !daemon.equals(directRoute.daemon)) {
-            directRoute = null;
-        }
+        JSONObject routeObj = o.optJSONObject("direct_route");
+        boolean hasDirectRoute = routeObj != null && daemon.equals(routeObj.optString("daemon_id", "").trim());
         List<Source> sources = new ArrayList<>();
         JSONArray arr = o.optJSONArray("sources");
         for (int i = 0; arr != null && i < arr.length(); i++) {
@@ -166,7 +164,7 @@ final class SeatsModel {
         }
         return new Seat(daemon, displayName,
                 isSelf || o.optBoolean("is_self", false), o.optBoolean("reachable", isSelf),
-                label(o.opt("readiness")), o.optString("os", null), callerGranted, directRoute,
+                label(o.opt("readiness")), o.optString("os", null), callerGranted, hasDirectRoute,
                 Collections.unmodifiableList(sources));
     }
 

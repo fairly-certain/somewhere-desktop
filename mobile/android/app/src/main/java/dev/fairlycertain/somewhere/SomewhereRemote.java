@@ -2,6 +2,7 @@ package dev.fairlycertain.somewhere;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -14,7 +15,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -22,19 +22,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
-import uniffi.sw_client_remote.RelayDescriptorFfi;
 import uniffi.sw_client_remote.RemoteFfiException;
 import uniffi.sw_client_remote.RemoteSomewhereController;
 
 /**
- * The app's one {@link RemoteSomewhereController} (from {@code somewhere-app-ffi}), with every
- * blocking call run in order on one background thread and results posted to the main thread.
+ * Thin wrapper around the app's one {@link RemoteSomewhereController} (from
+ * {@code somewhere-app-ffi}).
  *
- * <p>Persists the primary paired host plus any granted direct-failover peers learned from
- * {@code GET /v1/devices/seats}. On connect, tries the primary host first and automatically fails
- * over to remaining saved hosts if the primary is unreachable. For each host, tries
- * {@code connectDirectHttps(addr, tls_pin)} (LAN / Tailnet, TLS-pinned and RFC 9266
- * exporter-bound), then {@code connectIroh(daemon_iroh_id, relays)} (sovereign off-Tailscale WAN).
+ * <p>All host persistence, route validation, pin-preserving discovery merges, parallel-raced
+ * failover, signed peer access requests, and strict out-of-band lockdown live in Rust
+ * ({@code sw-client-remote}). Normal blocking calls run on {@link #io}; Emergency Seat Lockdown
+ * runs on a separate priority executor ({@link #lockdownExecutor}) so it never waits behind a
+ * slow reconnect or refresh.
  */
 final class SomewhereRemote {
     interface Call<T> {
@@ -43,6 +42,24 @@ final class SomewhereRemote {
 
     interface Result<T> {
         void done(T value, Exception error);
+    }
+
+    /** Parsed reply from Rust's {@code connectWithFailover} / {@code refreshWithFailover}. */
+    static final class ConnectResult {
+        final String connectedDaemon;
+        final boolean isFailover;
+        final String routeLabel;
+        final SeatsModel.Snapshot seats;
+        final List<SeatsModel.Machine> machines;
+
+        ConnectResult(String connectedDaemon, boolean isFailover, String routeLabel,
+                SeatsModel.Snapshot seats, List<SeatsModel.Machine> machines) {
+            this.connectedDaemon = connectedDaemon;
+            this.isFailover = isFailover;
+            this.routeLabel = routeLabel;
+            this.seats = seats;
+            this.machines = machines;
+        }
     }
 
     /** Lifecycle-independent pairing outcome delivered to the currently attached UI activity. */
@@ -72,9 +89,14 @@ final class SomewhereRemote {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService lockdownExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "somewhere-lockdown");
+        t.setDaemon(true);
+        t.setPriority(Thread.MAX_PRIORITY);
+        return t;
+    });
     private final Handler main = new Handler(Looper.getMainLooper());
     private final SharedPreferences prefs;
-    private final Object hostsLock = new Object();
     private final Object accessLock = new Object();
     private final AtomicLong sessionGeneration = new AtomicLong(0);
     private final Set<String> inFlightAccessRequests = new HashSet<>();
@@ -84,6 +106,7 @@ final class SomewhereRemote {
     final RemoteSomewhereController controller;
     private volatile String routeLabel;
     private volatile String connectedDaemon;
+    private volatile boolean failoverActive;
     private boolean pairingInFlight;
     private String pairingDaemon;
     private PairOutcome undeliveredPairOutcome;
@@ -97,6 +120,7 @@ final class SomewhereRemote {
         //noinspection ResultOfMethodCallIgnored
         store.mkdirs();
         controller.setStoreDir(store.getAbsolutePath());
+        migrateLegacyPrefsOnce();
     }
 
     static synchronized SomewhereRemote get(Context context) throws Exception {
@@ -104,6 +128,36 @@ final class SomewhereRemote {
             instance = new SomewhereRemote(context.getApplicationContext());
         }
         return instance;
+    }
+
+    /**
+     * One-shot migration of legacy SharedPreferences host lists ({@code paired_hosts_v3} or
+     * {@code paired_host_v2}) into Rust's atomic {@code hosts.json} store.
+     */
+    private void migrateLegacyPrefsOnce() {
+        String rawList = prefs.getString(PREF_HOSTS, null);
+        String legacySingle = prefs.getString(PREF_HOST, null);
+        if (rawList == null && legacySingle == null) {
+            return;
+        }
+        try {
+            if (rawList != null) {
+                String primary = prefs.getString(PREF_PRIMARY_HOST, null);
+                controller.importLegacyHostsJson(rawList, primary);
+            } else {
+                JSONObject legacyObj = new JSONObject(legacySingle);
+                String primary = legacyObj.optString("daemon", null);
+                JSONArray arr = new JSONArray().put(legacyObj);
+                controller.importLegacyHostsJson(arr.toString(), primary);
+            }
+            prefs.edit()
+                    .remove(PREF_HOSTS)
+                    .remove(PREF_PRIMARY_HOST)
+                    .remove(PREF_HOST)
+                    .apply();
+        } catch (Exception ignored) {
+            // Leave store untouched if legacy JSON is corrupt; user can re-pair cleanly.
+        }
     }
 
     <T> void submit(Call<T> call, Result<T> result) {
@@ -137,15 +191,42 @@ final class SomewhereRemote {
     }
 
     long bumpSessionGeneration() {
-        synchronized (hostsLock) {
-            return sessionGeneration.incrementAndGet();
-        }
+        return sessionGeneration.incrementAndGet();
     }
 
-    /** Saved hosts ordered with the primary host first, followed by direct-failover hosts. */
+    /** Saved hosts from Rust's store, ordered primary-first. */
     List<PairUri> savedHosts() {
-        synchronized (hostsLock) {
-            return Collections.unmodifiableList(loadOrderedHostsLocked());
+        try {
+            JSONObject root = new JSONObject(controller.savedHostsJson());
+            String primary = root.isNull("primary_daemon") ? null : root.optString("primary_daemon", null);
+            JSONArray arr = root.optJSONArray("hosts");
+            if (arr == null || arr.length() == 0) {
+                return Collections.emptyList();
+            }
+            List<PairUri> all = new ArrayList<>(arr.length());
+            PairUri primaryHost = null;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) {
+                    continue;
+                }
+                try {
+                    PairUri host = PairUri.fromHostJson(obj);
+                    if (primary != null && primary.equals(host.daemon) && primaryHost == null) {
+                        primaryHost = host;
+                    } else {
+                        all.add(host);
+                    }
+                } catch (Exception ignored) {
+                    // Skip malformed entry.
+                }
+            }
+            if (primaryHost != null) {
+                all.add(0, primaryHost);
+            }
+            return Collections.unmodifiableList(all);
+        } catch (Exception ignored) {
+            return Collections.emptyList();
         }
     }
 
@@ -162,7 +243,7 @@ final class SomewhereRemote {
         return null;
     }
 
-    /** Primary paired host (or first saved host), preserving single-host caller compatibility. */
+    /** Primary paired host (or first saved host). */
     PairUri pairedHost() {
         List<PairUri> hosts = savedHosts();
         return hosts.isEmpty() ? null : hosts.get(0);
@@ -175,207 +256,55 @@ final class SomewhereRemote {
 
     /** Saved host record matching {@link #connectedDaemon()}, if available. */
     PairUri connectedHost() {
-        String active = connectedDaemon;
-        if (active == null) {
-            return null;
-        }
-        for (PairUri host : savedHosts()) {
-            if (active.equals(host.daemon)) {
-                return host;
-            }
-        }
-        return null;
+        return savedHost(connectedDaemon);
     }
 
     /** True when actively connected to a saved failover host rather than the primary host. */
     boolean isUsingFailover() {
-        String active = connectedDaemon;
-        PairUri primary = pairedHost();
-        return active != null && primary != null && !active.equals(primary.daemon);
+        return failoverActive && connectedDaemon != null;
     }
 
-    /**
-     * Upserts {@code uri} by {@code daemon}, marks it as the primary host, and preserves all
-     * other saved authorised failover hosts.
-     */
-    void savePairedHost(PairUri uri) throws Exception {
-        synchronized (hostsLock) {
-            savePairedHostLocked(uri);
-        }
-    }
-
-    /**
-     * Atomically checks {@code expectedGen == sessionGeneration} and persists {@code uri} inside
-     * {@link #hostsLock}. Returns {@code false} without writing if superseded by a newer session
-     * generation (e.g. a concurrent forget or reconnect).
-     */
-    boolean savePairedHostIfCurrent(PairUri uri, long expectedGen) throws Exception {
-        synchronized (hostsLock) {
-            if (expectedGen != sessionGeneration.get()) {
-                return false;
-            }
-            savePairedHostLocked(uri);
-            return true;
-        }
-    }
-
-    private void savePairedHostLocked(PairUri uri) throws JSONException {
-        LinkedHashMap<String, PairUri> byDaemon = loadHostMapLocked();
-        PairUri existing = byDaemon.get(uri.daemon);
-        PairUri merged = (existing != null && uri.displayName == null && existing.displayName != null)
-                ? uri.withDisplayName(existing.displayName)
-                : uri;
-        byDaemon.put(merged.daemon, merged);
-        persistHostsLocked(byDaemon, merged.daemon);
-    }
-
-    /**
-     * Merges {@code direct_route} metadata from {@code GET /v1/devices/seats} into saved hosts
-     * while holding {@link #hostsLock} and verifying {@code expectedGen == sessionGeneration}:
-     * <ul>
-     *   <li>Returns {@code false} without mutating or persisting hosts if superseded.</li>
-     *   <li>Verifies {@code seat.daemon.equals(route.daemon)} and protects pinned host identities
-     *       ({@code tlsPin} and {@code iroh}) from overwrite.</li>
-     *   <li>Adds brand-new hosts only when {@code seat.reachable && (seat.isSelf || seat.callerGranted == true)}.</li>
-     *   <li>Never evicts the primary host, the currently connected host, or unreachable peers;
-     *       evicts a saved failover peer only on a confirmed reachable refusal
-     *       ({@code !seat.isSelf && seat.reachable && seat.callerGranted == false}).</li>
-     * </ul>
-     */
-    boolean mergeDiscoveredHosts(SeatsModel.Snapshot snapshot, long expectedGen) {
-        synchronized (hostsLock) {
-            if (expectedGen != sessionGeneration.get()) {
-                return false;
-            }
-            if (snapshot == null || snapshot.seats.isEmpty()) {
-                return true;
-            }
-            LinkedHashMap<String, PairUri> byDaemon = loadHostMapLocked();
-            String primary = prefs.getString(PREF_PRIMARY_HOST, null);
-            if ((primary == null || !byDaemon.containsKey(primary)) && !byDaemon.isEmpty()) {
-                primary = byDaemon.keySet().iterator().next();
-            }
-            String active = connectedDaemon;
-            boolean changed = false;
-
-            for (SeatsModel.Seat seat : snapshot.seats) {
-                if (!seat.reachable) {
-                    // Unreachable peer: treat callerGranted as unknown and leave saved routes untouched.
-                    continue;
-                }
-                PairUri route = seat.directRoute;
-                if (route != null
-                        && seat.daemon.equals(route.daemon)
-                        && (seat.isSelf || Boolean.TRUE.equals(seat.callerGranted))) {
-                    PairUri existing = byDaemon.get(route.daemon);
-                    if (existing != null) {
-                        PairUri merged = existing.mergeDiscoveredRoute(route, seat.displayName);
-                        if (merged != null && !existing.hasSameRoute(merged)) {
-                            byDaemon.put(merged.daemon, merged);
-                            changed = true;
-                        }
-                    } else {
-                        PairUri incoming = route;
-                        if (incoming.displayName == null
-                                && seat.displayName != null
-                                && !seat.displayName.trim().isEmpty()) {
-                            incoming = incoming.withDisplayName(seat.displayName);
-                        }
-                        byDaemon.put(incoming.daemon, incoming);
-                        changed = true;
-                    }
-                } else if (!seat.isSelf && Boolean.FALSE.equals(seat.callerGranted)) {
-                    if (byDaemon.containsKey(seat.daemon)
-                            && !seat.daemon.equals(primary)
-                            && !seat.daemon.equals(active)) {
-                        byDaemon.remove(seat.daemon);
-                        changed = true;
-                    }
-                }
-            }
-
-            if (!changed) {
-                return true;
-            }
-            if (primary == null || !byDaemon.containsKey(primary)) {
-                primary = byDaemon.isEmpty() ? null : byDaemon.keySet().iterator().next();
-            }
-            try {
-                persistHostsLocked(byDaemon, primary);
-            } catch (JSONException ignored) {
-                // Best effort persistence of discovered routes.
-            }
-            return true;
-        }
-    }
-
-    /** Removes a single saved host; promotes the next host if primary, or disconnects if active. */
+    /** Removes a single saved host in Rust; promotes next host if primary, disconnects if active. */
     void forgetHost(String daemon) {
         if (daemon == null) {
             return;
         }
-        boolean shouldDisconnect;
-        boolean emptyAfter;
-        synchronized (hostsLock) {
-            sessionGeneration.incrementAndGet();
-            LinkedHashMap<String, PairUri> byDaemon = loadHostMapLocked();
-            if (byDaemon.remove(daemon) == null) {
-                return;
-            }
-            String primary = prefs.getString(PREF_PRIMARY_HOST, null);
-            if (daemon.equals(primary) || primary == null || !byDaemon.containsKey(primary)) {
-                primary = byDaemon.isEmpty() ? null : byDaemon.keySet().iterator().next();
-            }
-            try {
-                persistHostsLocked(byDaemon, primary);
-            } catch (JSONException ignored) {
-                // Best effort.
-            }
-            emptyAfter = byDaemon.isEmpty();
-            shouldDisconnect = emptyAfter || daemon.equals(connectedDaemon);
+        sessionGeneration.incrementAndGet();
+        boolean wasActive = daemon.equals(connectedDaemon);
+        try {
+            controller.forgetHost(daemon);
+        } catch (Exception ignored) {
+            // Best effort.
         }
-        if (emptyAfter || shouldDisconnect) {
+        if (wasActive || savedHosts().isEmpty()) {
             clearAllAccessRequestState();
-        } else {
-            clearAccessRequestState(daemon);
-        }
-        if (shouldDisconnect) {
             routeLabel = null;
             connectedDaemon = null;
-            submit(c -> {
-                c.disconnect();
-                return null;
-            });
+            failoverActive = false;
+        } else {
+            clearAccessRequestState(daemon);
         }
     }
 
     /** Removes all saved hosts (primary and failover) and disconnects. */
     void forgetAllHosts() {
-        synchronized (hostsLock) {
-            sessionGeneration.incrementAndGet();
-            prefs.edit()
-                    .remove(PREF_HOSTS)
-                    .remove(PREF_PRIMARY_HOST)
-                    .remove(PREF_HOST)
-                    .apply();
+        sessionGeneration.incrementAndGet();
+        try {
+            controller.forgetAllHosts();
+        } catch (Exception ignored) {
+            // Best effort.
         }
         clearAllAccessRequestState();
         routeLabel = null;
         connectedDaemon = null;
-        submit(c -> {
-            c.disconnect();
-            return null;
-        });
+        failoverActive = false;
     }
 
-    /**
-     * Disconnect any active host session and invalidate the cached route before pairing so
-     * {@code redeemPairUri} always dials the host inside the new pairing URI. Does not modify
-     * saved hosts if pairing fails.
-     */
+    /** Disconnect active session before pairing so {@code redeemPairUri} dials the new host. */
     void disconnectForPairing(RemoteSomewhereController c) {
         routeLabel = null;
         connectedDaemon = null;
+        failoverActive = false;
         c.disconnect();
     }
 
@@ -384,11 +313,6 @@ final class SomewhereRemote {
         return pairingInFlight;
     }
 
-    /**
-     * Attach or detach the foreground {@link MainActivity} pairing listener on the main thread.
-     * Reattaching after rotation immediately reconciles any in-flight state or delivers an outcome
-     * that completed while the activity was recreating.
-     */
     void setPairingListener(PairingListener listener) {
         pairingListener = listener;
         if (listener != null) {
@@ -398,10 +322,6 @@ final class SomewhereRemote {
         }
     }
 
-    /**
-     * Start a single-use pairing redemption guarded by process-scoped {@link #pairingInFlight}.
-     * Returns {@code false} if another pairing redemption is already running.
-     */
     boolean startPairing(PairUri uri, String label) {
         if (pairingInFlight) {
             return false;
@@ -410,6 +330,7 @@ final class SomewhereRemote {
         clearAllAccessRequestState();
         routeLabel = null;
         connectedDaemon = null;
+        failoverActive = false;
         pairingInFlight = true;
         pairingDaemon = uri.daemon;
         undeliveredPairOutcome = null;
@@ -422,10 +343,12 @@ final class SomewhereRemote {
             }
             disconnectForPairing(c);
             String reply = c.redeemPairUri(uri.raw, label);
-            if (!savePairedHostIfCurrent(uri, pairGen)) {
+            if (pairGen != sessionGeneration.get()) {
                 c.disconnect();
                 return null;
             }
+            JSONArray hostArr = new JSONArray().put(uri.toHostJson());
+            c.importLegacyHostsJson(hostArr.toString(), uri.daemon);
             return reply;
         }, (reply, error) -> {
             pairingInFlight = false;
@@ -437,7 +360,6 @@ final class SomewhereRemote {
             if (pairingListener != null) {
                 pairingListener.onPairingState(false, null, outcome);
             } else if (outcome != null) {
-                // Activity is recreating across rotation; deliver as soon as it reattaches.
                 undeliveredPairOutcome = outcome;
             }
         });
@@ -456,206 +378,123 @@ final class SomewhereRemote {
         return routeLabel;
     }
 
-    /**
-     * Blocking (call inside {@link #submit}): tries the primary host first, then automatically
-     * fails over through remaining saved hosts, proving the route with
-     * {@code listSeatsRefreshJson()}.
-     */
-    String connectBlocking(RemoteSomewhereController c) throws Exception {
-        return connectBlocking(c, bumpSessionGeneration());
-    }
-
-    /**
-     * Generation-fenced variant of {@link #connectBlocking(RemoteSomewhereController)}.
-     * Returns {@code null} (and leaves the controller disconnected) if superseded by a newer
-     * {@link #sessionGeneration}.
-     */
-    String connectBlocking(RemoteSomewhereController c, long expectedGen) throws Exception {
-        if (expectedGen != sessionGeneration.get()) {
-            return null;
-        }
-        List<PairUri> hosts = savedHosts();
-        if (hosts.isEmpty()) {
-            throw new IllegalStateException("Not paired. Run `ssh <host> sw admin seat pair`.");
-        }
-        PairUri primary = hosts.get(0);
-        String previousDaemon = connectedDaemon;
-        c.disconnect();
-        routeLabel = null;
-        connectedDaemon = null;
-        List<String> attempts = new ArrayList<>();
-
-        for (PairUri host : hosts) {
-            if (expectedGen != sessionGeneration.get()) {
-                return null;
-            }
-            boolean failover = !host.daemon.equals(primary.daemon);
-            String hostTag = host.label();
-
-            if (!irohOnly() && host.tlsPin != null) {
-                for (String addr : host.addrs) {
-                    if (expectedGen != sessionGeneration.get()) {
-                        return null;
-                    }
-                    try {
-                        c.connectDirectHttps(addr, host.tlsPin, null);
-                        c.listSeatsRefreshJson();
-                        if (expectedGen != sessionGeneration.get()) {
-                            c.disconnect();
-                            return null;
-                        }
-                        connectedDaemon = host.daemon;
-                        if (previousDaemon != null && !previousDaemon.equals(host.daemon)) {
-                            clearAllAccessRequestState();
-                        }
-                        String base = "Direct HTTPS · " + addr;
-                        routeLabel = failover ? ("Failover to " + hostTag + " · " + base) : base;
-                        return routeLabel;
-                    } catch (Exception e) {
-                        c.disconnect();
-                        attempts.add(hostTag + " (" + addr + "): " + describe(e));
-                    }
-                }
-            }
-            if (host.iroh != null) {
-                if (expectedGen != sessionGeneration.get()) {
-                    return null;
-                }
-                try {
-                    c.connectIroh(host.iroh, new RelayDescriptorFfi(host.relays, null, null));
-                    c.listSeatsRefreshJson();
-                    if (expectedGen != sessionGeneration.get()) {
-                        c.disconnect();
-                        return null;
-                    }
-                    connectedDaemon = host.daemon;
-                    if (previousDaemon != null && !previousDaemon.equals(host.daemon)) {
-                        clearAllAccessRequestState();
-                    }
-                    String base = "Iroh WAN · "
-                            + host.iroh.substring(0, Math.min(10, host.iroh.length())) + "…";
-                    routeLabel = failover ? ("Failover to " + hostTag + " · " + base) : base;
-                    return routeLabel;
-                } catch (Exception e) {
-                    c.disconnect();
-                    attempts.add(hostTag + " (iroh): " + describe(e));
-                }
-            }
-        }
-        if (expectedGen != sessionGeneration.get()) {
-            return null;
-        }
-        throw new IllegalStateException("Host unreachable: "
-                + (attempts.isEmpty() ? "no route in saved hosts" : String.join("; ", attempts)));
-    }
-
-    /**
-     * Blocking: connects ONLY to {@code expectedDaemon} without failing over to any other saved
-     * host. Used by Emergency Seat Lockdown so lockdown never silently targets a different host.
-     */
-    private String connectToSpecificHostBlocking(RemoteSomewhereController c, String expectedDaemon)
+    /** Blocking: delegates parallel-raced primary-first failover to Rust. */
+    ConnectResult connectWithFailoverBlocking(RemoteSomewhereController c, long expectedGen)
             throws Exception {
-        PairUri host = savedHost(expectedDaemon);
-        if (host == null) {
-            throw new IllegalStateException("Host " + expectedDaemon + " is no longer saved.");
+        if (expectedGen != sessionGeneration.get()) {
+            return null;
         }
-        PairUri primary = pairedHost();
-        boolean failover = primary != null && !host.daemon.equals(primary.daemon);
-        String hostTag = host.label();
         String previousDaemon = connectedDaemon;
-        c.disconnect();
-        routeLabel = null;
-        connectedDaemon = null;
-        List<String> attempts = new ArrayList<>();
-
-        if (!irohOnly() && host.tlsPin != null) {
-            for (String addr : host.addrs) {
-                try {
-                    c.connectDirectHttps(addr, host.tlsPin, null);
-                    c.listSeatsRefreshJson();
-                    connectedDaemon = host.daemon;
-                    if (previousDaemon != null && !previousDaemon.equals(host.daemon)) {
-                        clearAllAccessRequestState();
-                    }
-                    String base = "Direct HTTPS · " + addr;
-                    routeLabel = failover ? ("Failover to " + hostTag + " · " + base) : base;
-                    return routeLabel;
-                } catch (Exception e) {
-                    c.disconnect();
-                    attempts.add(hostTag + " (" + addr + "): " + describe(e));
-                }
-            }
-        }
-        if (host.iroh != null) {
-            try {
-                c.connectIroh(host.iroh, new RelayDescriptorFfi(host.relays, null, null));
-                c.listSeatsRefreshJson();
-                connectedDaemon = host.daemon;
-                if (previousDaemon != null && !previousDaemon.equals(host.daemon)) {
-                    clearAllAccessRequestState();
-                }
-                String base = "Iroh WAN · "
-                        + host.iroh.substring(0, Math.min(10, host.iroh.length())) + "…";
-                routeLabel = failover ? ("Failover to " + hostTag + " · " + base) : base;
-                return routeLabel;
-            } catch (Exception e) {
-                c.disconnect();
-                attempts.add(hostTag + " (iroh): " + describe(e));
-            }
-        }
-        throw new IllegalStateException("Host " + hostTag + " (" + host.daemon + ") unreachable: "
-                + (attempts.isEmpty() ? "no route in saved host" : String.join("; ", attempts)));
+        String raw = c.connectWithFailover(irohOnly());
+        return parseAndApplyConnectResult(raw, expectedGen, previousDaemon);
     }
 
-    /** True when the controller already holds a live link to a saved host. */
+    /** Blocking: refreshes seats/machines in Rust, failing over on transport errors only. */
+    ConnectResult refreshWithFailoverBlocking(
+            RemoteSomewhereController c,
+            boolean forceRefresh,
+            long expectedGen) throws Exception {
+        if (expectedGen != sessionGeneration.get()) {
+            return null;
+        }
+        String previousDaemon = connectedDaemon;
+        String raw = c.refreshWithFailover(forceRefresh, irohOnly());
+        return parseAndApplyConnectResult(raw, expectedGen, previousDaemon);
+    }
+
+    private ConnectResult parseAndApplyConnectResult(String raw, long expectedGen, String previousDaemon)
+            throws JSONException {
+        JSONObject root = new JSONObject(raw);
+        String daemon = root.isNull("connected_daemon") ? null : root.optString("connected_daemon", null);
+        boolean failover = root.optBoolean("is_failover", false);
+        String rawRoute = root.isNull("route_label") ? null : root.optString("route_label", null);
+        String seatsJson = root.optString("seats_json", "{}");
+        String machinesJson = root.optString("machines_json", "");
+
+        if (expectedGen != sessionGeneration.get()) {
+            return null;
+        }
+        PairUri host = savedHost(daemon);
+        String hostTag = host != null ? host.label() : (daemon != null ? daemon : "peer");
+        String formatted = formatRouteLabel(rawRoute, hostTag, failover);
+        connectedDaemon = daemon;
+        failoverActive = failover;
+        routeLabel = formatted;
+        if (previousDaemon != null && daemon != null && !previousDaemon.equals(daemon)) {
+            clearAllAccessRequestState();
+        }
+        SeatsModel.Snapshot seats = SeatsModel.parseSeats(seatsJson);
+        List<SeatsModel.Machine> machines;
+        if (machinesJson == null || machinesJson.isEmpty()) {
+            machines = Collections.emptyList();
+        } else {
+            try {
+                machines = SeatsModel.parseMachines(machinesJson);
+            } catch (Exception ignored) {
+                machines = Collections.emptyList();
+            }
+        }
+        return new ConnectResult(daemon, failover, formatted, seats, machines);
+    }
+
+    static String formatRouteLabel(String rawRoute, String hostTag, boolean failover) {
+        if (rawRoute == null || rawRoute.isEmpty()) {
+            return failover ? ("Failover to " + hostTag) : "Connected";
+        }
+        String base;
+        if (rawRoute.startsWith("direct:")) {
+            base = "Direct HTTPS · " + rawRoute.substring("direct:".length());
+        } else if (rawRoute.startsWith("iroh:")) {
+            String id = rawRoute.substring("iroh:".length());
+            base = "Iroh WAN · " + id.substring(0, Math.min(10, id.length())) + "…";
+        } else {
+            base = rawRoute;
+        }
+        return failover ? ("Failover to " + hostTag + " · " + base) : base;
+    }
+
     boolean hasActiveLink(RemoteSomewhereController c) {
         return c.isConnected() && routeLabel != null && connectedDaemon != null;
     }
 
-    /** Connect when not connected yet. */
     void ensureConnected(RemoteSomewhereController c) throws Exception {
-        if (!hasActiveLink(c)) {
-            connectBlocking(c);
-        }
+        ensureConnected(c, sessionGeneration.get());
     }
 
-    /** Generation-fenced {@link #ensureConnected(RemoteSomewhereController)}. */
     void ensureConnected(RemoteSomewhereController c, long expectedGen) throws Exception {
         if (expectedGen != sessionGeneration.get()) {
             return;
         }
         if (!hasActiveLink(c)) {
-            connectBlocking(c, expectedGen);
+            connectWithFailoverBlocking(c, expectedGen);
         }
     }
 
     /**
-     * Engages Emergency Seat Lockdown on {@code expectedDaemon} ONLY (never failing over to
-     * another host). Refuses if the active connection switched to a different daemon.
+     * Priority queue-jumping Emergency Seat Lockdown: runs strictly on {@link #lockdownExecutor}
+     * (never waits behind {@link #io}) and delegates to Rust's
+     * {@code engageLockdownForHostJson(expectedDaemon, irohOnly)} which targets ONLY
+     * {@code expectedDaemon} and never fails over to another host.
      */
     void lockdownHost(String expectedDaemon, Result<String> cb) {
-        submit(c -> {
-            if (expectedDaemon == null || expectedDaemon.trim().isEmpty()) {
-                throw new IllegalStateException("No target host confirmed for Emergency Seat Lockdown.");
-            }
-            String active = connectedDaemon;
-            if (c.isConnected() && active != null) {
-                if (!expectedDaemon.equals(active)) {
-                    throw new IllegalStateException("Connected host changed to " + active
-                            + ". Confirm Emergency Seat Lockdown again for that host.");
+        final boolean onlyIroh = irohOnly();
+        lockdownExecutor.execute(() -> {
+            String value = null;
+            Exception error = null;
+            try {
+                if (expectedDaemon == null || expectedDaemon.trim().isEmpty()) {
+                    throw new IllegalStateException("No target host confirmed for Emergency Seat Lockdown.");
                 }
-            } else {
-                connectToSpecificHostBlocking(c, expectedDaemon);
+                value = controller.engageLockdownForHostJson(expectedDaemon, onlyIroh);
+            } catch (Exception e) {
+                error = e;
             }
-            if (!expectedDaemon.equals(connectedDaemon)) {
-                throw new IllegalStateException("Connected host changed to " + connectedDaemon
-                        + ". Confirm Emergency Seat Lockdown again for that host.");
-            }
-            return c.lockdownSeatJson();
-        }, cb);
+            final String v = value;
+            final Exception err = error;
+            main.post(() -> cb.done(v, err));
+        });
     }
 
-    /** True while a peer access request for {@code daemon} is currently running (process-scoped). */
     boolean isAccessRequestInFlight(String daemon) {
         if (daemon == null) {
             return false;
@@ -665,10 +504,6 @@ final class SomewhereRemote {
         }
     }
 
-    /**
-     * True while a pending peer access request for {@code daemon} has not expired yet.
-     * Automatically prunes expired entries and returns {@code false} once expired.
-     */
     boolean isAccessRequestPending(String daemon) {
         if (daemon == null) {
             return false;
@@ -687,7 +522,6 @@ final class SomewhereRemote {
         }
     }
 
-    /** Remaining milliseconds until {@code daemon}'s pending access request expires, or {@code 0}. */
     long accessRequestRemainingMs(String daemon) {
         if (daemon == null) {
             return 0L;
@@ -731,10 +565,10 @@ final class SomewhereRemote {
         }
     }
 
-    /**
-     * Starts a generation-fenced, process-scoped peer access request for {@code peerDaemon}.
-     * Returns {@code false} if a request is already in flight or still pending (unexpired).
-     */
+    static String deviceLabel() {
+        return "Somewhere on " + Build.MANUFACTURER + " " + Build.MODEL;
+    }
+
     boolean startPeerAccessRequest(
             String peerDaemon,
             Result<SeatsModel.AccessRequestOutcome> cb) {
@@ -757,6 +591,7 @@ final class SomewhereRemote {
             accessRequestErrors.remove(peerDaemon);
         }
         final long gen = sessionGeneration.get();
+        final String label = deviceLabel();
         submit(c -> {
             if (gen != sessionGeneration.get()) {
                 return null;
@@ -765,7 +600,7 @@ final class SomewhereRemote {
             if (gen != sessionGeneration.get()) {
                 return null;
             }
-            String reply = c.requestPeerAccessJson(peerDaemon);
+            String reply = c.requestPeerAccessSignedJson(peerDaemon, label);
             return SeatsModel.parseAccessRequestOutcome(reply);
         }, (outcome, error) -> {
             boolean stale = gen != sessionGeneration.get();
@@ -799,11 +634,9 @@ final class SomewhereRemote {
         return true;
     }
 
-    /** True when an exception indicates a lost/sleeping transport link that warrants failover. */
-    static boolean isTransportFailure(Throwable e) {
-        return e instanceof RemoteFfiException.NotConnected
-                || e instanceof RemoteFfiException.Connect
-                || e instanceof RemoteFfiException.Daemon;
+    /** Deterministic 8-character Crockford Base32 verification code ({@code XXXX-XXXX}). */
+    String controllerShortCode() {
+        return controller.controllerShortCode();
     }
 
     String controllerSummary() {
@@ -813,7 +646,12 @@ final class SomewhereRemote {
 
     /** One line for a {@code RemoteFfiException} or any other error. */
     static String describe(Throwable e) {
-        if (e instanceof RemoteFfiException.Invalid) {
+        if (e instanceof RemoteFfiException.AuthRefused) {
+            RemoteFfiException.AuthRefused ar = (RemoteFfiException.AuthRefused) e;
+            return "Authorisation refused (" + ar.getReason() + "): " + ar.getDetail();
+        } else if (e instanceof RemoteFfiException.Transport) {
+            return "Transport: " + ((RemoteFfiException.Transport) e).getDetail();
+        } else if (e instanceof RemoteFfiException.Invalid) {
             return "Invalid: " + ((RemoteFfiException.Invalid) e).getDetail();
         } else if (e instanceof RemoteFfiException.Signer) {
             return "Signer: " + ((RemoteFfiException.Signer) e).getDetail();
@@ -825,76 +663,5 @@ final class SomewhereRemote {
             return "Host: " + ((RemoteFfiException.Daemon) e).getDetail();
         }
         return e.getMessage() == null ? e.toString() : e.getMessage();
-    }
-
-    private LinkedHashMap<String, PairUri> loadHostMapLocked() {
-        LinkedHashMap<String, PairUri> byDaemon = new LinkedHashMap<>();
-        String rawList = prefs.getString(PREF_HOSTS, null);
-        if (rawList != null) {
-            try {
-                JSONArray arr = new JSONArray(rawList);
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject obj = arr.optJSONObject(i);
-                    if (obj == null) {
-                        continue;
-                    }
-                    try {
-                        PairUri host = PairUri.fromHostJson(obj);
-                        byDaemon.put(host.daemon, host);
-                    } catch (Exception ignored) {
-                        // Skip malformed host entry rather than losing all hosts.
-                    }
-                }
-            } catch (Exception ignored) {
-                // Fall through with empty map.
-            }
-            return byDaemon;
-        }
-        // Migrate legacy single-host pairing (`paired_host_v2`) once on first read.
-        String legacyRaw = prefs.getString(PREF_HOST, null);
-        if (legacyRaw != null) {
-            try {
-                PairUri legacy = PairUri.fromHostJson(new JSONObject(legacyRaw));
-                byDaemon.put(legacy.daemon, legacy);
-                persistHostsLocked(byDaemon, legacy.daemon);
-            } catch (Exception ignored) {
-                // Corrupt legacy entry; leave empty.
-            }
-        }
-        return byDaemon;
-    }
-
-    private List<PairUri> loadOrderedHostsLocked() {
-        LinkedHashMap<String, PairUri> byDaemon = loadHostMapLocked();
-        List<PairUri> ordered = new ArrayList<>(byDaemon.size());
-        String primary = prefs.getString(PREF_PRIMARY_HOST, null);
-        if (primary != null && byDaemon.containsKey(primary)) {
-            ordered.add(byDaemon.get(primary));
-        }
-        for (Map.Entry<String, PairUri> entry : byDaemon.entrySet()) {
-            if (!entry.getKey().equals(primary)) {
-                ordered.add(entry.getValue());
-            }
-        }
-        return ordered;
-    }
-
-    private void persistHostsLocked(LinkedHashMap<String, PairUri> byDaemon, String primaryDaemon)
-            throws JSONException {
-        SharedPreferences.Editor editor = prefs.edit().remove(PREF_HOST);
-        if (byDaemon.isEmpty()) {
-            editor.remove(PREF_HOSTS).remove(PREF_PRIMARY_HOST).apply();
-            return;
-        }
-        JSONArray arr = new JSONArray();
-        for (PairUri host : byDaemon.values()) {
-            arr.put(host.toHostJson());
-        }
-        String effectivePrimary = (primaryDaemon != null && byDaemon.containsKey(primaryDaemon))
-                ? primaryDaemon
-                : byDaemon.keySet().iterator().next();
-        editor.putString(PREF_HOSTS, arr.toString())
-                .putString(PREF_PRIMARY_HOST, effectivePrimary)
-                .apply();
     }
 }

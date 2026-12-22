@@ -8,11 +8,11 @@ trigger Emergency Seat Lockdown. See [ADR-006](https://github.com/fairly-certain
 Both apps drive the host's `swd` through `RemoteSomewhereController` from **`somewhere-app-ffi`**
 (`ffi/`), one native library per platform that folds together:
 
-| Crate | Pinned rev | Gives the apps |
+| Crate | Source | Gives the apps |
 | --- | --- | --- |
-| `sw-client-core` | somewhere `8f890e2f` | UniFFI client core |
-| `sw-client-remote` | somewhere `8f890e2f` | `RemoteSomewhereController`, `HardwareP256SignerFfi`, `RelayDescriptorFfi` |
-| `plugged-in-ffi` | plugged-in `3fb86fd7` | `plugged_in_ios_*` C ABI and `PluggedInNativeBridge` JNI |
+| `sw-client-core` | somewhere (pinned rev in `ffi/Cargo.toml`) | UniFFI client core |
+| `sw-client-remote` | somewhere (pinned rev in `ffi/Cargo.toml`) | `RemoteSomewhereController`, `HardwareP256SignerFfi`, `RelayDescriptorFfi` (host store, route validation, parallel-raced failover, priority lockdown, short verification code) |
+| `plugged-in-ffi` | plugged-in (pinned rev in `ffi/Cargo.toml`) | `plugged_in_ios_*` C ABI and `PluggedInNativeBridge` JNI (including camera-capture gating and `CAMF` flip) |
 
 They share one Tokio runtime, one iroh stack and one aws-lc-rs provider (no `ring`), so nothing
 is linked twice.
@@ -42,13 +42,16 @@ which has its own `[workspace]` and `Cargo.lock`, and `make check` runs
 | Contract item | iOS / iPadOS | Android |
 | --- | --- | --- |
 | Pairing `sw://pair?daemon&token&tls_pin&addrs&iroh&relays` | `redeemPairUri(pairUri:label:)`; hint `ssh <host> sw admin seat pair` | same |
+| Verification code | `controllerShortCode()` (`XXXX-XXXX`) | same |
 | Hardware signer | `SecureEnclaveP256Signer: HardwareP256SignerFfi` | `AndroidKeystoreP256Signer implements HardwareP256SignerFfi` (StrongBox, else TEE) |
-| Transport | `connectDirectHttps(addr, tls_pin)` per address, then `connectIroh(id, relays)`; "Iroh WAN only" toggle | same |
-| Network change | `NWPathMonitor` → `PluggedInViewerSession.notifyNetworkChange` | `ConnectivityManager.NetworkCallback` → `PluggedInNativeBridge.notifyNetworkChange` |
-| Seats and workspaces | `listSeatsJson()` (`local`, `peers`, `sources`, `relay_descriptor`), `listMachinesJson()` | same |
+| Host store & failover | `savedHostsJson()`, `importLegacyHostsJson(...)`, `forgetHost(...)`, `forgetAllHosts()`, `connectWithFailover(irohOnly:)`, `refreshWithFailover(forceRefresh:irohOnly:)` (parallel-raced direct HTTPS, sovereign iroh fallback, never fails over on `AuthRefused`) | same |
+| Network change | `NWPathMonitor` → `PluggedInViewerSession.notifyNetworkChange` | `ConnectivityManager.NetworkCallback` → `PluggedInViewerSession.notifyNetworkChange` |
+| Seats and workspaces | `seats_json` (`local`, `peers`, `sources`, `relay_descriptor`), `machines_json` | same |
+| Signed access request | `requestPeerAccessSignedJson(peerDaemon:label:)` (`sw-seat-access-request-v1`) | same |
 | Signed screen start | `preparePinnedViewer()` VO / VI node ids → `startScreenSignedJson(...)` → `viewer_grant` → `startPinnedViewer` | same |
-| Stop and lockdown | `stopScreenJson(sessionId)` on leave; `lockdownSeatJson()` (`sw-seat-lockdown-v1`) | same |
-| HUD | `PluggedInWaterfallHudOverlay` (tier, `Relayed · Low-Bandwidth`, waterfall, stress, bundle export) | `PluggedInHudOverlayView` |
+| Stop and priority lockdown | `stopScreenJson(sessionId)` on leave; `engageLockdownForHostJson(targetDaemon:irohOnly:)` on a dedicated priority queue | `stopScreenJson(sessionId)` on leave; `engageLockdownForHostJson(targetDaemon, irohOnly)` on a dedicated priority executor |
+| Camera gating | `MobileCameraCapturer` gated on `cameraCaptureWanted()` (`.live` only) | `MobileCameraCapturer` gated on `isCameraCaptureWanted()` (`LIVE` only) |
+| HUD & relay warning | Always-visible `Relayed · Low-Bandwidth` pill outside collapsible `PluggedInWaterfallHudOverlay` | Always-visible `Relayed · Low-Bandwidth` pill outside collapsible `PluggedInHudOverlayView` |
 
 ## Versioning (G5)
 
@@ -101,8 +104,6 @@ aligns them to 16 KB pages for Android 15+ devices.
 - **Generated-code fixes** in `build-mobile-deps.sh`: sw-client-core names a UniFFI argument
   `signed` (a C keyword) and an error field `message` (clashes with Kotlin `Throwable.message`);
   the script renames both in the vendored header and Kotlin. Neither changes the ABI.
-- **Android network change.** plugged-in's Android `PluggedInViewerSession` has no public
-  `notifyNetworkChange`, so `ScreenViewerActivity` reads its native handle by reflection.
 
 ## Key custody
 

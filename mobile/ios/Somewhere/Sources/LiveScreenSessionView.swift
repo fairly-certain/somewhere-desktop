@@ -187,6 +187,16 @@ struct LiveScreenSessionView: View {
                         statusBar
                             .padding(.horizontal, 12)
                             .padding(.top, 8)
+                        // ADR-006 §5 (S4): always-visible warning pill outside the collapsible HUD.
+                        if session.isRunning && session.wanHud.isRelayedLowBandwidth {
+                            Pill(
+                                text: session.wanHud.pillLabel ?? "Relayed · Low-Bandwidth",
+                                tint: .orange
+                            )
+                            .padding(.horizontal, 12)
+                            .accessibilityLabel("Connection warning")
+                            .accessibilityValue("Relayed low-bandwidth connection")
+                        }
                         if let soundErrorNotice {
                             Pill(text: soundErrorNotice, tint: .red)
                                 .padding(.horizontal, 12)
@@ -400,12 +410,10 @@ struct LiveScreenSessionView: View {
         }
         .onChange(of: session.cameraState) { state in
             displayedCameraState = state
-            switch state {
-            case .off, .muted, .unavailable, .captureFailed:
-                cameraCapturer.stop()
-            case .awaitingHost, .live:
-                break
-            }
+            reconcileCameraCapture()
+        }
+        .onChange(of: session.isRunning) { _ in
+            reconcileCameraCapture()
         }
         .onChange(of: session.cameraFacing) { newFacing in
             displayedCameraFacing = newFacing
@@ -832,40 +840,60 @@ struct LiveScreenSessionView: View {
                     return
                 }
                 mediaErrorNotice = nil
-                let initialFacing = session.cameraFacing
-                displayedCameraFacing = initialFacing
-                cameraCapturer.start(
-                    facing: initialFacing,
-                    onFrame: { frame in
-                        guard frame.generation == cameraCapturer.currentGeneration else { return }
-                        frame.y.withUnsafeBytes { yRaw in
-                            frame.uv.withUnsafeBytes { uvRaw in
-                                guard let yPtr = yRaw.bindMemory(to: UInt8.self).baseAddress,
-                                      let uvPtr = uvRaw.bindMemory(to: UInt8.self).baseAddress else { return }
-                                _ = session.pushCameraNv12(
-                                    y: yPtr,
-                                    yLen: frame.y.count,
-                                    uv: uvPtr,
-                                    uvLen: frame.uv.count,
-                                    width: frame.width,
-                                    height: frame.height,
-                                    yStride: frame.yStride,
-                                    uvStride: frame.uvStride,
-                                    facing: frame.facing,
-                                    rotationDeg: frame.rotationDeg,
-                                    captureTsUs: frame.captureTsUs
-                                )
-                            }
-                        }
-                    },
-                    onError: { message in
-                        mediaErrorNotice = message
-                        stopCameraCapture(disableSession: true)
-                    }
-                )
+                reconcileCameraCapture()
             }
         case .unavailable, .captureFailed:
             break
+        }
+    }
+
+    private func reconcileCameraCapture() {
+        // P4: only start AVCaptureSession when native reports cameraCaptureWanted() == true (.live).
+        guard session.isRunning, session.cameraCaptureWanted() else {
+            if cameraCapturer.active {
+                cameraCapturer.stop()
+            }
+            return
+        }
+        let facing = session.cameraFacing
+        displayedCameraFacing = facing
+        if !cameraCapturer.active {
+            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+                mediaErrorNotice = "Camera permission required."
+                stopCameraCapture(disableSession: true)
+                return
+            }
+            cameraCapturer.start(
+                facing: facing,
+                onFrame: { frame in
+                    guard frame.generation == cameraCapturer.currentGeneration else { return }
+                    frame.y.withUnsafeBytes { yRaw in
+                        frame.uv.withUnsafeBytes { uvRaw in
+                            guard let yPtr = yRaw.bindMemory(to: UInt8.self).baseAddress,
+                                  let uvPtr = uvRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                            _ = session.pushCameraNv12(
+                                y: yPtr,
+                                yLen: frame.y.count,
+                                uv: uvPtr,
+                                uvLen: frame.uv.count,
+                                width: frame.width,
+                                height: frame.height,
+                                yStride: frame.yStride,
+                                uvStride: frame.uvStride,
+                                facing: frame.facing,
+                                rotationDeg: frame.rotationDeg,
+                                captureTsUs: frame.captureTsUs
+                            )
+                        }
+                    }
+                },
+                onError: { message in
+                    mediaErrorNotice = message
+                    stopCameraCapture(disableSession: true)
+                }
+            )
+        } else if cameraCapturer.targetFacing != facing {
+            cameraCapturer.switchFacing(to: facing)
         }
     }
 
@@ -1230,20 +1258,20 @@ private struct CameraPresentation: Equatable {
             accessibilityValue = "Muted"
             accessibilityHint = "Double-tap to turn camera on."
         case .awaitingHost:
-            title = "Camera"
+            title = "Waiting for host…"
             systemImage = "video.badge.ellipsis"
             tint = .orange
             isInteractive = true
             accessibilityLabel = "Camera"
-            accessibilityValue = "Waiting for host"
+            accessibilityValue = "Waiting for host…"
             accessibilityHint = "Double-tap to turn camera off."
         case .live:
-            title = "Camera"
+            title = "Camera live"
             systemImage = "video.fill"
             tint = .green
             isInteractive = true
             accessibilityLabel = "Camera"
-            accessibilityValue = "Live"
+            accessibilityValue = "Camera live"
             accessibilityHint = "Double-tap to turn camera off."
         case .captureFailed:
             title = "Cam failed"

@@ -80,6 +80,11 @@ struct WorkspaceAndSeatPickerView: View {
                 Section { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
             }
             Section {
+                LabeledContent("Verification code") {
+                    Text(model.controllerShortCode)
+                        .font(.body.monospaced().weight(.semibold))
+                        .textSelection(.enabled)
+                }
                 LabeledContent("Controller", value: model.controllerSummary)
                 LabeledContent("Build", value: AppModel.buildDescription)
             }
@@ -293,7 +298,7 @@ private struct SeatRow: View {
         let sourcesText = seat.sources
             .map { "\($0.mode): \($0.readiness)\($0.tokenPersisted ? " · token kept" : "")" }
             .joined(separator: "  ")
-        if seat.directRoute != nil && (seat.isSelf || seat.callerGranted == true) {
+        if seat.hasDirectRoute && (seat.isSelf || seat.callerGranted == true) {
             return sourcesText.isEmpty ? "Direct failover ready" : "\(sourcesText) · direct failover ready"
         }
         return sourcesText

@@ -52,6 +52,17 @@ enum ActiveRoute: Equatable, Sendable {
         let target = host?.label ?? "peer"
         return "Failover to \(target) · \(label)"
     }
+
+    static func fromRustLabel(_ raw: String?) -> ActiveRoute? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if raw.hasPrefix("direct:") {
+            return .directHttps(addr: String(raw.dropFirst("direct:".count)))
+        }
+        if raw.hasPrefix("iroh:") {
+            return .iroh(endpointId: String(raw.dropFirst("iroh:".count)))
+        }
+        return nil
+    }
 }
 
 /// Parsed `sw://pair?daemon=<id>&token=<tok>&tls_pin=<64-hex>&addrs=<ip:port,...>&iroh=<id>&relays=<csv>`.
@@ -150,61 +161,39 @@ struct PairedHost: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.pairedAt = pairedAt
     }
 
-    /// Parses `swd`'s optional `direct_route` object from `GET /v1/devices/seats`:
-    /// `{ daemon_id, swd_tls_spki_sha256, tailnet_addrs, iroh_endpoint_id, relay_descriptor: { urls } }`.
-    /// Returns `nil` if incomplete or invalid.
-    init?(directRoute object: [String: Any], displayName: String? = nil) {
-        guard let rawDaemon = object["daemon_id"] as? String else { return nil }
+    /// Encodes this host using `sw-client-remote`'s `SavedHost` snake_case JSON schema.
+    var savedHostJSONObject: [String: Any] {
+        var obj: [String: Any] = [
+            "daemon": daemon,
+            "addrs": addrs,
+            "relays": relays,
+        ]
+        if let displayName { obj["display_name"] = displayName }
+        if let tlsPin { obj["tls_pin"] = tlsPin }
+        if let iroh { obj["iroh"] = iroh }
+        return obj
+    }
+
+    /// Decodes a `SavedHost` entry returned by Rust's `savedHostsJson()`.
+    static func fromSavedHostJSON(_ object: [String: Any]) -> PairedHost? {
+        guard let rawDaemon = object["daemon"] as? String else { return nil }
         let daemon = rawDaemon.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !daemon.isEmpty else { return nil }
-
-        var pin: String?
-        if let rawPinValue = object["swd_tls_spki_sha256"], !(rawPinValue is NSNull) {
-            guard let rawPin = rawPinValue as? String else { return nil }
-            let trimmedPin = rawPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedPin.isEmpty {
-                guard Self.isLowercaseHex64(trimmedPin) else { return nil }
-                pin = trimmedPin
-            }
-        }
-
-        var addrs: [String] = []
-        if let rawAddrsValue = object["tailnet_addrs"], !(rawAddrsValue is NSNull) {
-            guard let rawAddrs = rawAddrsValue as? [Any] else { return nil }
-            for item in rawAddrs {
-                guard let s = item as? String else { return nil }
-                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard Self.isValidHostPort(trimmed) else { return nil }
-                addrs.append(trimmed)
-            }
-        }
-
-        var iroh: String?
-        if let rawIrohValue = object["iroh_endpoint_id"], !(rawIrohValue is NSNull) {
-            guard let rawIroh = rawIrohValue as? String else { return nil }
-            iroh = rawIroh.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        }
-
-        var relays: [String] = []
-        if let rawRelayValue = object["relay_descriptor"], !(rawRelayValue is NSNull) {
-            guard let relayDescriptor = rawRelayValue as? [String: Any] else { return nil }
-            if let rawUrlsValue = relayDescriptor["urls"], !(rawUrlsValue is NSNull) {
-                guard let rawUrls = rawUrlsValue as? [Any] else { return nil }
-                for item in rawUrls {
-                    guard let s = item as? String else { return nil }
-                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard Self.isValidRelayURL(trimmed) else { return nil }
-                    relays.append(trimmed)
-                }
-            }
-        }
-
-        guard (pin != nil && !addrs.isEmpty) || iroh != nil else { return nil }
-
-        self.init(
+        let displayName = (object["display_name"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        let tlsPin = (object["tls_pin"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        let addrs = (object["addrs"] as? [String]) ?? []
+        let iroh = (object["iroh"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        let relays = (object["relays"] as? [String]) ?? []
+        return PairedHost(
             daemon: daemon,
             displayName: displayName,
-            tlsPin: pin,
+            tlsPin: tlsPin,
             addrs: addrs,
             iroh: iroh,
             relays: relays,
@@ -212,229 +201,10 @@ struct PairedHost: Codable, Equatable, Hashable, Identifiable, Sendable {
         )
     }
 
-    private static let forbiddenPublicN0Suffixes = ["iroh.network", "iroh.link", "n0.computer"]
-
-    private static func isLowercaseHex64(_ value: String) -> Bool {
-        guard value.count == 64 else { return false }
-        return value.unicodeScalars.allSatisfy { scalar in
-            (scalar.value >= 48 && scalar.value <= 57) || (scalar.value >= 97 && scalar.value <= 102)
-        }
-    }
-
-    static func isValidHostPort(_ addr: String) -> Bool {
-        guard !addr.isEmpty,
-              addr.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
-        else { return false }
-        for scalar in addr.unicodeScalars {
-            if scalar == "/" || scalar == "?" || scalar == "#" || scalar == "@" {
-                return false
-            }
-        }
-        if addr.hasPrefix("[") {
-            guard let closeIdx = addr.firstIndex(of: "]") else { return false }
-            let hostStart = addr.index(after: addr.startIndex)
-            guard closeIdx > hostStart else { return false }
-            let colonIdx = addr.index(after: closeIdx)
-            guard colonIdx < addr.endIndex, addr[colonIdx] == ":" else { return false }
-            let portStart = addr.index(after: colonIdx)
-            guard portStart < addr.endIndex else { return false }
-            let ipv6 = addr[hostStart..<closeIdx]
-            let portStr = addr[portStart...]
-            return isValidIPv6Literal(ipv6) && isValidPort(portStr)
-        }
-        guard !addr.contains("["), !addr.contains("]") else { return false }
-        guard let colonIdx = addr.firstIndex(of: ":") else { return false }
-        let portStart = addr.index(after: colonIdx)
-        guard colonIdx > addr.startIndex,
-              portStart < addr.endIndex,
-              !addr[portStart...].contains(":")
-        else { return false }
-        let host = addr[..<colonIdx]
-        let portStr = addr[portStart...]
-        return isValidHostnameOrIPv4(host) && isValidPort(portStr)
-    }
-
-    private static func isValidIPv6Literal(_ ipv6: Substring) -> Bool {
-        guard !ipv6.isEmpty, !ipv6.contains(":::") else { return false }
-        if let doubleColon = ipv6.range(of: "::") {
-            let right = ipv6[doubleColon.upperBound...]
-            if right.contains("::") {
-                return false
-            }
-            let left = ipv6[..<doubleColon.lowerBound]
-            guard let leftCount = countIPv6Groups(left),
-                  let rightCount = countIPv6Groups(right)
-            else { return false }
-            return leftCount + rightCount < 8
-        }
-        return countIPv6Groups(ipv6) == 8
-    }
-
-    private static func countIPv6Groups(_ part: Substring) -> Int? {
-        if part.isEmpty {
-            return 0
-        }
-        guard part.first != ":", part.last != ":" else { return nil }
-        let groups = part.split(separator: ":", omittingEmptySubsequences: false)
-        for group in groups {
-            guard !group.isEmpty, group.count <= 4 else { return nil }
-            let validHex = group.unicodeScalars.allSatisfy { scalar in
-                (scalar.value >= 48 && scalar.value <= 57)
-                    || (scalar.value >= 65 && scalar.value <= 70)
-                    || (scalar.value >= 97 && scalar.value <= 102)
-            }
-            if !validHex {
-                return nil
-            }
-        }
-        return groups.count
-    }
-
-    private static func isValidHostnameOrIPv4(_ host: Substring) -> Bool {
-        guard !host.isEmpty else { return false }
-        let digitsAndDotsOnly = host.unicodeScalars.allSatisfy { scalar in
-            (scalar.value >= 48 && scalar.value <= 57) || scalar == "."
-        }
-        if digitsAndDotsOnly {
-            return isValidIPv4Literal(host)
-        }
-        return isValidDNSHostname(host)
-    }
-
-    private static func isValidIPv4Literal(_ host: Substring) -> Bool {
-        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return false }
-        for part in parts {
-            guard !part.isEmpty, part.count <= 3 else { return false }
-            if part.count > 1 && part.first == "0" {
-                return false
-            }
-            guard part.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
-                  let value = Int(part),
-                  (0...255).contains(value)
-            else { return false }
-        }
-        return true
-    }
-
-    private static func isValidDNSHostname(_ host: Substring) -> Bool {
-        let trimmed = host.hasSuffix(".") ? host.dropLast() : host
-        guard !trimmed.isEmpty, trimmed.count <= 253 else { return false }
-        let labels = trimmed.split(separator: ".", omittingEmptySubsequences: false)
-        for label in labels {
-            guard !label.isEmpty, label.count <= 63 else { return false }
-            guard let first = label.unicodeScalars.first,
-                  let last = label.unicodeScalars.last,
-                  isASCIIAlnum(first),
-                  isASCIIAlnum(last)
-            else { return false }
-            let ok = label.unicodeScalars.allSatisfy { isASCIIAlnum($0) || $0 == "-" }
-            if !ok {
-                return false
-            }
-        }
-        guard let lastLabel = labels.last else { return false }
-        let lastAllDigits = lastLabel.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
-        return !lastAllDigits
-    }
-
-    private static func isASCIIAlnum(_ scalar: UnicodeScalar) -> Bool {
-        (scalar.value >= 48 && scalar.value <= 57)
-            || (scalar.value >= 65 && scalar.value <= 90)
-            || (scalar.value >= 97 && scalar.value <= 122)
-    }
-
-    private static func isValidPort(_ portStr: Substring) -> Bool {
-        guard !portStr.isEmpty, portStr.count <= 5 else { return false }
-        if portStr.count > 1 && portStr.first == "0" {
-            return false
-        }
-        guard portStr.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
-              let port = Int(portStr)
-        else { return false }
-        return (1...65535).contains(port)
-    }
-
-    static func isValidRelayURL(_ url: String) -> Bool {
-        guard !url.isEmpty,
-              url.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              let components = URLComponents(string: url),
-              components.scheme?.lowercased() == "https",
-              components.user == nil,
-              components.password == nil,
-              let host = components.host,
-              !host.isEmpty
-        else { return false }
-        if let schemeSep = url.range(of: "://") {
-            let afterScheme = url[schemeSep.upperBound...]
-            let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
-            let authority = afterScheme[..<authorityEnd]
-            if authority.isEmpty || authority.hasSuffix(":") {
-                return false
-            }
-        } else {
-            return false
-        }
-        if let port = components.port, !(1...65535).contains(port) {
-            return false
-        }
-        return !isPublicN0RelayHost(host)
-    }
-
-    private static func isPublicN0RelayHost(_ host: String) -> Bool {
-        var normalized = host.lowercased()
-        while normalized.hasSuffix(".") {
-            normalized.removeLast()
-        }
-        guard !normalized.isEmpty else { return true }
-        return forbiddenPublicN0Suffixes.contains { suffix in
-            normalized == suffix || normalized.hasSuffix(".\(suffix)")
-        }
-    }
-
-    /// Merges dynamic route fields from a validated `direct_route` into this already-saved host
-    /// while strictly protecting pinned cryptographic identities (`tlsPin` and `iroh`).
-    /// Returns `nil` when the discovered route conflicts with this host's pinned identity.
-    func merged(withDiscovered route: PairedHost, seatDisplayName: String?) -> PairedHost? {
-        guard daemon == route.daemon else { return nil }
-        let pinMatches = tlsPin != nil && tlsPin == route.tlsPin
-        let irohMatches = iroh != nil && iroh == route.iroh
-        if tlsPin != nil && !pinMatches {
-            return nil
-        }
-        if iroh != nil && route.iroh != nil && !irohMatches {
-            return nil
-        }
-        if !pinMatches && !irohMatches {
-            return nil
-        }
-        let mergedPin = tlsPin ?? route.tlsPin
-        let mergedIroh = iroh ?? route.iroh
-        let mergedAddrs = (route.tlsPin != nil && !route.addrs.isEmpty) ? route.addrs : addrs
-        let mergedRelays = (route.iroh != nil && !route.relays.isEmpty) ? route.relays : relays
-        let trimmedSeatName = seatDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        let mergedName = trimmedSeatName ?? route.displayName ?? displayName
-        guard (mergedPin != nil && !mergedAddrs.isEmpty) || mergedIroh != nil else {
-            return nil
-        }
-        return PairedHost(
-            daemon: daemon,
-            displayName: mergedName,
-            tlsPin: mergedPin,
-            addrs: mergedAddrs,
-            iroh: mergedIroh,
-            relays: mergedRelays,
-            pairedAt: pairedAt
-        )
-    }
-
-    func hasSameRoute(as other: PairedHost) -> Bool {
-        daemon == other.daemon
-            && displayName == other.displayName
-            && tlsPin == other.tlsPin
-            && addrs == other.addrs
-            && iroh == other.iroh
-            && relays == other.relays
+    /// Encodes `hosts` as a JSON array string suitable for Rust's `importLegacyHostsJson`.
+    static func encodeSavedHostsJSON(_ hosts: [PairedHost]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: hosts.map(\.savedHostJSONObject), options: [])
+        return String(decoding: data, as: UTF8.self)
     }
 
     func withDisplayName(_ name: String?) -> PairedHost {
@@ -449,55 +219,31 @@ struct PairedHost: Codable, Equatable, Hashable, Identifiable, Sendable {
         )
     }
 
-    private static let legacyDefaultsKey = "pairedHost.v2"
-    private static let hostsDefaultsKey = "pairedHosts.v3"
+    static let legacyDefaultsKey = "pairedHost.v2"
+    static let hostsDefaultsKey = "pairedHosts.v3"
 
-    static func load() -> PairedHost? {
-        loadAll().first
-    }
-
-    /// Loads saved hosts (primary first, then failover hosts), migrating legacy single-host
-    /// storage (`pairedHost.v2`) automatically on first read.
-    static func loadAll() -> [PairedHost] {
-        if let data = UserDefaults.standard.data(forKey: hostsDefaultsKey),
-           let decoded = try? JSONDecoder().decode([PairedHost].self, from: data)
+    /// Reads any pre-consolidation `UserDefaults` host entries once for migration into Rust.
+    static func readLegacyHostsForMigration() -> [PairedHost] {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: hostsDefaultsKey),
+           let decoded = try? JSONDecoder().decode([PairedHost].self, from: data),
+           !decoded.isEmpty
         {
             var seen = Set<String>()
             return decoded.filter { seen.insert($0.daemon).inserted }
         }
-        if let legacyData = UserDefaults.standard.data(forKey: legacyDefaultsKey),
+        if let legacyData = defaults.data(forKey: legacyDefaultsKey),
            let legacy = try? JSONDecoder().decode(PairedHost.self, from: legacyData)
         {
-            saveAll([legacy])
             return [legacy]
         }
         return []
     }
 
-    static func saveAll(_ hosts: [PairedHost]) {
-        if hosts.isEmpty {
-            forgetAll()
-            return
-        }
-        if let data = try? JSONEncoder().encode(hosts) {
-            UserDefaults.standard.set(data, forKey: hostsDefaultsKey)
-            UserDefaults.standard.removeObject(forKey: legacyDefaultsKey)
-        }
-    }
-
-    func save() {
-        var hosts = Self.loadAll().filter { $0.daemon != daemon }
-        hosts.insert(self, at: 0)
-        Self.saveAll(hosts)
-    }
-
-    static func forgetAll() {
-        UserDefaults.standard.removeObject(forKey: hostsDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: legacyDefaultsKey)
-    }
-
-    static func forget() {
-        forgetAll()
+    static func clearLegacyDefaults() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: hostsDefaultsKey)
+        defaults.removeObject(forKey: legacyDefaultsKey)
     }
 }
 
@@ -518,7 +264,7 @@ struct Seat: Identifiable, Hashable, Sendable {
     let readiness: String?
     let os: String?
     let callerGranted: Bool?
-    let directRoute: PairedHost?
+    let hasDirectRoute: Bool
     let sources: [SeatSource]
 
     var id: String { daemon }
@@ -550,10 +296,9 @@ struct SeatsSnapshot: Sendable {
         let daemon = o["daemon"] as? String ?? (isSelf ? "local" : "?")
         let displayName = o["display_name"] as? String ?? (isSelf ? "This host" : daemon)
         let callerGranted = o["caller_granted"] as? Bool
-        let parsedRoute = (o["direct_route"] as? [String: Any]).flatMap {
-            PairedHost(directRoute: $0, displayName: displayName)
-        }
-        let directRoute = (parsedRoute?.daemon == daemon) ? parsedRoute : nil
+        let routeObj = o["direct_route"] as? [String: Any]
+        let routeDaemon = (routeObj?["daemon_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDirectRoute = (routeDaemon == daemon)
         let sources = (o["sources"] as? [[String: Any]] ?? []).map {
             SeatSource(
                 mode: $0["mode"] as? String ?? "auto",
@@ -570,7 +315,7 @@ struct SeatsSnapshot: Sendable {
             readiness: JSON.label(o["readiness"]),
             os: o["os"] as? String,
             callerGranted: callerGranted,
-            directRoute: directRoute,
+            hasDirectRoute: hasDirectRoute,
             sources: sources
         )
     }
