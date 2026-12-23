@@ -25,6 +25,9 @@ struct LiveScreenSessionView: View {
     @State private var showCodeKeys = false
     @State private var showSoftKeyboard = false
     @State private var status = "Connecting…"
+    /// The host was reached at least once in this session, so losing it means the session ended.
+    @State private var hostReached = false
+    @State private var sessionEnded = false
     @State private var soundErrorNotice: String?
     @State private var mediaErrorNotice: String?
     @State private var displayedSoundState: PluggedInSoundState = .unavailable
@@ -179,6 +182,11 @@ struct LiveScreenSessionView: View {
                     .accessibilityAction(named: "Pan Right") { session.panBy(dx: -120, dy: 0) }
                     .accessibilityAction(named: "Pan Up") { session.panBy(dx: 0, dy: 120) }
                     .accessibilityAction(named: "Pan Down") { session.panBy(dx: 0, dy: -120) }
+
+                if sessionEnded {
+                    sessionEndedCard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 if showZoomBadge {
                     HStack {
@@ -428,6 +436,9 @@ struct LiveScreenSessionView: View {
             displayedCameraState = state
             reconcileCameraCapture()
         }
+        .onChange(of: session.stats) { stats in
+            showLinkStatus(stats)
+        }
         .onChange(of: session.isRunning) { _ in
             reconcileCameraCapture()
         }
@@ -443,7 +454,50 @@ struct LiveScreenSessionView: View {
         if let outcome = lockdownOutcome {
             return outcome.isConfirmed ? .green : .red
         }
-        return session.isRunning ? .green : .orange
+        return session.isRunning && status == "Live" ? .green : .orange
+    }
+
+    /// Keep the status pill true for the whole session. A computer shows its screen to one device
+    /// at a time, so another device connecting ends this session while its last picture stays up.
+    private func showLinkStatus(_ stats: PluggedInViewerStats) {
+        guard session.isRunning, sessionId != nil, lockdownOutcome == nil, !sessionEnded else { return }
+        if stats.peerAddr != nil {
+            hostReached = true
+        } else if hostReached {
+            status = "Disconnected"
+            sessionEnded = true
+            showSoftKeyboard = false
+            return
+        }
+        switch stats.status {
+        case "live", "idle_skipping", "degraded":
+            status = "Live"
+        case "reconnecting":
+            status = "Reconnecting…"
+        default:
+            status = "Waiting for picture…"
+        }
+    }
+
+    private var sessionEndedCard: some View {
+        VStack(spacing: 12) {
+            Text("Screen sharing stopped")
+                .font(.headline)
+            Text("Another device may have connected to \(target.title). Only one can view it at a time.")
+                .font(.subheadline)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+            Button("Reconnect") {
+                stop()
+                Task { await start() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+        .padding(24)
+        .frame(maxWidth: 360)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .padding(24)
     }
 
     private var soundPresentation: SoundPresentation {
@@ -979,6 +1033,9 @@ struct LiveScreenSessionView: View {
     private func start() async {
         connectGeneration &+= 1
         let gen = connectGeneration
+        status = "Connecting…"
+        hostReached = false
+        sessionEnded = false
         guard let ready = session.preparePinnedViewer() else {
             if gen == connectGeneration && !Task.isCancelled {
                 status = "Could not bind viewer endpoints"
@@ -1000,7 +1057,7 @@ struct LiveScreenSessionView: View {
             let flight = FileManager.default.temporaryDirectory.appendingPathComponent("somewhere-flight.bin").path
             if session.startPinnedViewer(grantJson: started.grantJson, flightPath: flight, preparationId: prepId) {
                 sessionId = started.sessionId
-                status = "Live"
+                status = "Waiting for picture…"
                 syncDisplayedMediaStates()
             } else {
                 status = "Viewer failed to start"
