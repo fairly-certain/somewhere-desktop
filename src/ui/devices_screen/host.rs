@@ -75,9 +75,14 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
     } else {
         "Ready to share your screen with"
     };
+    let more = &state.devices.more_screen_sessions;
+    let viewers = std::iter::once(sess)
+        .chain(more)
+        .map(|s| s.peer_label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     let headline_text = format!(
-        "{status_verb} {} ({} · {})",
-        sess.peer_label,
+        "{status_verb} {viewers} ({} · {})",
         source_mode_label(&sess.source_mode),
         input_scope,
     );
@@ -97,7 +102,10 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
         sess.frames_sent
     );
 
-    let stop_sid = Some(sess.session_id.clone());
+    let stop_sids: Vec<_> = std::iter::once(sess)
+        .chain(more)
+        .map(|s| s.session_id.clone())
+        .collect();
     let id = sess.peer_daemon_id.as_deref().unwrap_or_default();
     let reverse = reverse_view(state, id);
     let detail = match reverse {
@@ -196,13 +204,16 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
                     .on_press(move |s: &mut AppState| {
                         if let Some(worker) = &s.backend {
                             s.devices.screen_busy = true;
-                            worker.send(BackendCommand::DeviceScreenStop {
-                                peer: None,
-                                session_id: stop_sid.clone(),
-                            });
+                            for session_id in &stop_sids {
+                                worker.send(BackendCommand::DeviceScreenStop {
+                                    peer: None,
+                                    session_id: Some(session_id.clone()),
+                                });
+                            }
                             s.set_toast("Stopping screen sharing...");
                         } else if s.devices.scene_preview {
                             s.devices.active_screen_session = None;
+                            s.devices.more_screen_sessions.clear();
                             s.set_toast("Stopped sharing screen (preview)");
                         }
                     })
@@ -218,6 +229,31 @@ pub(crate) fn host_screen_banner(state: &AppState, p: Paint) -> Option<El> {
 mod tests {
     use super::*;
     use crate::seat_custody::{ScreenOutcome, SourceMode};
+
+    #[test]
+    fn every_viewing_device_is_named() {
+        let mut state = AppState::scene_devices_host_only();
+        let mut second = state.devices.active_screen_session.clone().unwrap();
+        second.session_id = "screen-ipad".into();
+        second.peer_label = "Kitchen iPad".into();
+        let first = state
+            .devices
+            .active_screen_session
+            .as_ref()
+            .unwrap()
+            .peer_label
+            .clone();
+        state.devices.more_screen_sessions = vec![second];
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            (METRICS.window_w, METRICS.window_h),
+            rune::Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let shown = rt.a11y_json();
+        assert!(shown.contains(&format!("{first}, Kitchen iPad")), "{shown}");
+    }
 
     #[test]
     fn reverse_view_requires_a_known_peer_and_respects_screen_policy() {

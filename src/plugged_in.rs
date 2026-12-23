@@ -201,6 +201,8 @@ pub(crate) struct DevicesState {
     pub(crate) local_host_name: String,
     pub(crate) active_session: Option<ActiveSeatSession>,
     pub(crate) active_screen_session: Option<ActiveScreenSession>,
+    /// Further devices viewing this computer at the same time.
+    pub(crate) more_screen_sessions: Vec<ActiveScreenSession>,
     pub(crate) screen_viewer: ScreenViewerState,
     /// Zero-trust seat custody: source mode, grants, pairing and lockdown (ADR-006).
     pub(crate) custody: SeatCustodyState,
@@ -230,6 +232,7 @@ impl Default for DevicesState {
             local_host_name: "Local Seat".into(),
             active_session: None,
             active_screen_session: None,
+            more_screen_sessions: Vec::new(),
             screen_viewer: ScreenViewerState::default(),
             custody: SeatCustodyState::default(),
             federated_peers: Vec::new(),
@@ -378,6 +381,7 @@ impl DevicesState {
         self.local_agent_error = Some(msg);
         self.active_session = None;
         self.active_screen_session = None;
+        self.more_screen_sessions.clear();
         if *self.snapshot != default_snap {
             self.snapshot = Arc::new(default_snap);
         }
@@ -501,6 +505,9 @@ impl DevicesState {
                 if s.active_screen_session.take().is_some() {
                     *changed = true;
                 }
+                if !std::mem::take(&mut s.more_screen_sessions).is_empty() {
+                    *changed = true;
+                }
                 if *s.snapshot != default_snap {
                     s.snapshot = Arc::new(default_snap);
                     *changed = true;
@@ -557,6 +564,10 @@ impl DevicesState {
                         }
                         if self.active_screen_session != desc.active_screen_session {
                             self.active_screen_session = desc.active_screen_session;
+                            changed = true;
+                        }
+                        if self.more_screen_sessions != desc.more_screen_sessions {
+                            self.more_screen_sessions = desc.more_screen_sessions;
                             changed = true;
                         }
                     }

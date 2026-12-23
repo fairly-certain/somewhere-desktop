@@ -53,13 +53,13 @@ macos-fast-udp = [
 [dependencies]
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "ddbad484e520130fd59c24c2bd0d12dd0e1f18b1" }
 sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "ddbad484e520130fd59c24c2bd0d12dd0e1f18b1" }
-plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47", default-features = false }
-plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47", optional = true }
-plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47", optional = true }
-plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47", optional = true }
-plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "7e444748bbf735cd62932ce0322872898c7bb01e" }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736", default-features = false }
+plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736", optional = true }
+plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736", optional = true }
+plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736", optional = true }
+plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "87d76a368554c6a32b2e73febfd6ddede7dc934d" }
 arc-swap = "1"
 getrandom = "0.3"
 # Release builds must honour fixture commands instead of opening a window.
@@ -80,7 +80,7 @@ rustix = { version = "1", features = ["event", "pipe"] }
 
 [dev-dependencies]
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "ddbad484e520130fd59c24c2bd0d12dd0e1f18b1", features = ["fake-daemon"] }
-plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47", default-features = false, features = ["fake-engine"] }
+plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736", default-features = false, features = ["fake-engine"] }
 tempfile = "3"
 
 [lints.rust]

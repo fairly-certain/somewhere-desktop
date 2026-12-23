@@ -601,6 +601,10 @@ impl ScreenShareHost for SomewhereScreenHost {
             s.apply_screen_viewer_notice_for_phase(&owner, message, emitted_before_present);
         });
     }
+
+    fn on_input_ignored(&self) {
+        self.on_notice("Another device is in control. You can take over when it stops.".into());
+    }
 }
 
 #[cfg(test)]

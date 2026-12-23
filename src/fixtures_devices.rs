@@ -148,6 +148,7 @@ impl AppState {
                 return_dead_p50_us: 610,
             }),
             active_screen_session: None,
+            more_screen_sessions: Vec::new(),
             screen_viewer: ScreenViewerState::default(),
             custody: fixture_custody(),
             federated_peers: vec![FederatedDevicePeer {

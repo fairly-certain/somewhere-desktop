@@ -2776,7 +2776,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2790,7 +2790,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-surface"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=7e444748bbf735cd62932ce0322872898c7bb01e#7e444748bbf735cd62932ce0322872898c7bb01e"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=87d76a368554c6a32b2e73febfd6ddede7dc934d#87d76a368554c6a32b2e73febfd6ddede7dc934d"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",
@@ -2800,7 +2800,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "block2",
  "bytes",
@@ -2815,7 +2815,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "ashpd",
  "cc",
@@ -2836,7 +2836,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "postcard",
  "serde",
@@ -2845,7 +2845,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-session"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "bytes",
  "plugged-in-media",
@@ -2863,7 +2863,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2888,7 +2888,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport-iroh"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2911,7 +2911,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=cfd18653fad87ef6c681036c1c451722b91c5d47#cfd18653fad87ef6c681036c1c451722b91c5d47"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=7c1870fe9697863e779868077661b0ce07441736#7c1870fe9697863e779868077661b0ce07441736"
 dependencies = [
  "ash",
  "libc",
