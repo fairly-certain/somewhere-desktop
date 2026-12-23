@@ -228,6 +228,11 @@ struct LiveScreenSessionView: View {
                                 .accessibilityValue(soundErrorNotice)
                                 .accessibilityHint("Tap Sound to retry.")
                         }
+                        if session.isRunning && session.stats.controlElsewhere {
+                            Pill(text: "Another device is in control", tint: .orange)
+                                .padding(.horizontal, 12)
+                                .accessibilityHint("You can take over when it stops.")
+                        }
                         if let mediaErrorNotice {
                             Pill(text: mediaErrorNotice, tint: .orange)
                                 .padding(.horizontal, 12)
@@ -457,8 +462,7 @@ struct LiveScreenSessionView: View {
         return session.isRunning && status == "Live" ? .green : .orange
     }
 
-    /// Keep the status pill true for the whole session. A computer shows its screen to one device
-    /// at a time, so another device connecting ends this session while its last picture stays up.
+    /// Keep the status pill true for the whole session. The last picture stays up after it ends.
     private func showLinkStatus(_ stats: PluggedInViewerStats) {
         guard session.isRunning, sessionId != nil, lockdownOutcome == nil, !sessionEnded else { return }
         if stats.peerAddr != nil {
@@ -483,7 +487,7 @@ struct LiveScreenSessionView: View {
         VStack(spacing: 12) {
             Text("Screen sharing stopped")
                 .font(.headline)
-            Text("Another device may have connected to \(target.title). Only one can view it at a time.")
+            Text("\(target.title) ended this session, or the connection was lost.")
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)

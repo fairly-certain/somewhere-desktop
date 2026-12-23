@@ -147,6 +147,8 @@ public final class ScreenViewerActivity extends Activity {
     private int displayedCameraFacing = PluggedInNativeBridge.CAMERA_FACING_FRONT;
     private int lastQualityPreset = Integer.MIN_VALUE;
     private boolean statsVisible = false;
+    private final LinkState linkState = new LinkState();
+    private boolean sessionEnded = false;
     private int permissionGeneration = 0;
     private long startGeneration = 0L;
     private int pendingMicPermGen = -1;
@@ -340,6 +342,11 @@ public final class ScreenViewerActivity extends Activity {
         statusPill = overlayPill("● Connecting…", AMBER_TEXT);
         // Consume taps on status pill so touching it never clicks the remote desktop.
         statusPill.setClickable(true);
+        statusPill.setOnClickListener(v -> {
+            if (sessionEnded) {
+                reconnect();
+            }
+        });
         topOverlay.addView(statusPill);
 
         // ADR-006 §5 (S4): always-visible warning pill outside the collapsible HUD container.
@@ -851,6 +858,9 @@ public final class ScreenViewerActivity extends Activity {
 
     private void startSession() {
         final long expectedStartGen = ++startGeneration;
+        linkState.reset();
+        sessionEnded = false;
+        setStatus("● Connecting…", AMBER_TEXT);
         Intent in = getIntent();
         String daemon = in.getStringExtra(MainActivity.EXTRA_TARGET_DAEMON);
         String seat = in.getStringExtra(MainActivity.EXTRA_TARGET_SEAT);
@@ -896,7 +906,7 @@ public final class ScreenViewerActivity extends Activity {
             sessionId = startedSession.sessionId;
             boolean ok = session.startPinnedViewer(prepared, startedSession.grantJson, null, flight.getAbsolutePath());
             if (ok) {
-                setStatus(liveStatusLabel(), GREEN_TEXT);
+                setStatus("● Waiting for picture…", AMBER_TEXT);
                 updateAllMediaControls();
             } else {
                 setStatus("● Viewer failed to start", RED_TEXT);
@@ -904,6 +914,40 @@ public final class ScreenViewerActivity extends Activity {
                 stopRemoteSession();
             }
         });
+    }
+
+    /** Replace a session that ended with a new one to the same computer. */
+    private void reconnect() {
+        if (session != null) {
+            session.stop();
+        }
+        stopRemoteSession();
+        startSession();
+    }
+
+    private void updateLinkStatus(JSONObject stats) {
+        if (sessionId == null || sessionEnded || !session.isRunning()) {
+            return;
+        }
+        String peer = stats.isNull("peer_addr") ? null : stats.optString("peer_addr");
+        switch (linkState.update(stats.optString("status"), peer)) {
+            case LIVE:
+                if (stats.optBoolean("control_elsewhere")) {
+                    setStatus("● Another device is in control", AMBER_TEXT);
+                } else {
+                    setStatus(liveStatusLabel(), GREEN_TEXT);
+                }
+                break;
+            case RECONNECTING:
+                setStatus("● Reconnecting…", AMBER_TEXT);
+                break;
+            case ENDED:
+                sessionEnded = true;
+                setStatus("● Sharing stopped · Tap to reconnect", RED_TEXT);
+                break;
+            default:
+                setStatus("● Waiting for picture…", AMBER_TEXT);
+        }
     }
 
     private String liveStatusLabel() {
@@ -1006,11 +1050,15 @@ public final class ScreenViewerActivity extends Activity {
 
     private void sampleStats() {
         updateAllMediaControls();
-        if (!statsVisible || session == null) {
+        if (session == null) {
             return;
         }
         try {
             JSONObject stats = new JSONObject(session.getStatsJson());
+            updateLinkStatus(stats);
+            if (!statsVisible) {
+                return;
+            }
             metrics.setText(String.format(Locale.ROOT, "%.0f fps · %.2f Mbps · %.1f ms RTT",
                     stats.optDouble("fps", 0), stats.optDouble("bitrate_mbps", 0), stats.optDouble("rtt_ms", 0)));
         } catch (Exception ignored) {
@@ -2050,6 +2098,9 @@ public final class ScreenViewerActivity extends Activity {
     }
 
     private void setStatus(String text, int color) {
+        if (text.contentEquals(statusPill.getText())) {
+            return;
+        }
         statusPill.setText(text);
         statusPill.setTextColor(color);
     }
