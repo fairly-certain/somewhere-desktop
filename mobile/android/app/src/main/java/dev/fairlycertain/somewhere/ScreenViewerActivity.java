@@ -886,10 +886,11 @@ public final class ScreenViewerActivity extends Activity {
             return;
         }
         File flight = new File(getCacheDir(), "somewhere-flight.bin");
+        String usbLinkLocalIpv4 = UsbLinkLocalDiscovery.discoverCurrentIpv4();
         remote.submit(c -> {
             remote.ensureConnected(c);
-            return SeatsModel.parseScreenStart(c.startScreenSignedJson(daemon, seat,
-                    mode == null ? "auto" : mode, interactive, voPin, viPin, null));
+            return SeatsModel.parseScreenStart(c.startScreenSignedWithLinkLocalJson(daemon, seat,
+                    mode == null ? "auto" : mode, interactive, voPin, viPin, null, usbLinkLocalIpv4));
         }, (startedSession, error) -> {
             if (error != null) {
                 prepared.cancel();

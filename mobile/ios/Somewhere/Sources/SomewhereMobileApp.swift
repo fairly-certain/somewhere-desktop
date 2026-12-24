@@ -412,15 +412,17 @@ final class AppModel: ObservableObject {
         if route == nil { await connect() }
         let mode = sourceMode.rawValue
         let interactive = interactive
+        let usbLinkLocalIpv4 = UsbLinkLocalDiscovery.discoverCurrentIpv4()
         let reply = try await remote.run {
-            try $0.startScreenSignedJson(
+            try $0.startScreenSignedWithLinkLocalJson(
                 targetDaemon: target.daemon,
                 targetSeat: target.seat,
                 sourceMode: mode,
                 interactive: interactive,
                 viewerVoPin: viewerVoPin,
                 viewerViPin: viewerViPin,
-                viewerIrohJson: nil
+                viewerIrohJson: nil,
+                viewerLinkLocalIpv4: usbLinkLocalIpv4
             )
         }
         return try ScreenStart.decode(reply)
