@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn mixed_readiness_explains_monitor_and_allows_keyed_sidecar_control() {
         let mut rt = runtime(AppState::scene_devices_mixed());
-        let tree = rt.a11y_json();
+        let tree = crate::ui::a11y_text(&rt.a11y_json());
         assert!(tree.contains("Approve screen sharing on the other computer."));
         assert!(tree.contains("Extra display · Host reports ready"));
         click(
@@ -504,7 +504,7 @@ mod tests {
             },
         );
         let mut rt = runtime(state);
-        let tree = rt.a11y_json();
+        let tree = crate::ui::a11y_text(&rt.a11y_json());
         assert!(tree.contains("View only · 90 days"), "{tree}");
 
         click(&mut rt, "devices-seat-lockdown");

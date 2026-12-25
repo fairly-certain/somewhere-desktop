@@ -601,7 +601,7 @@ mod tests {
                 rt.find("devices-screen-relay-banner").is_some(),
                 "expected relay banner for {route:?}"
             );
-            let a11y = rt.a11y_json();
+            let a11y = crate::ui::a11y_text(&rt.a11y_json());
             assert!(a11y.contains("1.5 Mbps / 30 fps"), "{a11y}");
             assert!(a11y.contains("clipboard paused"), "{a11y}");
             assert!(a11y.contains("5 s"), "{a11y}");

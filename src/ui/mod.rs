@@ -326,6 +326,40 @@ fn viewer_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
     }
 }
 
+/// Flatten Rune's `a11y_json()` output into readable text per node, rejoining soft-wrapped
+/// inline runs emitted under `"u"` (with `"sb": 1` separating sibling runs).
+#[cfg(test)]
+pub(super) fn a11y_text(json: &str) -> String {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
+        return json.to_owned();
+    };
+    let mut out = String::new();
+    for item in items {
+        if let Some(t) = item.get("t").and_then(serde_json::Value::as_str)
+            && !t.is_empty()
+        {
+            out.push_str(t);
+            out.push('\n');
+        }
+        if let Some(runs) = item.get("u").and_then(serde_json::Value::as_array) {
+            let mut joined = String::new();
+            for run in runs {
+                if run.get("sb").and_then(serde_json::Value::as_u64) == Some(1) {
+                    joined.push(' ');
+                }
+                if let Some(rt) = run.get("t").and_then(serde_json::Value::as_str) {
+                    joined.push_str(rt);
+                }
+            }
+            if !joined.is_empty() {
+                out.push_str(&joined);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2180,7 +2214,7 @@ mod tests {
         rt.invalidate();
         rt.frame(0.0);
         rt.frame(0.0);
-        let labels = rt.a11y_json();
+        let labels = a11y_text(&rt.a11y_json());
         assert!(labels.contains(reason));
         assert!(labels.contains("Linux may ask you to select the monitor"));
         assert!(rt.find("devices-screen-last-error").is_some());

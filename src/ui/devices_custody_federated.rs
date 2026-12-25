@@ -881,7 +881,7 @@ mod tests {
         let mut rt = Runtime::new(state, view, (METRICS.window_w, 3200.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
-        let a11y = rt.a11y_json();
+        let a11y = crate::ui::a11y_text(&rt.a11y_json());
         assert!(a11y.contains("Access requests"));
         assert!(a11y.contains("Requested from maybe"));
         assert!(a11y.contains("Code: ABCD-2345"));
