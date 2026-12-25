@@ -68,6 +68,8 @@ pub(super) fn run_worker(
         urgent.clone(),
         config.socket_path.clone(),
     ));
+    let io_fabric_worker = Arc::new(super::io_fabric::IoFabricWorker::start(app.clone()));
+    io_fabric_worker.enqueue_poll();
     let update_worker = super::updates_worker::UpdateWorker::start(
         app.clone(),
         std::path::PathBuf::from(&config.store_path),
@@ -92,7 +94,12 @@ pub(super) fn run_worker(
         let now = now_monotonic();
         if now >= devices_poll_at {
             devices_poll_at = now + Duration::from_secs(2);
-            run_periodic_tick(&app, core_slot.get().cloned(), &device_worker);
+            run_periodic_tick(
+                &app,
+                core_slot.get().cloned(),
+                &device_worker,
+                &io_fabric_worker,
+            );
             note_vpn_changing(&app, &vpn_changing);
         }
         let vpn_busy = vpn_changing.load(std::sync::atomic::Ordering::Relaxed);
@@ -566,6 +573,9 @@ pub(super) fn run_worker(
             BackendCommand::DeviceSeat(cmd) => {
                 let core = ensure!();
                 custody::handle(cmd, &device_worker, core, &app, &config.store_path);
+            }
+            BackendCommand::IoRouting(action) => {
+                io_fabric_worker.enqueue_action(action);
             }
             BackendCommand::Update(cmd) => {
                 let core = ensure!();

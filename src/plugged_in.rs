@@ -206,6 +206,8 @@ pub(crate) struct DevicesState {
     pub(crate) screen_viewer: ScreenViewerState,
     /// Zero-trust seat custody: source mode, grants, pairing and lockdown (ADR-006).
     pub(crate) custody: SeatCustodyState,
+    /// Shared `io-fabric` audio and peripheral routing state.
+    pub(crate) io_routing: crate::io_routing::IoRoutingState,
     pub(crate) federated_peers: Vec<FederatedDevicePeer>,
     pub(crate) selected_edges: BTreeMap<String, Edge>,
     pub(crate) permissions: PermissionReport,
@@ -235,6 +237,7 @@ impl Default for DevicesState {
             more_screen_sessions: Vec::new(),
             screen_viewer: ScreenViewerState::default(),
             custody: SeatCustodyState::default(),
+            io_routing: crate::io_routing::IoRoutingState::default(),
             federated_peers: Vec::new(),
             selected_edges: BTreeMap::new(),
             permissions: PermissionReport::default(),

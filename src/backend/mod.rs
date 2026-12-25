@@ -11,6 +11,7 @@ mod devices;
 mod devices_urgent;
 mod emulator;
 mod emulator_stream;
+mod io_fabric;
 mod listeners;
 mod network;
 mod operations;
@@ -161,6 +162,8 @@ pub(crate) enum BackendCommand {
     },
     /// Zero-trust seat custody and live stress commands (ADR-006, Wave 6).
     DeviceSeat(SeatCommand),
+    /// Local `io-fabric` audio and peripheral routing action.
+    IoRouting(crate::io_routing::IoFabricAction),
     /// Desktop self-update, host upgrade and fleet-convergence commands.
     Update(UpdateCommand),
     Shutdown,
@@ -304,6 +307,9 @@ impl BackendHandle {
                                 let _directive = s.devices.screen_viewer.waterfall.stop_stress();
                             })
                         }
+                        BackendCommand::IoRouting(_) => urgent
+                            .app
+                            .update(|s, _| s.devices.io_routing.panel.busy = false),
                         _ => {}
                     }
                     return false;

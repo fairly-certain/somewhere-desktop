@@ -500,6 +500,7 @@ pub(crate) fn view(state: &AppState, cx: &rune::Cx<AppState>, p: Paint) -> El {
         }
         root = root.child(permissions_card(state, p));
     }
+    root = root.child(super::devices_io_routing::view(state, p));
     root.child(metrics_card).child(log_card)
 }
 

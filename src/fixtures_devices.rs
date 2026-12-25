@@ -151,6 +151,7 @@ impl AppState {
             more_screen_sessions: Vec::new(),
             screen_viewer: ScreenViewerState::default(),
             custody: fixture_custody(),
+            io_routing: crate::io_routing::IoRoutingState::sample_desk(),
             federated_peers: vec![FederatedDevicePeer {
                 daemon: "01MAYBEPEER0000000000000000".into(),
                 display_name: "maybe".into(),

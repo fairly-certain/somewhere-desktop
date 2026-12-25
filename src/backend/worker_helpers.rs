@@ -124,9 +124,16 @@ pub(super) fn run_periodic_tick(
     app: &AppHandle<AppState>,
     core_opt: Option<Arc<Core>>,
     device_worker: &Arc<super::devices::DeviceWorker>,
+    io_fabric_worker: &Arc<super::io_fabric::IoFabricWorker>,
 ) {
     let dw = Arc::downgrade(device_worker);
+    let io_w = Arc::downgrade(io_fabric_worker);
     app.update_if(move |s, _tx| {
+        if s.section == crate::nav::Section::Devices
+            && let Some(io_w) = io_w.upgrade()
+        {
+            io_w.enqueue_poll();
+        }
         let had_emu = s.embedded_emulator.is_some();
         s.check_emulator();
         let emu_closed = had_emu && s.embedded_emulator.is_none();

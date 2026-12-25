@@ -1634,6 +1634,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-fabric-client"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=729d3a71c7fd79ce630000a60b58d14c64364a95#729d3a71c7fd79ce630000a60b58d14c64364a95"
+dependencies = [
+ "io-fabric-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "io-fabric-protocol"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=729d3a71c7fd79ce630000a60b58d14c64364a95#729d3a71c7fd79ce630000a60b58d14c64364a95"
+dependencies = [
+ "serde",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ipconfig"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2788,9 +2809,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugged-in-desktop-io-fabric"
+version = "0.2.0"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=869f19adc339e3a103c63224305fa03ae44d5fb7#869f19adc339e3a103c63224305fa03ae44d5fb7"
+dependencies = [
+ "io-fabric-client",
+ "io-fabric-protocol",
+ "rune",
+ "rune-kit",
+ "rune-theme-opencode",
+]
+
+[[package]]
 name = "plugged-in-desktop-surface"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=2bdee87b743e941508286ca23a9f489b70a506f8#2bdee87b743e941508286ca23a9f489b70a506f8"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=869f19adc339e3a103c63224305fa03ae44d5fb7#869f19adc339e3a103c63224305fa03ae44d5fb7"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",
@@ -4613,6 +4646,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "plugged-in-core",
+ "plugged-in-desktop-io-fabric",
  "plugged-in-desktop-surface",
  "plugged-in-media",
  "plugged-in-platform",

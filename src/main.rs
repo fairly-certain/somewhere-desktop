@@ -23,6 +23,7 @@ mod format;
 mod host_approvals;
 mod host_config;
 mod ingress;
+mod io_routing;
 mod link_hud;
 mod model;
 mod nav;
