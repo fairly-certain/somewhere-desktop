@@ -9,6 +9,7 @@
 
 ## Screen-Share & 120 Hz Viewer Invariants
 - Never strip or clamp `max_fps` below the negotiated receiver ceiling on live screen-share paths.
+- Pass `--rune-trace-out <path.json>` (zero cost when omitted) to dump live Rune UI/GPU/`PresentWorker` spans on exit for `plugged-in-bench analyze-trace --perfetto-out <merged.json> --rune-trace <path.json>`.
 - Run `RUSTUP_TOOLCHAIN=ohm make check` for local dev loops (see `../AGENTS.md` and `Makefile` for Ohm build-dir and stock-cargo release/CI rules; `make check` runs `pins`, `tokens`, `path-deps`, `codesign`, `mobile`, `fmt`, `clippy`, `clippy-live`, and `test`).
 - Run `make hooks` to install `.githooks` (`core.hooksPath=.githooks`; refuses to overwrite a different path unless `FORCE=1`) for fast pre-commit checks on the staged index snapshot (pins, tokens, path deps, codesign, and `rustfmt --edition 2024 --check` on staged `.rs` files only).
 

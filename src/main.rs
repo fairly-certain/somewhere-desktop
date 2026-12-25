@@ -34,6 +34,7 @@ mod plugged_in_decode;
 mod prefs;
 mod private_staging;
 mod qr;
+mod rune_trace;
 #[cfg(feature = "screen-benchmark")]
 mod screen_benchmark;
 mod screen_input;
@@ -59,10 +60,44 @@ mod vpn_gateway_setup;
 mod vpn_profiles;
 mod vpn_status;
 
+use std::path::PathBuf;
+
 use rune::{App, AppSpec, KeyboardDispatch, PointerDispatch};
 
 use crate::state::AppState;
 use crate::theme::METRICS;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliOptions {
+    rune_trace_out: Option<PathBuf>,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
+    let mut opts = CliOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--rune-trace-out" {
+            let value = args
+                .get(i + 1)
+                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .ok_or_else(|| "--rune-trace-out requires a path value".to_owned())?;
+            opts.rune_trace_out = Some(PathBuf::from(value));
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--rune-trace-out=") {
+            if value.is_empty() {
+                return Err("--rune-trace-out requires a path value".to_owned());
+            }
+            opts.rune_trace_out = Some(PathBuf::from(value));
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
 
 fn main() {
     let mut spec = AppSpec::new(
@@ -172,6 +207,15 @@ fn main() {
         std::process::exit(2);
     }
 
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match parse_cli_args(&raw_args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(2);
+        }
+    };
+
     let app = App::new(spec)
         .transparent(true)
         .keyboard_dispatch(KeyboardDispatch::Immediate)
@@ -182,6 +226,15 @@ fn main() {
     let app = app.args([]);
     #[cfg(feature = "screen-benchmark")]
     let app = app.on_window_focus(screen_benchmark::window_focus);
+    let rune_trace = cli
+        .rune_trace_out
+        .map(|path| rune_trace::RuneTraceHandle::new(path, "somewhere-desktop"));
+    let app = if let Some(ref trace) = rune_trace {
+        let obs = trace.clone();
+        app.on_frame_observation_when(trace.gate(), move |event| obs.observe(event))
+    } else {
+        app
+    };
     let handle = app.handle();
     #[cfg(feature = "screen-benchmark")]
     screen_benchmark::launch(handle.clone());
@@ -192,8 +245,12 @@ fn main() {
     let cfg = backend::make_core_config(socket_path.clone(), &store_path);
     let worker = backend::spawn(cfg, handle, Some(screen_surface.clone()));
 
+    if let Some(ref trace) = rune_trace {
+        rune_trace::set_active_trace(trace.clone());
+    }
     app.init(move || AppState::live(socket_path, prefs_path, worker, Some(screen_surface)))
         .on_close(|s, tx| {
+            rune_trace::flush_active_trace();
             let _ = s.devices.screen_viewer.exit_capture_forced(
                 crate::screen_viewer::capture::ForcedCaptureExit::Disconnect,
                 Some(tx),
@@ -205,6 +262,7 @@ fn main() {
             }
         })
         .on_quit(|s, tx| {
+            rune_trace::flush_active_trace();
             let _ = s.devices.screen_viewer.exit_capture_forced(
                 crate::screen_viewer::capture::ForcedCaptureExit::Disconnect,
                 Some(tx),
@@ -216,4 +274,44 @@ fn main() {
             }
         })
         .run();
+    rune_trace::flush_active_trace();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_defaults_to_disabled() {
+        let cli = parse_cli_args(&[]).expect("empty args");
+        assert_eq!(cli.rune_trace_out, None);
+    }
+
+    #[test]
+    fn parse_cli_args_accepts_rune_trace_out_forms() {
+        let separate =
+            parse_cli_args(&s(&["--rune-trace-out", "/tmp/sw.rune.json"])).expect("separate value");
+        assert_eq!(
+            separate.rune_trace_out.as_deref(),
+            Some(std::path::Path::new("/tmp/sw.rune.json"))
+        );
+
+        let equals =
+            parse_cli_args(&s(&["--rune-trace-out=/tmp/sw-eq.rune.json"])).expect("inline value");
+        assert_eq!(
+            equals.rune_trace_out.as_deref(),
+            Some(std::path::Path::new("/tmp/sw-eq.rune.json"))
+        );
+    }
+
+    #[test]
+    fn parse_cli_args_rejects_missing_rune_trace_out_value() {
+        assert!(parse_cli_args(&s(&["--rune-trace-out"])).is_err());
+        assert!(parse_cli_args(&s(&["--rune-trace-out="])).is_err());
+        assert!(parse_cli_args(&s(&["--rune-trace-out", "--other"])).is_err());
+    }
 }
