@@ -424,34 +424,12 @@ def _sample_grid_luma(luma: np.ndarray, bbox: tuple[int, int, int, int]) -> np.n
     return samples
 
 
-def decode_barcode(
-    frame_rgb: np.ndarray,
-    roi: Rect | None = None,
-    *,
-    min_contrast: float = 60.0,
+def _decode_barcode_at_bbox(
+    luma: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    min_contrast: float,
 ) -> BarcodeDecodeResult:
-    """Locate (or use explicit ROI), verify asymmetric finder & CRC-8, decode 16-bit frame ID."""
-    luma = rgb_to_luma(frame_rgb) if frame_rgb.ndim == 3 else np.asarray(frame_rgb, dtype=np.float64)
-    if roi is not None:
-        bbox = _locate_barcode_bbox(luma, search_roi=roi)
-        if bbox is None:
-            # Fallback: try direct sampling of provided ROI when tight ROI matches barcode
-            bbox = (roi.x, roi.y, roi.w, roi.h)
-    else:
-        bbox = _locate_barcode_bbox(luma, search_roi=None)
-
-    if bbox is None:
-        return BarcodeDecodeResult(
-            ok=False,
-            frame_id=None,
-            crc_ok=False,
-            crc_expected=None,
-            crc_actual=None,
-            bbox=None,
-            contrast=0.0,
-            reason="finder_not_found",
-        )
-
+    """Sample and validate a 24-bit CRC-8 barcode at an exact candidate bounding box."""
     samples = _sample_grid_luma(luma, bbox)
     # Outer white perimeter values
     outer_vals = np.concatenate([samples[0, :], samples[-1, :], samples[1:-1, 0], samples[1:-1, -1]])
@@ -526,6 +504,70 @@ def decode_barcode(
         contrast=contrast,
         reason="ok",
     )
+
+
+def decode_barcode(
+    frame_rgb: np.ndarray,
+    roi: Rect | None = None,
+    *,
+    min_contrast: float = 60.0,
+) -> BarcodeDecodeResult:
+    """Locate (or use explicit ROI), verify asymmetric finder & CRC-8, decode 16-bit frame ID."""
+    luma = rgb_to_luma(frame_rgb) if frame_rgb.ndim == 3 else np.asarray(frame_rgb, dtype=np.float64)
+    img_h, img_w = luma.shape
+    candidates: list[tuple[int, int, int, int]] = []
+    if roi is not None:
+        located = _locate_barcode_bbox(luma, search_roi=roi)
+        if located is not None:
+            candidates.append(located)
+        # Also test exact provided ROI + small ±2 px bloom offsets when tight ROI is given.
+        for dx in (0, -1, 1, -2, 2):
+            for dy in (0, -1, 1):
+                cx = max(0, min(img_w - 1, roi.x + dx))
+                cy = max(0, min(img_h - 1, roi.y + dy))
+                cw = min(roi.w, img_w - cx)
+                ch = min(roi.h, img_h - cy)
+                if cw >= 20 and ch >= 16:
+                    cand = (cx, cy, cw, ch)
+                    if cand not in candidates:
+                        candidates.append(cand)
+    else:
+        located = _locate_barcode_bbox(luma, search_roi=None)
+        if located is not None:
+            candidates.append(located)
+            lx, ly, lw, lh = located
+            # Small ±2 px bloom refinement around auto-located box if first try fails.
+            for dw in (2, 4, -2):
+                for dx in (0, -1, 1):
+                    cx = max(0, min(img_w - 1, lx + dx))
+                    cw = min(lw + dw, img_w - cx)
+                    if cw >= 20:
+                        cand = (cx, ly, cw, lh)
+                        if cand not in candidates:
+                            candidates.append(cand)
+
+    if not candidates:
+        return BarcodeDecodeResult(
+            ok=False,
+            frame_id=None,
+            crc_ok=False,
+            crc_expected=None,
+            crc_actual=None,
+            bbox=None,
+            contrast=0.0,
+            reason="finder_not_found",
+        )
+
+    first_res: BarcodeDecodeResult | None = None
+    for cand in candidates:
+        res = _decode_barcode_at_bbox(luma, cand, min_contrast)
+        if res.ok:
+            return res
+        if first_res is None:
+            first_res = res
+
+    assert first_res is not None
+    return first_res
 
 
 # ---------------------------------------------------------------------------
@@ -1682,11 +1724,11 @@ def render_benchmark_report_png(summary: dict[str, Any], out_png: Path) -> None:
             tx = id_to_x.get(stall["to_id"])
             if tx is not None:
                 ax1.axvline(tx, color=PALETTE["red"], linewidth=1.3, linestyle="--", alpha=0.9)
-        ax1.set_title("1. Per-Frame Stage Latency Timeline (native clock durations; note host encode)", loc="left", fontsize=11, fontweight="bold", color=PALETTE["ink"], pad=18)
+        ax1.set_title("1. Per-Frame Stage Latency Timeline", loc="left", fontsize=11, fontweight="bold", color=PALETTE["ink"], pad=20)
         ax1.set_xlabel("Ordered frame index", fontsize=9.5, color=PALETTE["muted"])
         ax1.set_ylabel("Stage duration sum (ms)", fontsize=9.5, color=PALETTE["muted"])
         ax1.set_ylim(0, max(18.0, float(np.max(bottoms)) * 1.22))
-        ax1.legend(loc="lower right", bbox_to_anchor=(1.0, 1.01), ncol=5, frameon=False, fontsize=8.5)
+        ax1.legend(loc="lower right", bbox_to_anchor=(1.0, 1.02), ncol=5, frameon=False, fontsize=8.5)
     else:
         ax1.text(
             0.5,
