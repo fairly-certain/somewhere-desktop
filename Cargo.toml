@@ -102,8 +102,8 @@ plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git"
 plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "b34e2ae1dd333f8d5a6b8fec08bca4feb52511c8" }
 plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "b34e2ae1dd333f8d5a6b8fec08bca4feb52511c8", optional = true }
 plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "b34e2ae1dd333f8d5a6b8fec08bca4feb52511c8", optional = true }
-plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "869f19adc339e3a103c63224305fa03ae44d5fb7" }
-plugged-in-desktop-io-fabric = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "869f19adc339e3a103c63224305fa03ae44d5fb7" }
+plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "a9f1b2a9bea586c3770e14986b0234b028373b0e" }
+plugged-in-desktop-io-fabric = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "a9f1b2a9bea586c3770e14986b0234b028373b0e" }
 arc-swap = "1"
 getrandom = "0.3"
 # Release builds must honour fixture commands instead of opening a window.

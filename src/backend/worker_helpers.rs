@@ -129,10 +129,29 @@ pub(super) fn run_periodic_tick(
     let dw = Arc::downgrade(device_worker);
     let io_w = Arc::downgrade(io_fabric_worker);
     app.update_if(move |s, _tx| {
-        if s.section == crate::nav::Section::Devices
-            && let Some(io_w) = io_w.upgrade()
-        {
-            io_w.enqueue_poll();
+        if let Some(io_w) = io_w.upgrade() {
+            let needs_status_for_focus = s.devices.io_routing.panel.follow_mouse_focus
+                && s.devices.active_session.is_some()
+                && s.devices.io_routing.panel.status.is_none();
+            if s.section == crate::nav::Section::Devices || needs_status_for_focus {
+                io_w.enqueue_poll();
+            }
+            if !s.devices.scene_preview {
+                if let Some(active) = s.devices.active_session.as_ref() {
+                    let focus_remote = active.focus_remote;
+                    let peer_label = active.peer_label.clone();
+                    let peer_daemon_id = active.peer_daemon_id.clone();
+                    if let Some(peer_id) = s.devices.io_routing.sync_kvm_focus_target(
+                        focus_remote,
+                        Some(peer_label.as_str()),
+                        peer_daemon_id.as_deref(),
+                    ) {
+                        io_w.enqueue_action(crate::io_routing::IoFabricAction::FocusPeer(peer_id));
+                    }
+                } else {
+                    s.devices.io_routing.clear_kvm_focus();
+                }
+            }
         }
         let had_emu = s.embedded_emulator.is_some();
         s.check_emulator();

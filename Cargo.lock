@@ -1636,7 +1636,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-client"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=729d3a71c7fd79ce630000a60b58d14c64364a95#729d3a71c7fd79ce630000a60b58d14c64364a95"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a#8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a"
 dependencies = [
  "io-fabric-protocol",
  "serde",
@@ -1647,7 +1647,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=729d3a71c7fd79ce630000a60b58d14c64364a95#729d3a71c7fd79ce630000a60b58d14c64364a95"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a#8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a"
 dependencies = [
  "serde",
  "sha2 0.11.1",
@@ -2811,7 +2811,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-io-fabric"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=869f19adc339e3a103c63224305fa03ae44d5fb7#869f19adc339e3a103c63224305fa03ae44d5fb7"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=a9f1b2a9bea586c3770e14986b0234b028373b0e#a9f1b2a9bea586c3770e14986b0234b028373b0e"
 dependencies = [
  "io-fabric-client",
  "io-fabric-protocol",
@@ -2823,7 +2823,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-surface"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=869f19adc339e3a103c63224305fa03ae44d5fb7#869f19adc339e3a103c63224305fa03ae44d5fb7"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=a9f1b2a9bea586c3770e14986b0234b028373b0e#a9f1b2a9bea586c3770e14986b0234b028373b0e"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",
