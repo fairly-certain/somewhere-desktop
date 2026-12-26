@@ -20,6 +20,7 @@ pub(super) fn stats_indicate_media_progress(stats: &SessionStats) -> bool {
 impl SomewhereScreenHost {
     pub(super) fn handle_stats(&self, stats: SessionStats) {
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
+            self.audio_coex.stop();
             return;
         }
         if stats_indicate_media_progress(&stats) {
@@ -63,11 +64,12 @@ impl SomewhereScreenHost {
             SessionLinkStatus::IdleSkipping => "Idle",
             SessionLinkStatus::Degraded => "Degraded",
         };
-        let (sound_state_label, audio_snap) = {
+        let (sound_state_label, sound_active, audio_snap) = {
             let viewer_guard = self.viewer.load();
             match viewer_guard.as_deref() {
                 Some(h) => {
-                    let s = match h.sound_state() {
+                    let sound = h.sound_state();
+                    let s = match sound {
                         Some(plugged_in_session::audio::SoundState::Off) => "off",
                         Some(plugged_in_session::audio::SoundState::Waiting) => "waiting",
                         Some(plugged_in_session::audio::SoundState::Receiving) => "receiving",
@@ -87,11 +89,21 @@ impl SomewhereScreenHost {
                         Some(plugged_in_session::audio::SoundState::Interrupted) => "interrupted",
                         None => "none",
                     };
-                    (s, h.audio_telemetry())
+                    let active = !matches!(stats.status, SessionLinkStatus::Reconnecting)
+                        && matches!(
+                            sound,
+                            Some(
+                                plugged_in_session::audio::SoundState::Waiting
+                                    | plugged_in_session::audio::SoundState::AwaitingHost
+                                    | plugged_in_session::audio::SoundState::Receiving
+                            )
+                        );
+                    (s, active, h.audio_telemetry())
                 }
-                None => ("none", None),
+                None => ("none", false, None),
             }
         };
+        self.audio_coex.set_sound_active(sound_active);
         let route_label = live_route.map_or("unknown", LinkRoute::label);
         #[allow(
             clippy::disallowed_methods,

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
+use plugged_in_desktop_io_fabric::ScreenShareAudioCoordinator;
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{ScreenDialDirection, StressDirective};
 #[cfg(any(
@@ -40,6 +41,9 @@ pub(crate) struct ActivePinnedViewer {
     recorder: Arc<SessionFlightRecorder>,
     /// Persistent rolling JSONL screen + sound telemetry logger.
     media_log: Arc<super::session_log::ViewerMediaLogger>,
+    /// Fail-open coordinator suspending `io-fabric` desk audio for this peer while screen-share
+    /// computer sound is active.
+    audio_coex: Arc<ScreenShareAudioCoordinator>,
     /// The host adapter's handle slot, cleared on shutdown so no handle outlives the session.
     viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>>,
     input_sink: ScreenInputSink,
@@ -189,10 +193,27 @@ impl ActivePinnedViewer {
         ));
         let media_log = Arc::new(super::session_log::ViewerMediaLogger::default_for_session());
         media_log.log_lifecycle(attempt.id, "session_start", &parsed.source_mode);
+        let peer_ips = if parsed.viewer_grant.direction == ScreenDialDirection::ViewerDialsHost {
+            parsed
+                .viewer_grant
+                .control_candidates
+                .iter()
+                .map(|c| c.addr.ip())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let audio_coex = Arc::new(ScreenShareAudioCoordinator::start(
+            "somewhere-screen-share",
+            Some(parsed.peer_label.clone()),
+            Some(parsed.peer_daemon.clone()),
+            peer_ips,
+        ));
         let viewer_slot: Arc<ArcSwapOption<PinnedViewerHandle>> = Arc::new(ArcSwapOption::empty());
         let host = Arc::new(SomewhereScreenHost {
             recorder: Arc::clone(&recorder),
             media_log: Arc::clone(&media_log),
+            audio_coex: Arc::clone(&audio_coex),
             viewer: Arc::clone(&viewer_slot),
             surface,
             bridge: Mutex::new(bridge),
@@ -294,6 +315,7 @@ impl ActivePinnedViewer {
             handle,
             recorder,
             media_log,
+            audio_coex,
             viewer_slot,
             input_sink,
             drop_sink,
@@ -376,6 +398,7 @@ impl ActivePinnedViewer {
 
     /// Gracefully sends `ReleaseAll` (when interactive) + `Shutdown` to the viewer thread.
     pub(crate) fn shutdown(&self) {
+        self.audio_coex.stop();
         self.media_log
             .log_lifecycle(self.attempt.id, "session_end", "shutdown");
         self.replacement_provider.cancel();
@@ -429,6 +452,7 @@ impl ActivePinnedViewer {
 
 impl Drop for ActivePinnedViewer {
     fn drop(&mut self) {
+        self.audio_coex.stop();
         self.media_log
             .log_lifecycle(self.attempt.id, "session_end", "drop");
         self.replacement_provider.cancel();

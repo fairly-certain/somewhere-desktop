@@ -265,8 +265,17 @@ fn format_tick_line(
                 .and_then(|s| s.audio.as_ref())
                 .cloned()
                 .unwrap_or_default();
+            let hw_out_ms = sanitize_f64(a.device.hardware_output_latency_ms());
+            let lipsync_target_ms =
+                plugged_in_desktop_surface::audio_summary::compute_av_lipsync_delay_ms(
+                    true,
+                    cur.sound_state == "receiving",
+                    hw_out_ms,
+                    20.0,
+                    250,
+                );
             format!(
-                "{{\"packets\":{},\"d_packets\":{},\"gaps\":{},\"d_gaps\":{},\"max_gap_ms\":{:.1},\"full_drops\":{},\"d_full_drops\":{},\"stale_drops\":{},\"d_stale_drops\":{},\"stale_flushes\":{},\"d_stale_flushes\":{},\"late\":{},\"d_late\":{},\"missing\":{},\"d_missing\":{},\"skipped\":{},\"d_skipped\":{},\"rebuffered\":{},\"d_rebuffered\":{},\"concealed\":{},\"d_concealed\":{},\"underruns\":{},\"d_underruns\":{},\"underrun_ms\":{:.1},\"d_underrun_ms\":{:.1},\"rejected_writes\":{},\"d_rejected_writes\":{},\"restarts\":{},\"d_restarts\":{}}}",
+                "{{\"packets\":{},\"d_packets\":{},\"gaps\":{},\"d_gaps\":{},\"max_gap_ms\":{:.1},\"full_drops\":{},\"d_full_drops\":{},\"stale_drops\":{},\"d_stale_drops\":{},\"stale_flushes\":{},\"d_stale_flushes\":{},\"late\":{},\"d_late\":{},\"missing\":{},\"d_missing\":{},\"skipped\":{},\"d_skipped\":{},\"rebuffered\":{},\"d_rebuffered\":{},\"concealed\":{},\"d_concealed\":{},\"underruns\":{},\"d_underruns\":{},\"underrun_ms\":{:.1},\"d_underrun_ms\":{:.1},\"rejected_writes\":{},\"d_rejected_writes\":{},\"restarts\":{},\"d_restarts\":{},\"hw_out_ms\":{:.1},\"lipsync_target_ms\":{}}}",
                 a.packets_received,
                 a.packets_received.saturating_sub(p.packets_received),
                 a.arrival_gaps,
@@ -307,6 +316,8 @@ fn format_tick_line(
                 a.device
                     .device_restarts
                     .saturating_sub(p.device.device_restarts),
+                hw_out_ms,
+                lipsync_target_ms,
             )
         }
         None => "null".to_owned(),
@@ -520,6 +531,7 @@ mod tests {
                 a.arrival_gaps = 2;
                 a.device.underruns = 1;
                 a.device.underrun_frames = 240;
+                a.device.hardware_output_latency_tenths_ms = 2090;
             }
             assert!(log.maybe_log_tick(t0 + Duration::from_millis(400), audio_glitch));
         }
@@ -543,6 +555,8 @@ mod tests {
             assert_eq!(lines[2]["audio"]["d_gaps"], 2);
             assert_eq!(lines[2]["audio"]["d_underruns"], 1);
             assert_eq!(lines[2]["audio"]["d_underrun_ms"], 5.0);
+            assert_eq!(lines[2]["audio"]["hw_out_ms"], 209.0);
+            assert_eq!(lines[2]["audio"]["lipsync_target_ms"], 209);
         }
         fs::remove_dir_all(&dir).expect("remove throttle test dir");
     }

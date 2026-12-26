@@ -16,9 +16,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "Cargo.toml"
 LOCKFILE = ROOT / "Cargo.lock"
 MOBILE_MANIFEST = ROOT / "mobile" / "ffi" / "Cargo.toml"
+MOBILE_LOCKFILE = ROOT / "mobile" / "ffi" / "Cargo.lock"
 REPOS = {
     "plugged-in": "https://github.com/fairly-certain/plugged-in.git",
     "plugged-in-desktop": "https://github.com/fairly-certain/plugged-in-desktop.git",
+}
+TRANSITIVE_LOCK_REPOS = {
+    "io-fabric": "https://github.com/fairly-certain/io-fabric.git",
 }
 MOBILE_REPOS = {
     "plugged-in": "https://github.com/fairly-certain/plugged-in.git",
@@ -35,6 +39,8 @@ def expected_repo_for_crate(package_name: object) -> str | None:
         return "plugged-in-desktop"
     if package_name == "plugged-in" or package_name.startswith("plugged-in-"):
         return "plugged-in"
+    if package_name == "io-fabric" or package_name.startswith("io-fabric-"):
+        return "io-fabric"
     if package_name in ("sw-client-core", "sw-client-remote", "sw-names"):
         return "somewhere"
     return None
@@ -51,6 +57,8 @@ def match_repo_url(url: object) -> str | None:
         return "plugged-in"
     if path == "/fairly-certain/plugged-in-desktop":
         return "plugged-in-desktop"
+    if path == "/fairly-certain/io-fabric":
+        return "io-fabric"
     if path == "/fairly-certain/somewhere":
         return "somewhere"
     return None
@@ -143,14 +151,27 @@ def verify_mobile_ffi_pins(
     return sorted(set(errors)), mobile_pins
 
 
-def verify_toml_texts(
-    manifest_text: str, lock_text: str
-) -> tuple[list[str], dict[str, str], dict[str, int]]:
-    errors, want = collect_manifest_pins(manifest_text, "Cargo.toml", REPOS)
+def parse_strict_rev_query(query: str) -> str | None:
+    params = parse_qs(query, keep_blank_values=True)
+    if set(params) != {"rev"} or len(params["rev"]) != 1:
+        return None
+    return params["rev"][0]
 
+
+def verify_lockfile_repos(
+    lock_text: str,
+    lock_label: str,
+    want: dict[str, str],
+    required_repos: dict[str, str],
+    transitive_repos: dict[str, str],
+) -> tuple[list[str], dict[str, str], dict[str, int]]:
+    errors: list[str] = []
     lock_data = tomllib.loads(lock_text)
-    locked_counts: dict[str, int] = {name: 0 for name in REPOS}
-    lock_revs: dict[str, set[str]] = {name: set() for name in REPOS}
+    all_lock_repos = {**required_repos, **transitive_repos}
+    locked_counts: dict[str, int] = {name: 0 for name in all_lock_repos}
+    lock_revs: dict[str, set[str]] = {name: set() for name in all_lock_repos}
+    resolved_revs = dict(want)
+
     for pkg in lock_data.get("package", []):
         if not isinstance(pkg, dict):
             continue
@@ -162,44 +183,91 @@ def verify_toml_texts(
             if isinstance(source, str) and source.startswith("git+")
             else None
         )
-        if repo_by_name not in REPOS and repo_by_url not in REPOS:
+        if repo_by_name not in all_lock_repos and repo_by_url not in all_lock_repos:
             continue
-        repo = repo_by_name if repo_by_name in REPOS else repo_by_url
+        repo = repo_by_name if repo_by_name in all_lock_repos else repo_by_url
         assert repo is not None
         if not isinstance(source, str) or not source.startswith("git+"):
             errors.append(
-                f"Cargo.lock {name}: source {source!r} is missing or not a git dependency for {REPOS[repo]!r}"
+                f"{lock_label} {name}: source {source!r} is missing or not a git dependency for {all_lock_repos[repo]!r}"
             )
             continue
         locked_counts[repo] += 1
         parsed = urlparse(source.removeprefix("git+"))
         base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-        if base != REPOS[repo]:
-            errors.append(f"Cargo.lock {name}: source URL {base!r} != canonical {REPOS[repo]!r}")
-        rev_param = parse_qs(parsed.query).get("rev", [None])[0]
+        if base != all_lock_repos[repo]:
+            errors.append(
+                f"{lock_label} {name}: source URL {base!r} != canonical {all_lock_repos[repo]!r}"
+            )
+        rev_param = parse_strict_rev_query(parsed.query)
         resolved = parsed.fragment
         if not isinstance(resolved, str) or not SHA_RE.fullmatch(resolved):
             errors.append(
-                f"Cargo.lock {name} ({repo}): resolved fragment {resolved!r} is not a 40-char lowercase SHA"
+                f"{lock_label} {name} ({repo}): resolved fragment {resolved!r} is not a 40-char lowercase SHA"
             )
         else:
             lock_revs[repo].add(resolved)
-        if repo in want:
-            expected = want[repo]
+        if repo in resolved_revs:
+            expected = resolved_revs[repo]
             if rev_param != expected or resolved != expected:
                 errors.append(
-                    f"Cargo.lock {name} ({repo}): source rev={rev_param!r}#{resolved!r} != manifest pin {expected}"
+                    f"{lock_label} {name} ({repo}): source rev={rev_param!r}#{resolved!r} != manifest pin {expected}"
                 )
-
-    for repo in REPOS:
-        if locked_counts[repo] == 0:
-            errors.append(f"Cargo.lock resolves no {repo} git packages")
-        if len(lock_revs[repo]) > 1:
+        elif (
+            not isinstance(rev_param, str)
+            or not SHA_RE.fullmatch(rev_param)
+            or rev_param != resolved
+        ):
             errors.append(
-                f"Cargo.lock resolves multiple {repo} revisions (split-graph drift): {sorted(lock_revs[repo])}"
+                f"{lock_label} {name} ({repo}): transitive source rev={rev_param!r}#{resolved!r} must pin an exact 40-char lowercase SHA"
             )
 
-    return sorted(set(errors)), want, locked_counts
+    for repo in required_repos:
+        if locked_counts[repo] == 0:
+            errors.append(f"{lock_label} resolves no {repo} git packages")
+    for repo in all_lock_repos:
+        if len(lock_revs[repo]) > 1:
+            errors.append(
+                f"{lock_label} resolves multiple {repo} revisions (split-graph drift): {sorted(lock_revs[repo])}"
+            )
+        elif repo in transitive_repos and len(lock_revs[repo]) == 1:
+            resolved_revs[repo] = next(iter(lock_revs[repo]))
+
+    return sorted(set(errors)), resolved_revs, locked_counts
+
+
+def verify_toml_texts(
+    manifest_text: str, lock_text: str
+) -> tuple[list[str], dict[str, str], dict[str, int]]:
+    errors, want = collect_manifest_pins(manifest_text, "Cargo.toml", REPOS)
+    lock_errors, resolved, locked_counts = verify_lockfile_repos(
+        lock_text, "Cargo.lock", want, REPOS, TRANSITIVE_LOCK_REPOS
+    )
+    return sorted(set(errors + lock_errors)), resolved, locked_counts
+
+
+def verify_mobile_ffi_lockfile(
+    mobile_lock_text: str,
+    mobile_pins: dict[str, str],
+    root_want: dict[str, str],
+) -> list[str]:
+    errors, mobile_resolved, _ = verify_lockfile_repos(
+        mobile_lock_text,
+        "mobile/ffi/Cargo.lock",
+        mobile_pins,
+        MOBILE_REPOS,
+        TRANSITIVE_LOCK_REPOS,
+    )
+    for repo in TRANSITIVE_LOCK_REPOS:
+        if (
+            repo in root_want
+            and repo in mobile_resolved
+            and mobile_resolved[repo] != root_want[repo]
+        ):
+            errors.append(
+                f"mobile/ffi/Cargo.lock {repo} rev {mobile_resolved[repo]} != root Cargo.lock rev {root_want[repo]}"
+            )
+    return sorted(set(errors))
 
 
 def self_test() -> int:
@@ -318,6 +386,72 @@ sw-client-core = {{ git = "https://github.com/fairly-certain/somewhere.git", rev
         f"expected missing mobile plugged-in error, got {errs_mob_missing}"
     )
 
+    # Split-graph drift across transitive io-fabric crates (plugged-in vs plugged-in-desktop).
+    sha_io1 = "1" * 40
+    sha_io2 = "2" * 40
+    io_lock_ok = good_lock + f"""
+[[package]]
+name = "io-fabric-audio"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev={sha_io1}#{sha_io1}"
+[[package]]
+name = "io-fabric-client"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev={sha_io1}#{sha_io1}"
+"""
+    errs_io_ok, want_io_ok, locked_io_ok = verify_toml_texts(good_manifest, io_lock_ok)
+    assert not errs_io_ok, f"expected unified io-fabric lock to pass, got {errs_io_ok}"
+    assert want_io_ok.get("io-fabric") == sha_io1 and locked_io_ok["io-fabric"] == 2
+
+    io_lock_split = io_lock_ok + f"""
+[[package]]
+name = "io-fabric-protocol"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev={sha_io2}#{sha_io2}"
+"""
+    errs_io_split, _, _ = verify_toml_texts(good_manifest, io_lock_split)
+    assert any(
+        "multiple io-fabric revisions (split-graph drift)" in e for e in errs_io_split
+    ), f"expected io-fabric split-graph error, got {errs_io_split}"
+
+    io_lock_branch = good_lock + f"""
+[[package]]
+name = "io-fabric-audio"
+source = "git+https://github.com/fairly-certain/io-fabric.git?branch=main#{sha_io1}"
+"""
+    errs_io_branch, _, _ = verify_toml_texts(good_manifest, io_lock_branch)
+    assert any(
+        "must pin an exact 40-char lowercase SHA" in e for e in errs_io_branch
+    ), f"expected io-fabric branch error, got {errs_io_branch}"
+
+    io_lock_fork = good_lock + f"""
+[[package]]
+name = "io-fabric-audio"
+source = "git+https://github.com/evil/io-fabric.git?rev={sha_io1}#{sha_io1}"
+"""
+    errs_io_fork, _, _ = verify_toml_texts(good_manifest, io_lock_fork)
+    assert any("!= canonical" in e for e in errs_io_fork), (
+        f"expected io-fabric fork error, got {errs_io_fork}"
+    )
+
+    mob_lock_mismatch = f"""
+[[package]]
+name = "sw-client-core"
+source = "git+https://github.com/fairly-certain/somewhere.git?rev={sha_s}#{sha_s}"
+[[package]]
+name = "plugged-in-ffi"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev={sha_a}#{sha_a}"
+[[package]]
+name = "io-fabric-audio"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev={sha_io2}#{sha_io2}"
+"""
+    errs_mob_lock = verify_mobile_ffi_lockfile(
+        mob_lock_mismatch,
+        {"plugged-in": sha_a, "somewhere": sha_s},
+        {"io-fabric": sha_io1},
+    )
+    assert any(
+        "mobile/ffi/Cargo.lock io-fabric rev" in e and "!= root Cargo.lock rev" in e
+        for e in errs_mob_lock
+    ), f"expected mobile lockfile io-fabric drift error, got {errs_mob_lock}"
+
     print("check-plugged-in-pins: self-test ok")
     return 0
 
@@ -334,12 +468,24 @@ def main() -> int:
         manifest_text,
         MOBILE_MANIFEST.read_text(encoding="utf-8"),
     )
-    errors = sorted(set(errors + mobile_errors))
+    mobile_lock_errors = (
+        verify_mobile_ffi_lockfile(
+            MOBILE_LOCKFILE.read_text(encoding="utf-8"),
+            mobile_want,
+            want,
+        )
+        if MOBILE_LOCKFILE.is_file()
+        else ["mobile/ffi/Cargo.lock is missing"]
+    )
+    errors = sorted(set(errors + mobile_errors + mobile_lock_errors))
     if errors:
         for err in errors:
             print(f"check-plugged-in-pins: {err}", file=sys.stderr)
         return 1
     parts = [f"{repo} @ {want[repo]} ({locked[repo]} locked)" for repo in REPOS]
+    for repo in TRANSITIVE_LOCK_REPOS:
+        if repo in want:
+            parts.append(f"{repo} @ {want[repo]} ({locked[repo]} locked)")
     parts.append(
         f"mobile/ffi matches (plugged-in @ {mobile_want['plugged-in'][:8]}, somewhere @ {mobile_want['somewhere'][:8]})"
     )

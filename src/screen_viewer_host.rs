@@ -31,6 +31,9 @@ pub(super) struct SomewhereScreenHost {
     pub(super) recorder: Arc<SessionFlightRecorder>,
     /// Persistent rolling JSONL screen + sound telemetry logger.
     pub(super) media_log: Arc<crate::screen_viewer::session_log::ViewerMediaLogger>,
+    /// Fail-open coordinator suspending `io-fabric` desk audio for this peer while screen-share
+    /// computer sound is active.
+    pub(super) audio_coex: Arc<plugged_in_desktop_io_fabric::ScreenShareAudioCoordinator>,
     /// The viewer handle, set right after spawn, read lock-free on 120 Hz GPU presentation
     /// confirmations and stats ticks.
     pub(super) viewer: Arc<ArcSwapOption<PinnedViewerHandle>>,
@@ -409,6 +412,7 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {
+        self.audio_coex.stop();
         if self.intentional_shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -442,6 +446,13 @@ impl ScreenShareHost for SomewhereScreenHost {
     }
 
     fn on_recovery_state(&self, status: plugged_in_session::RecoveryStatus) {
+        if matches!(
+            status.phase,
+            plugged_in_session::RecoveryPhase::FailedTerminal
+                | plugged_in_session::RecoveryPhase::Cancelled
+        ) {
+            self.audio_coex.stop();
+        }
         if self.attempt.cancelled() || self.intentional_shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -829,6 +840,15 @@ mod tests {
                 Arc::clone(plugged_in_session::StressController::global()),
             )),
             media_log: Arc::new(crate::screen_viewer::session_log::ViewerMediaLogger::disabled()),
+            audio_coex: Arc::new(
+                plugged_in_desktop_io_fabric::ScreenShareAudioCoordinator::with_socket_path(
+                    std::path::PathBuf::new(),
+                    "test-screen-share",
+                    None,
+                    None,
+                    Vec::new(),
+                ),
+            ),
             viewer: Arc::new(ArcSwapOption::empty()),
             surface: NativeSurface::new(),
             bridge: Mutex::new(RuneVideoBridge::without_wgpu()),

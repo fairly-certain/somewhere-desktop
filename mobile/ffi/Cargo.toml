@@ -29,7 +29,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 [dependencies]
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c2a895f2db641ba4b9519214829c6a7fc65c9573" }
 sw-client-remote = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c2a895f2db641ba4b9519214829c6a7fc65c9573" }
-plugged-in-ffi = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "28ec3568c2f347c936a0cb1b12d110f56262b88f" }
+plugged-in-ffi = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
 # Same exact version as the somewhere workspace, so the scaffolding and bindgen agree.
 uniffi = { version = "=0.32.2", default-features = false }
 
