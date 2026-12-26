@@ -10,7 +10,7 @@ pub(crate) const MAX_LOG_LINES: usize = 5_000;
 pub(crate) const MAX_OPERATIONS: usize = 500;
 
 /// High-level daemon socket status reflected from `forge-client-core`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DaemonStatus {
     Connected,
     Reconnecting,

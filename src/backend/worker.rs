@@ -9,8 +9,8 @@ use sw_client_core::{CoreConfig, Outcome, OutputQuery, RawOutput, Subscription};
 use crate::backend::listeners::{LogBatchBuffer, RawLogListener};
 pub(super) use crate::backend::worker_helpers::start_unavailable;
 use crate::backend::worker_helpers::{
-    ensure_core, flush_due_log_buffer, note_vpn_changing, run_due_view_retries, run_periodic_tick,
-    schedule_log_flush, schedule_view_retry,
+    ensure_core, flush_due_log_buffer, run_due_view_retries, run_periodic_tick, schedule_log_flush,
+    schedule_view_retry,
 };
 #[cfg(test)]
 use crate::backend::worker_helpers::{has_visible_relative_time, sweep_offline_changed};
@@ -38,6 +38,8 @@ pub(super) fn run_worker(
 ) {
     let core_slot = &urgent.core;
     let mut view_subs: Vec<(&'static str, Arc<Subscription>)> = Vec::new();
+    let mut activated_views: std::collections::BTreeSet<&'static str> =
+        std::collections::BTreeSet::new();
     let view_cache = Arc::new(views::ViewSnapshotCache::default());
     macro_rules! ensure {
         () => {
@@ -45,6 +47,7 @@ pub(super) fn run_worker(
                 &config,
                 core_slot,
                 &mut view_subs,
+                &activated_views,
                 &view_cache,
                 &app,
                 &worker_tx,
@@ -75,7 +78,9 @@ pub(super) fn run_worker(
         std::path::PathBuf::from(&config.store_path),
         Arc::clone(&view_cache),
     );
+    const STARTUP_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
     let mut devices_poll_at = now_monotonic() + Duration::from_secs(2);
+    let mut snapshot_poll_at = now_monotonic() + STARTUP_SNAPSHOT_REFRESH_INTERVAL;
     // A connection moves in seconds, so its status is asked for every second while it does.
     let vpn_changing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut vpn_poll_at = now_monotonic();
@@ -99,8 +104,17 @@ pub(super) fn run_worker(
                 core_slot.get().cloned(),
                 &device_worker,
                 &io_fabric_worker,
+                &vpn_changing,
             );
-            note_vpn_changing(&app, &vpn_changing);
+            if now >= snapshot_poll_at {
+                if let Some(core) = core_slot.get()
+                    && view_cache.is_daemon_connected()
+                {
+                    views::refresh_startup_snapshot_views(core, &app, &view_subs, &view_cache);
+                    view_cache.record_startup_snapshot(now_monotonic());
+                }
+                snapshot_poll_at = now_monotonic() + STARTUP_SNAPSHOT_REFRESH_INTERVAL;
+            }
         }
         let vpn_busy = vpn_changing.load(std::sync::atomic::Ordering::Relaxed);
         if vpn_busy && now >= vpn_poll_at {
@@ -209,11 +223,34 @@ pub(super) fn run_worker(
             BackendCommand::RefreshView { view_name, attempt } => {
                 schedule_view_retry(&mut view_retries, view_name, attempt, now_monotonic());
             }
+            BackendCommand::ActivateSectionViews(section) => {
+                let needed = views::section_live_views(section);
+                if !needed.is_empty() {
+                    activated_views.extend(needed.iter().copied());
+                    if let Some(core) = ensure!() {
+                        views::attach_named_view_subs(
+                            &core,
+                            &app,
+                            &worker_tx,
+                            &mut view_subs,
+                            &view_cache,
+                            needed,
+                        );
+                    }
+                }
+            }
             BackendCommand::RefreshAuxiliaryViews => {
                 if let Some(core) = ensure!() {
                     // The machines listener sends this on every stream reconnect.
                     device_worker.enqueue_refresh(core.clone());
                     views::trigger_auxiliary_observes(&core);
+                    if !view_cache
+                        .startup_snapshot_is_recent(now_monotonic(), Duration::from_secs(2))
+                    {
+                        views::refresh_startup_snapshot_views(&core, &app, &view_subs, &view_cache);
+                        view_cache.record_startup_snapshot(now_monotonic());
+                    }
+                    snapshot_poll_at = now_monotonic() + STARTUP_SNAPSHOT_REFRESH_INTERVAL;
                 }
             }
             BackendCommand::RepairDaemon => {
@@ -843,6 +880,87 @@ mod tests {
             addressed_to: None,
             interaction: None,
         });
+        // Overview and Settings render no decision countdowns, so idle ticks must stay quiet.
+        s.section = crate::nav::Section::Overview;
+        assert!(!has_visible_relative_time(&s));
+        s.section = crate::nav::Section::Settings;
+        assert!(!has_visible_relative_time(&s));
+        s.section = crate::nav::Section::Vpn;
+        assert!(!has_visible_relative_time(&s));
+        s.section = crate::nav::Section::Machines;
+        assert!(!has_visible_relative_time(&s));
+
+        // Operations always renders decision cards with deadlines.
+        s.section = crate::nav::Section::Operations;
         assert!(has_visible_relative_time(&s));
+
+        // Machines ticks only when the selected machine actually owns a visible decision card.
+        s.machines.push(crate::model::MachineInfo {
+            key: "local:machine:a".into(),
+            source: "local".into(),
+            owner: "local".into(),
+            owner_freshness: "live".into(),
+            machine: "machine:a".into(),
+            name: "a".into(),
+            provider: "firecracker".into(),
+            provider_instance: "local".into(),
+            host: "host".into(),
+            context: None,
+            platform: "linux".into(),
+            observed: "running".into(),
+            reachable: true,
+            last_seen: String::new(),
+            generation: 1,
+            can_wake: false,
+            can_sleep: false,
+            ticket: None,
+            frontend_url: None,
+            mis_url: None,
+            endpoints: Vec::new(),
+            emulators: Vec::new(),
+            preview_capable: false,
+        });
+        s.selected_machine = Some("local:machine:a".into());
+        s.section = crate::nav::Section::Machines;
+        assert!(has_visible_relative_time(&s));
+
+        // Ingress share/grant/persona countdowns on Machines tick only on the selected machine's
+        // Access tab, and only when an expiring deadline is present.
+        s.decisions.clear();
+        s.machine_tab = crate::nav::MachineDetailTab::Controls;
+        s.ingress_shares.push(crate::ingress::IngressShareRow {
+            key: "sh_1".into(),
+            share_id: "sh_1".into(),
+            authority: "local".into(),
+            machine: "a".into(),
+            machine_generation: None,
+            service: "web".into(),
+            port: 3000,
+            provider: "tailscale".into(),
+            scope: "tailnet".into(),
+            url: "https://a.ts.net".into(),
+            https_port: None,
+            created_at: "2026-12-20T12:00:00Z".into(),
+            expires_at: "2026-12-20T13:00:00Z".into(),
+            block_dev_paths: true,
+            stale: false,
+        });
+        assert!(!has_visible_relative_time(&s));
+        s.machine_tab = crate::nav::MachineDetailTab::Access;
+        assert!(has_visible_relative_time(&s));
+
+        // A share belonging to another machine must not trigger rebuilds for the selected one.
+        s.ingress_shares[0].machine = "other".into();
+        assert!(!has_visible_relative_time(&s));
+
+        // Sharing tab still ticks for any active share.
+        s.section = crate::nav::Section::Sharing;
+        assert!(has_visible_relative_time(&s));
+
+        // A share with no expiry on the selected machine's Access tab does not tick.
+        s.section = crate::nav::Section::Machines;
+        s.ingress_shares[0].machine = "a".into();
+        s.ingress_shares[0].expires_at.clear();
+        assert!(!has_visible_relative_time(&s));
     }
 }

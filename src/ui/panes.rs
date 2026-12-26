@@ -14,26 +14,30 @@ use crate::ui::{
 };
 
 pub(super) const CONTENT_SCROLL_KEY: &str = "content-scroll";
+pub(crate) const PAGE_TITLE_REGION: &str = "page-title";
 
 pub(crate) fn view(state: &AppState, cx: &Cx<AppState>, p: Paint, layer: &mut Vec<El>) -> El {
-    let title_block = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(METRICS.gap_xs)
-        .child(
-            text(state.section.label())
-                .font(p.page_title())
-                .color(p.text())
-                .role("heading")
-                .level(1),
-        )
-        .child(
-            text(state.section.subtitle())
-                .font(p.k.ty.ui)
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        );
+    let section = state.section;
+    let title_block = rune::region_with(PAGE_TITLE_REGION, (p.dark, section), || {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(METRICS.gap_xs)
+            .child(
+                text(section.label())
+                    .font(p.page_title())
+                    .color(p.text())
+                    .role("heading")
+                    .level(1),
+            )
+            .child(
+                text(section.subtitle())
+                    .font(p.k.ty.ui)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            )
+    });
 
     let mut header = row()
         .w_full()

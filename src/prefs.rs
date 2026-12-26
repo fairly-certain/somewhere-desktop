@@ -17,7 +17,7 @@ use crate::model::{DecisionItem, InteractionKindView};
 /// Core's full skip-permission mode is tracked separately; this setting only
 /// lets the desktop client automatically answer daemon approval prompts.
 /// MFA (`code_entry`) and unknown interaction kinds are NEVER auto-approved.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AutoApproveMode {
     /// Always show approval prompts inline and wait for an explicit click.

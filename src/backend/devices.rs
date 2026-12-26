@@ -500,12 +500,7 @@ fn run_device_loop(
                     attempt.finish("cancelled", None);
                     continue;
                 }
-                let result = if urgent
-                    .retirement
-                    .worker
-                    .as_ref()
-                    .is_none_or(JoinHandle::is_finished)
-                {
+                let result = if !urgent.retirement.ensure_started() {
                     Err("Local viewer retirement worker unavailable".into())
                 } else {
                     ActivePinnedViewer::start(
@@ -758,7 +753,7 @@ mod tests {
             .get_mut(&Request::Keyboard)
             .unwrap()
             .deadline = now_monotonic();
-        let _wake = pool.wake.try_send(());
+        pool.wake_supervisor();
         assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
         assert!(
             pool.flights
@@ -825,7 +820,7 @@ mod tests {
             urgent.pool.flights.lock().unwrap().len(),
             MAX_URGENT_IN_FLIGHT
         );
-        assert_eq!(urgent.pool.workers.len(), MAX_URGENT_IN_FLIGHT);
+        assert_eq!(urgent.pool.worker_count(), MAX_URGENT_IN_FLIGHT);
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
@@ -1744,7 +1739,7 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .deadline = now_monotonic();
-        let _wake = urgent.pool.wake.try_send(());
+        urgent.pool.wake_supervisor();
         urgent.drain_until(now_monotonic() + Duration::from_secs(2));
         assert_eq!(old.cleanup_state().stop.is_acknowledged(), Some(false));
         let (new, _) = fake_view(urgent, "new-session");

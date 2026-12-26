@@ -10,7 +10,7 @@ use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 
 /// What the control offers, most urgent first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum UpdateCta {
     /// A verified desktop release is staged.
     RestartToUpdate(String),
@@ -93,10 +93,10 @@ fn press(state: &mut AppState, tx: &mut Tx, cta: &UpdateCta) {
     }
 }
 
-/// The footer control, or `None` when there is nothing to do.
+/// Renders the footer control directly from a precomputed [`UpdateCta`], so callers can
+/// include `cta` in a `rune::region_with` key without redundant lookups.
 #[must_use]
-pub(crate) fn control(state: &AppState, p: Paint) -> Option<El> {
-    let cta = cta(state)?;
+pub(crate) fn control_from_cta(cta: &UpdateCta, p: Paint) -> El {
     let colors = if cta.primary() {
         p.success_colors()
     } else if matches!(cta, UpdateCta::Required(_) | UpdateCta::FinishHostUpdate) {
@@ -106,33 +106,31 @@ pub(crate) fn control(state: &AppState, p: Paint) -> Option<El> {
     };
     let label = cta.label();
     let pressed = cta.clone();
-    Some(
-        row()
-            .key("sidebar-update")
-            .role("button")
-            .label(label.clone())
-            .description(cta.description())
-            .live_region(LiveRegion::Polite)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, p.focus_ring())
-            .w_full()
-            .min_h(METRICS.nav_row_h)
-            .px(METRICS.gap_sm)
-            .gap(METRICS.gap_sm)
-            .items_center()
-            .radius(p.k.radius.sm)
-            .fill(colors.bg)
-            .border(1.0, colors.border)
-            .on_press(move |s: &mut AppState, tx: &mut Tx| press(s, tx, &pressed))
-            .child(icon(&icons::UPDATES, 14.0).color(colors.fg))
-            .child(
-                text(label)
-                    .font(p.k.ty.small_medium)
-                    .color(colors.fg)
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
-    )
+    row()
+        .key("sidebar-update")
+        .role("button")
+        .label(label.clone())
+        .description(cta.description())
+        .live_region(LiveRegion::Polite)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, p.focus_ring())
+        .w_full()
+        .min_h(METRICS.nav_row_h)
+        .px(METRICS.gap_sm)
+        .gap(METRICS.gap_sm)
+        .items_center()
+        .radius(p.k.radius.sm)
+        .fill(colors.bg)
+        .border(1.0, colors.border)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| press(s, tx, &pressed))
+        .child(icon(&icons::UPDATES, 14.0).color(colors.fg))
+        .child(
+            text(label)
+                .font(p.k.ty.small_medium)
+                .color(colors.fg)
+                .grow(1.0)
+                .min_w(0.0),
+        )
 }
 
 #[cfg(test)]

@@ -69,39 +69,6 @@ impl AppState {
         )
     }
 
-    /// Returns sorted distinct workspace/context names present across loaded machines, issues, and operations.
-    #[must_use]
-    pub(crate) fn available_workspaces(&self) -> Vec<String> {
-        let mut set = std::collections::BTreeSet::new();
-        for m in &self.machines {
-            set.insert(m.context_label().to_owned());
-        }
-        for i in &self.issues {
-            if let Some(ctx) = i
-                .context
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                set.insert(ctx.to_owned());
-            }
-        }
-        for op in &self.operations {
-            if let Some(ctx) = op
-                .context
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                set.insert(ctx.to_owned());
-            }
-        }
-        if !self.context_name.trim().is_empty() {
-            set.insert(self.context_name.trim().to_owned());
-        }
-        set.into_iter().collect()
-    }
-
     /// Returns whether `ctx` matches the active workspace filter (`None` = all workspaces).
     #[must_use]
     pub(crate) fn matches_workspace_filter(&self, ctx: &str) -> bool {
@@ -229,7 +196,7 @@ impl AppState {
                         .is_some_and(|t| t.to_ascii_lowercase().contains(&query))
             })
             .collect();
-        let grouped = self.workspace_filter.is_none() && self.available_workspaces().len() > 1;
+        let grouped = self.workspace_filter.is_none() && self.has_multiple_workspaces();
         items.sort_by(|a, b| {
             let group_ord = if grouped {
                 a.context_label().cmp(b.context_label())

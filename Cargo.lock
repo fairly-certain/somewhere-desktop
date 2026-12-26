@@ -2850,7 +2850,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-io-fabric"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=83675322793ba621a052a45216141d89027c27bf#83675322793ba621a052a45216141d89027c27bf"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=6be161ee6681b59b11649a84135a295d9a703390#6be161ee6681b59b11649a84135a295d9a703390"
 dependencies = [
  "io-fabric-client",
  "io-fabric-protocol",
@@ -2862,7 +2862,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-desktop-surface"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=83675322793ba621a052a45216141d89027c27bf#83675322793ba621a052a45216141d89027c27bf"
+source = "git+https://github.com/fairly-certain/plugged-in-desktop.git?rev=6be161ee6681b59b11649a84135a295d9a703390#6be161ee6681b59b11649a84135a295d9a703390"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",
@@ -3129,9 +3129,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.108"
+version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
+checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
 dependencies = [
  "unicode-ident",
 ]
@@ -3139,7 +3139,7 @@ dependencies = [
 [[package]]
 name = "procwatch"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
 ]
@@ -3444,7 +3444,7 @@ checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -3493,7 +3493,7 @@ dependencies = [
 [[package]]
 name = "rune-a11y"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-core",
  "rune-dbus",
@@ -3505,12 +3505,12 @@ dependencies = [
 [[package]]
 name = "rune-alloc"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-codecs"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-deflate",
 ]
@@ -3518,7 +3518,7 @@ dependencies = [
 [[package]]
 name = "rune-core"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "libc",
@@ -3534,7 +3534,7 @@ dependencies = [
 [[package]]
 name = "rune-cpu-boot"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -3547,7 +3547,7 @@ dependencies = [
 [[package]]
 name = "rune-dbus"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
  "rune-core",
@@ -3556,12 +3556,12 @@ dependencies = [
 [[package]]
 name = "rune-deflate"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-devtools"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "libc",
@@ -3589,7 +3589,7 @@ dependencies = [
 [[package]]
 name = "rune-edit"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "rune-core",
@@ -3600,7 +3600,7 @@ dependencies = [
 [[package]]
 name = "rune-el"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "procwatch",
  "rune-a11y",
@@ -3622,7 +3622,7 @@ dependencies = [
 [[package]]
 name = "rune-font"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-alloc",
  "rune-unicode",
@@ -3631,7 +3631,7 @@ dependencies = [
 [[package]]
 name = "rune-gpu"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -3652,7 +3652,7 @@ dependencies = [
 [[package]]
 name = "rune-headless"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune",
 ]
@@ -3660,7 +3660,7 @@ dependencies = [
 [[package]]
 name = "rune-host"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -3699,12 +3699,12 @@ dependencies = [
 [[package]]
 name = "rune-hunspell"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-image"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "procwatch",
@@ -3723,22 +3723,22 @@ dependencies = [
 [[package]]
 name = "rune-jpeg"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-json"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-justify"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-kit"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-kit-core",
 ]
@@ -3746,7 +3746,7 @@ dependencies = [
 [[package]]
 name = "rune-kit-core"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "procwatch",
  "rune",
@@ -3759,12 +3759,12 @@ dependencies = [
 [[package]]
 name = "rune-layout"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-media-av"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -3784,7 +3784,7 @@ dependencies = [
 [[package]]
 name = "rune-media-surface"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -3803,7 +3803,7 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-alloc",
 ]
@@ -3811,12 +3811,12 @@ dependencies = [
 [[package]]
 name = "rune-objc"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-paint"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "rune-core",
@@ -3826,7 +3826,7 @@ dependencies = [
 [[package]]
 name = "rune-perf"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "procwatch",
  "rune-json",
@@ -3835,7 +3835,7 @@ dependencies = [
 [[package]]
 name = "rune-perf-monitor"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "procwatch",
  "rune",
@@ -3846,7 +3846,7 @@ dependencies = [
 [[package]]
 name = "rune-present"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-core",
  "rune-motion",
@@ -3855,7 +3855,7 @@ dependencies = [
 [[package]]
 name = "rune-preview"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
  "rune-json",
@@ -3864,7 +3864,7 @@ dependencies = [
 [[package]]
 name = "rune-render-core"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "libc",
@@ -3884,7 +3884,7 @@ dependencies = [
 [[package]]
 name = "rune-render-fx"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -3904,7 +3904,7 @@ dependencies = [
 [[package]]
 name = "rune-runtime"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -3928,7 +3928,7 @@ dependencies = [
 [[package]]
 name = "rune-runtime-a11y"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "procwatch",
  "rune-a11y",
@@ -3944,7 +3944,7 @@ dependencies = [
 [[package]]
 name = "rune-runtime-paint"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -3966,7 +3966,7 @@ dependencies = [
 [[package]]
 name = "rune-shape"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-core",
 ]
@@ -3974,7 +3974,7 @@ dependencies = [
 [[package]]
 name = "rune-shell"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "libc",
@@ -4001,7 +4001,7 @@ dependencies = [
 [[package]]
 name = "rune-spell"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "procwatch",
@@ -4017,7 +4017,7 @@ dependencies = [
 [[package]]
 name = "rune-staging"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-core",
  "rune-gpu",
@@ -4026,7 +4026,7 @@ dependencies = [
 [[package]]
 name = "rune-svg"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-core",
  "rune-deflate",
@@ -4035,7 +4035,7 @@ dependencies = [
 [[package]]
 name = "rune-text"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
  "procwatch",
@@ -4059,7 +4059,7 @@ dependencies = [
 [[package]]
 name = "rune-text-fonts"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
  "procwatch",
@@ -4076,7 +4076,7 @@ dependencies = [
 [[package]]
 name = "rune-text-raster"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -4100,7 +4100,7 @@ dependencies = [
 [[package]]
 name = "rune-text-types"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "rune-core",
@@ -4113,7 +4113,7 @@ dependencies = [
 [[package]]
 name = "rune-theme-opencode"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune",
  "rune-json",
@@ -4123,12 +4123,12 @@ dependencies = [
 [[package]]
 name = "rune-time"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-transfer"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "libc",
@@ -4146,12 +4146,12 @@ dependencies = [
 [[package]]
 name = "rune-unicode"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-unix"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
 ]
@@ -4159,7 +4159,7 @@ dependencies = [
 [[package]]
 name = "rune-vector"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-core",
  "rune-deflate",
@@ -4171,7 +4171,7 @@ dependencies = [
 [[package]]
 name = "rune-vk-ffi"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
 ]
@@ -4179,7 +4179,7 @@ dependencies = [
 [[package]]
 name = "rune-wayland"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
 ]
@@ -4187,17 +4187,17 @@ dependencies = [
 [[package]]
 name = "rune-webp"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-wgsl"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-wgsl-gpu"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-gpu",
  "rune-wgsl",
@@ -4206,7 +4206,7 @@ dependencies = [
 [[package]]
 name = "rune-win-com"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "rune-core",
  "rune-win32",
@@ -4215,12 +4215,12 @@ dependencies = [
 [[package]]
 name = "rune-win32"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 
 [[package]]
 name = "rune-window"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "js-sys",
  "libc",
@@ -4240,7 +4240,7 @@ dependencies = [
 [[package]]
 name = "rune-x11"
 version = "0.0.1"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
 ]
@@ -4248,7 +4248,7 @@ dependencies = [
 [[package]]
 name = "rune-xkb"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/rune.git?rev=d6b0f5c2c88de977e36247a5a3b035ddb8233864#d6b0f5c2c88de977e36247a5a3b035ddb8233864"
+source = "git+https://github.com/fairly-certain/rune.git?rev=8352510af87d407702241fba608f948f00268007#8352510af87d407702241fba608f948f00268007"
 dependencies = [
  "libc",
 ]
@@ -6249,9 +6249,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.8.0"
+version = "6.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aefdaeb64fd23280fd64bb0a13426ee68489806517c05b2702156b0c7199882"
+checksum = "e4adc72f1c326825fe21d3f56b348c70f0c300910f33154204b9b661f0803142"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -6276,9 +6276,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.8.0"
+version = "6.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dfa059ddc1df07102fa4990cce0fa04b784ed11da0633e4ef77b0fdf088b9e8"
+checksum = "20a1d9475002d1c9c4384c132dc115c530a26780472885d271202e1c7366e375"
 dependencies = [
  "proc-macro2",
  "quote",

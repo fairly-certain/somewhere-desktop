@@ -25,17 +25,32 @@ pub(super) fn has_visible_relative_time(s: &AppState) -> bool {
     {
         return true;
     }
-    if !s.decisions.is_empty() {
+    let decisions_visible = match s.section {
+        crate::nav::Section::Operations => !s.decisions.is_empty(),
+        crate::nav::Section::Vpn => s.pending_code_decision().is_some(),
+        crate::nav::Section::Machines => s
+            .current_machine()
+            .is_some_and(|m| !s.decisions_for_machine(m).is_empty()),
+        _ => false,
+    };
+    if decisions_visible {
         return true;
     }
     match s.section {
         crate::nav::Section::Sharing => {
             !s.ingress_shares.is_empty() || !s.ingress_grants.is_empty()
         }
-        crate::nav::Section::Machines => {
-            !s.ingress_shares.is_empty()
-                || !s.ingress_grants.is_empty()
-                || !s.ingress_personas.is_empty()
+        crate::nav::Section::Machines if s.machine_tab == crate::nav::MachineDetailTab::Access => {
+            s.current_machine().is_some_and(|m| {
+                s.ingress_shares_for(m)
+                    .into_iter()
+                    .any(|share| !share.expires_at.trim().is_empty())
+                    || s.ingress_grants_for(m)
+                        .into_iter()
+                        .any(|grant| !grant.expires_at.trim().is_empty())
+                    || s.active_persona_for(m)
+                        .is_some_and(|binding| !binding.expires_at.trim().is_empty())
+            })
         }
         _ => false,
     }
@@ -108,27 +123,18 @@ pub(super) fn schedule_view_retry(
     retries.insert(view_name, (now + view_retry_backoff(attempt), attempt));
 }
 
-/// Notes whether a VPN is mid-change, for the worker's next poll.
-pub(super) fn note_vpn_changing(
-    app: &AppHandle<AppState>,
-    changing: &Arc<std::sync::atomic::AtomicBool>,
-) {
-    let changing = Arc::clone(changing);
-    app.update_if(move |s, _tx| {
-        changing.store(s.vpn_is_changing(), std::sync::atomic::Ordering::Relaxed);
-        false
-    });
-}
-
 pub(super) fn run_periodic_tick(
     app: &AppHandle<AppState>,
     core_opt: Option<Arc<Core>>,
     device_worker: &Arc<super::devices::DeviceWorker>,
     io_fabric_worker: &Arc<super::io_fabric::IoFabricWorker>,
+    vpn_changing: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let dw = Arc::downgrade(device_worker);
     let io_w = Arc::downgrade(io_fabric_worker);
+    let vpn_changing = Arc::clone(vpn_changing);
     app.update_if(move |s, _tx| {
+        vpn_changing.store(s.vpn_is_changing(), std::sync::atomic::Ordering::Relaxed);
         if let Some(io_w) = io_w.upgrade() {
             let needs_status_for_focus = s.devices.io_routing.panel.follow_mouse_focus
                 && s.devices.active_session.is_some()
@@ -249,12 +255,20 @@ pub(super) fn ensure_core(
     config: &CoreConfig,
     core_slot: &OnceLock<Arc<Core>>,
     view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
+    activated_views: &std::collections::BTreeSet<&'static str>,
     view_cache: &Arc<views::ViewSnapshotCache>,
     app: &AppHandle<AppState>,
     worker_tx: &mpsc::Sender<BackendCommand>,
 ) -> Option<Arc<Core>> {
     if let Some(existing) = core_slot.get() {
-        views::attach_view_subs(existing, app, worker_tx, view_subs, view_cache);
+        views::attach_view_subs(
+            existing,
+            app,
+            worker_tx,
+            view_subs,
+            view_cache,
+            activated_views,
+        );
         return Some(existing.clone());
     }
     match repair::open_core_with_recovery(config) {
@@ -273,11 +287,20 @@ pub(super) fn ensure_core(
                 );
             }
             drop(core_slot.set(core.clone()));
-            // Probe once, attach SSE view subscriptions (which immediately deliver their initial
-            // snapshots in parallel instead of doing 15 sequential fetches first), and fetch the
-            // 3 non-subscribed readiness views once.
+            // Probe once, attach only shell-essential SSE subscriptions (deferring section views
+            // until visited), read deferred badge/metadata snapshots once, and fetch the 3
+            // non-subscribed readiness views once.
             probe_daemon_once(&core, app, Some(view_cache));
-            views::attach_view_subs(&core, app, worker_tx, view_subs, view_cache);
+            views::attach_view_subs(
+                &core,
+                app,
+                worker_tx,
+                view_subs,
+                view_cache,
+                activated_views,
+            );
+            views::refresh_startup_snapshot_views(&core, app, view_subs, view_cache);
+            view_cache.record_startup_snapshot(super::worker::now_monotonic());
             refresh_readiness_all_cached(&core, app, Some(view_cache));
             app.update_if(|s, _tx| {
                 if s.refreshing {

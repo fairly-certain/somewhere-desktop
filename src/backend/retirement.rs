@@ -1,4 +1,4 @@
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -8,17 +8,52 @@ use super::worker::now_monotonic;
 // outstanding readers together so one slow reader cannot block later drops.
 type RetireJob = Box<dyn FnMut() -> bool + Send>;
 
+struct RetirementInner {
+    tx: Option<mpsc::Sender<RetireJob>>,
+    worker: Option<JoinHandle<()>>,
+}
+
 pub(super) struct Retirement {
-    tx: mpsc::Sender<RetireJob>,
-    pub(super) worker: Option<JoinHandle<()>>,
+    inner: Mutex<RetirementInner>,
 }
 
 impl Retirement {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: Mutex::new(RetirementInner {
+                tx: None,
+                worker: None,
+            }),
+        }
+    }
+
+    pub(crate) fn ensure_started(&self) -> bool {
+        self.ensure_tx().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_worker(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker
+            .is_some()
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "one decoder retirement worker drains until its owner closes the channel"
     )]
-    pub(super) fn new() -> Self {
+    fn ensure_tx(&self) -> Option<mpsc::Sender<RetireJob>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref worker) = inner.worker
+            && worker.is_finished()
+        {
+            return None;
+        }
+        if let Some(ref tx) = inner.tx {
+            return Some(tx.clone());
+        }
         let (tx, rx) = mpsc::channel::<RetireJob>();
         let worker = std::thread::Builder::new()
             .name("somewhere-viewer-retirement".into())
@@ -35,8 +70,10 @@ impl Retirement {
                     waiting.retain_mut(|job| !job());
                 }
             })
-            .ok();
-        Self { tx, worker }
+            .ok()?;
+        inner.worker = Some(worker);
+        inner.tx = Some(tx.clone());
+        Some(tx)
     }
 
     pub(super) fn enqueue<T: Send + Sync + 'static>(
@@ -48,7 +85,7 @@ impl Retirement {
         let mut viewer = Some(viewer);
         let mut ticket = Some(ticket);
         let deadline = now_monotonic() + Duration::from_millis(100);
-        let job = Box::new(move || {
+        let job: RetireJob = Box::new(move || {
             // Claim ownership atomically: a Weak upgrade can race a strong_count check.
             if let Some(shared) = viewer.take_if(|v| ready(v)) {
                 match Arc::try_unwrap(shared) {
@@ -67,10 +104,37 @@ impl Retirement {
             }
             false
         });
-        if let Err(failed) = self.tx.send(job) {
+        let Some(tx) = self.ensure_tx() else {
+            eprintln!(
+                "Local viewer retirement worker unavailable. Retaining the decoder until exit."
+            );
+            std::mem::forget(job);
+            return;
+        };
+        if let Err(failed) = tx.send(job) {
             // A panicked retirement worker must never move a native join onto the caller.
             eprintln!("Local viewer retirement worker stopped. Retaining the decoder until exit.");
             std::mem::forget(failed.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_spawns_lazily_on_ensure_started_and_enqueue() {
+        let retirement = Retirement::new();
+        assert!(!retirement.has_worker());
+        assert!(retirement.ensure_started());
+        assert!(retirement.has_worker());
+        let (ticket, done) = mpsc::channel();
+        let value = Arc::new(42u8);
+        retirement.enqueue(value, |_| true, ticket);
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

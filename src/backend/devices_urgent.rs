@@ -1,5 +1,6 @@
 //! Bounded urgent control lane for screen cancel/stop/lockdown RPCs and lock-free viewer retirement.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -41,49 +42,121 @@ type Flights = Arc<Mutex<std::collections::HashMap<Request, InFlight>>>;
 // the socket frees a slot, even if all eight requests time out together.
 pub(super) struct UrgentPool {
     calls: mpsc::Sender<Job>,
-    pub(super) wake: mpsc::SyncSender<()>,
+    rx: Arc<Mutex<mpsc::Receiver<Job>>>,
+    wake: Mutex<Option<mpsc::SyncSender<()>>>,
     pub(super) flights: Flights,
-    pub(super) workers: Vec<JoinHandle<()>>,
-    supervisor: Option<JoinHandle<()>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    busy_workers: Arc<AtomicUsize>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct BusyGuard(Arc<AtomicUsize>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl UrgentPool {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "fixed urgent pool exits on channel close, without joining blocked sockets"
-    )]
     pub(super) fn new() -> Self {
         let (calls, rx) = mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        let workers = (0..MAX_URGENT_IN_FLIGHT)
-            .filter_map(|_| {
-                let rx = rx.clone();
-                std::thread::Builder::new()
-                    .name("somewhere-urgent-rpc".into())
-                    .spawn(move || {
-                        loop {
-                            let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                            let Ok(job) = job else { break };
-                            job();
-                        }
-                    })
-                    .ok()
-            })
-            .collect();
-        let flights = Flights::default();
-        let pending = flights.clone();
-        let (wake, events) = mpsc::sync_channel(1);
-        let supervisor = std::thread::Builder::new()
-            .name("somewhere-urgent-deadline".into())
-            .spawn(move || Self::supervise(pending, events))
-            .ok();
         Self {
             calls,
-            wake,
-            flights,
-            workers,
-            supervisor,
+            rx: Arc::new(Mutex::new(rx)),
+            wake: Mutex::new(None),
+            flights: Flights::default(),
+            workers: Mutex::new(Vec::new()),
+            busy_workers: Arc::new(AtomicUsize::new(0)),
+            supervisor: Mutex::new(None),
         }
+    }
+
+    pub(super) fn wake_supervisor(&self) {
+        if let Some(ref tx) = *self.wake.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _wake = tx.try_send(());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn worker_count(&self) -> usize {
+        self.workers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_supervisor(&self) -> bool {
+        self.supervisor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self, timeout: Duration) {
+        let deadline = now_monotonic() + timeout;
+        while self.busy_workers.load(Ordering::Acquire) != 0 {
+            assert!(
+                now_monotonic() < deadline,
+                "urgent pool workers did not become idle within {timeout:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded urgent pool exits on channel close, without joining blocked sockets"
+    )]
+    fn ensure_supervisor(&self) -> bool {
+        let mut sup = self.supervisor.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref handle) = *sup
+            && !handle.is_finished()
+        {
+            return true;
+        }
+        *sup = None;
+        let (tx, events) = mpsc::sync_channel(1);
+        let pending = self.flights.clone();
+        let Ok(handle) = std::thread::Builder::new()
+            .name("somewhere-urgent-deadline".into())
+            .spawn(move || Self::supervise(pending, events))
+        else {
+            // Leave `wake` unpublished so a transient spawn failure stays recoverable.
+            return false;
+        };
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        *sup = Some(handle);
+        true
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded urgent pool exits on channel close, without joining blocked sockets"
+    )]
+    fn reserve_worker(&self) -> Option<BusyGuard> {
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers.retain(|h| !h.is_finished());
+        let busy = self.busy_workers.load(Ordering::Acquire);
+        if busy >= workers.len() {
+            if workers.len() >= MAX_URGENT_IN_FLIGHT {
+                return None;
+            }
+            let rx = self.rx.clone();
+            let handle = std::thread::Builder::new()
+                .name("somewhere-urgent-rpc".into())
+                .spawn(move || {
+                    loop {
+                        let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(job) = job else { break };
+                        job();
+                    }
+                })
+                .ok()?;
+            workers.push(handle);
+        }
+        // Increment while holding `workers` so concurrent callers cannot double-book one idle worker.
+        self.busy_workers.fetch_add(1, Ordering::AcqRel);
+        Some(BusyGuard(Arc::clone(&self.busy_workers)))
     }
 
     fn supervise(pending: Flights, events: mpsc::Receiver<()>) {
@@ -132,6 +205,37 @@ impl UrgentPool {
         call: impl FnOnce() -> Answer + Send + 'static,
         complete: impl FnOnce(Answer) + Send + 'static,
     ) {
+        let map = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            let expired = existing.complete.is_none();
+            drop(map);
+            if expired {
+                complete(Err(
+                    "Previous device request is still running after its deadline.".into(),
+                ));
+            }
+            return;
+        }
+        if map.len() >= MAX_URGENT_IN_FLIGHT {
+            drop(map);
+            complete(Err(
+                "Urgent device workers are busy or unavailable. Request was not sent.".into(),
+            ));
+            return;
+        }
+        drop(map);
+        if !self.ensure_supervisor() {
+            complete(Err(
+                "Urgent device workers are busy or unavailable. Request was not sent.".into(),
+            ));
+            return;
+        }
+        let Some(busy_guard) = self.reserve_worker() else {
+            complete(Err(
+                "Urgent device workers are busy or unavailable. Request was not sent.".into(),
+            ));
+            return;
+        };
         let mut map = self.flights.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
             let expired = existing.complete.is_none();
@@ -143,9 +247,7 @@ impl UrgentPool {
             }
             return;
         }
-        if map.len() >= self.workers.len()
-            || self.supervisor.as_ref().is_none_or(JoinHandle::is_finished)
-        {
+        if map.len() >= MAX_URGENT_IN_FLIGHT {
             drop(map);
             complete(Err(
                 "Urgent device workers are busy or unavailable. Request was not sent.".into(),
@@ -161,10 +263,11 @@ impl UrgentPool {
             },
         );
         drop(map);
-        let _wake = self.wake.try_send(());
+        self.wake_supervisor();
         let pending = self.flights.clone();
         let request = key.clone();
         let sent = self.calls.send(Box::new(move || {
+            let _busy = busy_guard;
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
                 .unwrap_or_else(|_| Err("Urgent device request failed unexpectedly".into()));
             Self::finish(&pending, request, answer);
@@ -603,6 +706,65 @@ impl Urgent {
                     },
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urgent_pool_starts_with_zero_threads_and_grows_lazily() {
+        let pool = UrgentPool::new();
+        assert_eq!(pool.worker_count(), 0);
+        assert!(!pool.has_supervisor());
+
+        let (done_tx, done_rx) = mpsc::channel();
+        pool.submit(
+            Request::Keyboard,
+            || Ok("ok".into()),
+            move |ans| drop(done_tx.send(ans)),
+        );
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok("ok".into())
+        );
+        assert_eq!(pool.worker_count(), 1);
+        assert!(pool.has_supervisor());
+        pool.wait_idle(Duration::from_secs(2));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        pool.submit(
+            Request::Lockdown(false),
+            || Ok("ok2".into()),
+            move |ans| drop(done_tx.send(ans)),
+        );
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok("ok2".into())
+        );
+        assert_eq!(pool.worker_count(), 1);
+        pool.wait_idle(Duration::from_secs(2));
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let (tx, rx) = mpsc::channel();
+        for i in 0..3 {
+            let b = Arc::clone(&barrier);
+            let tx = tx.clone();
+            pool.submit(
+                Request::Screen(Some(format!("s{i}"))),
+                move || {
+                    b.wait();
+                    Ok(format!("s{i}"))
+                },
+                move |ans| drop(tx.send(ans)),
+            );
+        }
+        assert_eq!(pool.worker_count(), 3);
+        barrier.wait();
+        for _ in 0..3 {
+            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
         }
     }
 }

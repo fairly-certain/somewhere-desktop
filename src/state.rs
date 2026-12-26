@@ -388,23 +388,6 @@ impl AppState {
     pub(crate) fn set_screen_focus_view(&mut self, enabled: bool, tx: &mut rune::Tx) {
         self.apply_screen_focus_view(enabled, tx);
     }
-
-    /// Navigates to `section`, exiting capture and flushing any held remote screen input when
-    /// leaving `Section::Devices` and restoring native window transparency.
-    pub(crate) fn set_section(&mut self, section: Section, tx: &mut rune::Tx) {
-        let leaving_screen = section != Section::Devices
-            && (self.section == Section::Devices || self.devices.screen_viewer.focus_view);
-        if leaving_screen {
-            let _ = self.devices.screen_viewer.exit_capture_forced(
-                crate::screen_viewer::capture::ForcedCaptureExit::FocusLost,
-                Some(tx),
-            );
-        }
-        self.section = section;
-        self.clear_error();
-        self.check_emulator();
-        self.sync_screen_window_transparency(tx);
-    }
     #[must_use]
     pub(crate) fn current_machine(&self) -> Option<&MachineInfo> {
         let sel = self.selected_machine.as_deref()?;

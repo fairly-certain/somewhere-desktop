@@ -50,6 +50,7 @@ mod state;
 mod state_activity;
 mod state_logs;
 mod state_updates;
+mod state_workspaces;
 mod theme;
 mod ui;
 mod updater;
@@ -224,6 +225,7 @@ fn main() {
     let app = App::new(spec)
         .app_id(APP_ID)
         .transparent(true)
+        .trim_c_heap_at_rest(true)
         .keyboard_dispatch(KeyboardDispatch::Immediate)
         .pointer_dispatch(PointerDispatch::Immediate);
     // Release tooling is for offscreen fixtures. Do not pass automation flags

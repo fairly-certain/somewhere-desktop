@@ -57,6 +57,7 @@ pub(crate) enum BackendCommand {
         view_name: String,
         attempt: u8,
     },
+    ActivateSectionViews(crate::nav::Section),
     RefreshAuxiliaryViews,
     RepairDaemon,
     RefreshDecisions,

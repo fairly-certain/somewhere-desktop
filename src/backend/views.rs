@@ -20,7 +20,7 @@ use crate::state::AppState;
 /// Upper bound on pages followed per View read to guard against malformed loops.
 pub(crate) const MAX_VIEW_PAGES: usize = 32;
 
-/// Live Views the desktop subscribes to and refreshes on every probe.
+/// Live Views the desktop knows about and refreshes on explicit full probes.
 ///
 /// An older `swd` that refuses a View (such as `updates`) is tolerated: probe reads skip a View
 /// that errors, and its subscription never touches daemon status (only `machines` does).
@@ -41,6 +41,65 @@ pub(crate) const LIVE_VIEW_NAMES: [&str; 15] = [
     "secrets_bindings",
     "updates",
 ];
+
+/// Always-live shell & Overview Views subscribed immediately at startup.
+///
+/// `machines` drives daemon connection status (`ViewListener::on_state`) and the fleet badge;
+/// `vpn` drives the VPN and Routing badges plus the Overview VPN card; `decisions` drives the
+/// global approval tray, MFA prompts, and Operations badge; `issues`, `peers`, and `providers`
+/// drive the Overview attention card, peer reachability, and initial-load settle; `endpoints`
+/// drives Overview's `primary_open_endpoint`; and `contexts` drives the sidebar workspace selector
+/// plus Updates fleet convergence (`fleet_plan`).
+pub(crate) const SHELL_LIVE_VIEW_NAMES: [&str; 8] = [
+    "machines",
+    "vpn",
+    "decisions",
+    "issues",
+    "peers",
+    "providers",
+    "endpoints",
+    "contexts",
+];
+
+/// Views deferred until the user opens a section that renders them, avoiding 7 idle SSE threads
+/// at boot.
+#[cfg(test)]
+pub(crate) const DEFERRED_VIEW_NAMES: [&str; 7] = [
+    "daemon",
+    "shares",
+    "grants",
+    "personas",
+    "secrets_providers",
+    "secrets_bindings",
+    "updates",
+];
+
+/// Deferred Views read once at connect/reconnect (and refreshed periodically while unsubscribed)
+/// so sidebar badges (Sharing, Secrets, Updates) and daemon metadata stay accurate before their
+/// SSE streams are opened lazily.
+pub(crate) const STARTUP_SNAPSHOT_VIEW_NAMES: [&str; 6] = [
+    "daemon",
+    "shares",
+    "grants",
+    "secrets_providers",
+    "secrets_bindings",
+    "updates",
+];
+
+/// Returns the deferred Views to subscribe lazily when `section` is opened.
+pub(crate) const fn section_live_views(section: crate::nav::Section) -> &'static [&'static str] {
+    match section {
+        crate::nav::Section::Machines | crate::nav::Section::Sharing => {
+            &["shares", "grants", "personas"]
+        }
+        crate::nav::Section::Vpn | crate::nav::Section::Routing | crate::nav::Section::Secrets => {
+            &["secrets_providers", "secrets_bindings"]
+        }
+        crate::nav::Section::Updates => &["updates"],
+        crate::nav::Section::Settings => &["daemon", "updates"],
+        _ => &[],
+    }
+}
 
 /// Maximum restart attempts when a live View's cursor moves mid-pagination.
 const MAX_CURSOR_RESTARTS: usize = 2;
@@ -189,9 +248,41 @@ pub(crate) struct SnapshotClaim {
 #[derive(Debug, Default)]
 pub(crate) struct ViewSnapshotCache {
     state: Mutex<ViewCacheState>,
+    /// True strictly while the primary `"machines"` SSE stream is in `StreamState::Connected`.
+    daemon_connected: std::sync::atomic::AtomicBool,
+    /// Last monotonic timestamp when `refresh_startup_snapshot_views` completed.
+    last_startup_snapshot: Mutex<Option<std::time::Instant>>,
 }
 
 impl ViewSnapshotCache {
+    pub(crate) fn set_daemon_connected(&self, connected: bool) {
+        self.daemon_connected
+            .store(connected, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_daemon_connected(&self) -> bool {
+        self.daemon_connected
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn record_startup_snapshot(&self, at: std::time::Instant) {
+        *self
+            .last_startup_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+    }
+
+    pub(crate) fn startup_snapshot_is_recent(
+        &self,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> bool {
+        self.last_startup_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|t| now.saturating_duration_since(t) < window)
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ViewCacheState> {
         self.state
             .lock()
@@ -348,18 +439,47 @@ fn hash_str(s: &str) -> u64 {
     hasher.finish()
 }
 
-/// Keeps all `LIVE_VIEW_NAMES` subscriptions active, pruning any subscription ended by an
-/// older daemon (such as `updates` before an upgrade) and re-subscribing it on reconnect.
+/// Keeps `SHELL_LIVE_VIEW_NAMES` and any already-activated section Views subscribed, pruning any
+/// subscription ended by an older daemon (such as `updates` before an upgrade) and re-subscribing
+/// it on reconnect.
 pub(crate) fn attach_view_subs(
     core: &Arc<Core>,
     app: &AppHandle<AppState>,
     worker_tx: &mpsc::Sender<BackendCommand>,
     view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
     view_cache: &Arc<ViewSnapshotCache>,
+    extra_views: &BTreeSet<&'static str>,
 ) {
     view_subs.retain(|(_, sub)| sub.is_active());
     let first_attach = view_subs.is_empty();
-    for view_name in LIVE_VIEW_NAMES {
+    attach_named_view_subs(
+        core,
+        app,
+        worker_tx,
+        view_subs,
+        view_cache,
+        &SHELL_LIVE_VIEW_NAMES,
+    );
+    if !extra_views.is_empty() {
+        let extras: Vec<&'static str> = extra_views.iter().copied().collect();
+        attach_named_view_subs(core, app, worker_tx, view_subs, view_cache, &extras);
+    }
+    if first_attach {
+        trigger_auxiliary_observes(core);
+    }
+}
+
+/// Subscribes each view in `view_names` that does not already have an active SSE subscription.
+pub(crate) fn attach_named_view_subs(
+    core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    worker_tx: &mpsc::Sender<BackendCommand>,
+    view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
+    view_cache: &Arc<ViewSnapshotCache>,
+    view_names: &[&'static str],
+) {
+    view_subs.retain(|(_, sub)| sub.is_active());
+    for &view_name in view_names {
         if view_subs.iter().any(|(name, _)| *name == view_name) {
             continue;
         }
@@ -369,12 +489,37 @@ pub(crate) fn attach_view_subs(
             app: app.clone(),
             worker_tx: worker_tx.clone(),
             view_cache: Arc::clone(view_cache),
-            refresh_guard: Mutex::new(()),
+            refresh_state: Mutex::new(crate::backend::listeners::RefreshState::default()),
         });
         view_subs.push((view_name, core.subscribe(view_name.into(), None, listener)));
     }
-    if first_attach {
-        trigger_auxiliary_observes(core);
+}
+
+/// Reads each view in `STARTUP_SNAPSHOT_VIEW_NAMES` once unless it already has a live
+/// subscription (which delivers its own initial snapshot).
+pub(crate) fn refresh_startup_snapshot_views(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_subs: &[(&'static str, Arc<Subscription>)],
+    view_cache: &Arc<ViewSnapshotCache>,
+) {
+    for &view_name in &STARTUP_SNAPSHOT_VIEW_NAMES {
+        if view_subs
+            .iter()
+            .any(|(name, sub)| *name == view_name && sub.is_active())
+        {
+            continue;
+        }
+        match read_full_view_merged(core, view_name, None) {
+            Ok(merged) => crate::backend::apply_merged_view_cached(
+                app, view_name, None, None, &merged, view_cache,
+            ),
+            Err(err) => {
+                // Older daemons may not serve newer Views such as `updates`; log instead of
+                // silently discarding so unexpected read failures remain diagnosable.
+                eprintln!("Startup snapshot read for view {view_name} failed: {err}");
+            }
+        }
     }
 }
 
@@ -1373,5 +1518,135 @@ mod tests {
         stop.store(true, Ordering::Release);
         drop(std::os::unix::net::UnixStream::connect(&sock));
         handle.join().expect("join mock server");
+    }
+
+    #[test]
+    fn shell_and_deferred_views_partition_live_view_names() {
+        let shell: BTreeSet<&str> = SHELL_LIVE_VIEW_NAMES.iter().copied().collect();
+        let deferred: BTreeSet<&str> = DEFERRED_VIEW_NAMES.iter().copied().collect();
+        let all: BTreeSet<&str> = LIVE_VIEW_NAMES.iter().copied().collect();
+
+        assert!(
+            shell.is_disjoint(&deferred),
+            "shell and deferred view sets must be disjoint"
+        );
+        let union: BTreeSet<&str> = shell.union(&deferred).copied().collect();
+        assert_eq!(
+            union, all,
+            "partition must cover every view in LIVE_VIEW_NAMES"
+        );
+        assert!(shell.len() <= 8, "shell SSE threads should stay minimal");
+        assert!(shell.contains("endpoints"));
+        assert!(shell.contains("contexts"));
+
+        // Every startup snapshot view must be a deferred view (never shell-live).
+        for &view in &STARTUP_SNAPSHOT_VIEW_NAMES {
+            assert!(
+                deferred.contains(view),
+                "{view} is already shell-live and does not need a startup snapshot"
+            );
+        }
+        assert!(!STARTUP_SNAPSHOT_VIEW_NAMES.contains(&"contexts"));
+        assert!(!STARTUP_SNAPSHOT_VIEW_NAMES.contains(&"endpoints"));
+
+        // Every deferred view must be activatable by at least one section.
+        let sections = [
+            crate::nav::Section::Overview,
+            crate::nav::Section::Machines,
+            crate::nav::Section::Sharing,
+            crate::nav::Section::Vpn,
+            crate::nav::Section::Routing,
+            crate::nav::Section::Operations,
+            crate::nav::Section::Secrets,
+            crate::nav::Section::Devices,
+            crate::nav::Section::Updates,
+            crate::nav::Section::Settings,
+        ];
+        assert!(section_live_views(crate::nav::Section::Overview).is_empty());
+        assert_eq!(
+            section_live_views(crate::nav::Section::Vpn),
+            &["secrets_providers", "secrets_bindings"]
+        );
+        assert_eq!(
+            section_live_views(crate::nav::Section::Routing),
+            &["secrets_providers", "secrets_bindings"]
+        );
+        assert_eq!(
+            section_live_views(crate::nav::Section::Secrets),
+            &["secrets_providers", "secrets_bindings"]
+        );
+        let activatable: BTreeSet<&str> = sections
+            .iter()
+            .flat_map(|&s| section_live_views(s).iter().copied())
+            .collect();
+        assert_eq!(
+            activatable, deferred,
+            "every deferred view must be subscribed when its owning section opens"
+        );
+    }
+
+    #[test]
+    fn lazy_section_subscription_adds_only_missing_views() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = make_core_config(
+            dir.path().join("missing.sock").display().to_string(),
+            &dir.path().join("store.sqlite"),
+        );
+        let core = Arc::new(Core::new(cfg).expect("open core"));
+        let app = rune::App::new(rune::AppSpec::new(
+            "test",
+            (640.0, 480.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let (worker_tx, _worker_rx) = mpsc::channel();
+        let view_cache = Arc::new(ViewSnapshotCache::default());
+        let mut view_subs = Vec::new();
+        let empty = BTreeSet::new();
+
+        attach_view_subs(
+            &core,
+            &app.handle(),
+            &worker_tx,
+            &mut view_subs,
+            &view_cache,
+            &empty,
+        );
+        assert_eq!(view_subs.len(), SHELL_LIVE_VIEW_NAMES.len());
+
+        // Switching to Secrets lazily adds only secrets_providers + secrets_bindings.
+        let secrets_views = section_live_views(crate::nav::Section::Secrets);
+        attach_named_view_subs(
+            &core,
+            &app.handle(),
+            &worker_tx,
+            &mut view_subs,
+            &view_cache,
+            secrets_views,
+        );
+        assert_eq!(
+            view_subs.len(),
+            SHELL_LIVE_VIEW_NAMES.len() + secrets_views.len()
+        );
+        assert!(view_subs.iter().any(|(n, _)| *n == "secrets_providers"));
+        assert!(view_subs.iter().any(|(n, _)| *n == "secrets_bindings"));
+
+        // Re-activating Secrets does not duplicate subscriptions.
+        attach_named_view_subs(
+            &core,
+            &app.handle(),
+            &worker_tx,
+            &mut view_subs,
+            &view_cache,
+            secrets_views,
+        );
+        assert_eq!(
+            view_subs.len(),
+            SHELL_LIVE_VIEW_NAMES.len() + secrets_views.len()
+        );
+
+        for (_, sub) in view_subs.drain(..) {
+            sub.cancel();
+        }
     }
 }

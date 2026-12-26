@@ -102,15 +102,15 @@ plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git"
 plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
 plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800", optional = true }
 plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800", optional = true }
-plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "83675322793ba621a052a45216141d89027c27bf" }
-plugged-in-desktop-io-fabric = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "83675322793ba621a052a45216141d89027c27bf" }
+plugged-in-desktop-surface = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "6be161ee6681b59b11649a84135a295d9a703390" }
+plugged-in-desktop-io-fabric = { git = "https://github.com/fairly-certain/plugged-in-desktop.git", rev = "6be161ee6681b59b11649a84135a295d9a703390" }
 arc-swap = "1"
 getrandom = "0.3"
 # Release builds must honour fixture commands instead of opening a window.
-rune = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", features = ["tooling"] }
-rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", default-features = false }
-rune-perf-monitor = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864" }
-rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864" }
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007", features = ["tooling"] }
+rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007", default-features = false }
+rune-perf-monitor = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007" }
+rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread"], optional = true }

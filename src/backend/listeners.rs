@@ -214,37 +214,108 @@ pub(crate) fn flush_log_batch(app: &AppHandle<AppState>, machine_key: &str, batc
     });
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct RefreshState {
+    in_flight: bool,
+    dirty: bool,
+}
+
+struct RefreshInFlightGuard<'a> {
+    state: &'a Mutex<RefreshState>,
+    armed: bool,
+}
+
+impl Drop for RefreshInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight = false;
+            state.dirty = false;
+        }
+    }
+}
+
+/// Coalesces concurrent refresh triggers under a single mutex so no trailing frame can be lost
+/// between clearing `dirty` and releasing `in_flight`. Returns `false` if `read` returned `false`
+/// (caller should schedule a retry).
+pub(crate) fn run_coalesced_refresh(
+    refresh_state: &Mutex<RefreshState>,
+    mut read: impl FnMut() -> bool,
+) -> bool {
+    {
+        let mut state = refresh_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.in_flight {
+            state.dirty = true;
+            return true;
+        }
+        state.in_flight = true;
+        state.dirty = false;
+    }
+    let mut guard = RefreshInFlightGuard {
+        state: refresh_state,
+        armed: true,
+    };
+    loop {
+        if !read() {
+            let mut state = refresh_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight = false;
+            state.dirty = false;
+            guard.armed = false;
+            return false;
+        }
+        let mut state = refresh_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.dirty {
+            state.dirty = false;
+            continue;
+        }
+        state.in_flight = false;
+        guard.armed = false;
+        return true;
+    }
+}
+
 pub(crate) struct ViewListener {
     pub(crate) view_name: String,
     pub(crate) core: Arc<Core>,
     pub(crate) app: AppHandle<AppState>,
     pub(crate) worker_tx: mpsc::Sender<BackendCommand>,
     pub(crate) view_cache: Arc<views::ViewSnapshotCache>,
-    pub(crate) refresh_guard: Mutex<()>,
+    pub(crate) refresh_state: Mutex<RefreshState>,
 }
 
 impl StreamListener for ViewListener {
     fn on_frame(&self, _frame: Frame) {
-        // Re-read the full server-folded View snapshot (following continuation pages) on journal
-        // updates so the client never duplicates daemon projection logic or truncates at 16 KiB.
-        let Ok(_guard) = self.refresh_guard.try_lock() else {
-            return;
-        };
-        match views::read_full_view_merged(&self.core, &self.view_name, None) {
-            Ok(merged) => apply_merged_view_cached(
-                &self.app,
-                &self.view_name,
-                None,
-                None,
-                &merged,
-                &self.view_cache,
-            ),
-            Err(_) => {
-                drop(self.worker_tx.send(BackendCommand::RefreshView {
-                    view_name: self.view_name.clone(),
-                    attempt: 0,
-                }));
-            }
+        let ok =
+            run_coalesced_refresh(&self.refresh_state, || {
+                match views::read_full_view_merged(&self.core, &self.view_name, None) {
+                    Ok(merged) => {
+                        apply_merged_view_cached(
+                            &self.app,
+                            &self.view_name,
+                            None,
+                            None,
+                            &merged,
+                            &self.view_cache,
+                        );
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+        if !ok {
+            drop(self.worker_tx.send(BackendCommand::RefreshView {
+                view_name: self.view_name.clone(),
+                attempt: 0,
+            }));
         }
     }
 
@@ -282,6 +353,7 @@ impl StreamListener for ViewListener {
         let app = self.app.clone();
         match state {
             StreamState::Connected { .. } => {
+                self.view_cache.set_daemon_connected(true);
                 app.update_if(|s, _tx| super::daemon_connected_changed(s));
                 drop(self.worker_tx.send(BackendCommand::RefreshAuxiliaryViews));
                 // Refresh the catalogue without asking for permission to register a client.
@@ -289,15 +361,19 @@ impl StreamListener for ViewListener {
                     super::UpdateCommand::RefreshUpdateClient,
                 )));
             }
-            StreamState::Reconnecting { .. } => app.update_if(|s, _tx| {
-                if s.daemon_status == DaemonStatus::Reconnecting {
-                    false
-                } else {
-                    s.daemon_status = DaemonStatus::Reconnecting;
-                    true
-                }
-            }),
+            StreamState::Reconnecting { .. } => {
+                self.view_cache.set_daemon_connected(false);
+                app.update_if(|s, _tx| {
+                    if s.daemon_status == DaemonStatus::Reconnecting {
+                        false
+                    } else {
+                        s.daemon_status = DaemonStatus::Reconnecting;
+                        true
+                    }
+                });
+            }
             StreamState::Ended { .. } => {
+                self.view_cache.set_daemon_connected(false);
                 self.view_cache.clear();
                 app.update(|s, _tx| {
                     super::daemon_offline(s);
@@ -683,5 +759,47 @@ mod tests {
         buf.finish_into(&handle, "Stream finished".into());
         assert!(buf.first_buffered_at().is_none());
         assert!(buf.drain().is_empty());
+    }
+
+    #[test]
+    fn coalesced_refresh_reruns_when_dirty_arrives_during_in_flight_read() {
+        use std::sync::atomic::AtomicUsize;
+
+        let state = Arc::new(Mutex::new(RefreshState::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let state_bg = Arc::clone(&state);
+        let calls_bg = Arc::clone(&calls);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test joins this thread before returning"
+        )]
+        let t = std::thread::Builder::new()
+            .name("test-coalesced-refresh".into())
+            .spawn(move || {
+                run_coalesced_refresh(&state_bg, || {
+                    let n = calls_bg.fetch_add(1, Ordering::AcqRel);
+                    if n == 0 {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    }
+                    true
+                })
+            })
+            .unwrap();
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Concurrent frame arrives while read #0 is in flight; marks dirty and returns immediately.
+        assert!(run_coalesced_refresh(&state, || {
+            panic!("concurrent caller must coalesce instead of running read concurrently");
+        }));
+        release_tx.send(()).unwrap();
+        assert!(t.join().unwrap());
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        let final_state = state.lock().unwrap();
+        assert!(!final_state.in_flight);
+        assert!(!final_state.dirty);
     }
 }

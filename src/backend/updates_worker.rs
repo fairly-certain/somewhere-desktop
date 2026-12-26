@@ -30,62 +30,14 @@ enum Task {
     Shutdown,
 }
 
-/// The self-update thread, joined on drop.
-pub(super) struct UpdateWorker {
+/// The self-update thread, spawned lazily on first update task and joined on drop.
+struct LiveUpdateWorker {
     tx: mpsc::Sender<Task>,
     stop_tx: mpsc::Sender<()>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl UpdateWorker {
-    pub(super) fn start(
-        app: AppHandle<AppState>,
-        store_path: PathBuf,
-        view_cache: Arc<super::views::ViewSnapshotCache>,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let (stop_tx, stop_rx) = mpsc::channel();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "owned by UpdateWorker and joined in its Drop"
-        )]
-        let handle = std::thread::Builder::new()
-            .name("somewhere-updater".into())
-            .spawn(move || run(&app, &rx, &stop_rx, &store_path, &view_cache))
-            .ok();
-        Self {
-            tx,
-            stop_tx,
-            handle,
-        }
-    }
-
-    pub(super) fn stage(&self, update: DesktopUpdate) {
-        drop(self.tx.send(Task::Stage(update)));
-    }
-
-    pub(super) fn apply(&self, staged: StagedRelease) {
-        drop(self.tx.send(Task::Apply(staged)));
-    }
-
-    /// Hands the coupled flow to the thread; `false` when the thread has stopped.
-    pub(super) fn coupled(
-        &self,
-        core: Arc<Core>,
-        request: HostUpgradeRequest,
-        request_id: u64,
-    ) -> bool {
-        self.tx
-            .send(Task::Coupled {
-                core,
-                request,
-                request_id,
-            })
-            .is_ok()
-    }
-}
-
-impl Drop for UpdateWorker {
+impl Drop for LiveUpdateWorker {
     fn drop(&mut self) {
         let _stopped = self.stop_tx.send(()).is_ok();
         drop(self.tx.send(Task::Shutdown));
@@ -95,23 +47,130 @@ impl Drop for UpdateWorker {
     }
 }
 
+pub(super) struct UpdateWorker {
+    app: AppHandle<AppState>,
+    store_path: PathBuf,
+    view_cache: Arc<super::views::ViewSnapshotCache>,
+    install: InstallMethod,
+    live: std::sync::Mutex<Option<LiveUpdateWorker>>,
+}
+
+impl UpdateWorker {
+    pub(super) fn start(
+        app: AppHandle<AppState>,
+        store_path: PathBuf,
+        view_cache: Arc<super::views::ViewSnapshotCache>,
+    ) -> Self {
+        let install = InstallMethod::current();
+        if let Some(platform) = Platform::current() {
+            drop(stage::startup_cleanup(&install, platform));
+        }
+        let shown = install.clone();
+        app.update(move |s, _tx| s.updates.self_update.install = shown);
+        Self {
+            app,
+            store_path,
+            view_cache,
+            install,
+            live: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_thread(&self) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn send(&self, task: Task) -> bool {
+        let mut guard = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel();
+            let app = self.app.clone();
+            let store_path = self.store_path.clone();
+            let view_cache = Arc::clone(&self.view_cache);
+            let install = self.install.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "owned by UpdateWorker and joined in its Drop"
+            )]
+            let handle = std::thread::Builder::new()
+                .name("somewhere-updater".into())
+                .spawn(move || run(&app, &install, &rx, &stop_rx, &store_path, &view_cache))
+                .ok();
+            if handle.is_none() {
+                return false;
+            }
+            *guard = Some(LiveUpdateWorker {
+                tx,
+                stop_tx,
+                handle,
+            });
+        }
+        guard.as_ref().is_some_and(|w| w.tx.send(task).is_ok())
+    }
+
+    pub(super) fn stage(&self, update: DesktopUpdate) {
+        let version = update.version.clone();
+        if !self.send(Task::Stage(update)) {
+            let error = "Couldn't start the updater thread. Restart Somewhere Desktop.".to_owned();
+            self.app.update(move |s, _tx| {
+                s.updates.self_update.phase = SelfUpdatePhase::Failed {
+                    version,
+                    error: error.clone(),
+                };
+                s.set_error(format!("Desktop update failed: {error}"));
+            });
+        }
+    }
+
+    pub(super) fn apply(&self, staged: StagedRelease) {
+        let version = staged.version.clone();
+        if !self.send(Task::Apply(staged)) {
+            let error = "Couldn't start the updater thread. Restart Somewhere Desktop.".to_owned();
+            self.app.update(move |s, _tx| {
+                s.updates.self_update.phase = SelfUpdatePhase::Failed {
+                    version,
+                    error: error.clone(),
+                };
+                s.set_error(format!("Couldn't apply the update: {error}"));
+            });
+        }
+    }
+
+    /// Hands the coupled flow to the thread; `false` when the thread has stopped.
+    pub(super) fn coupled(
+        &self,
+        core: Arc<Core>,
+        request: HostUpgradeRequest,
+        request_id: u64,
+    ) -> bool {
+        self.send(Task::Coupled {
+            core,
+            request,
+            request_id,
+        })
+    }
+}
+
 fn run(
     app: &AppHandle<AppState>,
+    install: &InstallMethod,
     rx: &mpsc::Receiver<Task>,
     stop: &mpsc::Receiver<()>,
     store: &std::path::Path,
     view_cache: &Arc<super::views::ViewSnapshotCache>,
 ) {
-    let install = InstallMethod::current();
-    if let Some(platform) = Platform::current() {
-        drop(stage::startup_cleanup(&install, platform));
-    }
-    let shown = install.clone();
-    app.update(move |s, _tx| s.updates.self_update.install = shown);
     while let Ok(task) = rx.recv() {
         match task {
             Task::Stage(update) => {
-                drop(stage_desktop(app, &install, &update, None));
+                drop(stage_desktop(app, install, &update, None));
             }
             Task::Apply(staged) => apply(app, &staged),
             Task::Coupled {
@@ -120,7 +179,7 @@ fn run(
                 request_id,
             } => super::updates_coupled::run(
                 app,
-                &install,
+                install,
                 &core,
                 &super::updates_coupled::Coupled {
                     request,
@@ -249,5 +308,26 @@ fn apply(app: &AppHandle<AppState>, staged: &StagedRelease) {
                 s.set_error(format!("Couldn't apply the update: {e}"));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_worker_spawns_no_thread_until_first_task() {
+        let app = rune::App::new(rune::AppSpec::new(
+            "test",
+            (640.0, 480.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let worker = UpdateWorker::start(
+            app.handle(),
+            PathBuf::from("/tmp/nonexistent-store.sqlite"),
+            Arc::new(super::super::views::ViewSnapshotCache::default()),
+        );
+        assert!(!worker.has_thread());
     }
 }

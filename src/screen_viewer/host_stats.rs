@@ -147,7 +147,8 @@ impl SomewhereScreenHost {
                 if !matches!(
                     stats.status,
                     SessionLinkStatus::Waiting | SessionLinkStatus::Reconnecting
-                ) {
+                ) && sv.status_label != status_label
+                {
                     sv.status_label = status_label.to_owned();
                 }
                 sv.frames_rendered = sv.frames_rendered.max(completed);
@@ -167,7 +168,10 @@ impl SomewhereScreenHost {
             }
             if let Some(route) = live_route {
                 sv.route = route;
-                sv.transport_label = route.label().to_owned();
+                let label = route.label();
+                if sv.transport_label != label {
+                    sv.transport_label = label.to_owned();
+                }
             }
             let sample = WaterfallSample {
                 at_ms: wall_clock_ms(),
@@ -190,10 +194,13 @@ impl SomewhereScreenHost {
                 {
                     if !(emitted_before_present
                         && (owner.has_presented() || sv.first_visible_frame_presented()))
+                        && sv.error.as_deref() != Some(note.as_str())
                     {
                         sv.error = Some(note);
                     }
-                } else if sv.frames_rendered == 0 {
+                } else if sv.frames_rendered == 0
+                    && sv.waiting_hint.as_deref() != Some(note.as_str())
+                {
                     sv.waiting_hint = Some(note);
                 }
             }

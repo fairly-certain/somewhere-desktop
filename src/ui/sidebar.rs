@@ -372,15 +372,20 @@ fn header(state: &AppState, p: Paint) -> El {
 pub(crate) const SIDEBAR_HEADER_REGION: &str = "sidebar-header";
 const NAV_SPRING: Spring = Spring::smooth(0.18, 0.0);
 pub(crate) const SIDEBAR_NAV_REGION: &str = "sidebar-nav";
+pub(crate) const SIDEBAR_FOOTER_REGION: &str = "sidebar-footer";
 
-pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
-    // Memoised: the brand header and primary nav rebuild only when their fingerprinted inputs
-    // change (theme, OS, context, section, badges), not on log, toast or detail-tab updates.
-    let header_inputs = (p.dark, state.capabilities.os, state.context_name.as_str());
-    let header = rune::region_with(SIDEBAR_HEADER_REGION, header_inputs, || header(state, p));
-    let model = nav_model(state, compact, p);
-    let nav = rune::region_with(SIDEBAR_NAV_REGION, &model, || primary_nav(&model, p));
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FooterModel {
+    dark: bool,
+    compact: bool,
+    settings_selected: bool,
+    daemon_status: DaemonStatus,
+    auto_approve: AutoApproveMode,
+    mode_kind: u8,
+    update_cta: Option<sidebar_update::UpdateCta>,
+}
 
+fn footer_view(model: &FooterModel, p: Paint) -> El {
     let mut footer = col()
         .w_full()
         .padding(METRICS.gap_sm)
@@ -392,18 +397,18 @@ pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
             row()
                 .items_center()
                 .gap(METRICS.gap_sm)
-                .help(state.daemon_status.label())
-                .child(daemon_dot(state.daemon_status, p))
+                .help(model.daemon_status.label())
+                .child(daemon_dot(model.daemon_status, p))
                 .child(
-                    text(state.daemon_status.short_label())
+                    text(model.daemon_status.short_label())
                         .font(p.k.ty.ui_medium)
                         .color(p.text())
                         .grow(1.0),
                 ),
         );
 
-    if state.auto_approve != AutoApproveMode::Off {
-        let colors = match state.auto_approve {
+    if model.auto_approve != AutoApproveMode::Off {
+        let colors = match model.auto_approve {
             AutoApproveMode::Triggered => p.success_colors(),
             AutoApproveMode::Safe => p.info_colors(),
             _ => p.warning_colors(),
@@ -414,7 +419,7 @@ pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
                 .role("button")
                 .label(format!(
                     "Desktop auto-approve: {}",
-                    state.auto_approve.badge_label()
+                    model.auto_approve.badge_label()
                 ))
                 .focusable(true)
                 .focus_ring(2.0, 1.0, p.focus_ring())
@@ -434,7 +439,7 @@ pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
                 .child(
                     text(format!(
                         "Auto-approve: {}",
-                        state.auto_approve.badge_label()
+                        model.auto_approve.badge_label()
                     ))
                     .font(p.k.ty.small_medium)
                     .color(colors.fg)
@@ -444,26 +449,51 @@ pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
         );
     }
 
-    let mode_caption = if state.backend.is_none() {
-        "Sample data (preview)".to_owned()
-    } else if !state.is_live() {
-        "Saved data, read-only".to_owned()
-    } else {
-        "Showing live data".to_owned()
+    let mode_caption = match model.mode_kind {
+        0 => "Sample data (preview)",
+        1 => "Saved data, read-only",
+        _ => "Showing live data",
     };
     footer = footer.child(text(mode_caption).font(p.k.ty.small).color(p.muted()));
 
     let mut footer_stack = col().w_full().gap(METRICS.gap_xs);
-    if let Some(update) = sidebar_update::control(state, p) {
-        footer_stack = footer_stack.child(update);
+    if let Some(ref cta) = model.update_cta {
+        footer_stack = footer_stack.child(sidebar_update::control_from_cta(cta, p));
     }
-    let footer_stack = footer_stack.child(footer).child(nav_item(
+    footer_stack.child(footer).child(nav_item(
         Section::Settings,
-        state.section == Section::Settings,
+        model.settings_selected,
         None,
-        compact,
+        model.compact,
         p,
-    ));
+    ))
+}
+
+pub(crate) fn view(state: &AppState, compact: bool, p: Paint) -> El {
+    // Memoised: the brand header, primary nav and footer rebuild only when their fingerprinted
+    // inputs change, not on log, toast or detail-tab updates.
+    let header_inputs = (p.dark, state.capabilities.os, state.context_name.as_str());
+    let header = rune::region_with(SIDEBAR_HEADER_REGION, header_inputs, || header(state, p));
+    let model = nav_model(state, compact, p);
+    let nav = rune::region_with(SIDEBAR_NAV_REGION, &model, || primary_nav(&model, p));
+    let footer_model = FooterModel {
+        dark: p.dark,
+        compact,
+        settings_selected: state.section == Section::Settings,
+        daemon_status: state.daemon_status,
+        auto_approve: state.auto_approve,
+        mode_kind: if state.backend.is_none() {
+            0
+        } else if !state.is_live() {
+            1
+        } else {
+            2
+        },
+        update_cta: sidebar_update::cta(state),
+    };
+    let footer_stack = rune::region_with(SIDEBAR_FOOTER_REGION, &footer_model, || {
+        footer_view(&footer_model, p)
+    });
 
     col()
         .key("sidebar")

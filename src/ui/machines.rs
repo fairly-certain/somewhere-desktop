@@ -324,7 +324,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                     ),
             ),
         );
-    } else if state.workspace_filter.is_none() && state.available_workspaces().len() > 1 {
+    } else if state.workspace_filter.is_none() && state.has_multiple_workspaces() {
         let mut groups: BTreeMap<&str, Vec<&MachineInfo>> = BTreeMap::new();
         for m in filtered {
             groups.entry(m.context_label()).or_default().push(m);
