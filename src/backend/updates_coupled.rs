@@ -280,6 +280,7 @@ pub(super) fn run(
     let deadline = started + BUDGET;
     let id = job.request_id;
     let advance = |event: CoupledEvent| {
+        // ast-grep-ignore: no-unconditional-ui-update -- coupled update state machine transition
         app.update(move |s, _tx| {
             s.updates.self_update.coupled_event(id, event);
         });
@@ -364,6 +365,7 @@ pub(super) fn run(
                 if privileged.is_some() {
                     view_cache.invalidate_views(&["updates"]);
                 }
+                // ast-grep-ignore: no-unconditional-ui-update -- applies settled host upgrade privileged-action state
                 app.update(move |s, _tx| {
                     s.updates.apply_operation_pending_privileged(privileged);
                 });

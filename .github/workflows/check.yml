@@ -18,7 +18,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/check-path-deps.py
-      - run: make pins tokens fmt
+      - run: npm install -g @ast-grep/cli@0.51.1
+      - run: make pins tokens ast-grep fmt
 
   check:
     # Only trusted main runs may use private dependency keys.

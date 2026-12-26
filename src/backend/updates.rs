@@ -55,6 +55,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
             UpdateCommand::StartCoupledHostAndDesktopUpdate { request_id, .. } => Some(*request_id),
             _ => None,
         };
+        // ast-grep-ignore: no-unconditional-ui-update -- offline update command clears pending flags and reports failure
         app.update(move |s, _tx| {
             s.updates.checking = false;
             if registering {
@@ -77,6 +78,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                 view_cache.sync_scope(Some(&info.id), core.context().as_deref());
                 view_cache.invalidate_views(&["daemon"]);
             }
+            // ast-grep-ignore: no-unconditional-ui-update -- client refresh updates daemon info, client ID, and presence failure
             app.update(move |s, _| {
                 if let Some(info) = info {
                     s.daemon_info = Some(info);
@@ -94,7 +96,15 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
         UpdateCommand::RegisterUpdateClient(client_id) => match register(&core, &client_id) {
             Ok(op) => {
                 let id = op.id.clone();
-                app.update(move |s, _| s.updates.presence = Presence::Pending(id));
+                let next = Presence::Pending(id);
+                app.update_if(move |s, _| {
+                    if s.updates.presence != next {
+                        s.updates.presence = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 super::updates_actions::track(
                     &mut SubmitCx {
                         core: &core,
@@ -110,11 +120,18 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                 );
                 refresh(&core, app, view_cache);
             }
-            Err(presence) => app.update(move |s, _| s.updates.presence = presence),
+            Err(presence) => app.update_if(move |s, _| {
+                if s.updates.presence != presence {
+                    s.updates.presence = presence;
+                    true
+                } else {
+                    false
+                }
+            }),
         },
         UpdateCommand::CheckUpdates => {
             let result = check(&core);
-            app.update(|s, _tx| s.updates.checking = false);
+            app.update_if(|s, _tx| std::mem::replace(&mut s.updates.checking, false));
             match result {
                 Ok(()) => push_notice(app, "Checking for updates…".into(), false),
                 Err(msg) => push_notice(app, msg, true),
@@ -133,6 +150,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
                 ..sw_client_core::HostUpgradeRequest::new(target_version)
             };
             if !updater.coupled(Arc::clone(&core), request, request_id) {
+                // ast-grep-ignore: no-unconditional-ui-update -- aborts coupled update flow when updater thread is stopped
                 app.update(move |s, _tx| {
                     s.updates.self_update.coupled_event(
                         request_id,

@@ -55,6 +55,7 @@ impl Retirement {
             return Some(tx.clone());
         }
         let (tx, rx) = mpsc::channel::<RetireJob>();
+        // ast-grep-ignore: no-bare-thread-spawn-backend -- home(singleton non-blocking viewer retirement drain thread)
         let worker = std::thread::Builder::new()
             .name("somewhere-viewer-retirement".into())
             .spawn(move || {

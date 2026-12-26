@@ -1,0 +1,45 @@
+id: no-unconditional-ui-update
+valid:
+  - |
+    fn clear_busy(handle: &AppHandle<AppState>) {
+        handle.update_if(|s, _tx| {
+            if s.refreshing {
+                s.refreshing = false;
+                true
+            } else {
+                false
+            }
+        });
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn setup(handle: &AppHandle<AppState>) {
+            handle.update(|s, _tx| {
+                s.refreshing = true;
+            });
+        }
+    }
+invalid:
+  - |
+    fn bad_handle(handle: &AppHandle<AppState>) {
+        handle.update(|s, _tx| {
+            s.refreshing = false;
+        });
+    }
+  - |
+    fn bad_state(state: &AppHandle<AppState>) {
+        state.update(|s, _tx| s.refreshing = false);
+    }
+  - |
+    fn bad_app(app: &AppHandle<AppState>) {
+        app.update(|s, _tx| s.devices.sharing_busy = false);
+    }
+  - |
+    fn bad_nested(urgent: &Urgent) {
+        urgent.app.update(|s, _| s.devices.sharing_busy = false);
+    }
+  - |
+    fn bad_move_closure(app: &AppHandle<AppState>) {
+        app.update(move |s, _| s.busy = false);
+    }

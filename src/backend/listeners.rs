@@ -299,6 +299,7 @@ impl StreamListener for MultiplexedViewListener {
                     Vec::new()
                 };
                 let worker_tx = self.worker_tx.clone();
+                // ast-grep-ignore: no-unconditional-ui-update -- event stream failure transitions app to offline state
                 app.update(move |s, _tx| {
                     super::daemon_offline(s);
                 });
@@ -364,6 +365,7 @@ impl StreamListener for OpListener {
         let decision_hint = matches!(stage.as_str(), "waiting" | "decision" | "asked")
             || data.contains("\"waiting\"")
             || data.contains("\"decision\"");
+        // ast-grep-ignore: no-unconditional-ui-update -- operation SSE frame updates live op stage/state/error
         self.app.update(move |s, _tx| {
             if let Some(op) = s.operations.iter_mut().find(|o| o.id == op_id) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) {

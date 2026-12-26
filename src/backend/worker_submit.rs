@@ -47,12 +47,15 @@ pub(super) fn connect_device(
             Some((plan.key, key)),
         );
     } else {
-        app.update(move |s, _| {
+        app.update_if(move |s, _| {
             if s.network_setup.submitting.as_ref() == Some(&plan.key) {
                 s.network_setup.submitting = None;
                 s.set_error(
                     "Device details changed or are unavailable. Review the connection again.",
                 );
+                true
+            } else {
+                false
             }
         });
         drop(worker_tx.send(BackendCommand::RefreshDeviceSeats));
@@ -146,6 +149,7 @@ pub(super) fn handle_submit_intent(
                         None
                     };
                     let cm = clear_machine.clone();
+                    // ast-grep-ignore: no-unconditional-ui-update -- accepted intent inserts operation row and updates pending state
                     app.update(move |s, tx| {
                         let mut item = item;
                         if let Some(m_key) = item.machine.as_deref()
@@ -291,35 +295,41 @@ pub(super) fn clear_pending_submit(
     let is_vpn_verify = capability == crate::vpn_gateway_setup::CAP_VPN_GATEWAY_VERIFY;
     let is_vpn_connect = capability == sw_names::VPN_PROFILE_CONNECT_V1;
     let is_vpn_sharing = capability == crate::vpn_gateway::CAP_VPN_GATEWAY_RECONCILE;
-    app.update(move |s, _tx| {
+    app.update_if(move |s, _tx| {
+        let mut changed = false;
         if let Some((key, _)) = enrollment_keys
             && s.network_setup.submitting.as_ref() == Some(&key)
         {
             s.network_setup.submitting = None;
+            changed = true;
         }
         if let Some(t) = target {
-            s.pending_machine_submits.remove(&t);
+            changed |= s.pending_machine_submits.remove(&t).is_some();
         }
         if is_vpn {
-            s.pending_vpn_submit = None;
+            changed |= s.pending_vpn_submit.take().is_some();
         }
         if is_vpn_connect {
+            let had = s.vpn_ui.connecting.is_some();
             s.settle_vpn_connect(Some(
                 "Somewhere couldn't start the connection. Try again.".into(),
             ));
+            changed |= had;
         }
         if is_vpn_sharing {
-            s.vpn_ui.sharing_pending = None;
+            changed |= s.vpn_ui.sharing_pending.take().is_some();
         }
         if is_vpn_verify {
             s.vpn_gateway.setup.drop_queued_verify_request();
+            changed = true;
         }
         if is_secret_items {
-            s.secrets.discovery.loading = false;
+            changed |= std::mem::replace(&mut s.secrets.discovery.loading, false);
         }
         if is_vpn_discover {
-            s.vpn_discover.scanning = false;
+            changed |= std::mem::replace(&mut s.vpn_discover.scanning, false);
         }
+        changed
     });
 }
 

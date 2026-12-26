@@ -50,6 +50,7 @@ pub(super) struct UrgentPool {
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[must_use]
 struct BusyGuard(Arc<AtomicUsize>);
 
 impl Drop for BusyGuard {
@@ -117,6 +118,7 @@ impl UrgentPool {
         *sup = None;
         let (tx, events) = mpsc::sync_channel(1);
         let pending = self.flights.clone();
+        // ast-grep-ignore: no-bare-thread-spawn-backend -- home(urgent RPC deadline supervisor thread, recovers on transient spawn failure)
         let Ok(handle) = std::thread::Builder::new()
             .name("somewhere-urgent-deadline".into())
             .spawn(move || Self::supervise(pending, events))
@@ -142,6 +144,7 @@ impl UrgentPool {
                 return None;
             }
             let rx = self.rx.clone();
+            // ast-grep-ignore: no-bare-thread-spawn-backend -- home(bounded urgent RPC pool exits on channel close without joining blocked sockets)
             let handle = std::thread::Builder::new()
                 .name("somewhere-urgent-rpc".into())
                 .spawn(move || {
@@ -514,10 +517,11 @@ impl Urgent {
                     // The deadline may already have consumed the only callback.
                     // Refresh seat status without resetting a newer viewer.
                     if attempt.outcome().is_some() && result.is_acknowledged() == Some(true) {
-                        late_app.update(|s, _| {
+                        late_app.update_if(|s, _| {
                             if let Some(worker) = &s.backend {
                                 worker.send(super::BackendCommand::RefreshDeviceSeats);
                             }
+                            false
                         });
                     }
                 }
@@ -567,11 +571,13 @@ impl Urgent {
                     let mut slots = control.lock().unwrap_or_else(|e| e.into_inner());
                     slots.stop_history.retain(|(saved, _)| saved != sid);
                 }
-                app.update(move |s, _| {
+                app.update_if(move |s, _| {
+                    let was_busy = s.devices.screen_busy;
                     Self::finish_stop(s, &control);
                     if let Some(worker) = &s.backend {
                         worker.send(super::BackendCommand::RefreshDeviceSeats);
                     }
+                    was_busy && !s.devices.screen_busy
                 });
                 drop(ticket);
             },
@@ -660,6 +666,7 @@ impl Urgent {
             self.remote_stop(peer, sid, stop_owner.map(|a| (a, "stop")));
         }
         let control = self.slots.clone();
+        // ast-grep-ignore: no-unconditional-ui-update -- stop resets active viewer state and syncs window transparency
         self.app.update(move |s, tx| {
             let sv = &mut s.devices.screen_viewer;
             if sv
@@ -697,11 +704,13 @@ impl Urgent {
                     Request::Keyboard,
                     move || kvm.devices_stop(None, None).map_err(|e| e.to_string()),
                     move |result| {
-                        app.update(move |s, _| {
-                            s.devices.sharing_busy = false;
+                        app.update_if(move |s, _| {
+                            let cleared = std::mem::replace(&mut s.devices.sharing_busy, false);
+                            let failed = result.is_err();
                             if let Err(err) = result {
                                 s.set_error(err);
                             }
+                            cleared || failed
                         });
                     },
                 );

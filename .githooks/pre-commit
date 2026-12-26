@@ -18,12 +18,26 @@ for s in check-rune-pins.py check-plugged-in-pins.py check-design-tokens.py chec
 done
 
 failed=0
+staged_rs=()
+git diff --cached -z --name-only --diff-filter=ACMR -- '*.rs' > "$tmp/staged_rs.z"
 while IFS= read -r -d '' f; do
+  staged_rs+=("$f")
   if ! rustfmt --edition 2024 --check "$tmp/$f"; then
     echo "rustfmt check failed for staged file: $f" >&2
     failed=1
   fi
-done < <(git diff --cached -z --name-only --diff-filter=ACMR -- '*.rs')
+done < "$tmp/staged_rs.z"
 if [ "$failed" -ne 0 ]; then
   exit 1
+fi
+
+if [ -f "$tmp/sgconfig.yml" ] && [ "${#staged_rs[@]}" -gt 0 ]; then
+  if ! command -v ast-grep >/dev/null 2>&1; then
+    echo "pre-commit: ast-grep is not installed (install: npm install -g @ast-grep/cli@0.51.1)" >&2
+    exit 1
+  fi
+  (
+    cd "$tmp"
+    printf '%s\0' "${staged_rs[@]}" | xargs -0 ast-grep scan --error=unused-suppression
+  )
 fi

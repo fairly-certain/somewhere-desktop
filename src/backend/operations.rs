@@ -71,6 +71,7 @@ pub(crate) fn update_operation_record_cached(
     let state = record.state.clone();
     let terminal = record.terminal;
     let cancel_requested = record.cancel_requested;
+    // ast-grep-ignore: no-unconditional-ui-update -- operation record update mutates op state, settles spinners, and applies domain updates
     app.update(move |s, tx| {
         let mut launch_url: Option<(String, u16, String)> = None;
         let mut was_terminal = false;

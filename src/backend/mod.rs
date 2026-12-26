@@ -195,6 +195,7 @@ impl BackendCommand {
 ///
 /// The worker thread is owned by `WorkerOwner` (kept alive until the last handle drops, when
 /// sending `Shutdown` lets the worker cancel all subscriptions and exit cleanly).
+#[must_use = "dropping the last BackendHandle shuts down the background worker"]
 #[derive(Clone)]
 pub(crate) struct BackendHandle {
     tx: mpsc::Sender<BackendCommand>,
@@ -295,23 +296,31 @@ impl BackendHandle {
                             worker::start_unavailable(&urgent.app, attempt)
                         }
                         BackendCommand::DeviceShare { .. } | BackendCommand::DeviceStop { .. } => {
-                            urgent.app.update(|s, _| s.devices.sharing_busy = false)
+                            urgent.app.update_if(|s, _| {
+                                std::mem::replace(&mut s.devices.sharing_busy, false)
+                            });
                         }
                         BackendCommand::DeviceSeat(
                             SeatCommand::Pair { .. } | SeatCommand::Redeem { .. },
-                        ) => urgent.app.update(|s, _| {
-                            s.devices.custody.pairing.busy = false;
-                            s.devices.custody.pairing.error =
-                                Some("Backend worker unavailable".into());
-                        }),
+                        ) => {
+                            // ast-grep-ignore: no-unconditional-ui-update -- worker failure clears pairing busy and surfaces error
+                            urgent.app.update(|s, _| {
+                                s.devices.custody.pairing.busy = false;
+                                s.devices.custody.pairing.error =
+                                    Some("Backend worker unavailable".into());
+                            });
+                        }
                         BackendCommand::DeviceSeat(SeatCommand::Stress(_)) => {
+                            // ast-grep-ignore: no-unconditional-ui-update -- stop_stress clears stress state on worker failure
                             urgent.app.update(|s, _| {
                                 let _directive = s.devices.screen_viewer.waterfall.stop_stress();
-                            })
+                            });
                         }
-                        BackendCommand::IoRouting(_) => urgent
-                            .app
-                            .update(|s, _| s.devices.io_routing.panel.busy = false),
+                        BackendCommand::IoRouting(_) => {
+                            urgent.app.update_if(|s, _| {
+                                std::mem::replace(&mut s.devices.io_routing.panel.busy, false)
+                            });
+                        }
                         _ => {}
                     }
                     return false;
@@ -356,7 +365,6 @@ pub(crate) fn make_core_config(socket_path: String, store_path: &Path) -> CoreCo
 }
 
 /// Spawns the live background worker thread and returns a handle for `AppState`.
-#[must_use]
 pub(crate) fn spawn(
     config: CoreConfig,
     app: AppHandle<AppState>,
@@ -372,6 +380,7 @@ pub(crate) fn spawn(
         clippy::disallowed_methods,
         reason = "WorkerOwner waits for bounded shutdown and detaches a stalled worker"
     )]
+    // ast-grep-ignore: no-bare-thread-spawn-backend -- home(primary backend command worker owned by WorkerOwner)
     let handle = std::thread::Builder::new()
         .name("somewhere-core-worker".into())
         .spawn(move || {
@@ -391,6 +400,7 @@ pub(crate) fn spawn(
 }
 
 pub(crate) fn push_notice(app: &AppHandle<AppState>, msg: String, is_error: bool) {
+    // ast-grep-ignore: no-unconditional-ui-update -- surfaces a one-shot toast or error notification
     app.update(move |s, _tx| {
         if is_error {
             s.set_error(msg);
@@ -401,6 +411,7 @@ pub(crate) fn push_notice(app: &AppHandle<AppState>, msg: String, is_error: bool
 }
 
 pub(crate) fn push_error_detailed(app: &AppHandle<AppState>, (human, raw): (String, String)) {
+    // ast-grep-ignore: no-unconditional-ui-update -- surfaces a one-shot detailed error notification
     app.update(move |s, _tx| {
         s.set_error_detailed(human, raw);
     });
@@ -935,6 +946,7 @@ pub(crate) fn probe_daemon_once(
                 cache.clear();
             }
             let msg = err.to_string();
+            // ast-grep-ignore: no-unconditional-ui-update -- probe failure transitions app to offline state
             app.update(move |s, _tx| {
                 daemon_offline(s);
                 s.initial_load_pending = false;

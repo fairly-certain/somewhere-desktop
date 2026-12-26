@@ -69,6 +69,7 @@ impl<Q, W> WorkerHandle<Q, W> {
 
 /// Lazy background worker that spawns a named thread on demand, exits after `idle_exit`
 /// with no pending work, recovers from panics, and never blocks `Drop`.
+#[must_use = "dropping IdleWorker immediately closes its background worker"]
 pub(crate) struct IdleWorker<Q: Send + 'static, W: Send + 'static> {
     shared: Arc<WorkerShared<Q, W>>,
 }
@@ -305,6 +306,7 @@ impl<Q: Send + 'static, W: Send + 'static> Drop for IdleWorker<Q, W> {
     }
 }
 
+#[must_use]
 struct RunningGuard<Q, W> {
     shared: Arc<WorkerShared<Q, W>>,
     active: bool,

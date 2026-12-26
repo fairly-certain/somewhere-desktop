@@ -320,6 +320,7 @@ pub(super) fn ensure_core(
         Err(err) => {
             view_cache.clear();
             push_notice(app, format!("Client core init failed: {err}"), true);
+            // ast-grep-ignore: no-unconditional-ui-update -- core init failure transitions app to offline state
             app.update(|s, _tx| {
                 daemon_offline(s);
                 s.initial_load_pending = false;
@@ -342,7 +343,11 @@ pub(super) fn start_unavailable(
         },
         None,
     );
-    app.update(move |s, tx| reset_offline_start(s, tx, &attempt));
+    app.update_if(move |s, tx| {
+        let owns = s.devices.screen_viewer.owns(&attempt);
+        reset_offline_start(s, tx, &attempt);
+        owns
+    });
 }
 
 pub(super) fn reset_offline_start(

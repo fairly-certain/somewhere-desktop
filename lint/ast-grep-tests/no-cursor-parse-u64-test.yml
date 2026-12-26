@@ -1,0 +1,35 @@
+id: no-cursor-parse-u64
+valid:
+  - |
+    fn parse_seq(raw: &str) -> Option<u64> {
+        raw.parse::<u64>().ok()
+    }
+  - |
+    fn parse_scoped(meta_cursor: &str) -> Option<LiveCursor> {
+        parse_live_cursor(meta_cursor)
+    }
+  - |
+    fn parse_count(page: &Page) -> Option<u64> {
+        page.cursor_count.parse::<u64>().ok()
+    }
+  - |
+    fn parse_component(cursor_seq: &str) -> Option<u64> {
+        cursor_seq.parse::<u64>().ok()
+    }
+invalid:
+  - |
+    fn bad_cursor(cursor: &str) -> Option<u64> {
+        cursor.parse::<u64>().ok()
+    }
+  - |
+    fn bad_next_cursor(next_cursor: &str) -> Result<u64, std::num::ParseIntError> {
+        next_cursor.parse::<u64>()
+    }
+  - |
+    fn bad_field_cursor(meta: &Meta) -> Option<u64> {
+        meta.cursor.parse::<u64>().ok()
+    }
+  - |
+    fn bad_frame_cursor(frame: &Frame) -> Option<u64> {
+        frame.cursor.parse::<u64>().ok()
+    }

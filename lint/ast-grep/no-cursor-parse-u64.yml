@@ -1,0 +1,15 @@
+# Daemon view cursors use the scoped `authority:epoch:seq` format, not bare u64 integers.
+# Parsing a cursor directly with `.parse::<u64>()` silently drops scoped cursors.
+id: no-cursor-parse-u64
+language: rust
+severity: error
+message: parsing a cursor directly as u64 drops scoped `authority:epoch:seq` daemon cursors
+note: "Use `LiveCursor` (`parse_live_cursor` in `src/backend/views.rs`) instead of `.parse::<u64>()` on cursor values."
+files:
+  - "src/**/*.rs"
+  - "tests/**/*.rs"
+rule:
+  pattern: $CURSOR.parse::<u64>()
+constraints:
+  CURSOR:
+    regex: '(?i)(?:^|[._])cursor$'

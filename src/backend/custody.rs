@@ -146,6 +146,7 @@ pub(super) fn lockdown(
         },
         move |answer| {
             let outcome = answer.and_then(|raw| LockdownOutcome::from_answer(&raw));
+            // ast-grep-ignore: no-unconditional-ui-update -- lockdown result updates custody state and shows toast
             app.update(move |s, _tx| match outcome {
                 Ok(outcome) => {
                     s.devices.custody.apply_lockdown(outcome);
@@ -156,10 +157,11 @@ pub(super) fn lockdown(
                     s.set_toast(err);
                 }
             });
-            app.update(|s, _| {
+            app.update_if(|s, _| {
                 if let Some(worker) = &s.backend {
                     worker.send(super::BackendCommand::RefreshDeviceSeats);
                 }
+                false
             });
         },
     );
@@ -174,6 +176,7 @@ fn pair(core: Option<&Core>, app: &AppHandle<AppState>, caps_preset: &str) {
             .and_then(|raw| MintedPair::from_answer(&raw)),
         None => Err(NO_DAEMON.to_owned()),
     };
+    // ast-grep-ignore: no-unconditional-ui-update -- pairing mint action transitions busy/minted/error state
     app.update(move |s, _tx| {
         let pairing = &mut s.devices.custody.pairing;
         pairing.busy = false;
@@ -217,6 +220,7 @@ fn pair_redeem(
             uri.daemon
         ))
     });
+    // ast-grep-ignore: no-unconditional-ui-update -- pairing redeem action transitions busy/notice/error state and shows toast
     app.update(move |s, _tx| {
         let pairing = &mut s.devices.custody.pairing;
         pairing.busy = false;
@@ -243,6 +247,7 @@ fn revoke(core: Option<&Core>, app: &AppHandle<AppState>, grant_id: &str) {
         .and_then(|c| c.devices_seat_list_json().ok())
         .and_then(|raw| decode_seat_list_json(&raw).ok());
     let grant_id = grant_id.to_owned();
+    // ast-grep-ignore: no-unconditional-ui-update -- revoke action applies refreshed seat list and shows toast
     app.update(move |s, _tx| {
         if let Some(list) = decoded_list {
             let _ = s.devices.custody.apply_seat_list_decoded(list);
@@ -297,6 +302,7 @@ fn grant_device(
         }
         Err(err) => err,
     };
+    // ast-grep-ignore: no-unconditional-ui-update -- grant action applies refreshed seat list and shows toast
     app.update(move |s, _tx| {
         if let Some(list) = decoded_list {
             let _ = s.devices.custody.apply_seat_list_decoded(list);
@@ -345,6 +351,7 @@ fn request_peer_access(
         }
         Err(err) => err,
     };
+    // ast-grep-ignore: no-unconditional-ui-update -- access request action shows result toast
     app.update(move |s, _tx| {
         s.set_toast(toast);
     });
@@ -367,6 +374,7 @@ fn dismiss_access_request(core: Option<&Core>, app: &AppHandle<AppState>, contro
         Ok(_) => "Dismissed access request".to_owned(),
         Err(err) => err,
     };
+    // ast-grep-ignore: no-unconditional-ui-update -- dismiss action applies refreshed seat list and shows toast
     app.update(move |s, _tx| {
         if let Some(list) = decoded_list {
             let _ = s.devices.custody.apply_seat_list_decoded(list);

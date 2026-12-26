@@ -1,0 +1,7 @@
+# ast-grep rules for structural checks in somewhere-desktop.
+# make ast-grep runs them; each rule lives in lint/ast-grep/<name>.yml.
+ruleDirs:
+  - lint/ast-grep
+# Each rule's planted cases, run by ast-grep test; outside ruleDirs, which reads every file as a rule.
+testConfigs:
+  - testDir: lint/ast-grep-tests

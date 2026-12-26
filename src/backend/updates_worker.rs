@@ -66,7 +66,14 @@ impl UpdateWorker {
             drop(stage::startup_cleanup(&install, platform));
         }
         let shown = install.clone();
-        app.update(move |s, _tx| s.updates.self_update.install = shown);
+        app.update_if(move |s, _tx| {
+            if s.updates.self_update.install != shown {
+                s.updates.self_update.install = shown;
+                true
+            } else {
+                false
+            }
+        });
         Self {
             app,
             store_path,
@@ -100,6 +107,7 @@ impl UpdateWorker {
                 clippy::disallowed_methods,
                 reason = "owned by UpdateWorker and joined in its Drop"
             )]
+            // ast-grep-ignore: no-bare-thread-spawn-backend -- home(owned updater thread joined in UpdateWorker Drop)
             let handle = std::thread::Builder::new()
                 .name("somewhere-updater".into())
                 .spawn(move || run(&app, &install, &rx, &stop_rx, &store_path, &view_cache))
@@ -120,6 +128,7 @@ impl UpdateWorker {
         let version = update.version.clone();
         if !self.send(Task::Stage(update)) {
             let error = "Couldn't start the updater thread. Restart Somewhere Desktop.".to_owned();
+            // ast-grep-ignore: no-unconditional-ui-update -- stage spawn failure transitions phase to Failed and sets error
             self.app.update(move |s, _tx| {
                 s.updates.self_update.phase = SelfUpdatePhase::Failed {
                     version,
@@ -134,6 +143,7 @@ impl UpdateWorker {
         let version = staged.version.clone();
         if !self.send(Task::Apply(staged)) {
             let error = "Couldn't start the updater thread. Restart Somewhere Desktop.".to_owned();
+            // ast-grep-ignore: no-unconditional-ui-update -- apply spawn failure transitions phase to Failed and sets error
             self.app.update(move |s, _tx| {
                 s.updates.self_update.phase = SelfUpdatePhase::Failed {
                     version,
@@ -195,7 +205,14 @@ fn run(
 }
 
 fn set_phase(app: &AppHandle<AppState>, phase: SelfUpdatePhase) {
-    app.update(move |s, _tx| s.updates.self_update.phase = phase);
+    app.update_if(move |s, _tx| {
+        if s.updates.self_update.phase != phase {
+            s.updates.self_update.phase = phase;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Downloads, verifies and stages `update`, reporting each phase to the UI. With `deadline`,
@@ -262,6 +279,7 @@ pub(super) fn stage_desktop(
     match result {
         Ok(staged) => {
             let (v, path) = (staged.version.clone(), staged.staged_path.clone());
+            // ast-grep-ignore: no-unconditional-ui-update -- staged release transition updates phase, handle, and toast
             app.update(move |s, _tx| {
                 s.updates.self_update.phase = SelfUpdatePhase::Staged {
                     version: v.clone(),
@@ -276,6 +294,7 @@ pub(super) fn stage_desktop(
         }
         Err(error) => {
             let (v, e) = (version, error.clone());
+            // ast-grep-ignore: no-unconditional-ui-update -- staging failure transitions phase to Failed and sets error
             app.update(move |s, _tx| {
                 s.updates.self_update.phase = SelfUpdatePhase::Failed {
                     version: v,
@@ -300,6 +319,7 @@ fn apply(app: &AppHandle<AppState>, staged: &StagedRelease) {
         Ok(()) => app.quit(),
         Err(error) => {
             let (v, e) = (staged.version.clone(), error);
+            // ast-grep-ignore: no-unconditional-ui-update -- apply failure transitions phase to Failed and sets error
             app.update(move |s, _tx| {
                 s.updates.self_update.phase = SelfUpdatePhase::Failed {
                     version: v,

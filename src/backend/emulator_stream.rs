@@ -97,6 +97,7 @@ impl Worker {
             clippy::disallowed_methods,
             reason = "Worker joins this thread before takeover or shutdown"
         )]
+        // ast-grep-ignore: no-bare-thread-spawn-backend -- home(per-session emulator stream thread joined before takeover or shutdown)
         let started = std::thread::Builder::new()
             .name("emulator-stream".into())
             .spawn(move || {
@@ -154,6 +155,7 @@ impl Drop for Forward {
                 "Could not confirm cleanup. Check emulator forward {} in Operations.",
                 self.id
             );
+            // ast-grep-ignore: no-unconditional-ui-update -- forward cleanup failure surfaces error toast
             self.app.update(move |s, _| s.set_error(msg));
         }
     }
@@ -161,9 +163,12 @@ impl Drop for Forward {
 
 fn finish(app: &AppHandle<AppState>, owner: &Arc<AtomicBool>, message: String) {
     let owner = owner.clone();
-    app.update(move |s, _| {
+    app.update_if(move |s, _| {
         if let Some(v) = s.viewer_for(&owner) {
             v.fail(message);
+            true
+        } else {
+            false
         }
     });
 }
@@ -174,9 +179,11 @@ fn launch(forward: &Forward, app: &AppHandle<AppState>, request: &Request) -> Re
     })?;
     let owner = request.stop.clone();
     let (tx, rx) = mpsc::sync_channel(1);
-    app.update(move |s, _| {
+    app.update_if(move |s, _| {
+        let had = s.embedded_emulator.is_some();
         s.check_emulator();
         let _sent = tx.send(s.viewer_for(&owner).is_some());
+        had && s.embedded_emulator.is_none()
     });
     let mut available = false;
     for _ in 0..60 {
@@ -681,9 +688,12 @@ fn run(
     let (mut client, tx) = Connection::open(socket, raw_tcp, request)?;
     let owner = request.stop.clone();
     let grant = client.grant;
-    app.update(move |s, _| {
+    app.update_if(move |s, _| {
         if let Some(v) = s.viewer_for(&owner) {
             v.grant(grant, Some(tx));
+            true
+        } else {
+            false
         }
     });
     #[cfg(feature = "plugged-in-live")]
@@ -701,15 +711,33 @@ fn run(
                 #[cfg(feature = "plugged-in-live")]
                 video.resize(state.width, state.height)?;
                 let owner = request.stop.clone();
-                app.update(move |s, _| {
+                app.update_if(move |s, _| {
                     if let Some(v) = s.viewer_for(&owner) {
+                        let mut changed = false;
                         if mode == Mode::ViewOnly {
-                            v.granted_mode = mode;
-                            v.touch = None;
+                            if v.granted_mode != mode {
+                                v.granted_mode = mode;
+                                changed = true;
+                            }
+                            if v.touch.take().is_some() {
+                                changed = true;
+                            }
                         }
-                        v.controller = state.controller;
-                        v.width = state.width;
-                        v.height = state.height;
+                        if v.controller != state.controller {
+                            v.controller = state.controller;
+                            changed = true;
+                        }
+                        if v.width != state.width {
+                            v.width = state.width;
+                            changed = true;
+                        }
+                        if v.height != state.height {
+                            v.height = state.height;
+                            changed = true;
+                        }
+                        changed
+                    } else {
+                        false
                     }
                 });
             }

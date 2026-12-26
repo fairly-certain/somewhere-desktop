@@ -157,22 +157,21 @@ pub(super) fn run_worker(
             && now >= deadline
         {
             toast_expiry = None;
-            app.update(move |s, _tx| {
-                if s.toast_seq == seq {
-                    s.toast = None;
-                }
-            });
+            app.update_if(move |s, _tx| s.toast_seq == seq && s.toast.take().is_some());
         }
         if let Some((seq, deadline)) = copied_expiry
             && now >= deadline
         {
             copied_expiry = None;
-            app.update(move |s, _tx| {
+            app.update_if(move |s, _tx| {
                 if s.copied_key
                     .as_ref()
                     .is_some_and(|(_, k_seq)| *k_seq == seq)
                 {
                     s.copied_key = None;
+                    true
+                } else {
+                    false
                 }
             });
         }
@@ -247,7 +246,7 @@ pub(super) fn run_worker(
                         &view_cache,
                     );
                 } else {
-                    app.update(|s, _tx| s.enabling_runtime = None);
+                    app.update_if(|s, _tx| s.enabling_runtime.take().is_some());
                 }
             }
             BackendCommand::ProbeAndRefresh => {
@@ -304,8 +303,8 @@ pub(super) fn run_worker(
                         view_cache.clear();
                         if let Some(core) = ensure!() {
                             probe_and_refresh_cached(&core, &app, &view_cache);
-                            app.update(|s, _tx| {
-                                s.host_config.restart_recommended = false;
+                            app.update_if(|s, _tx| {
+                                std::mem::replace(&mut s.host_config.restart_recommended, false)
                             });
                             push_notice(&app, msg, false);
                         }
@@ -314,6 +313,7 @@ pub(super) fn run_worker(
                         view_controller.clear_pending();
                         view_retries.clear();
                         view_cache.clear();
+                        // ast-grep-ignore: no-unconditional-ui-update -- repair failure transitions app to offline state
                         app.update(|s, _tx| {
                             super::daemon_offline(s);
                             s.refreshing = false;
@@ -419,6 +419,7 @@ pub(super) fn run_worker(
                     let att_fail = attempt.clone();
                     let msg = "Daemon is offline; reply was not sent.".to_owned();
                     let msg_inline = msg.clone();
+                    // ast-grep-ignore: no-unconditional-ui-update -- records offline decision answer failure inline
                     app.update(move |s, _tx| {
                         record_decision_answer_failure(s, op_fail, att_fail, is_auto, msg_inline);
                     });
@@ -429,6 +430,7 @@ pub(super) fn run_worker(
                     let op_fail = operation.clone();
                     let att_fail = attempt.clone();
                     let msg_inline = msg.clone();
+                    // ast-grep-ignore: no-unconditional-ui-update -- records decision answer failure inline
                     app.update(move |s, _tx| {
                         record_decision_answer_failure(s, op_fail, att_fail, is_auto, msg_inline);
                     });
@@ -451,6 +453,7 @@ pub(super) fn run_worker(
                         let op_done = operation.clone();
                         let att_done = attempt.clone();
                         view_cache.invalidate_views(&["decisions"]);
+                        // ast-grep-ignore: no-unconditional-ui-update -- accepted decision answer removes pending and decision rows
                         app.update(move |s, _tx| {
                             s.pending_decision_answers.remove(&op_done);
                             s.auto_in_flight_ops.remove(&op_done);
@@ -514,6 +517,7 @@ pub(super) fn run_worker(
                 }
                 log_flush = None;
                 let mk = machine_key.clone();
+                // ast-grep-ignore: no-unconditional-ui-update -- starts live log stream and clears prior lines
                 app.update(move |s, _tx| {
                     s.logs.machine = Some(mk);
                     s.logs.active = true;
@@ -539,9 +543,14 @@ pub(super) fn run_worker(
                     Ok(handle) => active_logs = Some((handle, buffer)),
                     Err(err) => {
                         let msg = err.to_string();
-                        app.update(move |s, _tx| {
-                            s.logs.active = false;
-                            s.logs.status_note = format!("Could not start logs: {msg}");
+                        app.update_if(move |s, _tx| {
+                            let active_changed = std::mem::replace(&mut s.logs.active, false);
+                            let note = format!("Could not start logs: {msg}");
+                            let note_changed = s.logs.status_note != note;
+                            if note_changed {
+                                s.logs.status_note = note;
+                            }
+                            active_changed || note_changed
                         });
                     }
                 }
@@ -562,9 +571,13 @@ pub(super) fn run_worker(
                 if let Some((_, pending_buf)) = log_flush.take() {
                     pending_buf.flush_into(&app);
                 }
-                app.update(|s, _tx| {
-                    s.logs.active = false;
-                    s.logs.status_note = "Stopped".into();
+                app.update_if(|s, _tx| {
+                    let active_changed = std::mem::replace(&mut s.logs.active, false);
+                    let note_changed = s.logs.status_note != "Stopped";
+                    if note_changed {
+                        s.logs.status_note = "Stopped".into();
+                    }
+                    active_changed || note_changed
                 });
             }
             BackendCommand::ResolvePreviewUrl {
@@ -591,7 +604,7 @@ pub(super) fn run_worker(
                 if let Some(core) = ensure!() {
                     repair::handle_reauth_tailscale(&core, &app, &worker_tx);
                 } else {
-                    app.update(|s, _tx| s.tailscale_reauth_busy = false);
+                    app.update_if(|s, _tx| std::mem::replace(&mut s.tailscale_reauth_busy, false));
                 }
             }
             BackendCommand::RefreshDeviceSeats => {
@@ -604,14 +617,14 @@ pub(super) fn run_worker(
                 if let Some(core) = ensure!() {
                     device_worker.enqueue_share(Arc::clone(&core), peer, edge);
                 } else {
-                    app.update(|s, _tx| s.devices.sharing_busy = false);
+                    app.update_if(|s, _tx| std::mem::replace(&mut s.devices.sharing_busy, false));
                 }
             }
             BackendCommand::DeviceStop { peer, session_id } => {
                 if let Some(core) = ensure!() {
                     device_worker.enqueue_stop(Arc::clone(&core), peer, session_id);
                 } else {
-                    app.update(|s, _tx| s.devices.sharing_busy = false);
+                    app.update_if(|s, _tx| std::mem::replace(&mut s.devices.sharing_busy, false));
                 }
             }
             BackendCommand::DeviceFocus { remote } => {

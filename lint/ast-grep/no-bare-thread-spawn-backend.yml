@@ -1,0 +1,46 @@
+# Spawning bare OS threads directly in `src/backend/**` leaks idle thread stacks and risks
+# unjoined shutdown hangs. Use `IdleWorker<Q, W>` from `src/backend/idle_worker.rs` instead.
+id: no-bare-thread-spawn-backend
+language: rust
+severity: error
+message: spawning a bare std::thread in src/backend bypasses IdleWorker lifecycle management
+note: "Use `IdleWorker<Q, W>` (`src/backend/idle_worker.rs`), or annotate legitimate long-lived stream/pool homes with `// ast-grep-ignore: no-bare-thread-spawn-backend -- home(<why>)`."
+files:
+  - "src/backend/**/*.rs"
+ignores:
+  - "src/backend/idle_worker.rs"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+rule:
+  any:
+    - pattern: std::thread::spawn($$$ARGS)
+    - pattern: thread::spawn($$$ARGS)
+    - pattern: std::thread::Builder::new().spawn($$$ARGS)
+    - pattern: thread::Builder::new().spawn($$$ARGS)
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            kind: field_expression
+            all:
+              - has:
+                  field: field
+                  regex: '^spawn$'
+              - has:
+                  field: value
+                  has:
+                    any:
+                      - pattern: std::thread::Builder::new()
+                      - pattern: thread::Builder::new()
+                    stopBy: end
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

@@ -1,0 +1,31 @@
+# Unconditional `.update(|...)` calls on AppHandle schedule a full UI rebuild even when no
+# visible state changed, causing idle/background frame churn in the backend.
+# Default to `.update_if(|s, tx| ...)` and return `true` only when UI state changed.
+id: no-unconditional-ui-update
+language: rust
+severity: error
+message: unconditional `.update(|...)` on app handle triggers a rebuild even when state is unchanged
+note: "Prefer `.update_if(|s, tx| ...)` returning `true` only when state changed, or add `// ast-grep-ignore: no-unconditional-ui-update -- <why>` for genuine one-shot action/connection transitions."
+files:
+  - "src/backend/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+rule:
+  any:
+    - pattern: $HANDLE.update(|$$$ARGS| $BODY)
+    - pattern: $HANDLE.update(move |$$$ARGS| $BODY)
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+constraints:
+  HANDLE:
+    regex: '(^|\.)(app|late_app|handle|state)$'

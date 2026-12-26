@@ -165,6 +165,7 @@ impl AppState {
 pub(crate) fn load_host_config_into(app: &AppHandle<AppState>) {
     let dir = resolve_config_dir();
     let snap = load_host_config_dir(&dir);
+    // ast-grep-ignore: no-unconditional-ui-update -- initial host config load applies snapshot and active context
     app.update(move |s, _tx| {
         if !s.context_from_view && !snap.active_context.is_empty() {
             s.context_name = snap.active_context.clone();
@@ -184,6 +185,7 @@ pub(crate) fn save_host_config_from_worker(
     match save_host_config_toml(&path, values) {
         Ok(()) => {
             let snap = load_host_config_dir(&dir);
+            // ast-grep-ignore: no-unconditional-ui-update -- saved config.toml applies new snapshot and clears error
             app.update(move |s, _tx| {
                 if !snap.active_context.is_empty() {
                     s.context_name = snap.active_context.clone();
@@ -204,6 +206,7 @@ pub(crate) fn save_host_config_from_worker(
         }
         Err(err) => {
             let inline = err.clone();
+            // ast-grep-ignore: no-unconditional-ui-update -- config.toml save error clears saving flag and surfaces inline error
             app.update(move |s, _tx| {
                 s.host_config.saving = false;
                 s.host_config.error = Some(inline);
@@ -227,18 +230,19 @@ pub(crate) fn enable_local_runtime_from_worker(
     let wrote = match enable_local_runtime_toml(&path, kind) {
         Ok(wrote) => wrote,
         Err(err) => {
-            app.update(|s, _tx| s.enabling_runtime = None);
+            app.update_if(|s, _tx| s.enabling_runtime.take().is_some());
             push_notice(app, format!("Could not update config.toml: {err}"), true);
             return;
         }
     };
     let snap = load_host_config_dir(&dir);
+    // ast-grep-ignore: no-unconditional-ui-update -- enabling runtime applies reloaded config snapshot and clears error
     app.update(move |s, _tx| {
         s.host_config.apply_snapshot(snap);
         s.host_config.error = None;
     });
     if !wrote {
-        app.update(|s, _tx| s.enabling_runtime = None);
+        app.update_if(|s, _tx| s.enabling_runtime.take().is_some());
         push_notice(
             app,
             "config.toml already declares a compute backend or [[instances]]; preserved existing configuration and refreshing daemon…".into(),
@@ -249,7 +253,7 @@ pub(crate) fn enable_local_runtime_from_worker(
     }
     match core.give_way() {
         Ok(_) => {
-            app.update(|s, _tx| s.enabling_runtime = None);
+            app.update_if(|s, _tx| s.enabling_runtime.take().is_some());
             push_notice(
                 app,
                 format!("Enabled local {kind} runtime — reloading Somewhere daemon…"),
@@ -258,9 +262,10 @@ pub(crate) fn enable_local_runtime_from_worker(
             drop(worker_tx.send(BackendCommand::ProbeAndRefresh));
         }
         Err(err) => {
-            app.update(|s, _tx| {
-                s.enabling_runtime = None;
-                s.host_config.restart_recommended = true;
+            app.update_if(|s, _tx| {
+                let cleared = s.enabling_runtime.take().is_some();
+                let marked = !std::mem::replace(&mut s.host_config.restart_recommended, true);
+                cleared || marked
             });
             push_notice(
                 app,
@@ -279,6 +284,7 @@ pub(crate) fn save_approvals_from_worker(app: &AppHandle<AppState>, rules: &[Sav
     match write_saved_approvals(&path, rules) {
         Ok(()) => {
             let snap = load_host_config_dir(&dir);
+            // ast-grep-ignore: no-unconditional-ui-update -- saved approvals apply new snapshot and mark restart recommended
             app.update(move |s, _tx| {
                 s.host_config.apply_snapshot(snap);
                 s.host_config.restart_recommended = true;
@@ -290,9 +296,7 @@ pub(crate) fn save_approvals_from_worker(app: &AppHandle<AppState>, rules: &[Sav
             );
         }
         Err(err) => {
-            app.update(|s, _tx| {
-                s.host_config.saving = false;
-            });
+            app.update_if(|s, _tx| std::mem::replace(&mut s.host_config.saving, false));
             push_notice(app, err, true);
         }
     }
@@ -327,6 +331,7 @@ pub(crate) fn handle_resolve_preview(
                 let mk_clone = machine_key.clone();
                 let m_clone = machine.clone();
                 let inst_clone = instance.clone();
+                // ast-grep-ignore: no-unconditional-ui-update -- preview resolution records forward preview and shows toast
                 app.update(move |s, _tx| {
                     s.resolved_preview = Some(ResolvedPreview {
                         machine_key: mk_clone,
@@ -366,6 +371,7 @@ pub(crate) fn handle_resolve_preview(
                 let mk_clone = machine_key;
                 let m_clone = machine;
                 let inst_clone = instance;
+                // ast-grep-ignore: no-unconditional-ui-update -- preview resolution records URL, optionally opens browser, and shows toast
                 app.update(move |s, tx| {
                     s.resolved_preview = Some(ResolvedPreview {
                         machine_key: mk_clone,
@@ -409,7 +415,7 @@ pub(crate) fn handle_reauth_tailscale(
                 .unwrap_or_default()
                 .to_owned();
             if !auth_url.starts_with("https://") {
-                app.update(|s, _tx| s.tailscale_reauth_busy = false);
+                app.update_if(|s, _tx| std::mem::replace(&mut s.tailscale_reauth_busy, false));
                 push_notice(
                     app,
                     "Tailscale did not return a valid https:// login URL; try `sudo tailscale up --force-reauth` in a terminal."
@@ -418,6 +424,7 @@ pub(crate) fn handle_reauth_tailscale(
                 );
                 return;
             }
+            // ast-grep-ignore: no-unconditional-ui-update -- Tailscale reauth opens login URL, clears busy flag, and shows toast
             app.update(move |s, tx| {
                 s.tailscale_reauth_busy = false;
                 if crate::ingress::open_validated_url(s, tx, &auth_url) {
@@ -432,7 +439,7 @@ pub(crate) fn handle_reauth_tailscale(
             }));
         }
         Err(err) => {
-            app.update(|s, _tx| s.tailscale_reauth_busy = false);
+            app.update_if(|s, _tx| std::mem::replace(&mut s.tailscale_reauth_busy, false));
             push_notice(
                 app,
                 format!("Tailscale re-authentication failed: {err}"),

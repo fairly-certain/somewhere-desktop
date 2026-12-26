@@ -1,0 +1,48 @@
+id: no-bare-thread-spawn-backend
+valid:
+  - |
+    fn run_in_worker(worker: &IdleWorker<Queue, Item>) {
+        let _ = worker.enqueue_with(|q| q.push(1), |_, _| {});
+    }
+  - |
+    fn unrelated_builder_spawn(pool: &ThreadPool) {
+        pool.spawn(|| {
+            let _ = std::thread::Builder::new();
+        });
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn spawn_mock_server() {
+            let _ = std::thread::spawn(|| {});
+        }
+    }
+invalid:
+  - |
+    fn bad_spawn() {
+        let _ = std::thread::spawn(|| {});
+    }
+  - |
+    fn bad_builder_direct() {
+        let _ = std::thread::Builder::new().spawn(|| {});
+    }
+  - |
+    fn bad_builder_named() {
+        let _ = std::thread::Builder::new()
+            .name("worker".into())
+            .spawn(|| {});
+    }
+  - |
+    fn bad_short_spawn() {
+        let _ = thread::spawn(|| {});
+    }
+  - |
+    fn bad_short_builder_direct() {
+        let _ = thread::Builder::new().spawn(|| {});
+    }
+  - |
+    fn bad_short_builder_named() {
+        let _ = thread::Builder::new()
+            .name("worker".into())
+            .spawn(|| {});
+    }

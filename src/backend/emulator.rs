@@ -64,6 +64,7 @@ pub(super) fn start(
         clippy::disallowed_methods,
         reason = "viewer thread waits for scrcpy and releases only its own forward"
     )]
+    // ast-grep-ignore: no-bare-thread-spawn-backend -- home(per-session emulator viewer thread waiting on scrcpy)
     let started = std::thread::Builder::new()
         .name("emulator-viewer".into())
         .spawn(move || {
@@ -97,11 +98,13 @@ fn cleanup(core: &Core, id: &str, owned: bool, error: Option<String>) -> Option<
 }
 
 fn finish(app: &AppHandle<AppState>, target: Target, error: Option<String>) {
-    app.update(move |state, _| {
-        state.viewing_emulators.remove(&target);
+    app.update_if(move |state, _| {
+        let removed = state.viewing_emulators.remove(&target);
+        let has_err = error.is_some();
         if let Some(msg) = error {
             state.set_error(msg);
         }
+        removed || has_err
     });
 }
 
@@ -161,8 +164,9 @@ fn launch(
     let port = live_forward(core, app, id, &request.target, || false)?.adb_port()?;
     let target = request.target.clone();
     let (tx, rx) = mpsc::sync_channel(1);
-    app.update(move |state, _| {
+    app.update_if(move |state, _| {
         let _sent = tx.send(target.available(state) && state.viewing_emulators.contains(&target));
+        false
     });
     if rx.recv_timeout(Duration::from_secs(3)) != Ok(true) {
         return Err("The machine or emulator changed. Refresh before viewing.".into());

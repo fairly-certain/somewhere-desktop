@@ -1,6 +1,6 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check fmt clippy clippy-live test pins tokens path-deps codesign mobile hooks snap snap-all qa-remote install install-dev open clean
+.PHONY: run build check fmt clippy clippy-live test pins tokens path-deps codesign mobile ast-grep hooks snap snap-all qa-remote install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -8,7 +8,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, install/install-dev, codesign,
 # qa-remote, hooks, open, clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run build check fmt clippy clippy-live test pins tokens path-deps mobile snap snap-all
+OHM_DEV_GOALS := run build check fmt clippy clippy-live test pins tokens path-deps mobile ast-grep snap snap-all
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -69,7 +69,10 @@ codesign:
 mobile:
 	python3 mobile/scripts/check-mobile-shells.py
 
-check: pins tokens path-deps codesign mobile fmt clippy clippy-live test
+ast-grep:
+	bash scripts/ast-grep.sh
+
+check: pins tokens path-deps codesign mobile ast-grep fmt clippy clippy-live test
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

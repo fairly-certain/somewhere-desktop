@@ -177,7 +177,8 @@ pub(super) fn submit(cmd: &UpdateCommand, cx: &mut SubmitCx<'_>) -> bool {
     };
     let dry_run_done = matches!(cmd, UpdateCommand::SubmitHostUpgrade { dry_run: true, .. });
     if dry_run_done {
-        cx.app.update(|s, _tx| s.fleet.form.dry_run_pending = false);
+        cx.app
+            .update_if(|s, _tx| std::mem::replace(&mut s.fleet.form.dry_run_pending, false));
     }
     match result {
         Ok(sub) if sub.outcome == Outcome::Accepted => {
@@ -227,6 +228,7 @@ pub(super) fn track(
         forward_listen: None,
         open_when_ready: false,
     };
+    // ast-grep-ignore: no-unconditional-ui-update -- newly submitted update operation inserts row and shows toast
     cx.app.update(move |s, _tx| {
         s.triggered_operations.insert(item.id.clone());
         s.operations.insert(0, item);

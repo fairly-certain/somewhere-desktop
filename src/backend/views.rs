@@ -280,6 +280,7 @@ fn parse_live_cursor(meta: &ViewPageMeta) -> Option<LiveCursor> {
 
 /// Pre-read fence pairing a `ViewSnapshotCache` epoch with a `ViewRefreshController` generation
 /// so a read started before `RepairDaemon` or `resnapshot` cannot commit afterwards.
+#[must_use]
 #[derive(Debug, Clone)]
 pub(crate) struct ApplyGuard {
     pub(crate) expected_epoch: u64,
@@ -295,6 +296,7 @@ impl ApplyGuard {
 
 /// Generation-stamped token issued before decoding a View snapshot and verified inside
 /// `app.update_if` so concurrent producers can never let an older snapshot overwrite a newer one.
+#[must_use]
 #[derive(Debug, Clone)]
 pub(crate) struct SnapshotClaim {
     key: ViewCacheKey,
@@ -2425,5 +2427,49 @@ mod tests {
             "probe snapshot_guard must observe controller generation bumps from resnapshot/repair"
         );
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn view_refresh_controller_starts_with_zero_idle_workers_and_exits_cleanly() {
+        let controller = ViewRefreshController::new_inner(
+            std::time::Duration::from_millis(25),
+            None,
+            |_core, _batch| {},
+        );
+        assert_eq!(
+            controller.worker.spawn_count(),
+            0,
+            "ViewRefreshController must not spawn a background thread on boot"
+        );
+        assert!(!controller.worker.is_running());
+
+        let observer = controller.worker.weak_observer();
+        let dir = tempfile::Builder::new()
+            .prefix("sw-idle-budget-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let core = Arc::new(
+            Core::new(crate::backend::make_core_config(
+                dir.path()
+                    .join("unused.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+                &dir.path().join("desktop-core.db"),
+            ))
+            .expect("construct core"),
+        );
+
+        controller.enqueue_views(&core, vec!["machines"]);
+        assert!(
+            controller
+                .worker
+                .wait_until_idle(std::time::Duration::from_secs(2)),
+            "ViewRefreshController worker must exit after idle_exit"
+        );
+        assert_eq!(controller.worker.spawn_count(), 1);
+        assert!(!controller.worker.is_running());
+
+        drop(controller);
+        observer.wait_closed_and_idle(std::time::Duration::from_secs(2));
     }
 }

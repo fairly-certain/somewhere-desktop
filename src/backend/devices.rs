@@ -164,6 +164,7 @@ impl DeviceWorker {
             clippy::disallowed_methods,
             reason = "DeviceWorker detaches an unfinished RPC on close"
         )]
+        // ast-grep-ignore: no-bare-thread-spawn-backend -- home(devices command loop owned by DeviceWorker)
         let handle = std::thread::Builder::new()
             .name("somewhere-devices-worker".into())
             .spawn(move || {
@@ -187,16 +188,16 @@ impl DeviceWorker {
         self.refresh.after_action(core);
     }
 
-    pub(super) fn enqueue_share(&self, core: Arc<Core>, peer: String, edge: String) {
-        if self
-            .tx
-            .send(DeviceTask::Share { core, peer, edge })
-            .is_err()
-        {
+    fn send_sharing(&self, task: DeviceTask) {
+        if self.tx.send(task).is_err() {
             self.urgent
                 .app
-                .update(|s, _| s.devices.sharing_busy = false);
+                .update_if(|s, _| std::mem::replace(&mut s.devices.sharing_busy, false));
         }
+    }
+
+    pub(super) fn enqueue_share(&self, core: Arc<Core>, peer: String, edge: String) {
+        self.send_sharing(DeviceTask::Share { core, peer, edge });
     }
 
     pub(super) fn enqueue_stop(
@@ -205,19 +206,11 @@ impl DeviceWorker {
         peer: Option<String>,
         session_id: Option<String>,
     ) {
-        if self
-            .tx
-            .send(DeviceTask::Stop {
-                core,
-                peer,
-                session_id,
-            })
-            .is_err()
-        {
-            self.urgent
-                .app
-                .update(|s, _| s.devices.sharing_busy = false);
-        }
+        self.send_sharing(DeviceTask::Stop {
+            core,
+            peer,
+            session_id,
+        });
     }
 
     pub(super) fn enqueue_focus(&self, core: Arc<Core>, remote: bool) {
@@ -232,7 +225,7 @@ impl DeviceWorker {
         if self.tx.send(DeviceTask::StartLocalAgent { core }).is_err() {
             self.urgent
                 .app
-                .update(|s, _| s.devices.local_agent_starting = false);
+                .update_if(|s, _| std::mem::replace(&mut s.devices.local_agent_starting, false));
         }
     }
 
@@ -246,6 +239,7 @@ impl DeviceWorker {
 
     pub(super) fn enqueue_screen_stress(&self, directive: plugged_in_protocol::StressDirective) {
         if self.tx.send(DeviceTask::ScreenStress(directive)).is_err() {
+            // ast-grep-ignore: no-unconditional-ui-update -- stop_stress clears stress state on send failure
             self.urgent.app.update(|s, _| {
                 let _directive = s.devices.screen_viewer.waterfall.stop_stress();
             });
@@ -290,19 +284,21 @@ impl Drop for DeviceWorker {
 fn handle_first_media_timeout(app: &AppHandle<AppState>, urgent: &Urgent, owner: Arc<Attempt>) {
     let waiting = owner.waiting_message();
     urgent.cancel(&owner, "first_media_timeout");
-    app.update(move |state, tx| {
+    app.update_if(move |state, tx| {
         let viewer = &mut state.devices.screen_viewer;
-        if viewer
+        if !viewer
             .attempt
             .as_ref()
             .is_some_and(|a| Arc::ptr_eq(a, &owner))
         {
-            let message = format!("Timed out viewing {}. {waiting}", viewer.peer_label);
-            viewer.reset(Some(message.clone()));
-            state.sync_screen_window_transparency(tx);
-            state.devices.screen_busy = false;
-            state.set_error(message);
+            return false;
         }
+        let message = format!("Timed out viewing {}. {waiting}", viewer.peer_label);
+        viewer.reset(Some(message.clone()));
+        state.sync_screen_window_transparency(tx);
+        state.devices.screen_busy = false;
+        state.set_error(message);
+        true
     });
 }
 
@@ -407,37 +403,29 @@ fn run_device_loop(
             let Ok(task) = rx.recv() else { break };
             task
         };
+        let finish_share = |core, res: Result<String, _>, ok: &str, err: &str| {
+            app.update_if(|s, _tx| std::mem::replace(&mut s.devices.sharing_busy, false));
+            match res {
+                Ok(raw) => push_notice(&app, extract_message(&raw, ok), false),
+                Err(e) => push_error_detailed(&app, format_core_error(err, &e)),
+            }
+            refresh.after_action(core);
+        };
         match task {
-            DeviceTask::Share { core, peer, edge } => match core.devices_share(peer, edge, true) {
-                Ok(raw) => {
-                    let msg = extract_message(&raw, "Mouse & keyboard sharing armed");
-                    app.update(|s, _tx| s.devices.sharing_busy = false);
-                    push_notice(&app, msg, false);
-                    refresh.after_action(core);
-                }
-                Err(err) => {
-                    app.update(|s, _tx| s.devices.sharing_busy = false);
-                    push_error_detailed(&app, format_core_error("Couldn't share mouse", &err));
-                    refresh.after_action(core);
-                }
-            },
+            DeviceTask::Share { core, peer, edge } => {
+                let res = core.devices_share(peer, edge, true);
+                let (ok, err) = ("Mouse & keyboard sharing armed", "Couldn't share mouse");
+                finish_share(core, res, ok, err);
+            }
             DeviceTask::Stop {
                 core,
                 peer,
                 session_id,
-            } => match core.devices_stop(peer, session_id) {
-                Ok(raw) => {
-                    let msg = extract_message(&raw, "Mouse & keyboard sharing stopped");
-                    app.update(|s, _tx| s.devices.sharing_busy = false);
-                    push_notice(&app, msg, false);
-                    refresh.after_action(core);
-                }
-                Err(err) => {
-                    app.update(|s, _tx| s.devices.sharing_busy = false);
-                    push_error_detailed(&app, format_core_error("Couldn't stop sharing", &err));
-                    refresh.after_action(core);
-                }
-            },
+            } => {
+                let res = core.devices_stop(peer, session_id);
+                let (ok, err) = ("Mouse & keyboard sharing stopped", "Couldn't stop sharing");
+                finish_share(core, res, ok, err);
+            }
             DeviceTask::Focus { core, remote } => match core.devices_focus(remote) {
                 Ok(_) => {
                     push_notice(
@@ -473,22 +461,21 @@ fn run_device_loop(
                     ),
                 }
             }
-            DeviceTask::StartLocalAgent { core } => match launch_local_plugged_in_agent() {
-                Ok(msg) => {
-                    app.update(|s, _tx| s.devices.local_agent_starting = false);
-                    push_notice(&app, msg.to_owned(), false);
-                    if let Some(core) = core {
-                        refresh.after_action(core);
+            DeviceTask::StartLocalAgent { core } => {
+                let res = launch_local_plugged_in_agent();
+                app.update_if(|s, _tx| {
+                    std::mem::replace(&mut s.devices.local_agent_starting, false)
+                });
+                match res {
+                    Ok(msg) => push_notice(&app, msg.to_owned(), false),
+                    Err(err) => {
+                        push_error_detailed(&app, ("Couldn't start Plugged-In Agent".into(), err));
                     }
                 }
-                Err(err) => {
-                    app.update(|s, _tx| s.devices.local_agent_starting = false);
-                    push_error_detailed(&app, ("Couldn't start Plugged-In Agent".into(), err));
-                    if let Some(core) = core {
-                        refresh.after_action(core);
-                    }
+                if let Some(core) = core {
+                    refresh.after_action(core);
                 }
-            },
+            }
             DeviceTask::ScreenStart {
                 core,
                 peer,
@@ -527,11 +514,13 @@ fn run_device_loop(
                         active_attempt = Some(attempt.clone());
                         watchdog.arm(attempt.clone(), now_monotonic());
                         urgent.install(ActiveView::new(attempt.clone(), viewer));
-                        app.update(move |s, _tx| {
-                            if s.devices.screen_viewer.owns(&attempt) {
-                                s.devices.screen_busy = false;
-                                s.set_toast(format!("Screen viewer connecting to {peer_label}"));
+                        app.update_if(move |s, _tx| {
+                            if !s.devices.screen_viewer.owns(&attempt) {
+                                return false;
                             }
+                            s.devices.screen_busy = false;
+                            s.set_toast(format!("Screen viewer connecting to {peer_label}"));
+                            true
                         });
                     }
                     Err(err) => {
@@ -543,13 +532,15 @@ fn run_device_loop(
                             },
                             None,
                         );
-                        app.update(move |s, tx| {
-                            if s.devices.screen_viewer.owns(&attempt) {
-                                s.devices.screen_busy = false;
-                                s.devices.screen_viewer.reset(Some(err.clone()));
-                                s.sync_screen_window_transparency(tx);
-                                s.set_error(format!("Screen sharing failed: {err}"));
+                        app.update_if(move |s, tx| {
+                            if !s.devices.screen_viewer.owns(&attempt) {
+                                return false;
                             }
+                            s.devices.screen_busy = false;
+                            s.devices.screen_viewer.reset(Some(err.clone()));
+                            s.sync_screen_window_transparency(tx);
+                            s.set_error(format!("Screen sharing failed: {err}"));
+                            true
                         });
                     }
                 }
@@ -566,6 +557,7 @@ fn run_device_loop(
                     .upgrade()
                     .is_some_and(|view| view.send_stress(directive));
                 if !sent {
+                    // ast-grep-ignore: no-unconditional-ui-update -- stop_stress clears stress state when control channel is absent
                     app.update(|s, _tx| {
                         let _directive = s.devices.screen_viewer.waterfall.stop_stress();
                     });
@@ -610,7 +602,14 @@ fn export_flight_bundle(app: &AppHandle<AppState>, viewer: Option<&ActivePinnedV
         }
     };
     let toast = note.clone();
-    app.update(move |s, _tx| s.devices.screen_viewer.waterfall.last_export = Some(note));
+    app.update_if(move |s, _tx| {
+        let slot = &mut s.devices.screen_viewer.waterfall.last_export;
+        if slot.as_deref() == Some(note.as_str()) {
+            return false;
+        }
+        *slot = Some(note);
+        true
+    });
     push_notice(app, toast, false);
 }
 
@@ -635,7 +634,9 @@ fn presleep_sync(core: &Core, app: &AppHandle<AppState>, action: String, reason:
         .ok()
         .and_then(|v| v.get("draining").and_then(serde_json::Value::as_bool))
         .unwrap_or_else(|| action.eq_ignore_ascii_case("sleep"));
-    app.update(move |s, _tx| s.devices.local_draining = draining);
+    app.update_if(move |s, _tx| {
+        std::mem::replace(&mut s.devices.local_draining, draining) != draining
+    });
 }
 
 #[cfg(test)]
