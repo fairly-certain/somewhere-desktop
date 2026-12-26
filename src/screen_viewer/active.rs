@@ -86,7 +86,11 @@ impl ActivePinnedViewer {
         // finish after shutdown, but it can only paint that generation's surface.
         let surface = generation_surface();
         let wake = app.clone();
-        surface.set_waker(Arc::new(move || wake.wake()));
+        // Remote video frames arrive asynchronously relative to the local display link
+        // (e.g. 60 Hz stream on a 100/120 Hz Mac display). Waking urgently lets Rune encode
+        // and submit the zero-copy IOSurface immediately instead of stalling for the next
+        // display-link tick or `near_vsync` deferral while keeping CAMetalLayer FIFO intact.
+        surface.set_waker(Arc::new(move || wake.wake_urgent()));
 
         // Linux NV12 DMA-BUF frames present zero-copy directly via Rune's `push_dmabuf`, macOS
         // presents zero-copy `IOSurface` frames, and `RuneVideoBridge` initializes
