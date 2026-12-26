@@ -61,7 +61,12 @@ impl IoRoutingState {
         }
         let status = self.panel.status.as_ref()?;
         let peer_id = resolve_focus_peer_id(status, focus_remote, peer_label, peer_daemon_id)?;
+        let was_unsynced = self.last_kvm_focus.is_none();
         self.last_kvm_focus = Some(transition);
+        // Only suppress a redundant RPC on initial sync when no prior FocusPeer could be in flight.
+        if was_unsynced && status.focused_peer == peer_id {
+            return None;
+        }
         Some(peer_id)
     }
 }
@@ -88,7 +93,7 @@ mod tests {
 
         assert_eq!(
             routing.sync_kvm_focus_target(true, Some("mac"), Some("  dmn_mac  ")),
-            Some(mac)
+            Some(mac.clone())
         );
         assert_eq!(routing.last_kvm_focus, Some((true, "dmn_mac".to_owned())));
         assert_eq!(
@@ -96,7 +101,8 @@ mod tests {
             None
         );
 
-        // Transition back to local fires once and deduplicates.
+        // Transition back to local after remote focus fires once even before `status` refreshes
+        // (avoiding stranding focus on remote when returning while an earlier FocusPeer is in flight).
         assert_eq!(
             routing.sync_kvm_focus_target(false, Some("mac"), Some("dmn_mac")),
             Some(local.clone())
@@ -106,7 +112,16 @@ mod tests {
             None
         );
 
-        // Clearing cached focus lets the same transition fire again.
+        // Clearing cached focus while daemon is already on `local` suppresses redundant initial RPC,
+        // and fires once if daemon focus differs.
+        routing.clear_kvm_focus();
+        assert_eq!(
+            routing.sync_kvm_focus_target(false, Some("mac"), Some("dmn_mac")),
+            None
+        );
+        if let Some(st) = routing.panel.status.as_mut() {
+            st.focused_peer = mac;
+        }
         routing.clear_kvm_focus();
         assert_eq!(
             routing.sync_kvm_focus_target(false, Some("mac"), Some("dmn_mac")),

@@ -92,7 +92,8 @@ fn run_loop(
     let client = UnixFabricClient::default_user();
     let socket_label = default_socket_path()
         .map_or_else(|| "io-fabric.sock".to_owned(), |p| p.display().to_string());
-    while let Ok(task) = rx.recv() {
+    let mut deferred = std::collections::VecDeque::new();
+    while let Some(task) = deferred.pop_front().or_else(|| rx.recv().ok()) {
         match task {
             IoFabricTask::Shutdown => break,
             IoFabricTask::Poll => {
@@ -135,24 +136,45 @@ fn run_loop(
                     changed
                 });
             }
-            IoFabricTask::Action(action) => {
+            IoFabricTask::Action(mut action) => {
+                // Coalesce consecutive queued FocusPeer actions to the latest target (bounded and
+                // stopping at the first non-focus task so ordering with Shutdown / ConnectTrusted /
+                // DisconnectPeer is strictly preserved).
+                if matches!(action, IoFabricAction::FocusPeer(_)) {
+                    for _ in 0..64 {
+                        match rx.try_recv() {
+                            Ok(IoFabricTask::Action(IoFabricAction::FocusPeer(peer))) => {
+                                action = IoFabricAction::FocusPeer(peer);
+                            }
+                            Ok(other) => {
+                                deferred.push_back(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let was_focus = matches!(action, IoFabricAction::FocusPeer(_));
                 let outcome = match &client {
                     Some(c) => execute_action(c, &action),
                     None => Err("Cannot resolve user io-fabric.sock path".to_owned()),
                 };
                 let label = socket_label.clone();
                 app.update_if(move |s, _tx| {
-                    let panel = &mut s.devices.io_routing.panel;
-                    panel.busy = false;
-                    panel.socket_label = label;
+                    let routing = &mut s.devices.io_routing;
+                    routing.panel.busy = false;
+                    routing.panel.socket_label = label;
                     match outcome {
                         Ok((status, note)) => {
-                            panel.status = Some(status);
-                            panel.error = None;
-                            panel.last_action = note;
+                            routing.panel.status = Some(status);
+                            routing.panel.error = None;
+                            routing.panel.last_action = note;
                         }
                         Err(err) => {
-                            panel.error = Some(err);
+                            if was_focus {
+                                routing.clear_kvm_focus();
+                            }
+                            routing.panel.error = Some(err);
                         }
                     }
                     true

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
@@ -37,6 +37,12 @@ struct TapBridge {
     /// Lock-free cumulative relative mouse deltas (`MouseAccum`) for Tier 3 FPS pointer lock.
     rel_accum_x: AtomicI32,
     rel_accum_y: AtomicI32,
+    /// `f32::to_bits` fractional sub-pixel remainders so non-integer sensitivity never drops
+    /// slow single-count relative mouse deltas on the RT tap thread.
+    rel_rem_x_bits: AtomicU32,
+    rel_rem_y_bits: AtomicU32,
+    /// Lock-free active indicator for Tier 3 pointer streaming (`FullPointerAndKeyboard`).
+    streaming_pointer: AtomicBool,
     /// `f32::to_bits` pointer-lock sensitivity scalar (default `1.0`).
     sensitivity_bits: AtomicU32,
     /// Rare OS-chord / release-chord / timeout events queued for the UI thread's `AppSpec::poll`.
@@ -51,6 +57,9 @@ impl TapBridge {
             sink: ArcSwapOption::empty(),
             rel_accum_x: AtomicI32::new(0),
             rel_accum_y: AtomicI32::new(0),
+            rel_rem_x_bits: AtomicU32::new(0.0_f32.to_bits()),
+            rel_rem_y_bits: AtomicU32::new(0.0_f32.to_bits()),
+            streaming_pointer: AtomicBool::new(false),
             sensitivity_bits: AtomicU32::new(1.0_f32.to_bits()),
             queue: Mutex::new(VecDeque::with_capacity(16)),
             waker: Mutex::new(None),
@@ -60,6 +69,10 @@ impl TapBridge {
     fn reset_rel_accum(&self) {
         self.rel_accum_x.store(0, Ordering::Release);
         self.rel_accum_y.store(0, Ordering::Release);
+        self.rel_rem_x_bits
+            .store(0.0_f32.to_bits(), Ordering::Release);
+        self.rel_rem_y_bits
+            .store(0.0_f32.to_bits(), Ordering::Release);
     }
 
     fn set_sensitivity(&self, sensitivity: f32) {
@@ -103,14 +116,8 @@ impl TapBridge {
                         (dx, dy)
                     } else {
                         (
-                            (dx as f32 * sens)
-                                .round()
-                                .clamp(i32::MIN as f32, i32::MAX as f32)
-                                as i32,
-                            (dy as f32 * sens)
-                                .round()
-                                .clamp(i32::MIN as f32, i32::MAX as f32)
-                                as i32,
+                            accumulate_scaled_delta(&self.rel_rem_x_bits, dx, sens),
+                            accumulate_scaled_delta(&self.rel_rem_y_bits, dy, sens),
                         )
                     };
                     if sdx != 0 || sdy != 0 {
@@ -151,9 +158,12 @@ impl TapBridge {
             }
             MacViewerTapEvent::ReleaseChordTriggered => {
                 self.sink.store(None);
+                self.streaming_pointer.store(false, Ordering::Release);
                 self.push_queued(QueuedTapEvent::ReleaseChordTriggered);
             }
             MacViewerTapEvent::TapDisabledByTimeout => {
+                // `MacViewerInputTap` immediately re-enables the OS tap while `sink` remains
+                // attached, so keep `streaming_pointer` unchanged to avoid double delivery.
                 self.push_queued(QueuedTapEvent::TapDisabledByTimeout);
             }
         }
@@ -222,6 +232,10 @@ impl MacTapController {
         }
         if !is_key {
             self.inner.bridge.sink.store(None);
+            self.inner
+                .bridge
+                .streaming_pointer
+                .store(false, Ordering::Release);
         }
     }
 
@@ -270,12 +284,27 @@ impl MacTapController {
         if let Some(tap) = guard.as_ref() {
             tap.set_window_is_key(window_is_focused);
             tap.set_mode(desired_mode);
+            let streaming =
+                tap.is_active() && desired_mode == MacViewerTapMode::FullPointerAndKeyboard;
+            self.inner
+                .bridge
+                .streaming_pointer
+                .store(streaming, Ordering::Release);
+        } else {
+            self.inner
+                .bridge
+                .streaming_pointer
+                .store(false, Ordering::Release);
         }
     }
 
     /// Immediately disables the tap and detaches the sink (safety barrier on exit/blur/reset).
     pub(crate) fn disable(&self) {
         self.inner.bridge.sink.store(None);
+        self.inner
+            .bridge
+            .streaming_pointer
+            .store(false, Ordering::Release);
         let guard = self
             .inner
             .tap
@@ -308,14 +337,7 @@ impl MacTapController {
     /// and buttons directly to `ScreenInputSink`, so Rune's raw pointer buffers must be discarded.
     #[must_use]
     pub(crate) fn is_streaming_pointer(&self) -> bool {
-        let guard = self
-            .inner
-            .tap
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().is_some_and(|tap| {
-            tap.is_active() && tap.mode() == MacViewerTapMode::FullPointerAndKeyboard
-        })
+        self.inner.bridge.streaming_pointer.load(Ordering::Acquire)
     }
 
     /// Drains any queued non-RT tap events (`Key`, `ReleaseChordTriggered`, `TapDisabledByTimeout`).
@@ -332,11 +354,82 @@ impl MacTapController {
     }
 }
 
+/// Lock-free fractional-remainder scaling for RT mouse deltas so slow single-count moves at
+/// non-integer sensitivity (e.g. `0.4`) accumulate accurately instead of rounding to zero.
+fn accumulate_scaled_delta(rem_bits: &AtomicU32, delta: i32, sens: f32) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    let scaled = delta as f32 * sens;
+    let mut current_bits = rem_bits.load(Ordering::Acquire);
+    loop {
+        let prev_rem = f32::from_bits(current_bits);
+        let safe_rem = if prev_rem.is_finite() { prev_rem } else { 0.0 };
+        let total = safe_rem + scaled;
+        let clamped = total.clamp(i32::MIN as f32, i32::MAX as f32);
+        let whole = clamped.trunc() as i32;
+        let next_rem = if (clamped - total).abs() > 0.0 {
+            0.0
+        } else {
+            total - whole as f32
+        };
+        let next_bits = if next_rem.is_finite() {
+            next_rem.to_bits()
+        } else {
+            0.0_f32.to_bits()
+        };
+        match rem_bits.compare_exchange_weak(
+            current_bits,
+            next_bits,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return whole,
+            Err(observed) => current_bits = observed,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use plugged_in_protocol::hid;
 
     use super::*;
+
+    #[test]
+    fn rt_tap_bridge_preserves_subpixel_remainders_and_resets_cleanly() {
+        let ctrl = MacTapController::new();
+        let sink = ScreenInputSink::new();
+        ctrl.inner.bridge.sink.store(Some(Arc::new(sink.clone())));
+        ctrl.inner.bridge.set_sensitivity(0.4);
+
+        for _ in 0..5 {
+            ctrl.inner
+                .bridge
+                .handle_rt_event(MacViewerTapEvent::MouseRelative { dx: 1, dy: -1 });
+        }
+        let recorded = sink.recorded_events();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected 2 MouseAccum events, got {recorded:?}"
+        );
+        assert_eq!((recorded[0].val_a, recorded[0].val_b), (1, -1));
+        assert_eq!((recorded[1].val_a, recorded[1].val_b), (2, -2));
+
+        ctrl.inner
+            .bridge
+            .handle_rt_event(MacViewerTapEvent::MouseRelative { dx: 1, dy: 0 });
+        ctrl.reset_rel_accum();
+        ctrl.inner
+            .bridge
+            .handle_rt_event(MacViewerTapEvent::MouseRelative { dx: 1, dy: 0 });
+        assert_eq!(
+            sink.recorded_events().len(),
+            2,
+            "reset_rel_accum must clear fractional remainder"
+        );
+    }
 
     #[test]
     fn rt_tap_bridge_forwards_mouse_lock_free_and_queues_chords_and_release() {
