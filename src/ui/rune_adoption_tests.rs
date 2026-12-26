@@ -599,7 +599,11 @@ mod kit_components {
                 1.0,
                 "root shell must be opaque in Focus View (dark={dark})"
             );
-            assert_eq!(by_key(&rt, "content-shell").fill.a, 1.0);
+            assert_eq!(
+                by_key(&rt, "content-shell").fill.a,
+                0.0,
+                "content-shell skips redundant full-window fill when shell already fills opaquely in Focus View (dark={dark})"
+            );
             assert!(rt.find("devices-screen-viewer-card").is_some());
             assert!(rt.find("devices-host-screen-banner").is_some());
             assert!(rt.find("devices-federated-peers").is_none());

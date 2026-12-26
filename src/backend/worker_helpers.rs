@@ -189,6 +189,7 @@ pub(super) fn run_due_view_retries(
     now: Instant,
     core_opt: Option<&Arc<Core>>,
     app: &AppHandle<AppState>,
+    view_controller: &Arc<views::ViewRefreshController>,
     view_cache: &Arc<views::ViewSnapshotCache>,
 ) {
     let due_views: Vec<(String, u8)> = view_retries
@@ -201,10 +202,22 @@ pub(super) fn run_due_view_retries(
         let Some(core) = core_opt else {
             continue;
         };
+        let guard = view_controller.guard(view_cache);
         match views::read_full_view_merged(core, &view_name, None) {
             Ok(merged) => {
-                super::apply_merged_view_cached(app, &view_name, None, None, &merged, view_cache)
+                if guard.is_current() {
+                    super::apply_merged_view_cached_guarded(
+                        app,
+                        &view_name,
+                        None,
+                        None,
+                        &merged,
+                        view_cache,
+                        Some(guard),
+                    );
+                }
             }
+            Err(_) if !guard.is_current() => {}
             Err(_) if attempt + 1 < MAX_VIEW_RETRY_ATTEMPTS => {
                 schedule_view_retry(view_retries, view_name, attempt + 1, now);
             }
@@ -254,20 +267,20 @@ pub(super) fn sweep_offline(s: &mut AppState) -> bool {
 pub(super) fn ensure_core(
     config: &CoreConfig,
     core_slot: &OnceLock<Arc<Core>>,
-    view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
-    activated_views: &std::collections::BTreeSet<&'static str>,
+    view_sub: &mut Option<Arc<Subscription>>,
+    view_controller: &Arc<views::ViewRefreshController>,
     view_cache: &Arc<views::ViewSnapshotCache>,
     app: &AppHandle<AppState>,
     worker_tx: &mpsc::Sender<BackendCommand>,
 ) -> Option<Arc<Core>> {
     if let Some(existing) = core_slot.get() {
-        views::attach_view_subs(
+        views::attach_view_sub(
             existing,
             app,
             worker_tx,
-            view_subs,
+            view_sub,
             view_cache,
-            activated_views,
+            view_controller,
         );
         return Some(existing.clone());
     }
@@ -287,19 +300,11 @@ pub(super) fn ensure_core(
                 );
             }
             drop(core_slot.set(core.clone()));
-            // Probe once, attach only shell-essential SSE subscriptions (deferring section views
-            // until visited), read deferred badge/metadata snapshots once, and fetch the 3
-            // non-subscribed readiness views once.
+            // Probe once, attach the single multiplexed SSE subscription, read deferred
+            // badge/metadata snapshots once, and fetch the 3 non-subscribed readiness views once.
             probe_daemon_once(&core, app, Some(view_cache));
-            views::attach_view_subs(
-                &core,
-                app,
-                worker_tx,
-                view_subs,
-                view_cache,
-                activated_views,
-            );
-            views::refresh_startup_snapshot_views(&core, app, view_subs, view_cache);
+            views::attach_view_sub(&core, app, worker_tx, view_sub, view_cache, view_controller);
+            views::refresh_startup_snapshot_views(&core, app, view_controller, view_cache);
             view_cache.record_startup_snapshot(super::worker::now_monotonic());
             refresh_readiness_all_cached(&core, app, Some(view_cache));
             app.update_if(|s, _tx| {

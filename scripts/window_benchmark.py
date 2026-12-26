@@ -167,17 +167,20 @@ def trial(args, report):
     )
     require(shutil.which("ffmpeg"), "ffmpeg_required")
     # Matching hashes on both enrolled daemons prevent choosing a different peer on retry.
-    cmd = shlex.join(
-        [
-            "python3",
-            "-B",
-            str(Path(args.viewer_dir) / "scripts/window_benchmark.py"),
-            "--preflight",
-            digest(local),
-            "--view",
-            args.view,
-        ]
-    )
+    preflight_cmd = [
+        "python3",
+        "-B",
+        str(Path(args.viewer_dir) / "scripts/window_benchmark.py"),
+        "--preflight",
+        digest(local),
+        "--view",
+        args.view,
+    ]
+    if args.diagnose:
+        preflight_cmd.append("--diagnose")
+    if args.rune_trace_out:
+        preflight_cmd.extend(["--rune-trace-out", args.rune_trace_out])
+    cmd = shlex.join(preflight_cmd)
     proc = subprocess.Popen(
         [
             "ssh",
@@ -288,6 +291,12 @@ def trial(args, report):
         report.update(released=True)
         finished = receive(inbox, workspace, 10, check=False)
         require(finished.get("idle_viewer") == viewer_hash, "viewer_not_released")
+        if "rune_trace" in finished:
+            report["rune_trace"] = finished["rune_trace"]
+            if finished["rune_trace"].get("gpu_frame") is not None:
+                report["rune_gpu_frame"] = finished["rune_trace"]["gpu_frame"]
+        elif "rune_trace_error" in finished:
+            report["rune_trace_error"] = finished["rune_trace_error"]
         report.update(viewer_released=True, stage="analysis")
         try:
             host = host_trace(args.host_client, session)
@@ -326,7 +335,62 @@ def trial(args, report):
             workspace.pump()
 
 
-def preflight(target, view):
+def summarize_rune_trace(trace_path):
+    """Extract duration distributions (ms) for GPU and acquire/present spans from Rune Chrome Trace JSON."""
+    payload = json.loads(Path(trace_path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("trace payload must be a JSON object")
+    events = payload.get("traceEvents")
+    if not isinstance(events, list):
+        raise ValueError("missing traceEvents array")
+    tracked = (
+        "gpu_frame",
+        "acquire",
+        "present",
+        "acquire_worker_wait",
+        "acquire_image_wait",
+        "present_worker_submit",
+        "present_worker_present",
+    )
+    buckets = {name: [] for name in tracked}
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("ph") != "X":
+            continue
+        name = ev.get("name")
+        dur = ev.get("dur")
+        if name in buckets and isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+            buckets[name].append(dur)
+    summary = {"gpu_frame": distribution(buckets["gpu_frame"])}
+    for name in tracked[1:]:
+        stats = distribution(buckets[name])
+        if stats is not None:
+            summary[name] = stats
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("droppedEvents", "unmatchedGpuTimes"):
+            val = metadata.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                summary[key] = val
+    return summary
+
+
+def publish_trace_file(src, dest):
+    """Atomically copy a validated fresh trace file to the requested destination path."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=dest.parent, prefix=f".{dest.name}.", delete=False
+    ) as tmp_out:
+        tmp_out_path = Path(tmp_out.name)
+    try:
+        shutil.copyfile(src, tmp_out_path)
+        os.replace(tmp_out_path, dest)
+    except BaseException:
+        tmp_out_path.unlink(missing_ok=True)
+        raise
+
+
+def preflight(target, view, *, rune_trace_out=None, auto_trace=False):
     check_idle_input()
     seats = idle()
     require(
@@ -351,14 +415,34 @@ def preflight(target, view):
     require(sys.stdin.buffer.raw.readline(6) == b"start\n", "cancelled")
     check_idle_input()
     require(idle()["local"]["daemon"] == seats["local"]["daemon"], "viewer_changed")
+    trace_summary = None
+    trace_error = None
+    want_trace = bool(rune_trace_out or auto_trace)
     with tempfile.TemporaryDirectory(prefix="sw-window-") as tmp:
         env = dict(os.environ, SOMEWHERE_DESKTOP_STORE=str(Path(tmp) / "benchmark.db"))
-        status = subprocess.call([str(exe), "--screen-benchmark", view], env=env)
+        viewer_cmd = [str(exe), "--screen-benchmark", view]
+        fresh_trace_path = Path(tmp) / "rune-trace.json" if want_trace else None
+        if fresh_trace_path is not None:
+            viewer_cmd.extend(["--rune-trace-out", str(fresh_trace_path)])
+        status = subprocess.call(viewer_cmd, env=env)
+        if status == 0 and fresh_trace_path is not None:
+            if fresh_trace_path.is_file():
+                try:
+                    trace_summary = summarize_rune_trace(fresh_trace_path)
+                    if rune_trace_out:
+                        publish_trace_file(fresh_trace_path, rune_trace_out)
+                except (OSError, ValueError, TypeError) as err:
+                    trace_summary = None
+                    trace_error = f"{type(err).__name__}: {err}"
+            else:
+                trace_error = "missing_rune_trace_file"
     require(status == 0, "viewer_exit")
-    print(
-        "SW_BENCH " + json.dumps({"idle_viewer": digest(idle()["local"]["daemon"])}),
-        flush=True,
-    )
+    done_payload = {"idle_viewer": digest(idle()["local"]["daemon"])}
+    if trace_summary is not None:
+        done_payload["rune_trace"] = trace_summary
+    elif trace_error is not None:
+        done_payload["rune_trace_error"] = trace_error
+    print("SW_BENCH " + json.dumps(done_payload), flush=True)
     raise SystemExit(0)
 
 
@@ -545,11 +629,20 @@ def main():
         action="store_true",
         help="Trace frame timing and drops for scrolling and drawn pointer movement only",
     )
+    parser.add_argument(
+        "--rune-trace-out",
+        help="Optional path on the viewer for Rune Chrome Trace Event JSON output",
+    )
     parser.add_argument("--preflight", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.preflight:
         try:
-            preflight(args.preflight, args.view)
+            preflight(
+                args.preflight,
+                args.view,
+                rune_trace_out=args.rune_trace_out,
+                auto_trace=args.diagnose,
+            )
         except Failure as err:
             print("SW_BENCH " + json.dumps({"error": str(err)}), flush=True)
             return 1

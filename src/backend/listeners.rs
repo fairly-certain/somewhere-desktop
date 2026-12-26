@@ -10,7 +10,7 @@ use sw_client_core::{
 };
 
 use crate::backend::{
-    BackendCommand, apply_merged_view_cached, update_operation_record_cached, views,
+    BackendCommand, apply_merged_view_cached_guarded, update_operation_record_cached, views,
 };
 use crate::model::{DaemonStatus, LogLine};
 use crate::state::AppState;
@@ -214,147 +214,62 @@ pub(crate) fn flush_log_batch(app: &AppHandle<AppState>, machine_key: &str, batc
     });
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct RefreshState {
-    in_flight: bool,
-    dirty: bool,
-}
-
-struct RefreshInFlightGuard<'a> {
-    state: &'a Mutex<RefreshState>,
-    armed: bool,
-}
-
-impl Drop for RefreshInFlightGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.in_flight = false;
-            state.dirty = false;
-        }
-    }
-}
-
-/// Coalesces concurrent refresh triggers under a single mutex so no trailing frame can be lost
-/// between clearing `dirty` and releasing `in_flight`. Returns `false` if `read` returned `false`
-/// (caller should schedule a retry).
-pub(crate) fn run_coalesced_refresh(
-    refresh_state: &Mutex<RefreshState>,
-    mut read: impl FnMut() -> bool,
-) -> bool {
-    {
-        let mut state = refresh_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.in_flight {
-            state.dirty = true;
-            return true;
-        }
-        state.in_flight = true;
-        state.dirty = false;
-    }
-    let mut guard = RefreshInFlightGuard {
-        state: refresh_state,
-        armed: true,
-    };
-    loop {
-        if !read() {
-            let mut state = refresh_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.in_flight = false;
-            state.dirty = false;
-            guard.armed = false;
-            return false;
-        }
-        let mut state = refresh_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.dirty {
-            state.dirty = false;
-            continue;
-        }
-        state.in_flight = false;
-        guard.armed = false;
-        return true;
-    }
-}
-
-pub(crate) struct ViewListener {
-    pub(crate) view_name: String,
+pub(crate) struct MultiplexedViewListener {
     pub(crate) core: Arc<Core>,
     pub(crate) app: AppHandle<AppState>,
     pub(crate) worker_tx: mpsc::Sender<BackendCommand>,
     pub(crate) view_cache: Arc<views::ViewSnapshotCache>,
-    pub(crate) refresh_state: Mutex<RefreshState>,
+    pub(crate) controller: Arc<views::ViewRefreshController>,
 }
 
-impl StreamListener for ViewListener {
+impl StreamListener for MultiplexedViewListener {
     fn on_frame(&self, _frame: Frame) {
-        let ok =
-            run_coalesced_refresh(&self.refresh_state, || {
-                match views::read_full_view_merged(&self.core, &self.view_name, None) {
-                    Ok(merged) => {
-                        apply_merged_view_cached(
-                            &self.app,
-                            &self.view_name,
-                            None,
-                            None,
-                            &merged,
-                            &self.view_cache,
-                        );
-                        true
-                    }
-                    Err(_) => false,
-                }
-            });
-        if !ok {
-            drop(self.worker_tx.send(BackendCommand::RefreshView {
-                view_name: self.view_name.clone(),
-                attempt: 0,
-            }));
-        }
+        self.controller.enqueue_active(&self.core);
     }
 
     fn on_snapshot(&self, page: ViewPage) {
-        match views::complete_view_page_merged(&self.core, &self.view_name, None, page) {
-            Ok(merged) => apply_merged_view_cached(
-                &self.app,
-                &self.view_name,
-                None,
-                None,
-                &merged,
-                &self.view_cache,
-            ),
+        self.controller.bump_generation();
+        let guard = self.controller.guard(&self.view_cache);
+        match views::complete_view_page_merged(&self.core, "machines", None, page) {
+            Ok(merged) => {
+                if guard.is_current() {
+                    apply_merged_view_cached_guarded(
+                        &self.app,
+                        "machines",
+                        None,
+                        None,
+                        &merged,
+                        &self.view_cache,
+                        Some(guard),
+                    );
+                }
+            }
             Err(_) => {
-                drop(self.worker_tx.send(BackendCommand::RefreshView {
-                    view_name: self.view_name.clone(),
-                    attempt: 0,
-                }));
+                if guard.is_current() {
+                    drop(self.worker_tx.send(BackendCommand::RefreshView {
+                        view_name: "machines".into(),
+                        attempt: 0,
+                    }));
+                }
             }
         }
+        // Hydrate every other active view off the SSE thread so connect and resnapshot
+        // refresh the full shell + any activated section views without stalling reads.
+        self.controller.enqueue_other_active(&self.core, "machines");
     }
 
     fn on_operation(&self, _operation: OperationRecord) {}
 
     fn on_state(&self, state: StreamState) {
-        if self.view_name != "machines" {
-            if matches!(state, StreamState::Ended { .. }) && self.view_name == "providers" {
-                drop(self.worker_tx.send(BackendCommand::RefreshView {
-                    view_name: self.view_name.clone(),
-                    attempt: 0,
-                }));
-            }
-            return;
-        }
         let app = self.app.clone();
         match state {
             StreamState::Connected { .. } => {
+                self.controller.record_sub_connected();
                 self.view_cache.set_daemon_connected(true);
                 app.update_if(|s, _tx| super::daemon_connected_changed(s));
+                // Resume-from-cursor reconnects may skip `on_snapshot`, so always hydrate every
+                // active view (including sections activated while disconnected).
+                self.controller.enqueue_active(&self.core);
                 drop(self.worker_tx.send(BackendCommand::RefreshAuxiliaryViews));
                 // Refresh the catalogue without asking for permission to register a client.
                 drop(self.worker_tx.send(BackendCommand::Update(
@@ -372,12 +287,27 @@ impl StreamListener for ViewListener {
                     }
                 });
             }
-            StreamState::Ended { .. } => {
+            StreamState::Ended { reason } => {
                 self.view_cache.set_daemon_connected(false);
                 self.view_cache.clear();
-                app.update(|s, _tx| {
+                self.controller.bump_generation();
+                let retry_views = if reason != "cancelled" {
+                    self.controller
+                        .record_sub_failed(super::worker::now_monotonic());
+                    self.controller.active_views()
+                } else {
+                    Vec::new()
+                };
+                let worker_tx = self.worker_tx.clone();
+                app.update(move |s, _tx| {
                     super::daemon_offline(s);
                 });
+                for view_name in retry_views {
+                    drop(worker_tx.send(BackendCommand::RefreshView {
+                        view_name: view_name.to_owned(),
+                        attempt: 0,
+                    }));
+                }
             }
         }
     }
@@ -681,14 +611,16 @@ mod tests {
         assert!(
             cache
                 .claim("machines", None, None, &merged_a2.meta, merged_a2.body_hash)
-                .is_some(),
-            "rejected signature A2 must not have overwritten B in cache"
+                .is_none(),
+            "older scoped cursor dmn:1:11 must be rejected after dmn:1:12 committed"
         );
 
         // Invalidate fences in-flight claims and allows the winning signature to apply again.
+        let mut meta_a3 = merged_a2.meta.clone();
+        meta_a3.cursor = Some("dmn:1:13".into());
         let inflight = cache
-            .claim("machines", None, None, &merged_a2.meta, merged_a2.body_hash)
-            .expect("in-flight claim before invalidate");
+            .claim("machines", None, None, &meta_a3, merged_a2.body_hash)
+            .expect("newer in-flight claim before invalidate");
         cache.invalidate_views(&["machines"]);
         assert!(
             !cache.try_commit(&inflight),
@@ -761,45 +693,103 @@ mod tests {
         assert!(buf.drain().is_empty());
     }
 
+    fn make_listener_fixture() -> (
+        tempfile::TempDir,
+        MultiplexedViewListener,
+        mpsc::Receiver<BackendCommand>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = crate::backend::make_core_config(
+            dir.path().join("missing.sock").display().to_string(),
+            &dir.path().join("store.sqlite"),
+        );
+        let core = Core::new(cfg).expect("open core");
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-listener",
+            (640.0, 480.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let view_cache = Arc::new(views::ViewSnapshotCache::default());
+        let controller = Arc::new(views::ViewRefreshController::new(
+            app.handle(),
+            worker_tx.clone(),
+            Arc::clone(&view_cache),
+        ));
+        let listener = MultiplexedViewListener {
+            core,
+            app: app.handle(),
+            worker_tx,
+            view_cache,
+            controller,
+        };
+        (dir, listener, worker_rx)
+    }
+
     #[test]
-    fn coalesced_refresh_reruns_when_dirty_arrives_during_in_flight_read() {
-        use std::sync::atomic::AtomicUsize;
+    fn connected_without_snapshot_hydrates_views_activated_while_disconnected() {
+        let (_dir, listener, worker_rx) = make_listener_fixture();
 
-        let state = Arc::new(Mutex::new(RefreshState::default()));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        // Simulate opening Sharing while disconnected/reconnecting (no immediate read).
+        let added = listener.controller.activate_views(
+            views::section_live_views(crate::nav::Section::Sharing),
+            None,
+        );
+        assert!(added.contains(&"personas"));
+        assert!(worker_rx.try_recv().is_err());
 
-        let state_bg = Arc::clone(&state);
-        let calls_bg = Arc::clone(&calls);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "unit test joins this thread before returning"
-        )]
-        let t = std::thread::Builder::new()
-            .name("test-coalesced-refresh".into())
-            .spawn(move || {
-                run_coalesced_refresh(&state_bg, || {
-                    let n = calls_bg.fetch_add(1, Ordering::AcqRel);
-                    if n == 0 {
-                        entered_tx.send(()).unwrap();
-                        release_rx.recv().unwrap();
-                    }
-                    true
-                })
-            })
-            .unwrap();
+        // Transition straight to Connected with ZERO on_snapshot/on_frame callbacks.
+        listener.on_state(StreamState::Connected { after: None });
 
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Concurrent frame arrives while read #0 is in flight; marks dirty and returns immediately.
-        assert!(run_coalesced_refresh(&state, || {
-            panic!("concurrent caller must coalesce instead of running read concurrently");
-        }));
-        release_tx.send(()).unwrap();
-        assert!(t.join().unwrap());
-        assert_eq!(calls.load(Ordering::Acquire), 2);
-        let final_state = state.lock().unwrap();
-        assert!(!final_state.in_flight);
-        assert!(!final_state.dirty);
+        let mut retried = std::collections::BTreeSet::new();
+        let deadline = super::super::worker::now_monotonic() + Duration::from_secs(2);
+        while super::super::worker::now_monotonic() < deadline && !retried.contains("personas") {
+            match worker_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(BackendCommand::RefreshView { view_name, attempt }) => {
+                    assert_eq!(attempt, 0);
+                    retried.insert(view_name);
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            retried.contains("personas"),
+            "reconnect without on_snapshot must hydrate personas activated while disconnected, saw {retried:?}"
+        );
+    }
+
+    #[test]
+    fn ended_stream_retries_machines_and_shell_views_unless_cancelled() {
+        let (_dir, listener, worker_rx) = make_listener_fixture();
+
+        // Intentional cancellation must NOT schedule RefreshView retries.
+        listener.on_state(StreamState::Ended {
+            reason: "cancelled".into(),
+        });
+        assert!(
+            worker_rx.try_recv().is_err(),
+            "cancelled stream must not emit RefreshView retries"
+        );
+
+        // Unexpected stream end must retry machines + every shell/active view.
+        listener.on_state(StreamState::Ended {
+            reason: "initial read failed".into(),
+        });
+        let mut retried = std::collections::BTreeSet::new();
+        while let Ok(cmd) = worker_rx.try_recv() {
+            if let BackendCommand::RefreshView { view_name, attempt } = cmd {
+                assert_eq!(attempt, 0);
+                retried.insert(view_name);
+            }
+        }
+        for &view in &views::SHELL_LIVE_VIEW_NAMES {
+            assert!(
+                retried.contains(view),
+                "unexpected stream end must schedule retry for shell view {view}, saw {retried:?}"
+            );
+        }
     }
 }

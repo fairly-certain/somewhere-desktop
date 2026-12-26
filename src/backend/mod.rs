@@ -11,6 +11,7 @@ mod devices;
 mod devices_urgent;
 mod emulator;
 mod emulator_stream;
+mod idle_worker;
 mod io_fabric;
 mod listeners;
 mod network;
@@ -529,7 +530,23 @@ fn apply_decoded_view(
     payload: DecodedViewPayload,
     claim: Option<(Arc<views::ViewSnapshotCache>, views::SnapshotClaim)>,
 ) {
+    apply_decoded_view_guarded(app, cached, age_ms, payload, claim, None);
+}
+
+fn apply_decoded_view_guarded(
+    app: &AppHandle<AppState>,
+    cached: bool,
+    age_ms: u64,
+    payload: DecodedViewPayload,
+    claim: Option<(Arc<views::ViewSnapshotCache>, views::SnapshotClaim)>,
+    guard: Option<views::ApplyGuard>,
+) {
     app.update_if(move |s, _tx| {
+        if let Some(ref g) = guard
+            && !g.is_current()
+        {
+            return false;
+        }
         if let Some((ref cache, ref tok)) = claim
             && !cache.try_commit(tok)
         {
@@ -705,6 +722,9 @@ fn apply_decoded_view(
                     s.context_from_view = true;
                     if ctx_changed && let Some((ref cache, _)) = claim {
                         cache.invalidate_all_except("contexts");
+                        if let Some(worker) = &s.backend {
+                            worker.send(BackendCommand::ProbeAndRefresh);
+                        }
                     }
                     changed = true;
                 }
@@ -762,18 +782,74 @@ pub(crate) fn apply_merged_view_cached(
     merged: &views::MergedViewPage,
     view_cache: &Arc<views::ViewSnapshotCache>,
 ) {
-    let Some(claim) =
-        view_cache.claim(view_name, subject, instance, &merged.meta, merged.body_hash)
-    else {
+    apply_merged_view_cached_guarded(app, view_name, subject, instance, merged, view_cache, None);
+}
+
+pub(crate) fn apply_merged_view_cached_at_epoch(
+    app: &AppHandle<AppState>,
+    view_name: &str,
+    subject: Option<&str>,
+    instance: Option<&str>,
+    merged: &views::MergedViewPage,
+    view_cache: &Arc<views::ViewSnapshotCache>,
+    expected_epoch: u64,
+) {
+    let Some(claim) = view_cache.claim_at_epoch(
+        view_name,
+        subject,
+        instance,
+        &merged.meta,
+        merged.body_hash,
+        expected_epoch,
+    ) else {
         return;
     };
     let payload = decode_merged_view(view_name, subject, instance, merged);
-    apply_decoded_view(
+    apply_decoded_view_guarded(
         app,
         merged.meta.cached,
         merged.meta.age_ms,
         payload,
         Some((Arc::clone(view_cache), claim)),
+        None,
+    );
+}
+
+pub(crate) fn apply_merged_view_cached_guarded(
+    app: &AppHandle<AppState>,
+    view_name: &str,
+    subject: Option<&str>,
+    instance: Option<&str>,
+    merged: &views::MergedViewPage,
+    view_cache: &Arc<views::ViewSnapshotCache>,
+    guard: Option<views::ApplyGuard>,
+) {
+    let claim = if let Some(ref g) = guard {
+        if !g.is_current() {
+            return;
+        }
+        view_cache.claim_at_epoch(
+            view_name,
+            subject,
+            instance,
+            &merged.meta,
+            merged.body_hash,
+            g.expected_epoch,
+        )
+    } else {
+        view_cache.claim(view_name, subject, instance, &merged.meta, merged.body_hash)
+    };
+    let Some(claim) = claim else {
+        return;
+    };
+    let payload = decode_merged_view(view_name, subject, instance, merged);
+    apply_decoded_view_guarded(
+        app,
+        merged.meta.cached,
+        merged.meta.age_ms,
+        payload,
+        Some((Arc::clone(view_cache), claim)),
+        guard,
     );
 }
 
@@ -794,9 +870,18 @@ pub(crate) fn refresh_readiness_all_cached(
     view_cache: Option<&Arc<views::ViewSnapshotCache>>,
 ) {
     for subject in ["vpn", "machine", "daemon"] {
+        let guard = view_cache.map(|cache| cache.snapshot_guard());
         if let Ok(merged) = views::read_full_view_merged(core, "readiness", Some(subject)) {
             if let Some(cache) = view_cache {
-                apply_merged_view_cached(app, "readiness", Some(subject), None, &merged, cache);
+                apply_merged_view_cached_guarded(
+                    app,
+                    "readiness",
+                    Some(subject),
+                    None,
+                    &merged,
+                    cache,
+                    guard,
+                );
             } else {
                 let payload = decode_merged_view("readiness", Some(subject), None, &merged);
                 apply_decoded_view(app, merged.meta.cached, merged.meta.age_ms, payload, None);
@@ -886,9 +971,10 @@ fn probe_and_refresh_inner(
 ) {
     probe_daemon_once(core, app, view_cache);
     for view_name in views::LIVE_VIEW_NAMES {
+        let guard = view_cache.map(|cache| cache.snapshot_guard());
         if let Ok(merged) = views::read_full_view_merged(core, view_name, None) {
             if let Some(cache) = view_cache {
-                apply_merged_view_cached(app, view_name, None, None, &merged, cache);
+                apply_merged_view_cached_guarded(app, view_name, None, None, &merged, cache, guard);
             } else {
                 let payload = decode_merged_view(view_name, None, None, &merged);
                 apply_decoded_view(app, merged.meta.cached, merged.meta.age_ms, payload, None);

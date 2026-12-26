@@ -288,12 +288,13 @@ pub(crate) fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(p.bg_shell())
         .py(METRICS.gap_sm)
         .pr(METRICS.gap_sm)
         .child(panes::view(state, cx, p, &mut layer));
     if focus_view {
         content_shell = content_shell.pl(METRICS.gap_sm);
+    } else {
+        content_shell = content_shell.fill(p.bg_shell());
     }
 
     let mut shell = row()

@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use sw_client_core::{Core, CoreError, Subscription, ViewPage};
 
 use crate::backend::BackendCommand;
-use crate::backend::listeners::ViewListener;
+use crate::backend::idle_worker::{IdleWorker, IdleWorkerConfig};
+use crate::backend::listeners::MultiplexedViewListener;
 use crate::state::AppState;
 
 /// Upper bound on pages followed per View read to guard against malformed loops.
@@ -204,11 +205,42 @@ struct CachedViewSig {
     cached_age_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveCursor {
+    Plain(u64),
+    Scoped {
+        authority: String,
+        epoch: u64,
+        seq: u64,
+    },
+}
+
+impl LiveCursor {
+    fn is_older_than(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Plain(inc), Self::Plain(app)) => inc < app,
+            (
+                Self::Scoped {
+                    authority: inc_auth,
+                    epoch: inc_epoch,
+                    seq: inc_seq,
+                },
+                Self::Scoped {
+                    authority: app_auth,
+                    epoch: app_epoch,
+                    seq: app_seq,
+                },
+            ) => inc_auth == app_auth && inc_epoch == app_epoch && inc_seq < app_seq,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ViewCacheEntry {
     applied_gen: u64,
     applied_sig: Option<CachedViewSig>,
-    applied_live_cursor: Option<u64>,
+    applied_live_cursor: Option<LiveCursor>,
 }
 
 #[derive(Debug, Default)]
@@ -224,11 +256,41 @@ struct ViewCacheState {
     scope: Option<(Option<String>, Option<String>)>,
 }
 
-fn parse_live_cursor(meta: &ViewPageMeta) -> Option<u64> {
+fn parse_live_cursor(meta: &ViewPageMeta) -> Option<LiveCursor> {
     if meta.cached {
         return None;
     }
-    meta.cursor.as_deref()?.parse::<u64>().ok()
+    let raw = meta.cursor.as_deref()?;
+    if let Ok(seq) = raw.parse::<u64>() {
+        return Some(LiveCursor::Plain(seq));
+    }
+    let mut parts = raw.rsplitn(3, ':');
+    let seq = parts.next()?.parse::<u64>().ok()?;
+    let epoch = parts.next()?.parse::<u64>().ok()?;
+    let authority = parts.next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(LiveCursor::Scoped {
+        authority: authority.to_owned(),
+        epoch,
+        seq,
+    })
+}
+
+/// Pre-read fence pairing a `ViewSnapshotCache` epoch with a `ViewRefreshController` generation
+/// so a read started before `RepairDaemon` or `resnapshot` cannot commit afterwards.
+#[derive(Debug, Clone)]
+pub(crate) struct ApplyGuard {
+    pub(crate) expected_epoch: u64,
+    pub(crate) generation: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) expected_gen: u64,
+}
+
+impl ApplyGuard {
+    pub(crate) fn is_current(&self) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::Acquire) == self.expected_gen
+    }
 }
 
 /// Generation-stamped token issued before decoding a View snapshot and verified inside
@@ -237,7 +299,7 @@ fn parse_live_cursor(meta: &ViewPageMeta) -> Option<u64> {
 pub(crate) struct SnapshotClaim {
     key: ViewCacheKey,
     sig: CachedViewSig,
-    live_cursor: Option<u64>,
+    live_cursor: Option<LiveCursor>,
     epoch: u64,
     generation: u64,
 }
@@ -250,11 +312,27 @@ pub(crate) struct ViewSnapshotCache {
     state: Mutex<ViewCacheState>,
     /// True strictly while the primary `"machines"` SSE stream is in `StreamState::Connected`.
     daemon_connected: std::sync::atomic::AtomicBool,
+    /// Shared monotonic generation bumped on resnapshot, stream end, or daemon repair so in-flight
+    /// reads from both `ViewRefreshController` and `probe_and_refresh_cached` cannot commit stale
+    /// cross-epoch snapshots.
+    snapshot_gen: Arc<std::sync::atomic::AtomicU64>,
     /// Last monotonic timestamp when `refresh_startup_snapshot_views` completed.
     last_startup_snapshot: Mutex<Option<std::time::Instant>>,
 }
 
 impl ViewSnapshotCache {
+    pub(crate) fn snapshot_gen_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.snapshot_gen)
+    }
+
+    pub(crate) fn snapshot_guard(&self) -> ApplyGuard {
+        ApplyGuard {
+            expected_epoch: self.current_epoch(),
+            generation: Arc::clone(&self.snapshot_gen),
+            expected_gen: self.snapshot_gen.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
     pub(crate) fn set_daemon_connected(&self, connected: bool) {
         self.daemon_connected
             .store(connected, std::sync::atomic::Ordering::Release);
@@ -289,6 +367,10 @@ impl ViewSnapshotCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.lock_state().epoch
+    }
+
     /// Returns a generation-stamped [`SnapshotClaim`] unless this exact signature is already
     /// committed on the UI. Call [`Self::try_commit`] inside `app.update_if` before applying.
     pub(crate) fn claim(
@@ -298,6 +380,39 @@ impl ViewSnapshotCache {
         instance: Option<&str>,
         meta: &ViewPageMeta,
         body_hash: u64,
+    ) -> Option<SnapshotClaim> {
+        self.claim_inner(view_name, subject, instance, meta, body_hash, None)
+    }
+
+    /// Like [`Self::claim`], but rejects the snapshot if the cache epoch moved since
+    /// `expected_epoch` was captured before reading the view.
+    pub(crate) fn claim_at_epoch(
+        &self,
+        view_name: &str,
+        subject: Option<&str>,
+        instance: Option<&str>,
+        meta: &ViewPageMeta,
+        body_hash: u64,
+        expected_epoch: u64,
+    ) -> Option<SnapshotClaim> {
+        self.claim_inner(
+            view_name,
+            subject,
+            instance,
+            meta,
+            body_hash,
+            Some(expected_epoch),
+        )
+    }
+
+    fn claim_inner(
+        &self,
+        view_name: &str,
+        subject: Option<&str>,
+        instance: Option<&str>,
+        meta: &ViewPageMeta,
+        body_hash: u64,
+        expected_epoch: Option<u64>,
     ) -> Option<SnapshotClaim> {
         let key = ViewCacheKey {
             view_name: view_name.to_owned(),
@@ -313,9 +428,12 @@ impl ViewSnapshotCache {
         };
         let live_cursor = parse_live_cursor(meta);
         let mut state = self.lock_state();
+        if expected_epoch.is_some_and(|exp| state.epoch != exp) {
+            return None;
+        }
         if let Some(entry) = state.entries.get(&key) {
-            if let (Some(inc), Some(app)) = (live_cursor, entry.applied_live_cursor)
-                && inc < app
+            if let (Some(inc), Some(app)) = (&live_cursor, &entry.applied_live_cursor)
+                && inc.is_older_than(app)
             {
                 return None;
             }
@@ -364,14 +482,14 @@ impl ViewSnapshotCache {
         if claim.generation <= entry.applied_gen {
             return false;
         }
-        if let (Some(inc), Some(app)) = (claim.live_cursor, entry.applied_live_cursor)
-            && inc < app
+        if let (Some(inc), Some(app)) = (&claim.live_cursor, &entry.applied_live_cursor)
+            && inc.is_older_than(app)
         {
             return false;
         }
         entry.applied_gen = claim.generation;
         entry.applied_sig = Some(claim.sig.clone());
-        entry.applied_live_cursor = claim.live_cursor;
+        entry.applied_live_cursor = claim.live_cursor.clone();
         true
     }
 
@@ -409,6 +527,8 @@ impl ViewSnapshotCache {
                 entry.applied_live_cursor = None;
             }
         }
+        self.snapshot_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Clears cached view signatures whenever the active daemon identity or context changes.
@@ -439,80 +559,373 @@ fn hash_str(s: &str) -> u64 {
     hasher.finish()
 }
 
-/// Keeps `SHELL_LIVE_VIEW_NAMES` and any already-activated section Views subscribed, pruning any
-/// subscription ended by an older daemon (such as `updates` before an upgrade) and re-subscribing
-/// it on reconnect.
-pub(crate) fn attach_view_subs(
-    core: &Arc<Core>,
-    app: &AppHandle<AppState>,
-    worker_tx: &mpsc::Sender<BackendCommand>,
-    view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
-    view_cache: &Arc<ViewSnapshotCache>,
-    extra_views: &BTreeSet<&'static str>,
-) {
-    view_subs.retain(|(_, sub)| sub.is_active());
-    let first_attach = view_subs.is_empty();
-    attach_named_view_subs(
-        core,
-        app,
-        worker_tx,
-        view_subs,
-        view_cache,
-        &SHELL_LIVE_VIEW_NAMES,
-    );
-    if !extra_views.is_empty() {
-        let extras: Vec<&'static str> = extra_views.iter().copied().collect();
-        attach_named_view_subs(core, app, worker_tx, view_subs, view_cache, &extras);
-    }
-    if first_attach {
-        trigger_auxiliary_observes(core);
-    }
+const VIEW_REFRESH_IDLE_EXIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Default)]
+struct ViewRefreshQueue {
+    core: Option<Arc<Core>>,
+    pending: BTreeSet<&'static str>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// Subscribes each view in `view_names` that does not already have an active SSE subscription.
-pub(crate) fn attach_named_view_subs(
-    core: &Arc<Core>,
-    app: &AppHandle<AppState>,
-    worker_tx: &mpsc::Sender<BackendCommand>,
-    view_subs: &mut Vec<(&'static str, Arc<Subscription>)>,
-    view_cache: &Arc<ViewSnapshotCache>,
-    view_names: &[&'static str],
-) {
-    view_subs.retain(|(_, sub)| sub.is_active());
-    for &view_name in view_names {
-        if view_subs.iter().any(|(name, _)| *name == view_name) {
-            continue;
+type ViewRefreshBatch = (Arc<Core>, Vec<&'static str>, u64);
+
+fn take_next_view_batch(state: &mut ViewRefreshQueue, closed: bool) -> Option<ViewRefreshBatch> {
+    if closed || state.pending.is_empty() {
+        return None;
+    }
+    let core = state.core.take()?;
+    let views: Vec<&'static str> = std::mem::take(&mut state.pending).into_iter().collect();
+    let batch_gen = state.generation.load(std::sync::atomic::Ordering::Acquire);
+    Some((core, views, batch_gen))
+}
+
+fn clear_view_refresh_queue(state: &mut ViewRefreshQueue) {
+    state.core = None;
+    state.pending.clear();
+    state
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Coordinates the single multiplexed `/v1/events` SSE stream with an idle-exiting
+/// background refresh worker so frame bursts coalesce off the SSE thread.
+#[derive(Debug, Default)]
+struct SubBackoff {
+    streak: u8,
+    retry_after: Option<std::time::Instant>,
+}
+
+const SUB_BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+
+pub(crate) struct ViewRefreshController {
+    active_views: Mutex<BTreeSet<&'static str>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    sub_backoff: Mutex<SubBackoff>,
+    worker: IdleWorker<ViewRefreshQueue, ViewRefreshBatch>,
+    fallback_tx: Option<mpsc::Sender<BackendCommand>>,
+}
+
+impl ViewRefreshController {
+    pub(crate) fn new(
+        app: AppHandle<AppState>,
+        worker_tx: mpsc::Sender<BackendCommand>,
+        view_cache: Arc<ViewSnapshotCache>,
+    ) -> Self {
+        let fallback_tx = worker_tx.clone();
+        let generation = view_cache.snapshot_gen_handle();
+        let gen_runner = Arc::clone(&generation);
+        Self::new_with_generation(
+            VIEW_REFRESH_IDLE_EXIT,
+            Some(fallback_tx),
+            generation,
+            move |core, batch, batch_gen| {
+                for view_name in batch {
+                    let guard = ApplyGuard {
+                        expected_epoch: view_cache.current_epoch(),
+                        generation: Arc::clone(&gen_runner),
+                        expected_gen: batch_gen,
+                    };
+                    if !guard.is_current() {
+                        return;
+                    }
+                    match read_full_view_merged(&core, view_name, None) {
+                        Ok(merged) => {
+                            if !guard.is_current() {
+                                return;
+                            }
+                            crate::backend::apply_merged_view_cached_guarded(
+                                &app,
+                                view_name,
+                                None,
+                                None,
+                                &merged,
+                                &view_cache,
+                                Some(guard),
+                            );
+                        }
+                        Err(_) => {
+                            if guard.is_current() {
+                                drop(worker_tx.send(BackendCommand::RefreshView {
+                                    view_name: view_name.to_owned(),
+                                    attempt: 0,
+                                }));
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn new_inner(
+        idle_exit: std::time::Duration,
+        fallback_tx: Option<mpsc::Sender<BackendCommand>>,
+        runner: impl Fn(Arc<Core>, Vec<&'static str>) + Send + Sync + 'static,
+    ) -> Self {
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Self::new_with_generation(idle_exit, fallback_tx, generation, move |core, batch, _| {
+            runner(core, batch)
+        })
+    }
+
+    fn new_with_generation(
+        idle_exit: std::time::Duration,
+        fallback_tx: Option<mpsc::Sender<BackendCommand>>,
+        generation: Arc<std::sync::atomic::AtomicU64>,
+        runner: impl Fn(Arc<Core>, Vec<&'static str>, u64) + Send + Sync + 'static,
+    ) -> Self {
+        let active_views: BTreeSet<&'static str> = SHELL_LIVE_VIEW_NAMES.iter().copied().collect();
+        let initial_queue = ViewRefreshQueue {
+            generation: Arc::clone(&generation),
+            ..ViewRefreshQueue::default()
+        };
+        Self {
+            active_views: Mutex::new(active_views),
+            generation,
+            sub_backoff: Mutex::new(SubBackoff::default()),
+            worker: IdleWorker::new(
+                initial_queue,
+                IdleWorkerConfig {
+                    name: "somewhere-view-refresh",
+                    idle_exit,
+                    take_next: take_next_view_batch,
+                    on_close: clear_view_refresh_queue,
+                    on_abort: clear_view_refresh_queue,
+                },
+                move |(core, batch, batch_gen), _| runner(core, batch, batch_gen),
+            ),
+            fallback_tx,
         }
-        let listener = Arc::new(ViewListener {
-            view_name: view_name.into(),
-            core: core.clone(),
-            app: app.clone(),
-            worker_tx: worker_tx.clone(),
-            view_cache: Arc::clone(view_cache),
-            refresh_state: Mutex::new(crate::backend::listeners::RefreshState::default()),
-        });
-        view_subs.push((view_name, core.subscribe(view_name.into(), None, listener)));
+    }
+
+    pub(crate) fn guard(&self, view_cache: &ViewSnapshotCache) -> ApplyGuard {
+        ApplyGuard {
+            expected_epoch: view_cache.current_epoch(),
+            generation: Arc::clone(&self.generation),
+            expected_gen: self.generation.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn bump_generation(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn active_views(&self) -> Vec<&'static str> {
+        self.active_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn is_active(&self, view_name: &str) -> bool {
+        self.active_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(view_name)
+    }
+
+    pub(crate) fn enqueue_views(&self, core: &Arc<Core>, views: Vec<&'static str>) {
+        if views.is_empty() {
+            return;
+        }
+        let views_for_fallback = views.clone();
+        if let Err(err) = self.worker.enqueue_with(
+            |q| {
+                let prev_core = q.core.replace(Arc::clone(core));
+                let mut added = Vec::new();
+                for view in views {
+                    if q.pending.insert(view) {
+                        added.push(view);
+                    }
+                }
+                (prev_core, added)
+            },
+            |q, (prev_core, added)| {
+                q.core = prev_core;
+                for view in added {
+                    q.pending.remove(view);
+                }
+            },
+        ) {
+            eprintln!("Cannot start view refresh worker: {err}");
+            if let Some(tx) = &self.fallback_tx {
+                for view_name in views_for_fallback {
+                    drop(tx.send(BackendCommand::RefreshView {
+                        view_name: view_name.to_owned(),
+                        attempt: 0,
+                    }));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn enqueue_active(&self, core: &Arc<Core>) {
+        let views: Vec<&'static str> = self
+            .active_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        self.enqueue_views(core, views);
+    }
+
+    pub(crate) fn enqueue_other_active(&self, core: &Arc<Core>, skip: &str) {
+        let views: Vec<&'static str> = self
+            .active_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .filter(|&name| name != skip)
+            .collect();
+        self.enqueue_views(core, views);
+    }
+
+    /// Extends the active view set with `view_names`. When `refresh_core` is provided,
+    /// immediately enqueues ONLY the newly added views so opening a tab hydrates right away.
+    pub(crate) fn activate_views(
+        &self,
+        view_names: &[&'static str],
+        refresh_core: Option<&Arc<Core>>,
+    ) -> Vec<&'static str> {
+        let added: Vec<&'static str> = {
+            let mut active = self
+                .active_views
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            view_names
+                .iter()
+                .copied()
+                .filter(|&name| active.insert(name))
+                .collect()
+        };
+        if !added.is_empty()
+            && let Some(core) = refresh_core
+        {
+            self.enqueue_views(core, added.clone());
+        }
+        added
+    }
+
+    pub(crate) fn clear_pending(&self) {
+        self.worker.with_queue(clear_view_refresh_queue);
+    }
+
+    pub(crate) fn record_sub_connected(&self) {
+        let mut backoff = self
+            .sub_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        backoff.streak = 0;
+        backoff.retry_after = None;
+    }
+
+    pub(crate) fn record_sub_failed(&self, now: std::time::Instant) {
+        let mut backoff = self
+            .sub_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = usize::from(backoff.streak).min(SUB_BACKOFF_SECS.len() - 1);
+        backoff.streak = backoff.streak.saturating_add(1);
+        backoff.retry_after = Some(now + std::time::Duration::from_secs(SUB_BACKOFF_SECS[idx]));
+    }
+
+    pub(crate) fn reset_sub_backoff(&self) {
+        self.record_sub_connected();
+    }
+
+    pub(crate) fn can_attach_sub(&self, now: std::time::Instant) -> bool {
+        let backoff = self
+            .sub_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        backoff.retry_after.is_none_or(|deadline| now >= deadline)
+    }
+
+    pub(crate) fn sub_retry_deadline(&self) -> Option<std::time::Instant> {
+        self.sub_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retry_after
+    }
+
+    #[cfg(test)]
+    fn wait_until_idle(&self, timeout: std::time::Duration) -> bool {
+        self.worker.wait_until_idle(timeout)
+    }
+
+    #[cfg(test)]
+    fn active_len(&self) -> usize {
+        self.active_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 }
 
-/// Reads each view in `STARTUP_SNAPSHOT_VIEW_NAMES` once unless it already has a live
-/// subscription (which delivers its own initial snapshot).
+/// Ensures the single multiplexed `/v1/events` SSE subscription is active.
+///
+/// `swd` `/v1/events` subscribes with `Subject::All` — `?view=` is only echoed in `resnapshot`,
+/// so one `"machines"` stream delivers every journal frame without spawning 8-15 duplicate
+/// `forge-stream` threads.
+pub(crate) fn attach_view_sub(
+    core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    worker_tx: &mpsc::Sender<BackendCommand>,
+    view_sub: &mut Option<Arc<Subscription>>,
+    view_cache: &Arc<ViewSnapshotCache>,
+    controller: &Arc<ViewRefreshController>,
+) {
+    if view_sub.as_ref().is_some_and(|sub| sub.is_active()) {
+        return;
+    }
+    if !controller.can_attach_sub(super::worker::now_monotonic()) {
+        return;
+    }
+    let listener = Arc::new(MultiplexedViewListener {
+        core: Arc::clone(core),
+        app: app.clone(),
+        worker_tx: worker_tx.clone(),
+        view_cache: Arc::clone(view_cache),
+        controller: Arc::clone(controller),
+    });
+    *view_sub = Some(core.subscribe("machines".into(), None, listener));
+    trigger_auxiliary_observes(core);
+}
+
+fn inactive_startup_snapshot_views(controller: &ViewRefreshController) -> Vec<&'static str> {
+    STARTUP_SNAPSHOT_VIEW_NAMES
+        .iter()
+        .copied()
+        .filter(|&name| !controller.is_active(name))
+        .collect()
+}
+
+/// Reads each view in `STARTUP_SNAPSHOT_VIEW_NAMES` once unless it is already active in the
+/// multiplexed stream controller.
 pub(crate) fn refresh_startup_snapshot_views(
     core: &Core,
     app: &AppHandle<AppState>,
-    view_subs: &[(&'static str, Arc<Subscription>)],
+    controller: &ViewRefreshController,
     view_cache: &Arc<ViewSnapshotCache>,
 ) {
-    for &view_name in &STARTUP_SNAPSHOT_VIEW_NAMES {
-        if view_subs
-            .iter()
-            .any(|(name, sub)| *name == view_name && sub.is_active())
-        {
-            continue;
-        }
+    for view_name in inactive_startup_snapshot_views(controller) {
+        let expected_epoch = view_cache.current_epoch();
         match read_full_view_merged(core, view_name, None) {
-            Ok(merged) => crate::backend::apply_merged_view_cached(
-                app, view_name, None, None, &merged, view_cache,
+            Ok(merged) => crate::backend::apply_merged_view_cached_at_epoch(
+                app,
+                view_name,
+                None,
+                None,
+                &merged,
+                view_cache,
+                expected_epoch,
             ),
             Err(err) => {
                 // Older daemons may not serve newer Views such as `updates`; log instead of
@@ -1586,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_section_subscription_adds_only_missing_views() {
+    fn multiplexed_subscription_uses_single_stream_and_activates_only_new_views() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = make_core_config(
             dir.path().join("missing.sock").display().to_string(),
@@ -1601,52 +2014,416 @@ mod tests {
         ));
         let (worker_tx, _worker_rx) = mpsc::channel();
         let view_cache = Arc::new(ViewSnapshotCache::default());
-        let mut view_subs = Vec::new();
-        let empty = BTreeSet::new();
+        let seen_batches = Arc::new(Mutex::new(Vec::<Vec<&'static str>>::new()));
+        let seen_run = Arc::clone(&seen_batches);
+        let controller = Arc::new(ViewRefreshController::new_inner(
+            std::time::Duration::from_millis(25),
+            None,
+            move |_core, batch| {
+                seen_run.lock().expect("lock").push(batch);
+            },
+        ));
+        let mut view_sub = None;
 
-        attach_view_subs(
+        attach_view_sub(
             &core,
             &app.handle(),
             &worker_tx,
-            &mut view_subs,
+            &mut view_sub,
             &view_cache,
-            &empty,
+            &controller,
         );
-        assert_eq!(view_subs.len(), SHELL_LIVE_VIEW_NAMES.len());
+        assert!(view_sub.is_some());
+        assert_eq!(controller.active_len(), SHELL_LIVE_VIEW_NAMES.len());
+        let first_ptr = view_sub.as_ref().map(Arc::as_ptr).expect("sub ptr");
 
-        // Switching to Secrets lazily adds only secrets_providers + secrets_bindings.
+        // Re-attaching while active keeps the exact same single subscription.
+        attach_view_sub(
+            &core,
+            &app.handle(),
+            &worker_tx,
+            &mut view_sub,
+            &view_cache,
+            &controller,
+        );
+        assert_eq!(view_sub.as_ref().map(Arc::as_ptr), Some(first_ptr));
+
+        // Switching to Secrets activates and refreshes only secrets_providers + secrets_bindings.
         let secrets_views = section_live_views(crate::nav::Section::Secrets);
-        attach_named_view_subs(
-            &core,
-            &app.handle(),
-            &worker_tx,
-            &mut view_subs,
-            &view_cache,
-            secrets_views,
-        );
+        let added = controller.activate_views(secrets_views, Some(&core));
+        assert_eq!(added, vec!["secrets_providers", "secrets_bindings"]);
+        assert!(controller.wait_until_idle(std::time::Duration::from_secs(2)));
         assert_eq!(
-            view_subs.len(),
-            SHELL_LIVE_VIEW_NAMES.len() + secrets_views.len()
+            *seen_batches.lock().expect("lock"),
+            vec![vec!["secrets_bindings", "secrets_providers"]]
         );
-        assert!(view_subs.iter().any(|(n, _)| *n == "secrets_providers"));
-        assert!(view_subs.iter().any(|(n, _)| *n == "secrets_bindings"));
+        assert!(controller.is_active("secrets_providers"));
+        assert!(controller.is_active("secrets_bindings"));
 
-        // Re-activating Secrets does not duplicate subscriptions.
-        attach_named_view_subs(
-            &core,
-            &app.handle(),
-            &worker_tx,
-            &mut view_subs,
-            &view_cache,
-            secrets_views,
+        // Re-activating Secrets neither duplicates active entries nor triggers a redundant read.
+        seen_batches.lock().expect("lock").clear();
+        assert!(
+            controller
+                .activate_views(secrets_views, Some(&core))
+                .is_empty()
         );
+        assert!(seen_batches.lock().expect("lock").is_empty());
+
+        // Startup snapshot helper skips now-active views while keeping unactivated ones.
+        let remaining = inactive_startup_snapshot_views(&controller);
+        assert!(!remaining.contains(&"secrets_providers"));
+        assert!(!remaining.contains(&"secrets_bindings"));
+        assert!(remaining.contains(&"daemon"));
+        assert!(remaining.contains(&"updates"));
+
+        // Disconnected activation records views without triggering an immediate read.
+        let updates_views = section_live_views(crate::nav::Section::Updates);
         assert_eq!(
-            view_subs.len(),
-            SHELL_LIVE_VIEW_NAMES.len() + secrets_views.len()
+            controller.activate_views(updates_views, None),
+            vec!["updates"]
         );
+        assert!(controller.is_active("updates"));
+        assert!(seen_batches.lock().expect("lock").is_empty());
 
-        for (_, sub) in view_subs.drain(..) {
+        if let Some(sub) = view_sub.take() {
             sub.cancel();
         }
+    }
+
+    #[test]
+    fn view_refresh_controller_coalesces_bursts_and_fans_out_other_active_views() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = make_core_config(
+            dir.path().join("missing.sock").display().to_string(),
+            &dir.path().join("store.sqlite"),
+        );
+        let core = Arc::new(Core::new(cfg).expect("open core"));
+        let batches = Arc::new(Mutex::new(Vec::<Vec<&'static str>>::new()));
+        let batches_run = Arc::clone(&batches);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let controller = ViewRefreshController::new_inner(
+            std::time::Duration::from_millis(25),
+            None,
+            move |_core, batch| {
+                if first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    entered_tx.send(()).expect("entered");
+                    release_rx
+                        .lock()
+                        .expect("lock")
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .expect("release");
+                }
+                batches_run.lock().expect("lock").push(batch);
+            },
+        );
+
+        // First call blocks the worker; burst of 5 calls coalesces into ONE trailing batch.
+        controller.enqueue_active(&core);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("started");
+        for _ in 0..5 {
+            controller.enqueue_active(&core);
+        }
+        release_tx.send(()).expect("release");
+        assert!(controller.wait_until_idle(std::time::Duration::from_secs(2)));
+        let recorded = batches.lock().expect("lock").clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "burst must coalesce into one trailing pass"
+        );
+        assert_eq!(recorded[0].len(), SHELL_LIVE_VIEW_NAMES.len());
+        assert_eq!(recorded[1].len(), SHELL_LIVE_VIEW_NAMES.len());
+
+        // enqueue_other_active("machines") excludes "machines" and keeps all other active views.
+        batches.lock().expect("lock").clear();
+        controller.enqueue_other_active(&core, "machines");
+        assert!(controller.wait_until_idle(std::time::Duration::from_secs(2)));
+        let after_snap = batches.lock().expect("lock");
+        assert_eq!(after_snap.len(), 1);
+        assert!(!after_snap[0].contains(&"machines"));
+        assert_eq!(after_snap[0].len(), SHELL_LIVE_VIEW_NAMES.len() - 1);
+    }
+
+    #[test]
+    fn view_refresh_controller_reports_refresh_view_on_failed_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = make_core_config(
+            dir.path().join("missing.sock").display().to_string(),
+            &dir.path().join("store.sqlite"),
+        );
+        let core = Arc::new(Core::new(cfg).expect("open core"));
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-refresh-err",
+            (640.0, 480.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let view_cache = Arc::new(ViewSnapshotCache::default());
+        let controller = ViewRefreshController::new(app.handle(), worker_tx, view_cache);
+
+        controller.enqueue_views(&core, vec!["providers", "vpn"]);
+        let mut retries = Vec::new();
+        for _ in 0..2 {
+            match worker_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(BackendCommand::RefreshView { view_name, attempt }) => {
+                    assert_eq!(attempt, 0);
+                    retries.push(view_name);
+                }
+                other => panic!("expected RefreshView retry command, got {other:?}"),
+            }
+        }
+        retries.sort();
+        assert_eq!(retries, vec!["providers".to_owned(), "vpn".to_owned()]);
+    }
+
+    #[test]
+    fn live_cursor_orders_scoped_authority_epoch_seq_and_accepts_cross_epoch() {
+        let cache = ViewSnapshotCache::default();
+        let make_merged = |cursor: &str, body: &str| {
+            MergedViewPage::from_single(ViewPage {
+                name: "machines".into(),
+                body: body.into(),
+                cursor: Some(cursor.into()),
+                fold: None,
+                continuation: None,
+                cached: false,
+                age_ms: 0,
+            })
+        };
+
+        // Commit authority:epoch:seq = dmn:1:10.
+        let m10 = make_merged("dmn:1:10", r#"{"rows":[{"id":"a"}]}"#);
+        let c10 = cache
+            .claim("machines", None, None, &m10.meta, m10.body_hash)
+            .expect("initial scoped cursor accepted");
+        assert!(cache.try_commit(&c10));
+
+        // Strictly older seq within same authority + epoch MUST be rejected.
+        let m9 = make_merged("dmn:1:9", r#"{"rows":[{"id":"stale"}]}"#);
+        assert!(
+            cache
+                .claim("machines", None, None, &m9.meta, m9.body_hash)
+                .is_none(),
+            "older seq within same authority:epoch must be rejected"
+        );
+
+        // Newer seq within same authority + epoch MUST be accepted.
+        let m12 = make_merged("dmn:1:12", r#"{"rows":[{"id":"b"}]}"#);
+        let c12 = cache
+            .claim("machines", None, None, &m12.meta, m12.body_hash)
+            .expect("newer seq within same authority:epoch accepted");
+        assert!(cache.try_commit(&c12));
+
+        // Cross-epoch cursor with lower seq (dmn:2:1 after dmn:1:12) MUST be accepted.
+        let m_epoch2 = make_merged("dmn:2:1", r#"{"rows":[{"id":"epoch2"}]}"#);
+        let c_epoch2 = cache
+            .claim("machines", None, None, &m_epoch2.meta, m_epoch2.body_hash)
+            .expect("cross-epoch cursor with reset seq must be accepted");
+        assert!(cache.try_commit(&c_epoch2));
+
+        // Different authority with lower seq MUST be accepted.
+        let m_other_auth = make_merged("other:1:1", r#"{"rows":[{"id":"other"}]}"#);
+        let c_other_auth = cache
+            .claim(
+                "machines",
+                None,
+                None,
+                &m_other_auth.meta,
+                m_other_auth.body_hash,
+            )
+            .expect("different authority cursor must be accepted");
+        assert!(cache.try_commit(&c_other_auth));
+
+        // Plain u64 monotonic ordering still works.
+        let plain_cache = ViewSnapshotCache::default();
+        let p20 = make_merged("20", r#"{"rows":[{"id":"p20"}]}"#);
+        let cp20 = plain_cache
+            .claim("machines", None, None, &p20.meta, p20.body_hash)
+            .expect("plain cursor accepted");
+        assert!(plain_cache.try_commit(&cp20));
+        let p19 = make_merged("19", r#"{"rows":[{"id":"p19"}]}"#);
+        assert!(
+            plain_cache
+                .claim("machines", None, None, &p19.meta, p19.body_hash)
+                .is_none(),
+            "older plain u64 cursor must be rejected"
+        );
+    }
+
+    #[test]
+    fn stale_in_flight_batch_is_fenced_across_clear_pending_and_generation_bump() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = make_core_config(
+            dir.path().join("missing.sock").display().to_string(),
+            &dir.path().join("store.sqlite"),
+        );
+        let core = Arc::new(Core::new(cfg).expect("open core"));
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-stale-batch",
+            (640.0, 480.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let view_cache = Arc::new(ViewSnapshotCache::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gen_cb = Arc::clone(&generation);
+        let reads = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let reads_cb = Arc::clone(&reads);
+        let applied = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let applied_cb = Arc::clone(&applied);
+        let first_batch = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let controller = Arc::new(ViewRefreshController::new_with_generation(
+            std::time::Duration::from_millis(25),
+            None,
+            generation,
+            move |_core, batch, batch_gen| {
+                let is_first = first_batch.swap(false, std::sync::atomic::Ordering::AcqRel);
+                for view_name in batch {
+                    if gen_cb.load(std::sync::atomic::Ordering::Acquire) != batch_gen {
+                        return;
+                    }
+                    reads_cb.lock().expect("lock").push(view_name);
+                    if is_first && view_name == "contexts" {
+                        entered_tx.send(()).expect("entered");
+                        release_rx
+                            .lock()
+                            .expect("lock")
+                            .recv_timeout(std::time::Duration::from_secs(2))
+                            .expect("release");
+                    }
+                    if gen_cb.load(std::sync::atomic::Ordering::Acquire) != batch_gen {
+                        return;
+                    }
+                    applied_cb.lock().expect("lock").push(view_name);
+                }
+            },
+        ));
+
+        controller.enqueue_views(&core, vec!["contexts", "decisions"]);
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("first view entered");
+
+        // Simulate RepairDaemon clearing pending queue and bumping cache epoch mid-batch.
+        controller.clear_pending();
+        let pre_clear_guard = ApplyGuard {
+            expected_epoch: view_cache.current_epoch(),
+            generation: Arc::clone(&controller.generation),
+            expected_gen: 0,
+        };
+        view_cache.clear();
+        release_tx.send(()).expect("release");
+        assert!(controller.wait_until_idle(std::time::Duration::from_secs(2)));
+        assert_eq!(
+            *reads.lock().expect("lock"),
+            vec!["contexts"],
+            "subsequent views in stale batch must not even be read after clear_pending"
+        );
+        assert!(
+            applied.lock().expect("lock").is_empty(),
+            "in-flight view from stale batch must not apply after clear_pending"
+        );
+
+        // Also verify commit-time fencing in app.update_if for a read that already passed pre-check.
+        let mut rt = app.headless_runtime((640.0, 480.0), rune::Env::new(true, 1.0));
+        let guard_before_bump = controller.guard(&view_cache);
+        let merged = MergedViewPage::from_single(ViewPage {
+            name: "machines".into(),
+            body:
+                r#"{"rows":[{"key":"boat/box","current":{"machine":"boat/box","state":"ready"}}]}"#
+                    .into(),
+            cursor: Some("dmn:1:50".into()),
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        });
+        // Bump generation (simulating on_snapshot) BEFORE applying stale merged page.
+        controller.bump_generation();
+        crate::backend::apply_merged_view_cached_guarded(
+            &handle,
+            "machines",
+            None,
+            None,
+            &merged,
+            &view_cache,
+            Some(guard_before_bump),
+        );
+        assert!(!pre_clear_guard.is_current());
+        rt.frame(0.0);
+        assert!(
+            rt.state.machines.is_empty(),
+            "stale snapshot must not commit after generation bump"
+        );
+
+        // Fresh guard commits normally.
+        let fresh_guard = controller.guard(&view_cache);
+        crate::backend::apply_merged_view_cached_guarded(
+            &handle,
+            "machines",
+            None,
+            None,
+            &merged,
+            &view_cache,
+            Some(fresh_guard),
+        );
+        rt.frame(0.0);
+        assert!(
+            !rt.state.machines.is_empty(),
+            "fresh snapshot with current guard must commit"
+        );
+    }
+
+    #[test]
+    fn sub_backoff_rate_limits_reattach_and_resets_on_connect_or_repair() {
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-sub-backoff",
+            (640.0, 480.0),
+            AppState::scene_overview,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let mut rt = app.headless_runtime((640.0, 480.0), rune::Env::new(true, 1.0));
+        let (tx, _rx) = mpsc::channel();
+        let view_cache = Arc::new(ViewSnapshotCache::default());
+        let controller = ViewRefreshController::new(handle, tx, Arc::clone(&view_cache));
+        let t0 = crate::backend::worker::now_monotonic();
+
+        assert!(controller.can_attach_sub(t0));
+        controller.record_sub_failed(t0);
+        assert!(!controller.can_attach_sub(t0));
+        assert!(!controller.can_attach_sub(t0 + std::time::Duration::from_millis(500)));
+        assert!(controller.can_attach_sub(t0 + std::time::Duration::from_secs(1)));
+
+        // Exponential backoff increases to 2s, 4s, ..., capped at 30s.
+        controller.record_sub_failed(t0);
+        assert!(!controller.can_attach_sub(t0 + std::time::Duration::from_secs(1)));
+        assert!(controller.can_attach_sub(t0 + std::time::Duration::from_secs(2)));
+
+        // Connected or RepairDaemon resets the backoff immediately.
+        controller.record_sub_connected();
+        assert!(controller.can_attach_sub(t0));
+
+        // Shared snapshot_guard on ViewSnapshotCache is fenced by controller.bump_generation().
+        let probe_guard = view_cache.snapshot_guard();
+        assert!(probe_guard.is_current());
+        controller.bump_generation();
+        assert!(
+            !probe_guard.is_current(),
+            "probe snapshot_guard must observe controller generation bumps from resnapshot/repair"
+        );
+        rt.frame(0.0);
     }
 }

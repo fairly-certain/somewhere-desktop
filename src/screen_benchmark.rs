@@ -35,17 +35,64 @@ fn emit(value: Value) -> bool {
         .is_ok()
 }
 
+fn parse_screen_benchmark_mode(args: &[String]) -> Result<Option<&'static str>, String> {
+    if !args
+        .iter()
+        .any(|arg| arg == "--screen-benchmark" || arg.starts_with("--screen-benchmark="))
+    {
+        return Ok(None);
+    }
+    let usage = "Expected --screen-benchmark normal|focus|rejoin [--rune-trace-out PATH]";
+    let mut mode: Option<&'static str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--screen-benchmark" => {
+                if mode.is_some() {
+                    return Err(usage.to_owned());
+                }
+                let value = args.get(i + 1).ok_or_else(|| usage.to_owned())?;
+                mode = Some(match value.as_str() {
+                    "normal" => "normal",
+                    "focus" => "focus",
+                    "rejoin" => "rejoin",
+                    _ => return Err(usage.to_owned()),
+                });
+                i += 2;
+            }
+            "--rune-trace-out" => {
+                let value = args
+                    .get(i + 1)
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| "--rune-trace-out requires a path value".to_owned())?;
+                let _ = value;
+                i += 2;
+            }
+            arg if arg.starts_with("--rune-trace-out=") => {
+                let value = arg.strip_prefix("--rune-trace-out=").unwrap_or("");
+                if value.is_empty() {
+                    return Err("--rune-trace-out requires a path value".to_owned());
+                }
+                i += 1;
+            }
+            _ => return Err(usage.to_owned()),
+        }
+    }
+    Ok(mode)
+}
+
 pub(crate) fn launch(app: AppHandle<AppState>) {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("--screen-benchmark") {
-        return;
-    }
-    if args.len() != 2 || !matches!(args[1].as_str(), "normal" | "focus" | "rejoin") {
-        eprintln!("Expected --screen-benchmark normal|focus|rejoin");
-        std::process::exit(2);
-    }
+    let mode = match parse_screen_benchmark_mode(&args) {
+        Ok(Some(mode)) => mode,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
     std::thread::spawn(move || {
-        if let Err(reason) = run(&app, &args[1]) {
+        if let Err(reason) = run(&app, mode) {
             emit(json!({"error":reason}));
         }
         app.quit();
@@ -318,5 +365,90 @@ mod tests {
             Some(&("cancelled", Some(false)))
         );
         assert_eq!(owner.cleanup_state().stop, StopConfirmation::Confirmed);
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_screen_benchmark_mode_allows_rune_trace_out_in_any_order() {
+        assert_eq!(parse_screen_benchmark_mode(&[]).unwrap(), None);
+        assert_eq!(
+            parse_screen_benchmark_mode(&s(&["--rune-trace-out", "/tmp/live.json"])).unwrap(),
+            None
+        );
+        for mode in ["normal", "focus", "rejoin"] {
+            assert_eq!(
+                parse_screen_benchmark_mode(&s(&["--screen-benchmark", mode])).unwrap(),
+                Some(mode)
+            );
+            assert_eq!(
+                parse_screen_benchmark_mode(&s(&[
+                    "--screen-benchmark",
+                    mode,
+                    "--rune-trace-out",
+                    "/tmp/a.json",
+                ]))
+                .unwrap(),
+                Some(mode)
+            );
+            assert_eq!(
+                parse_screen_benchmark_mode(&s(&[
+                    "--rune-trace-out",
+                    "/tmp/a.json",
+                    "--screen-benchmark",
+                    mode,
+                ]))
+                .unwrap(),
+                Some(mode)
+            );
+            assert_eq!(
+                parse_screen_benchmark_mode(&s(&[
+                    "--screen-benchmark",
+                    mode,
+                    "--rune-trace-out=/tmp/a.json",
+                ]))
+                .unwrap(),
+                Some(mode)
+            );
+            assert_eq!(
+                parse_screen_benchmark_mode(&s(&[
+                    "--rune-trace-out=/tmp/a.json",
+                    "--screen-benchmark",
+                    mode,
+                ]))
+                .unwrap(),
+                Some(mode)
+            );
+        }
+
+        // Invalid flags, missing values, duplicates, and extra positional args stay rejected.
+        for bad in [
+            s(&["--screen-benchmark"]),
+            s(&["--screen-benchmark", "other"]),
+            s(&["--screen-benchmark=normal"]),
+            s(&["--screen-benchmark", "normal", "extra"]),
+            s(&["--screen-benchmark", "normal", "--unknown"]),
+            s(&["--screen-benchmark", "normal", "--rune-trace-out"]),
+            s(&["--screen-benchmark", "normal", "--rune-trace-out="]),
+            s(&[
+                "--screen-benchmark",
+                "normal",
+                "--rune-trace-out",
+                "--other",
+            ]),
+            s(&[
+                "--screen-benchmark",
+                "normal",
+                "--screen-benchmark",
+                "focus",
+            ]),
+        ] {
+            assert!(
+                parse_screen_benchmark_mode(&bad).is_err(),
+                "expected error for args {bad:?}"
+            );
+        }
     }
 }

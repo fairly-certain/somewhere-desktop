@@ -5,8 +5,8 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use plugged_in_desktop_io_fabric::{
@@ -14,6 +14,7 @@ use plugged_in_desktop_io_fabric::{
 };
 use rune::AppHandle;
 
+use crate::backend::idle_worker::{IdleWorker, IdleWorkerConfig, WorkerHandle};
 use crate::state::AppState;
 
 const IDLE_EXIT: Duration = Duration::from_secs(15);
@@ -32,241 +33,24 @@ enum IoFabricRunner {
     },
 }
 
+const ABORT_ACTION: u8 = 1;
+const ABORT_FOCUS: u8 = 2;
+
 #[derive(Default)]
-struct IoFabricState {
+struct IoFabricQueue {
     queue: VecDeque<IoFabricTask>,
     pending_poll: bool,
-    running: bool,
-    closed: bool,
-    handle: Option<JoinHandle<()>>,
-    #[cfg(test)]
-    spawn_count: u64,
+    in_flight_action: bool,
+    in_flight_focus: bool,
+    abort_bits: Arc<AtomicU8>,
 }
 
-struct IoFabricShared {
-    state: Mutex<IoFabricState>,
-    wake: Condvar,
-    idle_exit: Duration,
-    runner: IoFabricRunner,
-}
-
-/// Owned background worker polling and dispatching commands to the local `io-fabric` daemon.
-pub(super) struct IoFabricWorker {
-    shared: Arc<IoFabricShared>,
-}
-
-impl fmt::Debug for IoFabricWorker {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IoFabricWorker").finish_non_exhaustive()
+fn take_next_task(state: &mut IoFabricQueue, closed: bool) -> Option<IoFabricTask> {
+    // Drain any accepted actions before exiting on shutdown; drop polls once closed.
+    while closed && matches!(state.queue.front(), Some(IoFabricTask::Poll)) {
+        drop(state.queue.pop_front());
+        state.pending_poll = false;
     }
-}
-
-impl Drop for IoFabricWorker {
-    fn drop(&mut self) {
-        let handle = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.closed = true;
-            // Preserve already-accepted actions in FIFO order on shutdown while dropping
-            // pending status polls and keeping Drop non-blocking.
-            state.queue.retain(|t| matches!(t, IoFabricTask::Action(_)));
-            state.pending_poll = false;
-            self.shared.wake.notify_all();
-            state.handle.take()
-        };
-        if let Some(handle) = handle
-            && handle.is_finished()
-        {
-            drop(handle.join());
-        }
-    }
-}
-
-impl IoFabricWorker {
-    #[must_use]
-    pub(super) fn start(app: AppHandle<AppState>) -> Self {
-        Self::start_inner(IDLE_EXIT, IoFabricRunner::Live(app))
-    }
-
-    fn start_inner(idle_exit: Duration, runner: IoFabricRunner) -> Self {
-        Self {
-            shared: Arc::new(IoFabricShared {
-                state: Mutex::new(IoFabricState::default()),
-                wake: Condvar::new(),
-                idle_exit,
-                runner,
-            }),
-        }
-    }
-
-    fn ensure_worker_locked(
-        shared: &Arc<IoFabricShared>,
-        state: &mut IoFabricState,
-    ) -> Result<Option<JoinHandle<()>>, std::io::Error> {
-        if state.running {
-            shared.wake.notify_one();
-            return Ok(None);
-        }
-        state.running = true;
-        let prev = state.handle.take();
-        let worker_shared = Arc::clone(shared);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "home(spawn): IoFabricWorker owns its local io-fabric.sock polling thread and stops it on Drop"
-        )]
-        let spawned = std::thread::Builder::new()
-            .name("io-fabric-worker".into())
-            .spawn(move || run_loop(worker_shared));
-        match spawned {
-            Ok(handle) => {
-                state.handle = Some(handle);
-                #[cfg(test)]
-                {
-                    state.spawn_count += 1;
-                }
-                Ok(prev)
-            }
-            Err(err) => {
-                state.running = false;
-                state.handle = prev;
-                Err(err)
-            }
-        }
-    }
-
-    /// Enqueues a coalesced status poll; no-ops if a poll is already queued or running.
-    pub(super) fn enqueue_poll(&self) {
-        let prev = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.closed {
-                return;
-            }
-            let added_poll = if !state.pending_poll {
-                state.pending_poll = true;
-                state.queue.push_back(IoFabricTask::Poll);
-                true
-            } else {
-                false
-            };
-            match Self::ensure_worker_locked(&self.shared, &mut state) {
-                Ok(prev) => prev,
-                Err(_) => {
-                    if added_poll {
-                        if let Some(pos) = state
-                            .queue
-                            .iter()
-                            .rposition(|t| matches!(t, IoFabricTask::Poll))
-                        {
-                            state.queue.remove(pos);
-                        }
-                        state.pending_poll = false;
-                    }
-                    None
-                }
-            }
-        };
-        if let Some(prev) = prev
-            && prev.is_finished()
-        {
-            drop(prev.join());
-        }
-    }
-
-    /// Enqueues an explicit user action against the local `io-fabric` daemon.
-    pub(super) fn enqueue_action(&self, action: IoFabricAction) {
-        let was_focus = matches!(action, IoFabricAction::FocusPeer(_));
-        let outcome = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.closed {
-                return;
-            }
-            state.queue.push_back(IoFabricTask::Action(action));
-            match Self::ensure_worker_locked(&self.shared, &mut state) {
-                Ok(prev) => Ok(prev),
-                Err(err) => {
-                    // Roll back the unstarted action so it cannot strand the UI busy or replay
-                    // later behind an unrelated poll.
-                    drop(state.queue.pop_back());
-                    Err(err)
-                }
-            }
-        };
-        match outcome {
-            Ok(Some(prev)) if prev.is_finished() => {
-                drop(prev.join());
-            }
-            Ok(_) => {}
-            Err(err) => match &self.shared.runner {
-                IoFabricRunner::Live(app) => {
-                    let msg = format!("Cannot start io-fabric worker: {err}");
-                    app.update_if(move |s, _tx| {
-                        let routing = &mut s.devices.io_routing;
-                        routing.panel.busy = false;
-                        if was_focus {
-                            routing.clear_kvm_focus();
-                        }
-                        routing.panel.error = Some(msg);
-                        true
-                    });
-                }
-                #[cfg(test)]
-                IoFabricRunner::Test { .. } => {}
-            },
-        }
-    }
-
-    #[cfg(test)]
-    fn is_running(&self) -> bool {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .running
-    }
-
-    #[cfg(test)]
-    fn spawn_count(&self) -> u64 {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .spawn_count
-    }
-
-    #[cfg(test)]
-    fn wait_until_idle(&self, timeout: Duration) -> bool {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while state.running {
-            let (next, wait) = self
-                .shared
-                .wake
-                .wait_timeout(state, timeout)
-                .unwrap_or_else(PoisonError::into_inner);
-            state = next;
-            if wait.timed_out() {
-                break;
-            }
-        }
-        !state.running
-    }
-}
-
-fn pop_next_task(state: &mut IoFabricState) -> Option<IoFabricTask> {
     let mut task = state.queue.pop_front()?;
     // Coalesce consecutive queued FocusPeer actions to the latest target (bounded and stopping at
     // the first non-focus task so ordering with Poll / ConnectTrusted / DisconnectPeer is preserved).
@@ -286,182 +70,287 @@ fn pop_next_task(state: &mut IoFabricState) -> Option<IoFabricTask> {
             }
         }
     }
+    match &task {
+        IoFabricTask::Poll => {
+            state.in_flight_action = false;
+            state.in_flight_focus = false;
+        }
+        IoFabricTask::Action(act) => {
+            state.in_flight_action = true;
+            state.in_flight_focus = matches!(act, IoFabricAction::FocusPeer(_));
+        }
+    }
     Some(task)
 }
 
-struct RunningGuard {
-    shared: Arc<IoFabricShared>,
-    active: bool,
+fn close_queue(state: &mut IoFabricQueue) {
+    // Preserve already-accepted actions in FIFO order on shutdown while dropping
+    // pending status polls and keeping Drop non-blocking.
+    state.queue.retain(|t| matches!(t, IoFabricTask::Action(_)));
+    state.pending_poll = false;
 }
 
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
+fn abort_queue(state: &mut IoFabricQueue) {
+    let mut bits = 0u8;
+    if state.in_flight_action {
+        bits |= ABORT_ACTION;
+    }
+    if state.in_flight_focus {
+        bits |= ABORT_FOCUS;
+    }
+    for task in state.queue.drain(..) {
+        if let IoFabricTask::Action(act) = task {
+            bits |= ABORT_ACTION;
+            if matches!(act, IoFabricAction::FocusPeer(_)) {
+                bits |= ABORT_FOCUS;
+            }
         }
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.running = false;
-        state.pending_poll = false;
-        state.queue.clear();
-        self.shared.wake.notify_all();
+    }
+    state.pending_poll = false;
+    state.in_flight_action = false;
+    state.in_flight_focus = false;
+    if bits != 0 {
+        state.abort_bits.fetch_or(bits, Ordering::AcqRel);
     }
 }
 
-fn run_loop(shared: Arc<IoFabricShared>) {
-    let mut guard = RunningGuard {
-        shared: Arc::clone(&shared),
-        active: true,
-    };
-    let live_client = match &shared.runner {
-        IoFabricRunner::Live(_) => {
-            let client = UnixFabricClient::default_user();
-            let socket_label = default_socket_path()
-                .map_or_else(|| "io-fabric.sock".to_owned(), |p| p.display().to_string());
-            Some((client, socket_label))
-        }
-        #[cfg(test)]
-        IoFabricRunner::Test { .. } => None,
-    };
+/// Owned background worker polling and dispatching commands to the local `io-fabric` daemon.
+pub(super) struct IoFabricWorker {
+    worker: IdleWorker<IoFabricQueue, IoFabricTask>,
+    live_app: Option<AppHandle<AppState>>,
+}
 
-    loop {
-        let task = {
-            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            // Drain any accepted actions before exiting on shutdown; drop polls once closed.
-            while state.closed && matches!(state.queue.front(), Some(IoFabricTask::Poll)) {
-                drop(state.queue.pop_front());
-                state.pending_poll = false;
-            }
-            if let Some(task) = pop_next_task(&mut state) {
-                task
-            } else if state.closed {
-                state.running = false;
-                guard.active = false;
-                #[cfg(test)]
-                shared.wake.notify_all();
-                break;
-            } else {
-                let (mut state, wait) = shared
-                    .wake
-                    .wait_timeout(state, shared.idle_exit)
-                    .unwrap_or_else(PoisonError::into_inner);
-                while state.closed && matches!(state.queue.front(), Some(IoFabricTask::Poll)) {
-                    drop(state.queue.pop_front());
-                    state.pending_poll = false;
-                }
-                if let Some(task) = pop_next_task(&mut state) {
-                    task
-                } else if state.closed || wait.timed_out() {
-                    state.running = false;
-                    guard.active = false;
-                    #[cfg(test)]
-                    shared.wake.notify_all();
-                    break;
-                } else {
-                    continue;
-                }
-            }
+impl fmt::Debug for IoFabricWorker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IoFabricWorker").finish_non_exhaustive()
+    }
+}
+
+impl IoFabricWorker {
+    #[must_use]
+    pub(super) fn start(app: AppHandle<AppState>) -> Self {
+        let live_app = Some(app.clone());
+        Self::start_inner(IDLE_EXIT, IoFabricRunner::Live(app), live_app)
+    }
+
+    fn start_inner(
+        idle_exit: Duration,
+        runner: IoFabricRunner,
+        live_app: Option<AppHandle<AppState>>,
+    ) -> Self {
+        let runner = Arc::new(runner);
+        let abort_bits = Arc::new(AtomicU8::new(0));
+        let initial_queue = IoFabricQueue {
+            abort_bits: Arc::clone(&abort_bits),
+            ..IoFabricQueue::default()
         };
-
-        match task {
-            IoFabricTask::Poll => match &shared.runner {
-                IoFabricRunner::Live(app) => {
-                    let (client, socket_label) = live_client
-                        .as_ref()
-                        .expect("live client initialized for Live runner");
-                    let res = match client {
-                        Some(c) => c.status().map_err(|e| e.to_string()),
-                        None => Err("Cannot resolve user io-fabric.sock path".to_owned()),
-                    };
-                    shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pending_poll = false;
-                    let label = socket_label.clone();
-                    app.update_if(move |s, _tx| {
-                        if s.devices.scene_preview {
-                            return false;
-                        }
-                        let panel = &mut s.devices.io_routing.panel;
-                        let mut changed = false;
-                        if panel.socket_label != label {
-                            panel.socket_label = label;
-                            changed = true;
-                        }
-                        match res {
-                            Ok(status) => {
-                                if panel.status.as_ref() != Some(&status) {
-                                    panel.status = Some(status);
-                                    changed = true;
-                                }
-                                if panel.error.take().is_some() {
-                                    changed = true;
-                                }
-                            }
-                            Err(msg) => {
-                                if panel.status.take().is_some() {
-                                    changed = true;
-                                }
-                                if panel.error.as_deref() != Some(msg.as_str()) {
-                                    panel.error = Some(msg);
-                                    changed = true;
-                                }
-                            }
-                        }
-                        changed
-                    });
-                }
-                #[cfg(test)]
-                IoFabricRunner::Test { poll, .. } => {
-                    poll();
-                    shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .pending_poll = false;
-                }
+        let mut worker = IdleWorker::new(
+            initial_queue,
+            IdleWorkerConfig {
+                name: "io-fabric-worker",
+                idle_exit,
+                take_next: take_next_task,
+                on_close: close_queue,
+                on_abort: abort_queue,
             },
-            IoFabricTask::Action(action) => match &shared.runner {
-                IoFabricRunner::Live(app) => {
-                    let (client, socket_label) = live_client
-                        .as_ref()
-                        .expect("live client initialized for Live runner");
-                    let was_focus = matches!(action, IoFabricAction::FocusPeer(_));
-                    let outcome = match client {
-                        Some(c) => execute_action(c, &action),
-                        None => Err("Cannot resolve user io-fabric.sock path".to_owned()),
-                    };
-                    let label = socket_label.clone();
+            move |task, handle| run_task(&runner, task, handle),
+        );
+        if let Some(app) = live_app.clone() {
+            worker = worker.with_after_abort(move || {
+                let bits = abort_bits.swap(0, Ordering::AcqRel);
+                if bits & ABORT_ACTION != 0 {
+                    let clear_focus = bits & ABORT_FOCUS != 0;
                     app.update_if(move |s, _tx| {
                         let routing = &mut s.devices.io_routing;
                         routing.panel.busy = false;
-                        routing.panel.socket_label = label;
-                        match outcome {
-                            Ok((status, note)) => {
-                                routing.panel.status = Some(status);
-                                routing.panel.error = None;
-                                routing.panel.last_action = note;
-                            }
-                            Err(err) => {
-                                if was_focus {
-                                    routing.clear_kvm_focus();
-                                }
-                                routing.panel.error = Some(err);
-                            }
+                        if clear_focus {
+                            routing.clear_kvm_focus();
                         }
+                        routing.panel.error = Some(
+                            "I/O routing worker failed unexpectedly; please retry.".to_owned(),
+                        );
                         true
                     });
                 }
-                #[cfg(test)]
-                IoFabricRunner::Test { action: f, .. } => {
-                    f(action);
+            });
+        }
+        Self { worker, live_app }
+    }
+
+    /// Enqueues a coalesced status poll; no-ops if a poll is already queued or running.
+    pub(super) fn enqueue_poll(&self) {
+        drop(self.worker.enqueue_with(
+            |state| {
+                if !state.pending_poll {
+                    state.pending_poll = true;
+                    state.queue.push_back(IoFabricTask::Poll);
+                    true
+                } else {
+                    false
                 }
             },
+            |state, added_poll| {
+                if added_poll {
+                    if let Some(pos) = state
+                        .queue
+                        .iter()
+                        .rposition(|t| matches!(t, IoFabricTask::Poll))
+                    {
+                        state.queue.remove(pos);
+                    }
+                    state.pending_poll = false;
+                }
+            },
+        ));
+    }
+
+    /// Enqueues an explicit user action against the local `io-fabric` daemon.
+    pub(super) fn enqueue_action(&self, action: IoFabricAction) {
+        let was_focus = matches!(action, IoFabricAction::FocusPeer(_));
+        let outcome = self.worker.enqueue_with(
+            |state| {
+                state.queue.push_back(IoFabricTask::Action(action));
+            },
+            |state, ()| {
+                // Roll back the unstarted action so it cannot strand the UI busy or replay
+                // later behind an unrelated poll.
+                drop(state.queue.pop_back());
+            },
+        );
+        if let Err(err) = outcome
+            && let Some(app) = &self.live_app
+        {
+            let msg = format!("Cannot start io-fabric worker: {err}");
+            app.update_if(move |s, _tx| {
+                let routing = &mut s.devices.io_routing;
+                routing.panel.busy = false;
+                if was_focus {
+                    routing.clear_kvm_focus();
+                }
+                routing.panel.error = Some(msg);
+                true
+            });
         }
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        self.worker.is_running()
+    }
+
+    #[cfg(test)]
+    fn spawn_count(&self) -> u64 {
+        self.worker.spawn_count()
+    }
+
+    #[cfg(test)]
+    fn wait_until_idle(&self, timeout: Duration) -> bool {
+        self.worker.wait_until_idle(timeout)
+    }
+}
+
+fn run_task(
+    runner: &IoFabricRunner,
+    task: IoFabricTask,
+    handle: &WorkerHandle<IoFabricQueue, IoFabricTask>,
+) {
+    match task {
+        IoFabricTask::Poll => match runner {
+            IoFabricRunner::Live(app) => {
+                let client = UnixFabricClient::default_user();
+                let label = default_socket_path()
+                    .map_or_else(|| "io-fabric.sock".to_owned(), |p| p.display().to_string());
+                let res = match client {
+                    Some(c) => c.status().map_err(|e| e.to_string()),
+                    None => Err("Cannot resolve user io-fabric.sock path".to_owned()),
+                };
+                let _ = handle.with_state(|q, _| {
+                    q.pending_poll = false;
+                });
+                app.update_if(move |s, _tx| {
+                    if s.devices.scene_preview {
+                        return false;
+                    }
+                    let panel = &mut s.devices.io_routing.panel;
+                    let mut changed = false;
+                    if panel.socket_label != label {
+                        panel.socket_label = label;
+                        changed = true;
+                    }
+                    match res {
+                        Ok(status) => {
+                            if panel.status.as_ref() != Some(&status) {
+                                panel.status = Some(status);
+                                changed = true;
+                            }
+                            if panel.error.take().is_some() {
+                                changed = true;
+                            }
+                        }
+                        Err(msg) => {
+                            if panel.status.take().is_some() {
+                                changed = true;
+                            }
+                            if panel.error.as_deref() != Some(msg.as_str()) {
+                                panel.error = Some(msg);
+                                changed = true;
+                            }
+                        }
+                    }
+                    changed
+                });
+            }
+            #[cfg(test)]
+            IoFabricRunner::Test { poll, .. } => {
+                poll();
+                let _ = handle.with_state(|q, _| {
+                    q.pending_poll = false;
+                });
+            }
+        },
+        IoFabricTask::Action(action) => match runner {
+            IoFabricRunner::Live(app) => {
+                let client = UnixFabricClient::default_user();
+                let label = default_socket_path()
+                    .map_or_else(|| "io-fabric.sock".to_owned(), |p| p.display().to_string());
+                let was_focus = matches!(action, IoFabricAction::FocusPeer(_));
+                let outcome = match client {
+                    Some(c) => execute_action(&c, &action),
+                    None => Err("Cannot resolve user io-fabric.sock path".to_owned()),
+                };
+                app.update_if(move |s, _tx| {
+                    let routing = &mut s.devices.io_routing;
+                    routing.panel.busy = false;
+                    routing.panel.socket_label = label;
+                    match outcome {
+                        Ok((status, note)) => {
+                            routing.panel.status = Some(status);
+                            routing.panel.error = None;
+                            routing.panel.last_action = note;
+                        }
+                        Err(err) => {
+                            if was_focus {
+                                routing.clear_kvm_focus();
+                            }
+                            routing.panel.error = Some(err);
+                        }
+                    }
+                    true
+                });
+                let _ = handle.with_state(|q, _| {
+                    q.in_flight_action = false;
+                    q.in_flight_focus = false;
+                });
+            }
+            #[cfg(test)]
+            IoFabricRunner::Test { action: f, .. } => {
+                f(action);
+                let _ = handle.with_state(|q, _| {
+                    q.in_flight_action = false;
+                    q.in_flight_focus = false;
+                });
+            }
+        },
     }
 }
 
@@ -469,6 +358,7 @@ fn run_loop(shared: Arc<IoFabricShared>) {
 mod tests {
     use super::*;
     use plugged_in_desktop_io_fabric::PeerId;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn peer(name: &str) -> PeerId {
@@ -493,6 +383,7 @@ mod tests {
                     }
                 }),
             },
+            None,
         );
 
         assert_eq!(worker.spawn_count(), 0);
@@ -553,6 +444,7 @@ mod tests {
                     }
                 }),
             },
+            None,
         );
 
         // Block the worker on an initial action so subsequent tasks queue with pending_poll == false.
@@ -594,6 +486,7 @@ mod tests {
                     count_run.fetch_add(1, Ordering::AcqRel);
                 }),
             },
+            None,
         );
 
         std::thread::scope(|s| {
@@ -628,25 +521,15 @@ mod tests {
                 }),
                 action: Arc::new(|_| {}),
             },
+            None,
         );
-        let weak_shared = Arc::downgrade(&worker.shared);
+        let obs = worker.worker.weak_observer();
         worker.enqueue_poll();
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("started");
         drop(worker);
-        if let Some(shared) = weak_shared.upgrade() {
-            let mut state = shared.state.lock().expect("lock");
-            assert!(state.closed);
-            while state.running {
-                let (next, wait) = shared
-                    .wake
-                    .wait_timeout(state, Duration::from_secs(2))
-                    .expect("wait");
-                state = next;
-                assert!(!wait.timed_out(), "worker failed to exit after Drop");
-            }
-        }
+        obs.wait_closed_and_idle(Duration::from_secs(2));
     }
 
     #[test]
@@ -680,8 +563,9 @@ mod tests {
                     ran_actions_run.lock().expect("lock").push(label);
                 }),
             },
+            None,
         );
-        let weak_shared = Arc::downgrade(&worker.shared);
+        let obs = worker.worker.weak_observer();
 
         worker.enqueue_poll();
         poll_entered_rx
@@ -693,17 +577,7 @@ mod tests {
         drop(worker);
         release_poll_tx.send(()).expect("release");
 
-        if let Some(shared) = weak_shared.upgrade() {
-            let mut state = shared.state.lock().expect("lock");
-            while state.running {
-                let (next, wait) = shared
-                    .wake
-                    .wait_timeout(state, Duration::from_secs(2))
-                    .expect("wait");
-                state = next;
-                assert!(!wait.timed_out(), "worker failed to exit after drain");
-            }
-        }
+        obs.wait_closed_and_idle(Duration::from_secs(2));
         assert_eq!(
             *ran_actions.lock().expect("lock"),
             vec!["disconnect:final-peer"]
@@ -725,6 +599,7 @@ mod tests {
                 }),
                 action: Arc::new(|_| {}),
             },
+            None,
         );
 
         worker.enqueue_poll();
@@ -738,5 +613,142 @@ mod tests {
         assert!(worker.wait_until_idle(Duration::from_secs(2)));
         assert_eq!(worker.spawn_count(), 2);
         assert_eq!(calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn io_fabric_panic_during_poll_with_queued_focus_clears_ui_busy_and_focus_dedup() {
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-io-panic-queued",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let (poll_entered_tx, poll_entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let actions_ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let actions_ran_cb = Arc::clone(&actions_ran);
+
+        let worker = IoFabricWorker::start_inner(
+            Duration::from_millis(25),
+            IoFabricRunner::Test {
+                poll: Arc::new(move || {
+                    poll_entered_tx.send(()).expect("poll entered");
+                    release_rx
+                        .lock()
+                        .expect("lock")
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("release");
+                    panic!("simulated poll panic with queued action");
+                }),
+                action: Arc::new(move |act| {
+                    if let IoFabricAction::FocusPeer(p) = act {
+                        actions_ran_cb.lock().expect("lock").push(p.to_string());
+                    }
+                }),
+            },
+            Some(handle.clone()),
+        );
+
+        let mut rt = app.headless_runtime((800.0, 600.0), rune::Env::new(true, 1.0));
+        handle.update(|s, _tx| {
+            s.devices.io_routing.panel.busy = true;
+            s.devices.io_routing.last_kvm_focus = Some((true, "dmn_mac".to_owned()));
+        });
+        rt.frame(0.0);
+        assert!(rt.state.devices.io_routing.panel.busy);
+        assert!(rt.state.devices.io_routing.last_kvm_focus.is_some());
+
+        worker.enqueue_poll();
+        poll_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("poll blocked");
+        worker.enqueue_action(IoFabricAction::FocusPeer(peer("mac")));
+        release_tx.send(()).expect("release poll to panic");
+
+        assert!(worker.wait_until_idle(Duration::from_secs(2)));
+        let deadline = crate::backend::worker::now_monotonic() + Duration::from_secs(2);
+        while rt.state.devices.io_routing.panel.error.is_none()
+            && crate::backend::worker::now_monotonic() < deadline
+        {
+            rt.frame(0.0);
+            std::thread::yield_now();
+        }
+        assert!(!rt.state.devices.io_routing.panel.busy);
+        assert_eq!(rt.state.devices.io_routing.last_kvm_focus, None);
+        assert!(
+            rt.state
+                .devices
+                .io_routing
+                .panel
+                .error
+                .as_deref()
+                .is_some_and(|e| !e.is_empty()),
+            "panic recovery must surface an error notice"
+        );
+        assert!(
+            actions_ran.lock().expect("lock").is_empty(),
+            "queued focus action discarded on abort must not have run"
+        );
+
+        // Subsequent action executes cleanly after panic recovery.
+        worker.enqueue_action(IoFabricAction::FocusPeer(peer("mac")));
+        assert!(worker.wait_until_idle(Duration::from_secs(2)));
+        assert_eq!(*actions_ran.lock().expect("lock"), vec!["mac".to_owned()]);
+    }
+
+    #[test]
+    fn io_fabric_panic_during_in_flight_action_clears_ui_busy_and_focus_dedup() {
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-io-panic-inflight",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ran = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ran_cb = Arc::clone(&ran);
+
+        let worker = IoFabricWorker::start_inner(
+            Duration::from_millis(25),
+            IoFabricRunner::Test {
+                poll: Arc::new(|| {}),
+                action: Arc::new(move |act| {
+                    if first.swap(false, Ordering::AcqRel) {
+                        panic!("simulated in-flight action panic");
+                    }
+                    if let IoFabricAction::FocusPeer(p) = act {
+                        ran_cb.lock().expect("lock").push(p.to_string());
+                    }
+                }),
+            },
+            Some(handle.clone()),
+        );
+
+        let mut rt = app.headless_runtime((800.0, 600.0), rune::Env::new(true, 1.0));
+        handle.update(|s, _tx| {
+            s.devices.io_routing.panel.busy = true;
+            s.devices.io_routing.last_kvm_focus = Some((true, "dmn_mac".to_owned()));
+        });
+        rt.frame(0.0);
+
+        worker.enqueue_action(IoFabricAction::FocusPeer(peer("mac")));
+        assert!(worker.wait_until_idle(Duration::from_secs(2)));
+        let deadline = crate::backend::worker::now_monotonic() + Duration::from_secs(2);
+        while rt.state.devices.io_routing.panel.error.is_none()
+            && crate::backend::worker::now_monotonic() < deadline
+        {
+            rt.frame(0.0);
+            std::thread::yield_now();
+        }
+        assert!(!rt.state.devices.io_routing.panel.busy);
+        assert_eq!(rt.state.devices.io_routing.last_kvm_focus, None);
+        assert!(rt.state.devices.io_routing.panel.error.is_some());
+
+        worker.enqueue_action(IoFabricAction::FocusPeer(peer("linux")));
+        assert!(worker.wait_until_idle(Duration::from_secs(2)));
+        assert_eq!(*ran.lock().expect("lock"), vec!["linux".to_owned()]);
     }
 }

@@ -1,7 +1,6 @@
 //! Serialise read-only device snapshots independently of viewer commands.
 use super::{AppHandle, AppState, Arc, Core};
-use std::sync::{Condvar, Mutex, PoisonError, Weak};
-use std::thread::JoinHandle;
+use crate::backend::idle_worker::{IdleWorker, IdleWorkerConfig, WorkerHandle};
 use std::time::Duration;
 
 const IDLE_EXIT: Duration = Duration::from_secs(15);
@@ -11,11 +10,6 @@ struct RefreshState {
     generation: u64,
     pending_force_gen: u64,
     pending: Option<Arc<Core>>,
-    running: bool,
-    closed: bool,
-    handle: Option<JoinHandle<()>>,
-    #[cfg(test)]
-    spawn_count: u64,
 }
 
 impl RefreshState {
@@ -43,139 +37,76 @@ impl RefreshState {
     }
 }
 
-#[cfg(test)]
-type RefreshTestFn = Arc<dyn Fn(&Core, bool, Weak<RefreshShared>, u64) + Send + Sync>;
+type RefreshJob = (Arc<Core>, u64, bool);
 
-enum RefreshRunner {
-    Live(AppHandle<AppState>),
-    #[cfg(test)]
-    Test(RefreshTestFn),
-}
-
-impl RefreshRunner {
-    fn run(&self, core: &Core, force: bool, token: Weak<RefreshShared>, version: u64) {
-        match self {
-            Self::Live(app) => {
-                refresh_sync(core, app, force, move || {
-                    token.upgrade().is_some_and(|s| {
-                        let st = s.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        !st.closed && st.is_current(version)
-                    })
-                });
-            }
-            #[cfg(test)]
-            Self::Test(f) => f(core, force, token, version),
-        }
+fn take_next_refresh(state: &mut RefreshState, closed: bool) -> Option<RefreshJob> {
+    if closed {
+        return None;
     }
+    let core = state.pending.take()?;
+    let (version, force) = state.begin_wakeup();
+    Some((core, version, force))
 }
 
-struct RefreshShared {
-    state: Mutex<RefreshState>,
-    wake: Condvar,
-    idle_exit: Duration,
-    runner: RefreshRunner,
-}
-
-struct RefreshInner {
-    shared: Arc<RefreshShared>,
-}
-
-impl Drop for RefreshInner {
-    fn drop(&mut self) {
-        let handle = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.closed = true;
-            state.pending = None;
-            self.shared.wake.notify_all();
-            state.handle.take()
-        };
-        if let Some(handle) = handle
-            && handle.is_finished()
-        {
-            drop(handle.join());
-        }
-    }
+fn clear_pending_refresh(state: &mut RefreshState) {
+    state.pending = None;
 }
 
 // A seats snapshot can wait on several remote peers. Keep at most one
 // in flight and one queued, independently of screen startup and watchdogs.
 #[derive(Clone)]
 pub(super) struct Refresh {
-    inner: Arc<RefreshInner>,
+    worker: Arc<IdleWorker<RefreshState, RefreshJob>>,
 }
 
 impl Refresh {
     pub(super) fn start(app: AppHandle<AppState>) -> Self {
-        Self::start_inner(IDLE_EXIT, RefreshRunner::Live(app))
+        Self::start_inner(IDLE_EXIT, move |core, force, handle, version| {
+            let check = handle.clone();
+            refresh_sync(&core, &app, force, move || {
+                check
+                    .with_state(|st, closed| !closed && st.is_current(version))
+                    .unwrap_or(false)
+            });
+        })
     }
 
-    fn start_inner(idle_exit: Duration, runner: RefreshRunner) -> Self {
+    fn start_inner(
+        idle_exit: Duration,
+        runner: impl Fn(Arc<Core>, bool, &WorkerHandle<RefreshState, RefreshJob>, u64)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self {
-            inner: Arc::new(RefreshInner {
-                shared: Arc::new(RefreshShared {
-                    state: Mutex::new(RefreshState::default()),
-                    wake: Condvar::new(),
+            worker: Arc::new(IdleWorker::new(
+                RefreshState::default(),
+                IdleWorkerConfig {
+                    name: "somewhere-device-snapshots",
                     idle_exit,
-                    runner,
-                }),
-            }),
+                    take_next: take_next_refresh,
+                    on_close: clear_pending_refresh,
+                    on_abort: clear_pending_refresh,
+                },
+                move |(core, version, force), handle| runner(core, force, handle, version),
+            )),
         }
     }
 
     fn submit(&self, core: Arc<Core>, action_force: Option<bool>) {
-        let prev = {
-            let mut state = self
-                .inner
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.closed {
-                return;
-            }
-            if let Some(force) = action_force {
-                state.record_action(force);
-            }
-            // A pending refresh will read the latest generation and force flag when it starts.
-            state.pending = Some(core);
-            if state.running {
-                self.inner.shared.wake.notify_one();
-                return;
-            }
-            state.running = true;
-            let prev = state.handle.take();
-            let shared = Arc::clone(&self.inner.shared);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "Device snapshots may outlive shutdown while waiting on a daemon RPC"
-            )]
-            let worker = std::thread::Builder::new()
-                .name("somewhere-device-snapshots".into())
-                .spawn(move || run_loop(shared));
-            match worker {
-                Ok(handle) => {
-                    state.handle = Some(handle);
-                    #[cfg(test)]
-                    {
-                        state.spawn_count += 1;
-                    }
+        if let Err(err) = self.worker.enqueue_with(
+            |state| {
+                if let Some(force) = action_force {
+                    state.record_action(force);
                 }
-                Err(err) => {
-                    state.running = false;
-                    state.pending = None;
-                    eprintln!("Cannot start device snapshot worker: {err}");
-                }
-            }
-            prev
-        };
-        if let Some(prev) = prev
-            && prev.is_finished()
-        {
-            drop(prev.join());
+                // A pending refresh will read the latest generation and force flag when it starts.
+                state.pending = Some(core);
+            },
+            |state, ()| {
+                state.pending = None;
+            },
+        ) {
+            eprintln!("Cannot start device snapshot worker: {err}");
         }
     }
 
@@ -193,115 +124,17 @@ impl Refresh {
 
     #[cfg(test)]
     fn is_running(&self) -> bool {
-        self.inner
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .running
+        self.worker.is_running()
     }
 
     #[cfg(test)]
     fn spawn_count(&self) -> u64 {
-        self.inner
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .spawn_count
+        self.worker.spawn_count()
     }
 
     #[cfg(test)]
     fn wait_until_idle(&self, timeout: Duration) -> bool {
-        let mut state = self
-            .inner
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while state.running {
-            let (next, wait) = self
-                .inner
-                .shared
-                .wake
-                .wait_timeout(state, timeout)
-                .unwrap_or_else(PoisonError::into_inner);
-            state = next;
-            if wait.timed_out() {
-                break;
-            }
-        }
-        !state.running
-    }
-}
-
-struct RunningGuard {
-    shared: Arc<RefreshShared>,
-    active: bool,
-}
-
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.running = false;
-        state.pending = None;
-        self.shared.wake.notify_all();
-    }
-}
-
-fn run_loop(shared: Arc<RefreshShared>) {
-    let mut guard = RunningGuard {
-        shared: Arc::clone(&shared),
-        active: true,
-    };
-    loop {
-        let (core, version, force) = {
-            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.closed {
-                state.running = false;
-                guard.active = false;
-                #[cfg(test)]
-                shared.wake.notify_all();
-                break;
-            }
-            if let Some(core) = state.pending.take() {
-                let (version, force) = state.begin_wakeup();
-                (core, version, force)
-            } else {
-                let (mut state, wait) = shared
-                    .wake
-                    .wait_timeout(state, shared.idle_exit)
-                    .unwrap_or_else(PoisonError::into_inner);
-                if state.closed {
-                    state.running = false;
-                    guard.active = false;
-                    #[cfg(test)]
-                    shared.wake.notify_all();
-                    break;
-                }
-                if let Some(core) = state.pending.take() {
-                    let (version, force) = state.begin_wakeup();
-                    (core, version, force)
-                } else if wait.timed_out() {
-                    state.running = false;
-                    guard.active = false;
-                    #[cfg(test)]
-                    shared.wake.notify_all();
-                    break;
-                } else {
-                    continue;
-                }
-            }
-        };
-        let token = Arc::downgrade(&shared);
-        shared.runner.run(&core, force, token, version);
+        self.worker.wait_until_idle(timeout)
     }
 }
 
@@ -858,9 +691,9 @@ mod tests {
         let seen_run = Arc::clone(&seen);
         let refresh = super::Refresh::start_inner(
             Duration::from_millis(25),
-            super::RefreshRunner::Test(Arc::new(move |_core, force, _token, version| {
+            move |_core, force, _handle, version| {
                 seen_run.lock().expect("lock").push((version, force));
-            })),
+            },
         );
 
         assert_eq!(refresh.spawn_count(), 0);
@@ -890,9 +723,9 @@ mod tests {
         let hits_run = Arc::clone(&hits);
         let refresh = super::Refresh::start_inner(
             Duration::from_millis(10),
-            super::RefreshRunner::Test(Arc::new(move |_core, _force, _token, _version| {
+            move |_core, _force, _handle, _version| {
                 hits_run.fetch_add(1, Ordering::AcqRel);
-            })),
+            },
         );
 
         std::thread::scope(|s| {
@@ -924,35 +757,22 @@ mod tests {
 
     #[test]
     fn refresh_drop_wakes_parked_worker_without_blocking() {
-        use std::sync::Arc;
         use std::time::Duration;
 
         let (_dir, core) = test_core("sw-refresh-drop-");
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let refresh = super::Refresh::start_inner(
             Duration::from_secs(60),
-            super::RefreshRunner::Test(Arc::new(move |_core, _force, _token, _version| {
+            move |_core, _force, _handle, _version| {
                 entered_tx.send(()).expect("signal entered");
-            })),
+            },
         );
-        // Track weak count directly: dropping the only Refresh must signal shared immediately.
-        let weak_shared = Arc::downgrade(&refresh.inner.shared);
+        let obs = refresh.worker.weak_observer();
         refresh.request(core);
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("started");
         drop(refresh);
-        if let Some(shared) = weak_shared.upgrade() {
-            let mut state = shared.state.lock().expect("lock");
-            assert!(state.closed);
-            while state.running {
-                let (next, wait) = shared
-                    .wake
-                    .wait_timeout(state, Duration::from_secs(2))
-                    .expect("wait");
-                state = next;
-                assert!(!wait.timed_out(), "worker failed to exit after Drop");
-            }
-        }
+        obs.wait_closed_and_idle(Duration::from_secs(2));
     }
 }

@@ -37,17 +37,20 @@ pub(super) fn run_worker(
     urgent: Arc<super::devices::Urgent>,
 ) {
     let core_slot = &urgent.core;
-    let mut view_subs: Vec<(&'static str, Arc<Subscription>)> = Vec::new();
-    let mut activated_views: std::collections::BTreeSet<&'static str> =
-        std::collections::BTreeSet::new();
+    let mut view_sub: Option<Arc<Subscription>> = None;
     let view_cache = Arc::new(views::ViewSnapshotCache::default());
+    let view_controller = Arc::new(views::ViewRefreshController::new(
+        app.clone(),
+        worker_tx.clone(),
+        Arc::clone(&view_cache),
+    ));
     macro_rules! ensure {
         () => {
             ensure_core(
                 &config,
                 core_slot,
-                &mut view_subs,
-                &activated_views,
+                &mut view_sub,
+                &view_controller,
                 &view_cache,
                 &app,
                 &worker_tx,
@@ -110,7 +113,12 @@ pub(super) fn run_worker(
                 if let Some(core) = core_slot.get()
                     && view_cache.is_daemon_connected()
                 {
-                    views::refresh_startup_snapshot_views(core, &app, &view_subs, &view_cache);
+                    views::refresh_startup_snapshot_views(
+                        core,
+                        &app,
+                        &view_controller,
+                        &view_cache,
+                    );
                     view_cache.record_startup_snapshot(now_monotonic());
                 }
                 snapshot_poll_at = now_monotonic() + STARTUP_SNAPSHOT_REFRESH_INTERVAL;
@@ -123,7 +131,27 @@ pub(super) fn run_worker(
                 views::poll_vpn(core);
             }
         }
-        run_due_view_retries(&mut view_retries, now, core_slot.get(), &app, &view_cache);
+        if let Some(core) = core_slot.get()
+            && view_sub.as_ref().is_none_or(|sub| !sub.is_active())
+            && view_controller.can_attach_sub(now)
+        {
+            views::attach_view_sub(
+                core,
+                &app,
+                &worker_tx,
+                &mut view_sub,
+                &view_cache,
+                &view_controller,
+            );
+        }
+        run_due_view_retries(
+            &mut view_retries,
+            now,
+            core_slot.get(),
+            &app,
+            &view_controller,
+            &view_cache,
+        );
         flush_due_log_buffer(active_logs.as_ref(), &mut log_flush, now, &app);
         if let Some((seq, deadline)) = toast_expiry
             && now >= deadline
@@ -149,11 +177,18 @@ pub(super) fn run_worker(
             });
         }
 
+        let sub_retry_at =
+            if core_slot.get().is_some() && view_sub.as_ref().is_none_or(|sub| !sub.is_active()) {
+                view_controller.sub_retry_deadline()
+            } else {
+                None
+            };
         let next_deadline = [
             toast_expiry.map(|(_, d)| d),
             copied_expiry.map(|(_, d)| d),
             log_flush.as_ref().map(|(d, _)| *d),
             view_retries.values().map(|(d, _)| *d).min(),
+            sub_retry_at,
             Some(devices_poll_at),
             vpn_busy.then_some(vpn_poll_at),
         ]
@@ -226,16 +261,15 @@ pub(super) fn run_worker(
             BackendCommand::ActivateSectionViews(section) => {
                 let needed = views::section_live_views(section);
                 if !needed.is_empty() {
-                    activated_views.extend(needed.iter().copied());
-                    if let Some(core) = ensure!() {
-                        views::attach_named_view_subs(
-                            &core,
-                            &app,
-                            &worker_tx,
-                            &mut view_subs,
-                            &view_cache,
-                            needed,
-                        );
+                    let core = ensure!();
+                    // Insert before checking `is_daemon_connected` so a concurrent reconnect's
+                    // `enqueue_active` cannot miss `needed` across the lock boundary.
+                    let added = view_controller.activate_views(needed, None);
+                    if !added.is_empty()
+                        && view_cache.is_daemon_connected()
+                        && let Some(core) = core.as_ref()
+                    {
+                        view_controller.enqueue_views(core, added);
                     }
                 }
             }
@@ -247,7 +281,12 @@ pub(super) fn run_worker(
                     if !view_cache
                         .startup_snapshot_is_recent(now_monotonic(), Duration::from_secs(2))
                     {
-                        views::refresh_startup_snapshot_views(&core, &app, &view_subs, &view_cache);
+                        views::refresh_startup_snapshot_views(
+                            &core,
+                            &app,
+                            &view_controller,
+                            &view_cache,
+                        );
                         view_cache.record_startup_snapshot(now_monotonic());
                     }
                     snapshot_poll_at = now_monotonic() + STARTUP_SNAPSHOT_REFRESH_INTERVAL;
@@ -256,9 +295,11 @@ pub(super) fn run_worker(
             BackendCommand::RepairDaemon => {
                 match repair::start_or_repair_daemon(&config.store_path) {
                     Ok(msg) => {
-                        for (_, sub) in view_subs.drain(..) {
+                        if let Some(sub) = view_sub.take() {
                             sub.cancel();
                         }
+                        view_controller.reset_sub_backoff();
+                        view_controller.clear_pending();
                         view_retries.clear();
                         view_cache.clear();
                         if let Some(core) = ensure!() {
@@ -270,6 +311,7 @@ pub(super) fn run_worker(
                         }
                     }
                     Err(err) => {
+                        view_controller.clear_pending();
                         view_retries.clear();
                         view_cache.clear();
                         app.update(|s, _tx| {
@@ -281,31 +323,35 @@ pub(super) fn run_worker(
                 }
             }
             BackendCommand::RefreshDecisions => {
+                let expected_epoch = view_cache.current_epoch();
                 if let Some(core) = ensure!()
                     && let Ok(page) = views::read_full_view_merged(&core, "decisions", None)
                 {
-                    super::apply_merged_view_cached(
+                    super::apply_merged_view_cached_at_epoch(
                         &app,
                         "decisions",
                         None,
                         None,
                         &page,
                         &view_cache,
+                        expected_epoch,
                     );
                 }
             }
             BackendCommand::RefreshReadiness { subject, instance } => {
+                let expected_epoch = view_cache.current_epoch();
                 if let Some(core) = ensure!()
                     && let Ok(page) =
                         views::read_full_view_merged(&core, "readiness", Some(&subject))
                 {
-                    super::apply_merged_view_cached(
+                    super::apply_merged_view_cached_at_epoch(
                         &app,
                         "readiness",
                         Some(&subject),
                         instance.as_deref(),
                         &page,
                         &view_cache,
+                        expected_epoch,
                     );
                 }
             }
@@ -386,14 +432,16 @@ pub(super) fn run_worker(
                     app.update(move |s, _tx| {
                         record_decision_answer_failure(s, op_fail, att_fail, is_auto, msg_inline);
                     });
+                    let expected_epoch = view_cache.current_epoch();
                     if let Ok(page) = views::read_full_view_merged(&core, "decisions", None) {
-                        super::apply_merged_view_cached(
+                        super::apply_merged_view_cached_at_epoch(
                             &app,
                             "decisions",
                             None,
                             None,
                             &page,
                             &view_cache,
+                            expected_epoch,
                         );
                     }
                     push_notice(&app, msg, true);
@@ -644,7 +692,7 @@ pub(super) fn run_worker(
         prev.cancel();
         prev_buf.flush_into(&app);
     }
-    for (_, sub) in view_subs {
+    if let Some(sub) = view_sub.take() {
         sub.cancel();
     }
     for sub in op_subs {

@@ -1,9 +1,23 @@
 """Offline checks for live screen evidence. No desktop or SSH access."""
 
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
-from window_benchmark import PHASES, Failure, check_idle_input, score, witness
+from window_benchmark import (
+    PHASES,
+    Failure,
+    check_idle_input,
+    digest,
+    preflight,
+    score,
+    summarize_rune_trace,
+    witness,
+)
 
 
 class WindowBenchmark(unittest.TestCase):
@@ -203,3 +217,166 @@ class WindowBenchmark(unittest.TestCase):
                 run.return_value.stdout = ""
                 with self.assertRaisesRegex(Failure, "idle_unknown"):
                     check_idle_input()
+
+    def test_summarize_rune_trace_extracts_gpu_frame_and_stage_percentiles(self):
+        trace = {
+            "traceEvents": [
+                {"name": "process_name", "ph": "M", "args": {"name": "somewhere-desktop"}},
+                {"name": "gpu_frame", "cat": "gpu", "ph": "X", "ts": 0, "dur": 1000},
+                {"name": "gpu_frame", "cat": "gpu", "ph": "X", "ts": 1000, "dur": 2500},
+                {"name": "gpu_frame", "cat": "gpu", "ph": "X", "ts": 2000, "dur": 4000},
+                {"name": "acquire", "cat": "stage", "ph": "X", "ts": 0, "dur": 300},
+                {"name": "present", "cat": "stage", "ph": "X", "ts": 1000, "dur": 700},
+                {"name": "present_worker_submit", "cat": "gpu.present", "ph": "X", "ts": 1000, "dur": 500},
+                {"name": "layout", "cat": "stage", "ph": "X", "ts": 0, "dur": 900},
+                {"name": "gpu_frame", "cat": "gpu", "ph": "i", "ts": 0, "dur": 99999},
+                {"name": "gpu_frame", "cat": "gpu", "ph": "X", "ts": 0, "dur": True},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.json"
+            path.write_text(json.dumps(trace), encoding="utf-8")
+            summary = summarize_rune_trace(path)
+        self.assertEqual(
+            summary["gpu_frame"],
+            {"samples": 3, "p50_ms": 2.5, "p95_ms": 4.0, "p99_ms": 4.0},
+        )
+        self.assertEqual(
+            summary["acquire"],
+            {"samples": 1, "p50_ms": 0.3, "p95_ms": 0.3, "p99_ms": 0.3},
+        )
+        self.assertEqual(
+            summary["present"],
+            {"samples": 1, "p50_ms": 0.7, "p95_ms": 0.7, "p99_ms": 0.7},
+        )
+        self.assertEqual(
+            summary["present_worker_submit"],
+            {"samples": 1, "p50_ms": 0.5, "p95_ms": 0.5, "p99_ms": 0.5},
+        )
+        self.assertNotIn("acquire_worker_wait", summary)
+
+    def test_summarize_rune_trace_rejects_invalid_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_text(json.dumps({"notEvents": []}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing traceEvents"):
+                summarize_rune_trace(path)
+            for non_object in ("[]", '"hello"', "42", "null"):
+                path.write_text(non_object, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "JSON object"):
+                    summarize_rune_trace(path)
+
+    def test_summarize_rune_trace_preserves_metadata_counters(self):
+        trace = {
+            "traceEvents": [
+                {"name": "gpu_frame", "cat": "gpu", "ph": "X", "ts": 0, "dur": 1500},
+            ],
+            "metadata": {
+                "droppedEvents": 3,
+                "unmatchedGpuTimes": 2,
+                "ignoredBool": True,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.json"
+            path.write_text(json.dumps(trace), encoding="utf-8")
+            summary = summarize_rune_trace(path)
+        self.assertEqual(summary["droppedEvents"], 3)
+        self.assertEqual(summary["unmatchedGpuTimes"], 2)
+        self.assertNotIn("ignoredBool", summary)
+
+    def _run_preflight(self, dest, viewer_call):
+        fake_seats = {
+            "local": {"daemon": "viewer-id"},
+            "peers": [
+                {
+                    "daemon": "host-id",
+                    "reachable": True,
+                    "agent_running": True,
+                }
+            ],
+        }
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as fake_root:
+            fake_exe = Path(fake_root) / "target/release/somewhere-desktop"
+            fake_exe.parent.mkdir(parents=True)
+            fake_exe.write_bytes(b"fake-bin")
+            fake_script = Path(fake_root) / "scripts/window_benchmark.py"
+            fake_script.parent.mkdir(parents=True)
+            fake_script.write_text("", encoding="utf-8")
+            fake_stdin = type("FakeStdin", (), {"buffer": type("B", (), {"raw": io.BytesIO(b"start\n")})()})()
+            with (
+                patch("window_benchmark.__file__", str(fake_script)),
+                patch("window_benchmark.check_idle_input"),
+                patch("window_benchmark.idle", return_value=fake_seats),
+                patch("window_benchmark.sys.stdin", fake_stdin),
+                patch("window_benchmark.subprocess.call", side_effect=viewer_call),
+                redirect_stdout(buf),
+            ):
+                try:
+                    preflight(digest("host-id"), "normal", rune_trace_out=str(dest))
+                except SystemExit as exc:
+                    self.assertEqual(exc.code, 0)
+        lines = [json.loads(line[9:]) for line in buf.getvalue().splitlines() if line.startswith("SW_BENCH ")]
+        return lines
+
+    def test_preflight_never_attributes_stale_trace_and_publishes_fresh_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out/rune-trace.json"
+            dest.parent.mkdir(parents=True)
+            stale_payload = {
+                "traceEvents": [
+                    {"name": "gpu_frame", "cat": "gpu", "ph": "X", "ts": 0, "dur": 99000},
+                ],
+                "metadata": {"droppedEvents": 9, "unmatchedGpuTimes": 8},
+            }
+            dest.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+            # Case 1: viewer exits 0 without writing fresh trace -> stale file MUST NOT be read.
+            seen_args = []
+
+            def silent_viewer(cmd, env=None):
+                seen_args.append(cmd)
+                return 0
+
+            lines = self._run_preflight(dest, silent_viewer)
+            trace_arg = seen_args[0][seen_args[0].index("--rune-trace-out") + 1]
+            self.assertNotEqual(Path(trace_arg).resolve(), dest.resolve())
+            self.assertNotIn("rune_trace", lines[-1])
+            self.assertEqual(lines[-1]["rune_trace_error"], "missing_rune_trace_file")
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8")), stale_payload)
+
+            # Case 2: viewer writes non-zero exit -> raises Failure and preserves stale dest untouched.
+            with self.assertRaisesRegex(Failure, "viewer_exit"):
+                self._run_preflight(dest, lambda cmd, env=None: 1)
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8")), stale_payload)
+
+            # Case 3: viewer writes invalid non-object JSON -> reports error and preserves stale dest.
+            def non_object_viewer(cmd, env=None):
+                out_path = Path(cmd[cmd.index("--rune-trace-out") + 1])
+                out_path.write_text("[]", encoding="utf-8")
+                return 0
+
+            lines = self._run_preflight(dest, non_object_viewer)
+            self.assertNotIn("rune_trace", lines[-1])
+            self.assertIn("JSON object", lines[-1]["rune_trace_error"])
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8")), stale_payload)
+
+            # Case 4: viewer writes valid fresh trace -> summarized with metadata and atomically published.
+            fresh_payload = {
+                "traceEvents": [
+                    {"name": "gpu_frame", "cat": "gpu", "ph": "X", "ts": 0, "dur": 2000},
+                ],
+                "metadata": {"droppedEvents": 1, "unmatchedGpuTimes": 0},
+            }
+
+            def valid_viewer(cmd, env=None):
+                out_path = Path(cmd[cmd.index("--rune-trace-out") + 1])
+                out_path.write_text(json.dumps(fresh_payload), encoding="utf-8")
+                return 0
+
+            lines = self._run_preflight(dest, valid_viewer)
+            self.assertEqual(lines[-1]["rune_trace"]["gpu_frame"]["p50_ms"], 2.0)
+            self.assertEqual(lines[-1]["rune_trace"]["droppedEvents"], 1)
+            self.assertEqual(lines[-1]["rune_trace"]["unmatchedGpuTimes"], 0)
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8")), fresh_payload)
