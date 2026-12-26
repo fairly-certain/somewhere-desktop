@@ -67,6 +67,10 @@ use rune::{App, AppSpec, KeyboardDispatch, PointerDispatch};
 use crate::state::AppState;
 use crate::theme::METRICS;
 
+/// Matches the Linux desktop entry (`somewhere-desktop.desktop`), `StartupWMClass`, and icon name
+/// so Wayland compositors and X11 docks pair the window with Somewhere's name and icon.
+const APP_ID: &str = "somewhere-desktop";
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliOptions {
     rune_trace_out: Option<PathBuf>,
@@ -100,6 +104,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
 }
 
 fn main() {
+    rune::set_app_id(APP_ID);
     let mut spec = AppSpec::new(
         "Somewhere",
         (METRICS.window_w, METRICS.window_h),
@@ -217,6 +222,7 @@ fn main() {
     };
 
     let app = App::new(spec)
+        .app_id(APP_ID)
         .transparent(true)
         .keyboard_dispatch(KeyboardDispatch::Immediate)
         .pointer_dispatch(PointerDispatch::Immediate);
@@ -313,5 +319,28 @@ mod tests {
         assert!(parse_cli_args(&s(&["--rune-trace-out"])).is_err());
         assert!(parse_cli_args(&s(&["--rune-trace-out="])).is_err());
         assert!(parse_cli_args(&s(&["--rune-trace-out", "--other"])).is_err());
+    }
+
+    #[test]
+    fn app_id_matches_linux_desktop_entry() {
+        let script = include_str!("../scripts/install-linux.sh");
+        let lines: Vec<&str> = script.lines().collect();
+        let expected_wm_class = format!("StartupWMClass={APP_ID}");
+        let expected_icon = format!("Icon={APP_ID}");
+        let expected_desktop_file = format!("/{APP_ID}.desktop\"");
+        assert!(
+            lines.contains(&expected_wm_class.as_str()),
+            "scripts/install-linux.sh must set {expected_wm_class}"
+        );
+        assert!(
+            lines.contains(&expected_icon.as_str()),
+            "scripts/install-linux.sh must set {expected_icon}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&expected_desktop_file)),
+            "scripts/install-linux.sh must install {expected_desktop_file}"
+        );
     }
 }
