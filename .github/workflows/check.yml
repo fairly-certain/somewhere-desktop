@@ -10,23 +10,114 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   guards:
     runs-on: coreload-lite-4vcpu-8gb
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+      android: ${{ steps.changes.outputs.android }}
+      ios: ${{ steps.changes.outputs.ios }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Classify changed paths
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          all_true() {
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            echo "ios=true" >> "$GITHUB_OUTPUT"
+            echo "classifier: $1 -> code=true android=true ios=true"
+            exit 0
+          }
+          if [[ "$EVENT_NAME" != "push" && "$EVENT_NAME" != "pull_request" ]]; then
+            all_true "event=$EVENT_NAME"
+          fi
+          if [[ "$REF_NAME" == refs/tags/* ]]; then
+            all_true "tag=$REF_NAME"
+          fi
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
+              all_true "initial/zero before sha"
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null; then
+              all_true "could not fetch before sha $BEFORE_SHA"
+            fi
+            if ! changed="$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA" 2>/dev/null)"; then
+              all_true "git diff failed"
+            fi
+          else
+            if [[ -z "$PR_BASE_SHA" ]]; then
+              all_true "missing PR base sha"
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null; then
+              all_true "could not fetch PR base sha $PR_BASE_SHA"
+            fi
+            if ! changed="$(git diff --name-only "$PR_BASE_SHA" HEAD 2>/dev/null)"; then
+              all_true "git diff failed"
+            fi
+          fi
+          python3 - "$changed" <<'PY'
+          import os, sys
+          files = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+          if not files:
+              code = android = ios = True
+          else:
+              always_all = {
+                  ".github/workflows/check.yml",
+                  "Cargo.toml",
+                  "Cargo.lock",
+                  "rust-toolchain.toml",
+              }
+              if any(p in always_all or p.startswith("scripts/") for p in files):
+                  code = android = ios = True
+              else:
+                  code = any(
+                      not (p.endswith(".md") or p.startswith("docs/") or p.startswith("LICENSE"))
+                      for p in files
+                  )
+                  android = any(
+                      p.startswith(("mobile/android/", "mobile/ffi/", "mobile/scripts/"))
+                      for p in files
+                  )
+                  ios = any(
+                      p.startswith(("mobile/ios/", "mobile/ffi/", "mobile/scripts/"))
+                      for p in files
+                  )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"code={str(code).lower()}\n")
+              f.write(f"android={str(android).lower()}\n")
+              f.write(f"ios={str(ios).lower()}\n")
+          print(f"classifier: {len(files)} files -> code={str(code).lower()} android={str(android).lower()} ios={str(ios).lower()}")
+          PY
       - run: python3 scripts/check-path-deps.py
       - run: npm install -g @ast-grep/cli@0.51.1
       - run: make pins tokens ast-grep fmt
 
   check:
     # Only trusted main runs may use private dependency keys.
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: needs.guards.outputs.code == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: guards
     environment: private-core-read
     runs-on: coreload-fast-4core-4thread-16gb
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, plugged-in-live]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -36,8 +127,8 @@ jobs:
         run: rustc -vV
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          # An entry of its own: under the shared key the first job to finish saved for both.
-          cache-generation: v1-check
+          # Separate cache entry per matrix variant so parallel jobs never clobber each other.
+          cache-generation: v1-check-${{ matrix.variant }}
           save-on-workflow-dispatch: true
       - name: Fetch locked dependencies
         shell: bash
@@ -46,14 +137,22 @@ jobs:
           PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
           PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
         run: bash scripts/fetch-locked.sh
-      - run: mbx clippy --locked --offline --all-targets -- -D warnings
-      - run: mbx test --locked --offline
-      - run: mbx clippy --locked --offline --all-targets --features plugged-in-live -- -D warnings
-      - run: mbx test --locked --offline --features plugged-in-live
+      - name: Clippy (default)
+        if: matrix.variant == 'default'
+        run: mbx clippy --locked --offline --all-targets -- -D warnings
+      - name: Test (default)
+        if: matrix.variant == 'default'
+        run: mbx test --locked --offline
+      - name: Clippy (plugged-in-live)
+        if: matrix.variant == 'plugged-in-live'
+        run: mbx clippy --locked --offline --all-targets --features plugged-in-live -- -D warnings
+      - name: Test (plugged-in-live)
+        if: matrix.variant == 'plugged-in-live'
+        run: mbx test --locked --offline --features plugged-in-live
 
   mobile-check:
     # Only trusted main runs may use private dependency keys.
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: needs.guards.outputs.android == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: guards
     environment: private-core-read
     runs-on: coreload-fast-4core-4thread-16gb
@@ -84,7 +183,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Restore cached Android SDK and NDK
+        id: android-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.android/sdk
+          key: android-sdk-35-build-tools-35.0.0-ndk-27.1.12297006-${{ runner.os }}-${{ runner.arch }}
       - name: Set up Android SDK and NDK (Coreload has no preinstalled Android SDK)
+        if: steps.android-cache.outputs.cache-hit != 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           log-accepted-android-sdk-licenses: false
@@ -93,14 +199,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
+          if [ ! -d "$sdk_root/platforms/android-35" ] || [ ! -d "$sdk_root/build-tools/35.0.0" ]; then
+            echo "Android SDK packages missing under $sdk_root" >&2
+            exit 1
+          fi
           ndk_home="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           if [ -z "$ndk_home" ] || [ ! -d "$ndk_home" ]; then
-            if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
-              ndk_home="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+            if [ -d "$sdk_root/ndk" ]; then
+              ndk_home="$(find "$sdk_root/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
             fi
           fi
           if [ -z "$ndk_home" ] || [ ! -d "$ndk_home" ]; then
-            echo "Android NDK not found (ANDROID_NDK_LATEST_HOME / ANDROID_NDK_HOME unset)" >&2
+            echo "Android NDK not found under $sdk_root/ndk" >&2
             exit 1
           fi
           api_level="${ANDROID_API_LEVEL:-30}"
@@ -111,6 +222,8 @@ jobs:
             exit 1
           fi
           {
+            echo "ANDROID_HOME=$sdk_root"
+            echo "ANDROID_SDK_ROOT=$sdk_root"
             echo "ANDROID_NDK_HOME=$ndk_home"
             echo "CC_aarch64_linux_android=$clang"
             echo "CXX_aarch64_linux_android=${clang}++"
@@ -123,7 +236,6 @@ jobs:
             echo "ANDROID_PLATFORM=android-$api_level"
           } >> "$GITHUB_ENV"
       - run: mbx test --manifest-path mobile/ffi/Cargo.toml --locked --offline -p somewhere-app-ffi-bindgen
-      - run: mbx check --manifest-path mobile/ffi/Cargo.toml --locked --offline -p somewhere-app-ffi --lib --target aarch64-linux-android
       - name: Build Android FFI library, UniFFI Kotlin bindings, and vendor surface sources
         shell: bash
         env:
@@ -134,23 +246,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: "8.11.1"
-      - name: Ensure Android SDK platform 35 and build-tools 35.0.0
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          export ANDROID_HOME="$sdk_root"
-          export ANDROID_SDK_ROOT="$sdk_root"
-          if [ ! -d "$sdk_root/platforms/android-35" ] || [ ! -d "$sdk_root/build-tools/35.0.0" ]; then
-            sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
-            if [ ! -x "$sdkmanager" ]; then
-              sdkmanager="$(command -v sdkmanager)"
-            fi
-            yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
-            "$sdkmanager" "platforms;android-35" "build-tools;35.0.0"
-          fi
-          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
       - name: Compile and unit-test Android app (Gradle)
         shell: bash
         working-directory: mobile/android
@@ -160,10 +255,10 @@ jobs:
 
   mobile-ios-check:
     # Only trusted main runs may use private dependency keys.
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: needs.guards.outputs.ios == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: guards
     environment: private-core-read
-    runs-on: groundbox-macos
+    runs-on: groundbox-macos-6vcpu
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -172,8 +267,8 @@ jobs:
       - name: Install xcodegen and cmake if missing
         shell: bash
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
-          command -v cmake >/dev/null || brew install cmake
+          command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          command -v cmake >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake
       - name: Ensure rust-toolchain.toml toolchain and iOS targets are installed
         shell: bash
         run: |
