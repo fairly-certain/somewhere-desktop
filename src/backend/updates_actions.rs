@@ -49,6 +49,9 @@ pub(crate) enum UpdateCommand {
         target_version: String,
         channel: Option<String>,
         manifest_digest: Option<String>,
+        /// When `true`, live confirmation also requires the host to clear `dev_override`
+        /// before the coupled desktop cut stages.
+        expect_clear_dev_override: bool,
     },
     SubmitFleetConverge {
         request: FleetConvergeRequest,

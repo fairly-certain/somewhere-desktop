@@ -26,8 +26,8 @@ impl AppState {
             id: "dmn_01linux".into(),
             build: "somewhere 0.10.0-dev".into(),
             epoch: 5,
-            api_min: 9,
-            api_max: 9,
+            api_min: Some(9),
+            api_max: Some(9),
             cached: false,
             age_ms: 0,
         });

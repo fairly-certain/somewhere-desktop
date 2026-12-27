@@ -64,7 +64,7 @@ pub(crate) fn cta(state: &AppState) -> Option<UpdateCta> {
     if u.reload.is_some() {
         return Some(UpdateCta::RestartToReload);
     }
-    let desktop = u.available_desktop_download(state.daemon_info.as_ref().map(|d| d.api_max));
+    let desktop = u.available_desktop_download(state.daemon_info.as_ref().and_then(|d| d.api_max));
     if let Some(d) = desktop.as_ref().filter(|d| d.required) {
         return Some(UpdateCta::Required(d.version.clone()));
     }
@@ -188,6 +188,7 @@ mod tests {
             platform: Platform::Linux,
             sha256: "a".repeat(64),
             channel: "stable".into(),
+            min_daemon_api: None,
         });
     }
 

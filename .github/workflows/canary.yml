@@ -1,0 +1,446 @@
+name: Nightly canary desktop
+# Builds, signs and publishes nightly prerelease canary builds of Somewhere Desktop for
+# macOS (arm64, x64), Linux (x64, arm64) and Windows (x64), and emits:
+# - clients-somewhere-desktop.json
+# - suite-entry-somewhere-desktop.json
+# - SHA256SUMS
+#
+# Signing mirrors release.yml (each credential is optional; without it the artifact still
+# ships, but the self-updater on that platform fails closed and refuses it).
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      min_daemon_api:
+        description: Oldest swd contract version this canary works with (blank for none)
+        default: ''
+      seat_wire_protocol:
+        description: Required seat wire protocol version (blank for none)
+        default: ''
+      required:
+        description: Clients older than this canary must update
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check-changes:
+    name: check canary changes
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      sha: ${{ steps.plan.outputs.sha }}
+      short_sha: ${{ steps.plan.outputs.short_sha }}
+      pkg_version: ${{ steps.plan.outputs.pkg_version }}
+      canary_version: ${{ steps.plan.outputs.canary_version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build_number: ${{ steps.plan.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify codesign and version invariants
+        run: python3 scripts/check-codesign.py
+
+      - name: Compute canary tag and decide whether to run
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --verify 'HEAD^{commit}')"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::HEAD did not resolve to a commit SHA ($sha)" >&2
+            exit 1
+          fi
+          short_sha="${sha:0:7}"
+          if [[ ! "$RUN_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::BUILD_NUMBER must be numeric, got '$RUN_NUMBER'" >&2
+            exit 1
+          fi
+          pkg_version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          if [[ ! "$pkg_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cargo.toml version '$pkg_version' must be strict MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          canary_version="${pkg_version}-canary.${RUN_NUMBER}.${short_sha}"
+          tag="v${canary_version}"
+
+          should_run="true"
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            releases_json="$(gh api --paginate "repos/${REPO}/releases?per_page=100")"
+            latest_tag="$(printf '%s' "$releases_json" | jq -s -r '
+              add // []
+              | map(select((.draft | not) and (.tag_name | type == "string") and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-canary\\.[0-9]+\\.[0-9a-f]{7,40}$"))))
+              | sort_by(.published_at // .created_at // "", ((.tag_name | capture("-canary\\.(?<r>[0-9]+)\\.").r | tonumber)? // 0))
+              | last
+              | .tag_name // empty
+            ')"
+            if [[ -n "$latest_tag" ]]; then
+              ref_json="$(gh api "repos/${REPO}/git/ref/tags/${latest_tag}")"
+              obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type // empty')"
+              obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha // empty')"
+              depth=0
+              while [[ "$obj_type" == "tag" ]]; do
+                depth=$((depth + 1))
+                if [[ "$depth" -gt 5 ]]; then
+                  echo "::error::Tag ${latest_tag} exceeded annotated-tag dereference depth limit" >&2
+                  exit 1
+                fi
+                tag_json="$(gh api "repos/${REPO}/git/tags/${obj_sha}")"
+                obj_type="$(printf '%s' "$tag_json" | jq -r '.object.type // empty')"
+                obj_sha="$(printf '%s' "$tag_json" | jq -r '.object.sha // empty')"
+              done
+              if [[ "$obj_type" != "commit" || ! "$obj_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::Latest published canary tag ${latest_tag} did not resolve to a 40-hex commit SHA (type=${obj_type}, sha=${obj_sha})" >&2
+                exit 1
+              fi
+              if [[ "$sha" == "$obj_sha" ]]; then
+                echo "HEAD (${sha}) equals latest published canary ${latest_tag}; skipping scheduled run."
+                should_run="false"
+              else
+                echo "HEAD (${sha}) differs from latest published canary ${latest_tag} (${obj_sha}); running canary build."
+              fi
+            else
+              echo "No published canary release found; running initial canary build."
+            fi
+          else
+            echo "workflow_dispatch always runs canary build for ${short_sha}."
+          fi
+
+          {
+            echo "should_run=$should_run"
+            echo "sha=$sha"
+            echo "short_sha=$short_sha"
+            echo "pkg_version=$pkg_version"
+            echo "canary_version=$canary_version"
+            echo "tag=$tag"
+            echo "build_number=$RUN_NUMBER"
+          } >>"$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
+    environment: private-core-read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, os: blacksmith-6vcpu-macos-15, rust: aarch64-apple-darwin, features: plugged-in-live }
+          - { target: macos-x64, os: blacksmith-6vcpu-macos-15, rust: x86_64-apple-darwin, features: plugged-in-live }
+          - { target: linux-x64, os: blacksmith-8vcpu-ubuntu-2404, rust: x86_64-unknown-linux-gnu, features: plugged-in-live }
+          - { target: linux-arm64, os: blacksmith-8vcpu-ubuntu-2404-arm, rust: aarch64-unknown-linux-gnu, features: plugged-in-live }
+          - { target: windows-x64, os: blacksmith-8vcpu-windows-2025, rust: x86_64-pc-windows-msvc, features: '' }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.check-changes.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check the checkout matches the resolved commit and version
+        env:
+          SHA: ${{ needs.check-changes.outputs.sha }}
+          PKG_VERSION: ${{ needs.check-changes.outputs.pkg_version }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          pkg="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          if [[ "$head" != "$SHA" || "$pkg" != "$PKG_VERSION" ]]; then
+            echo "::error::Checked out $head (Cargo.toml $pkg), expected $SHA ($PKG_VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libpipewire-0.3-dev pkg-config mold
+
+      - name: Add the Rust target
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+        run: rustup target add "$RUST_TARGET"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-tools
+          sparse-checkout: scripts/fetch-locked.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Fetch locked dependencies
+        shell: bash
+        env:
+          CORE_READ_DEPLOY_KEY: ${{ secrets.CORE_READ_DEPLOY_KEY }}
+          PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
+          PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
+        run: bash .ci-tools/scripts/fetch-locked.sh
+
+      - name: Build
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+          FEATURES: ${{ matrix.features }}
+          SOMEWHERE_DESKTOP_VERSION: ${{ needs.check-changes.outputs.canary_version }}
+          SOMEWHERE_RELEASE_ED25519_PUBLIC_KEY: ${{ vars.RELEASE_ED25519_PUBLIC_KEY }}
+          SOMEWHERE_APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          SOMEWHERE_WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "macOS" && ! "${SOMEWHERE_APPLE_TEAM_ID:-}" =~ ^[0-9A-Za-z]{10}$ ]]; then
+            echo "::warning::APPLE_TEAM_ID is unset or malformed: macOS self-update in this build fails closed."
+          fi
+          if [[ "$RUNNER_OS" == "Windows" && ! "${SOMEWHERE_WINDOWS_CERT_THUMBPRINT:-}" =~ ^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$ ]]; then
+            echo "::warning::WINDOWS_CERT_THUMBPRINT is unset or malformed: Windows self-update in this build fails closed."
+          fi
+          features=()
+          if [[ -n "$FEATURES" ]]; then features=(--features "$FEATURES"); fi
+          cargo build --locked --offline --release --target "$RUST_TARGET" "${features[@]}"
+
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+          TARGET: ${{ matrix.target }}
+          CANARY_VERSION: ${{ needs.check-changes.outputs.canary_version }}
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          out="dist/somewhere-desktop-${CANARY_VERSION}-${TARGET}"
+          install -m 0755 "target/${RUST_TARGET}/release/somewhere-desktop" "$out"
+          if [[ -n "${RELEASE_ED25519_PRIVATE_KEY:-}" ]]; then
+            umask 077
+            key_dir=$(mktemp -d)
+            trap 'rm -rf -- "$key_dir"' EXIT
+            printf '%s\n' "$RELEASE_ED25519_PRIVATE_KEY" >"$key_dir/key.pem"
+            unset RELEASE_ED25519_PRIVATE_KEY
+            bash scripts/sign-linux-artifact.sh "$out" "$key_dir/key.pem"
+          else
+            echo "::warning::RELEASE_ED25519_PRIVATE_KEY is not set: $out ships unsigned and Linux self-update will refuse it."
+          fi
+
+      - name: Import the Developer ID certificate
+        id: apple
+        if: runner.os == 'macOS'
+        env:
+          CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CERT:-}" || -z "${IDENTITY:-}" ]]; then
+            echo "::warning::No Developer ID certificate: the bundle is ad-hoc signed and macOS self-update will refuse it."
+            echo "identity=-" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/canary.keychain-db"
+          kc_pass="$(openssl rand -hex 24)"
+          printf '%s' "$CERT" | base64 --decode >"$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
+          existing=()
+          while IFS= read -r line; do existing+=("$(printf '%s' "$line" | tr -d '" ')"); done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "identity=$IDENTITY" >>"$GITHUB_OUTPUT"
+
+      - name: Bundle, sign and notarize Somewhere.app
+        if: runner.os == 'macOS'
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+          TARGET: ${{ matrix.target }}
+          PKG_VERSION: ${{ needs.check-changes.outputs.pkg_version }}
+          CANARY_VERSION: ${{ needs.check-changes.outputs.canary_version }}
+          SHORT_SHA: ${{ needs.check-changes.outputs.short_sha }}
+          BUILD_NUMBER: ${{ needs.check-changes.outputs.build_number }}
+          IDENTITY: ${{ steps.apple.outputs.identity }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::CFBundleShortVersionString must be strict MAJOR.MINOR.PATCH, got '$PKG_VERSION'" >&2
+            exit 1
+          fi
+          if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::CFBundleVersion must be numeric, got '$BUILD_NUMBER'" >&2
+            exit 1
+          fi
+          app="$RUNNER_TEMP/bundle/Somewhere.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          install -m 0755 "target/${RUST_TARGET}/release/somewhere-desktop" "$app/Contents/MacOS/somewhere-desktop"
+          icon_plist=""
+          if [[ -f assets/icons/Somewhere.icns ]]; then
+            cp assets/icons/Somewhere.icns "$app/Contents/Resources/Somewhere.icns"
+            icon_plist="<key>CFBundleIconFile</key><string>Somewhere</string>"
+          fi
+          cat >"$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key><string>Somewhere</string>
+            <key>CFBundleExecutable</key><string>somewhere-desktop</string>
+            ${icon_plist}
+            <key>CFBundleIdentifier</key><string>dev.fairlycertain.somewhere</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Somewhere</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${PKG_VERSION}</string>
+            <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+            <key>SWBuildSHA</key><string>${SHORT_SHA}</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          if [[ "$IDENTITY" == "-" ]]; then
+            codesign --force --deep --identifier dev.fairlycertain.somewhere --sign - "$app"
+          else
+            codesign --force --deep --options runtime --timestamp --identifier dev.fairlycertain.somewhere --sign "$IDENTITY" "$app"
+          fi
+          codesign --verify --deep --strict "$app"
+          zip="dist/somewhere-desktop-${CANARY_VERSION}-${TARGET}.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          if [[ "$IDENTITY" != "-" && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+            xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "$app"
+            rm -f "$zip"
+            ditto -c -k --keepParent "$app" "$zip"
+          elif [[ "$IDENTITY" != "-" ]]; then
+            echo "::warning::Notarization credentials are not set: $zip is signed but not notarized."
+          fi
+
+      - name: Remove the canary keychain
+        if: always() && runner.os == 'macOS'
+        run: security delete-keychain "$RUNNER_TEMP/canary.keychain-db" 2>/dev/null || true
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+          TARGET: ${{ matrix.target }}
+          CANARY_VERSION: ${{ needs.check-changes.outputs.canary_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${RUST_TARGET}/release/somewhere-desktop.exe" "dist/somewhere-desktop-${CANARY_VERSION}-${TARGET}.exe"
+          echo "::warning::Windows Authenticode signing is not configured: Windows self-update will refuse this executable."
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check-changes, build]
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ needs.check-changes.outputs.sha }}
+      CANARY_VERSION: ${{ needs.check-changes.outputs.canary_version }}
+      TAG: ${{ needs.check-changes.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.check-changes.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write the canary catalogue, suite entry and checksums
+        env:
+          MIN_API: ${{ github.event.inputs.min_daemon_api || '' }}
+          SEAT_WIRE: ${{ github.event.inputs.seat_wire_protocol || '' }}
+          REQUIRED: ${{ github.event.inputs.required || 'false' }}
+        run: |
+          set -euo pipefail
+          args=(
+            --dist dist
+            --version "$CANARY_VERSION"
+            --repo "$GITHUB_REPOSITORY"
+            --tag "$TAG"
+            --channel canary
+            --notes-url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            --rollout-percent 100
+            --out dist/clients-somewhere-desktop.json
+            --suite-entry-out dist/suite-entry-somewhere-desktop.json
+          )
+          if [[ -n "$MIN_API" ]]; then args+=(--min-daemon-api "$MIN_API"); fi
+          if [[ -n "$SEAT_WIRE" ]]; then args+=(--seat-wire-protocol "$SEAT_WIRE"); fi
+          if [[ "$REQUIRED" == "true" ]]; then args+=(--required); fi
+          python3 -I scripts/test_release_catalog.py
+          python3 -I scripts/release-catalog.py "${args[@]}"
+          cat dist/clients-somewhere-desktop.json
+          cat dist/suite-entry-somewhere-desktop.json
+
+      - name: Publish the canary prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*)
+          if [[ "${#assets[@]}" -eq 0 ]]; then
+            echo "::error::No release assets found in dist/" >&2
+            exit 1
+          fi
+          err_file="$(mktemp)"
+          trap 'rm -f -- "$err_file"' EXIT
+          if release_json="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish 2>"$err_file")"; then
+            is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
+            target_sha="$(printf '%s' "$release_json" | jq -r '.targetCommitish // empty')"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release ${TAG} is already published (isDraft=${is_draft}); refusing to overwrite immutable release assets." >&2
+              exit 1
+            fi
+            if [[ "$target_sha" != "$SHA" ]]; then
+              echo "::error::Draft release ${TAG} targets ${target_sha}, expected ${SHA}; refusing to upload assets." >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+          else
+            err_msg="$(cat "$err_file")"
+            if [[ "$err_msg" == *"release not found"* ]]; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Somewhere Desktop ${CANARY_VERSION} (canary)" --draft --prerelease --generate-notes --target "$SHA"
+              gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY"
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+            else
+              echo "::error::Failed to inspect release ${TAG}: ${err_msg}" >&2
+              exit 1
+            fi
+          fi

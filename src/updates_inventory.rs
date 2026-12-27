@@ -152,7 +152,7 @@ fn row_owner(row: &Value, cur: &Value) -> Option<String> {
 /// True when `row` belongs to the local daemon (no owner/origin/host label, `"local"`, or
 /// matching `local_authority` from the `updates` View cursor).
 #[must_use]
-fn is_local_row(row: &Value, cur: &Value, local_authority: Option<&str>) -> bool {
+pub(crate) fn is_local_row(row: &Value, cur: &Value, local_authority: Option<&str>) -> bool {
     match row_owner(row, cur) {
         None => true,
         Some(owner) => {

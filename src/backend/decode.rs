@@ -69,12 +69,8 @@ pub(crate) fn decode_daemon_from_value(
         id: str_at(current, &["daemon"]).unwrap_or("unknown").to_owned(),
         build: str_at(current, &["build"]).unwrap_or("unknown").to_owned(),
         epoch: i64_at(current, &["epoch"]).unwrap_or(0),
-        api_min: u64_at(current, &["api", "min"])
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(8),
-        api_max: u64_at(current, &["api", "max"])
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(8),
+        api_min: u64_at(current, &["api", "min"]).and_then(|v| u32::try_from(v).ok()),
+        api_max: u64_at(current, &["api", "max"]).and_then(|v| u32::try_from(v).ok()),
         cached,
         age_ms,
     })
@@ -757,8 +753,16 @@ mod tests {
     fn decodes_contract_sample_views_faithfully() {
         let daemon = decode_daemon(&sample_page("daemon", "kernel-view-daemon.json"))
             .expect("daemon sample");
-        assert_eq!(daemon.api_max, 9);
+        assert_eq!(daemon.api_max, Some(9));
         assert_eq!(daemon.epoch, 1);
+
+        let missing_api = serde_json::json!({
+            "rows": [{ "current": { "daemon": "dmn_no_api", "build": "0.1.0", "epoch": 1 } }]
+        });
+        let unknown = decode_daemon_from_value(&missing_api, false, 0).expect("daemon row");
+        assert_eq!(unknown.api_min, None);
+        assert_eq!(unknown.api_max, None);
+        assert_eq!(unknown.contract_label(), "unknown API (epoch 1)");
 
         let machines = decode_machines(&sample_page("machines", "kernel-view-machines.json"));
         assert_eq!(machines.len(), 2);

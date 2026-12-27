@@ -97,7 +97,7 @@ fn button(
 fn desktop_card(state: &AppState, p: Paint) -> El {
     let u = &state.updates;
     let su = &u.self_update;
-    let daemon_api = state.daemon_info.as_ref().map(|d| d.api_max);
+    let daemon_api = state.daemon_info.as_ref().and_then(|d| d.api_max);
     let desktop = u.available_desktop_download(daemon_api);
     let badge = match (&su.phase.staged_version(), &desktop) {
         (Some(v), _) => status_pill(&format!("{v} ready"), p.success_colors(), p),

@@ -918,7 +918,8 @@ pub(crate) fn probe_daemon_once(
             let id = info.id;
             let build = info.build.unwrap_or_else(|| "unknown".into());
             let epoch = info.epoch.unwrap_or(0);
-            let api_max = info.api_max.unwrap_or(8);
+            let api_min = info.api_min;
+            let api_max = info.api_max;
             if let Some(cache) = view_cache {
                 cache.sync_scope(Some(&id), core.context().as_deref());
             }
@@ -938,7 +939,7 @@ pub(crate) fn probe_daemon_once(
                         id,
                         build,
                         epoch,
-                        api_min: api_max,
+                        api_min,
                         api_max,
                         cached: false,
                         age_ms: 0,

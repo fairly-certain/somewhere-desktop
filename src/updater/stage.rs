@@ -49,6 +49,8 @@ pub(crate) struct StagedRelease {
     pub(crate) sha256: String,
     /// Release channel (`canary`, `beta`, `stable`) recorded in the component receipt.
     pub(crate) channel: String,
+    /// Lowest `swd` contract API version required to activate/run this desktop release.
+    pub(crate) min_daemon_api: Option<u64>,
 }
 
 const COMPONENT_NAME: &str = "somewhere-desktop";
@@ -306,6 +308,7 @@ pub(crate) fn stage_release(
     platform: Platform,
     version: &str,
     channel: &str,
+    min_daemon_api: Option<u64>,
     fetched: &Fetched,
     trust: &TrustAnchors,
     run: ToolRunner<'_>,
@@ -348,6 +351,7 @@ pub(crate) fn stage_release(
         platform,
         sha256: artifact.sha256.clone(),
         channel: normalized_channel(channel),
+        min_daemon_api,
     })
 }
 
@@ -596,6 +600,7 @@ mod tests {
                 Platform::Linux,
                 "0.3.0",
                 "canary",
+                None,
                 &fetched,
                 &trust,
                 &no_tools,
@@ -615,6 +620,7 @@ mod tests {
             Platform::Linux,
             "0.3.0",
             "canary",
+            Some(9),
             &fetched,
             &trust,
             &no_tools,
@@ -623,6 +629,7 @@ mod tests {
         .unwrap();
         assert_eq!(staged.sha256, digest);
         assert_eq!(staged.channel, "canary");
+        assert_eq!(staged.min_daemon_api, Some(9));
         // While the stager holds the lock, another launch's cleanup removes nothing.
         assert!(startup_cleanup(&install, Platform::Linux).is_empty());
         drop(lock);
@@ -720,6 +727,7 @@ mod tests {
             Platform::Linux,
             "0.4.0",
             "canary",
+            None,
             &fetched,
             &trust,
             &no_tools,
@@ -778,6 +786,7 @@ mod tests {
             platform: Platform::Windows,
             sha256: digest.clone(),
             channel: "canary".into(),
+            min_daemon_api: None,
         };
 
         // Symlinked receipt ancestor fails before activating `current-version`.
@@ -864,6 +873,7 @@ mod tests {
             platform: Platform::Windows,
             sha256: digest2.clone(),
             channel: "canary".into(),
+            min_daemon_api: None,
         };
         apply_with_receipt_dir(&staged2, 77, &record, Some(&receipt_dir)).unwrap();
         let receipt2: serde_json::Value =
@@ -1011,6 +1021,7 @@ mod tests {
             Platform::Linux,
             &update.version,
             &update.channel,
+            update.min_daemon_api,
             &fetched,
             &trust,
             &no_tools,
@@ -1057,6 +1068,7 @@ mod tests {
                 Platform::Linux,
                 "1.0.0",
                 "stable",
+                None,
                 &fetched,
                 &trust,
                 &no_tools,
@@ -1070,6 +1082,7 @@ mod tests {
                 Platform::Linux,
                 "1.0.0",
                 "stable",
+                None,
                 &fetched,
                 &trust,
                 &no_tools,
@@ -1087,6 +1100,7 @@ mod tests {
                 Platform::Linux,
                 "1.0.0",
                 "stable",
+                None,
                 &fetched,
                 &trust,
                 &no_tools,

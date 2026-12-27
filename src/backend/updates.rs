@@ -46,7 +46,7 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
     } = cx;
     match cmd {
         UpdateCommand::StageDesktopUpdate(update) => return updater.stage(update),
-        UpdateCommand::RestartToApplyDesktopUpdate(staged) => return updater.apply(staged),
+        UpdateCommand::RestartToApplyDesktopUpdate(staged) => return updater.apply(staged, core),
         _ => {}
     }
     let Some(core) = core else {
@@ -143,13 +143,19 @@ pub(super) fn handle(cmd: UpdateCommand, cx: HandleCx<'_>) {
             target_version,
             channel,
             manifest_digest,
+            expect_clear_dev_override,
         } => {
             let request = sw_client_core::HostUpgradeRequest {
                 channel,
                 manifest_digest,
                 ..sw_client_core::HostUpgradeRequest::new(target_version)
             };
-            if !updater.coupled(Arc::clone(&core), request, request_id) {
+            if !updater.coupled(
+                Arc::clone(&core),
+                request,
+                request_id,
+                expect_clear_dev_override,
+            ) {
                 // ast-grep-ignore: no-unconditional-ui-update -- aborts coupled update flow when updater thread is stopped
                 app.update(move |s, _tx| {
                     s.updates.self_update.coupled_event(
@@ -219,17 +225,14 @@ fn read_client(
     core: &Core,
     store_path: &Path,
 ) -> (Option<crate::model::DaemonInfoView>, Result<String, String>) {
-    let info = core.probe().ok().map(|info| {
-        let api_max = info.api_max.unwrap_or(8);
-        crate::model::DaemonInfoView {
-            id: info.id,
-            build: info.build.unwrap_or_else(|| "unknown".into()),
-            epoch: info.epoch.unwrap_or(0),
-            api_min: info.api_min.unwrap_or(api_max),
-            api_max,
-            cached: false,
-            age_ms: 0,
-        }
+    let info = core.probe().ok().map(|info| crate::model::DaemonInfoView {
+        id: info.id,
+        build: info.build.unwrap_or_else(|| "unknown".into()),
+        epoch: info.epoch.unwrap_or(0),
+        api_min: info.api_min,
+        api_max: info.api_max,
+        cached: false,
+        age_ms: 0,
     });
     (info, load_or_create_client_id(&client_id_path(store_path)))
 }

@@ -110,9 +110,28 @@ impl AppState {
 
     /// Downloads, verifies and stages the catalogue's desktop release.
     pub(crate) fn stage_desktop_update(&mut self) {
-        let api = self.daemon_info.as_ref().map(|d| d.api_max);
+        let api = self.daemon_info.as_ref().and_then(|d| d.api_max);
         let Some(update) = self.updates.available_desktop_download(api) else {
-            self.set_error("No desktop update is available for this platform.");
+            let gate_error = self
+                .updates
+                .snapshot
+                .host
+                .as_ref()
+                .and_then(|h| h.clients.get(crate::updates::CLIENT_KIND))
+                .filter(|entry| {
+                    crate::updates::version_is_newer(
+                        &entry.version,
+                        crate::updates::current_desktop_version(),
+                    )
+                })
+                .and_then(|entry| {
+                    crate::updates::check_min_daemon_api(&entry.version, entry.min_daemon_api, api)
+                        .err()
+                });
+            self.set_error(
+                gate_error
+                    .unwrap_or_else(|| "No desktop update is available for this platform.".into()),
+            );
             return;
         };
         if self.updates.self_update.is_update_busy() {
@@ -132,12 +151,19 @@ impl AppState {
         }
     }
 
-    /// Swaps in the staged release and restarts.
+    /// Swaps in the staged release and restarts after re-checking `min_daemon_api`.
     pub(crate) fn restart_to_update(&mut self) {
         let Some(staged) = self.updates.self_update.staged.clone() else {
             self.set_error("No desktop update is staged yet.");
             return;
         };
+        let api = self.daemon_info.as_ref().and_then(|d| d.api_max);
+        if let Err(err) =
+            crate::updates::check_min_daemon_api(&staged.version, staged.min_daemon_api, api)
+        {
+            self.set_error(err);
+            return;
+        }
         if self.updates.self_update.is_update_busy() {
             self.set_error("Another update is still running. Wait for it to finish.");
             return;
@@ -147,12 +173,45 @@ impl AppState {
     }
 
     /// Returns the host from a local `dev_override` lease back to its configured signed channel.
+    /// Triggers the coupled host + desktop flow (requiring `dev_override` to clear before staging
+    /// the desktop cut) when self-update is supported and idle, falling back to a host-only
+    /// upgrade otherwise.
     pub(crate) fn return_to_channel(&mut self) {
         let Some(target) = self.updates.return_channel_target() else {
             self.set_error("No signed release is available to return to.");
             return;
         };
+        if self.updates.self_update.is_update_busy() {
+            self.set_error("Another update is already running. Wait for it to finish.");
+            return;
+        }
         let summary = format!("Return to {}", target.channel);
+        if self.updates.self_update.install.can_self_update() {
+            let request_id = match self.updates.self_update.begin_coupled(&target.version) {
+                Ok(id) => id,
+                Err(err) => {
+                    self.set_error(err);
+                    return;
+                }
+            };
+            let sent = self.send_update(
+                UpdateCommand::StartCoupledHostAndDesktopUpdate {
+                    request_id,
+                    target_version: target.version,
+                    channel: Some(target.channel),
+                    manifest_digest: Some(target.manifest_digest),
+                    expect_clear_dev_override: true,
+                },
+                &summary,
+            );
+            if !sent {
+                self.updates.self_update.coupled_event(
+                    request_id,
+                    CoupledEvent::Abort("The update request couldn't be sent.".into()),
+                );
+            }
+            return;
+        }
         self.send_update(
             UpdateCommand::SubmitHostUpgrade {
                 target_version: target.version,
@@ -189,6 +248,7 @@ impl AppState {
                         target_version: target.clone(),
                         channel,
                         manifest_digest: digest,
+                        expect_clear_dev_override: false,
                     },
                     &format!("Update Host & Desktop to {target}"),
                 );
@@ -411,26 +471,249 @@ mod tests {
                 .is_some_and(|e| e.contains("No signed release"))
         );
 
-        // Valid signed version and digest: must submit exact version, channel, and digest.
+        let next_update_cmd = || {
+            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|cmd| match cmd {
+                BackendCommand::Update(u) => Some(u),
+                _ => None,
+            })
+        };
+
+        // Valid signed version and digest with self-update supported and idle:
+        // must trigger coupled host + desktop flow requiring `dev_override` to clear.
         state.last_error = None;
         state.updates.return_to_channel_manifest_digest = Some("sha256:cafebabe".into());
         state.return_to_channel();
-        let cmd = rx.try_recv().expect("expected SubmitHostUpgrade command");
-        match cmd {
-            BackendCommand::Update(UpdateCommand::SubmitHostUpgrade {
+        match next_update_cmd().expect("expected StartCoupledHostAndDesktopUpdate command") {
+            UpdateCommand::StartCoupledHostAndDesktopUpdate {
+                request_id,
                 target_version,
-                host,
+                channel,
+                manifest_digest,
+                expect_clear_dev_override,
+            } => {
+                assert!(request_id > 0);
+                assert_eq!(target_version, "v0.2.0-canary.42.abcdef1");
+                assert_eq!(channel.as_deref(), Some("canary"));
+                assert_eq!(manifest_digest.as_deref(), Some("sha256:cafebabe"));
+                assert!(expect_clear_dev_override);
+            }
+            other => panic!("unexpected update command: {other:?}"),
+        }
+
+        // When another update is busy, refuse cleanly without submitting a competing host upgrade.
+        state.last_error = None;
+        state.return_to_channel();
+        assert!(next_update_cmd().is_none());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Another update is already running")),
+            "{:?}",
+            state.last_error
+        );
+
+        // When idle and self-update is unsupported, falls back cleanly to SubmitHostUpgrade.
+        state.last_error = None;
+        state.updates.self_update.coupled = crate::updater::CoupledUpdatePhase::Idle;
+        state.updates.self_update.install = crate::updater::InstallMethod::Source;
+        state.return_to_channel();
+        match next_update_cmd().expect("expected SubmitHostUpgrade when self-update unsupported") {
+            UpdateCommand::SubmitHostUpgrade {
+                target_version,
                 channel,
                 manifest_digest,
                 dry_run,
-            }) => {
+                ..
+            } => {
                 assert_eq!(target_version, "v0.2.0-canary.42.abcdef1");
-                assert_eq!(host, None);
                 assert_eq!(channel.as_deref(), Some("canary"));
                 assert_eq!(manifest_digest.as_deref(), Some("sha256:cafebabe"));
                 assert!(!dry_run);
             }
-            other => panic!("unexpected backend command: {other:?}"),
+            other => panic!("unexpected update command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn min_daemon_api_gates_both_staging_and_restart_activation() {
+        use crate::model::DaemonInfoView;
+        use crate::updater::{StagedRelease, stage::Platform};
+        use crate::updates::{CLIENT_KIND, UPDATES_VIEW, host_target_key};
+        use sw_client_core::ViewPage;
+
+        let (backend, rx) = crate::backend::BackendHandle::test_channel();
+        let mut state = AppState::scene_updates();
+        state.backend = Some(backend);
+        let target = host_target_key().expect("supported test host target");
+        let page = ViewPage {
+            name: UPDATES_VIEW.into(),
+            cursor: Some("dmn_test:1:10".into()),
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+            body: serde_json::json!({
+                "rows": [{
+                    "key": "host",
+                    "kind": "release",
+                    "channel": "canary",
+                    "current_version": "0.45.0",
+                    "available_version": "0.45.0",
+                    "update_available": false,
+                    "state": "up_to_date",
+                    "clients": {
+                        CLIENT_KIND: {
+                            "version": "9.0.0",
+                            "archive": "d.tar.zst",
+                            "archive_sha256": "a".repeat(64),
+                            "min_daemon_api": 12,
+                            "targets": {
+                                target: {
+                                    "url": "https://dl.example.invalid/desktop",
+                                    "sha256": "b".repeat(64)
+                                }
+                            }
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        };
+        state.updates.apply_page(&page).unwrap();
+
+        // Offer/stage refused when running swd API is unknown (`daemon_info == None`).
+        state.daemon_info = None;
+        state.stage_desktop_update();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("API 12") && e.contains("unknown")),
+            "{:?}",
+            state.last_error
+        );
+
+        // Offer/stage refused when running swd api_max is unknown on a live DaemonInfoView.
+        state.last_error = None;
+        state.daemon_info = Some(DaemonInfoView {
+            id: "dmn_test".into(),
+            build: "0.44.0".into(),
+            epoch: 1,
+            api_min: None,
+            api_max: None,
+            cached: false,
+            age_ms: 0,
+        });
+        state.stage_desktop_update();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("API 12") && e.contains("unknown")),
+            "{:?}",
+            state.last_error
+        );
+
+        // Offer/stage refused when running swd api_max < min_daemon_api.
+        state.last_error = None;
+        state.daemon_info = Some(DaemonInfoView {
+            id: "dmn_test".into(),
+            build: "0.44.0".into(),
+            epoch: 1,
+            api_min: Some(9),
+            api_max: Some(9),
+            cached: false,
+            age_ms: 0,
+        });
+        state.stage_desktop_update();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("API 12") && e.contains("API 9")),
+            "{:?}",
+            state.last_error
+        );
+
+        // Restart/activate refused when staged release has min_daemon_api > daemon_info.api_max.
+        state.last_error = None;
+        state.updates.self_update.staged = Some(StagedRelease {
+            version: "9.0.0".into(),
+            staged_path: std::path::PathBuf::from("/staged/9.0.0"),
+            root: std::path::PathBuf::from("/root"),
+            platform: Platform::Linux,
+            sha256: "a".repeat(64),
+            channel: "canary".into(),
+            min_daemon_api: Some(12),
+        });
+        state.restart_to_update();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("API 12") && e.contains("API 9")),
+            "{:?}",
+            state.last_error
+        );
+        assert!(state.updates.self_update.staged.is_some());
+
+        // Restart/activate also refused when daemon_info is unknown (`None`) or omits `api_max`.
+        state.last_error = None;
+        state.daemon_info = None;
+        state.restart_to_update();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("API 12") && e.contains("unknown")),
+            "{:?}",
+            state.last_error
+        );
+
+        state.last_error = None;
+        state.daemon_info = Some(DaemonInfoView {
+            id: "dmn_test".into(),
+            build: "0.44.0".into(),
+            epoch: 1,
+            api_min: None,
+            api_max: None,
+            cached: false,
+            age_ms: 0,
+        });
+        state.restart_to_update();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("API 12") && e.contains("unknown")),
+            "{:?}",
+            state.last_error
+        );
+
+        // Once swd api_max >= min_daemon_api, both staging and restart proceed.
+        state.last_error = None;
+        state.daemon_info = Some(DaemonInfoView {
+            id: "dmn_test".into(),
+            build: "0.45.0".into(),
+            epoch: 2,
+            api_min: Some(9),
+            api_max: Some(12),
+            cached: false,
+            age_ms: 0,
+        });
+        state.restart_to_update();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendCommand::Update(
+                UpdateCommand::RestartToApplyDesktopUpdate(s)
+            )) if s.min_daemon_api == Some(12)
+        ));
     }
 }

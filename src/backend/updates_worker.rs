@@ -21,11 +21,15 @@ const PROGRESS_STEP: u64 = 512 * 1024;
 
 enum Task {
     Stage(DesktopUpdate),
-    Apply(StagedRelease),
+    Apply {
+        staged: StagedRelease,
+        core: Option<Arc<Core>>,
+    },
     Coupled {
         core: Arc<Core>,
         request: HostUpgradeRequest,
         request_id: u64,
+        expect_clear_dev_override: bool,
     },
     Shutdown,
 }
@@ -139,9 +143,9 @@ impl UpdateWorker {
         }
     }
 
-    pub(super) fn apply(&self, staged: StagedRelease) {
+    pub(super) fn apply(&self, staged: StagedRelease, core: Option<Arc<Core>>) {
         let version = staged.version.clone();
-        if !self.send(Task::Apply(staged)) {
+        if !self.send(Task::Apply { staged, core }) {
             let error = "Couldn't start the updater thread. Restart Somewhere Desktop.".to_owned();
             // ast-grep-ignore: no-unconditional-ui-update -- apply spawn failure transitions phase to Failed and sets error
             self.app.update(move |s, _tx| {
@@ -160,11 +164,13 @@ impl UpdateWorker {
         core: Arc<Core>,
         request: HostUpgradeRequest,
         request_id: u64,
+        expect_clear_dev_override: bool,
     ) -> bool {
         self.send(Task::Coupled {
             core,
             request,
             request_id,
+            expect_clear_dev_override,
         })
     }
 }
@@ -182,11 +188,12 @@ fn run(
             Task::Stage(update) => {
                 drop(stage_desktop(app, install, &update, None));
             }
-            Task::Apply(staged) => apply(app, &staged),
+            Task::Apply { staged, core } => apply(app, &staged, core.as_deref()),
             Task::Coupled {
                 core,
                 request,
                 request_id,
+                expect_clear_dev_override,
             } => super::updates_coupled::run(
                 app,
                 install,
@@ -194,6 +201,7 @@ fn run(
                 &super::updates_coupled::Coupled {
                     request,
                     request_id,
+                    expect_clear_dev_override,
                 },
                 stop,
                 store,
@@ -267,6 +275,7 @@ pub(super) fn stage_desktop(
                     platform,
                     &version,
                     &update.channel,
+                    update.min_daemon_api,
                     &fetched,
                     &TrustAnchors::pinned(),
                     &run_tool,
@@ -308,8 +317,28 @@ pub(super) fn stage_desktop(
     }
 }
 
-/// Flips to the staged release, starts the relaunch helper and quits the app.
-fn apply(app: &AppHandle<AppState>, staged: &StagedRelease) {
+/// Re-checks `staged.min_daemon_api` against the live daemon's `api_max`. Fails closed when
+/// `min_daemon_api` is set and the running daemon's API is unknown or older.
+fn check_apply_min_daemon_api(staged: &StagedRelease, core: Option<&Core>) -> Result<(), String> {
+    if staged.min_daemon_api.is_none() {
+        return Ok(());
+    }
+    let live_api = core.and_then(|c| c.probe().ok()).and_then(|i| i.api_max);
+    crate::updates::check_min_daemon_api(&staged.version, staged.min_daemon_api, live_api)
+}
+
+/// Re-checks `staged.min_daemon_api` against the running daemon, then flips to the staged
+/// release, starts the relaunch helper and quits the app. Fails closed without touching the
+/// install if `min_daemon_api` is set and the running daemon's API is unknown or too old.
+fn apply(app: &AppHandle<AppState>, staged: &StagedRelease, core: Option<&Core>) {
+    if let Err(error) = check_apply_min_daemon_api(staged, core) {
+        let (v, e) = (staged.version.clone(), error);
+        // ast-grep-ignore: no-unconditional-ui-update -- apply API gate refusal sets an actionable error without mutating the install
+        app.update(move |s, _tx| {
+            s.set_error(format!("Couldn't apply the update to {v}: {e}"));
+        });
+        return;
+    }
     set_phase(
         app,
         SelfUpdatePhase::Applying {
@@ -350,5 +379,60 @@ mod tests {
             Arc::new(super::super::views::ViewSnapshotCache::default()),
         );
         assert!(!worker.has_thread());
+    }
+
+    #[test]
+    fn apply_refuses_staged_release_when_live_daemon_api_is_unknown_or_too_old() {
+        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let harness = crate::backend::updates::tests::start("sw-apply-gate-", &[]);
+        let live_api = harness.core.probe().unwrap().api_max.unwrap_or(0);
+        let staged = StagedRelease {
+            version: "9.0.0".into(),
+            staged_path: PathBuf::from("/nonexistent/staged"),
+            root: PathBuf::from("/nonexistent/root"),
+            platform: Platform::Linux,
+            sha256: "a".repeat(64),
+            channel: "canary".into(),
+            min_daemon_api: Some(u64::from(live_api) + 1),
+        };
+        let app = rune::App::new(rune::AppSpec::new(
+            "test-apply-gate",
+            (640.0, 480.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+
+        // Unknown live API (`core = None`) must fail closed without invoking stage::apply.
+        let err_unknown = check_apply_min_daemon_api(&staged, None).unwrap_err();
+        assert!(
+            err_unknown.contains("API version is unknown"),
+            "{err_unknown}"
+        );
+        apply(&app.handle(), &staged, None);
+
+        // Live daemon API older than min_daemon_api must fail closed with actionable error.
+        let expected_api = u64::from(live_api) + 1;
+        let err_old = check_apply_min_daemon_api(&staged, Some(&harness.core)).unwrap_err();
+        assert!(
+            err_old.contains(&format!("API {expected_api}"))
+                && err_old.contains(&format!("API {live_api}")),
+            "{err_old}"
+        );
+        apply(&app.handle(), &staged, Some(&harness.core));
+
+        // Matching API passes the gate; no min_daemon_api passes even without a daemon.
+        let ok_staged = StagedRelease {
+            min_daemon_api: Some(u64::from(live_api)),
+            ..staged.clone()
+        };
+        assert_eq!(
+            check_apply_min_daemon_api(&ok_staged, Some(&harness.core)),
+            Ok(())
+        );
+        let unrestricted = StagedRelease {
+            min_daemon_api: None,
+            ..staged
+        };
+        assert_eq!(check_apply_min_daemon_api(&unrestricted, None), Ok(()));
     }
 }

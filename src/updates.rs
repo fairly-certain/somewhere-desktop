@@ -8,8 +8,6 @@
 //! the daemon, did `swd` ask this desktop to reload (`client.reload_requested`), and is a
 //! privileged host step pending. The self-updater that acts on these answers lives in [`crate::updater`].
 
-use std::path::{Path, PathBuf};
-
 use serde_json::Value;
 use sw_client_core::{
     ClientDownload, ClientPresence, ClientPresenceInput, OperationRecord, UpdateState,
@@ -24,8 +22,10 @@ pub(crate) const UPDATES_VIEW: &str = sw_client_core::updates::UPDATES_VIEW;
 pub(crate) const FIXTURE_CLIENT_ID: &str = "desk_00000000000000000000000000000001";
 /// What a person runs when a staged host release changed its root-owned helper.
 const DEFAULT_PRIVILEGED_COMMAND: &str = "sudo somewhere update finalize-privileged";
-const CLIENT_ID_FILE: &str = "desktop-client-id";
-const CLIENT_ID_PREFIX: &str = "desk_";
+
+#[cfg(test)]
+use crate::updates_client_id::{CLIENT_ID_FILE, is_valid_client_id, publish_new_private};
+pub(crate) use crate::updates_client_id::{client_id_path, load_or_create_client_id};
 
 /// Whether `swd` knows this desktop is connected (`updates.client.register.v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -60,6 +60,7 @@ pub(crate) struct DesktopUpdate {
     pub(crate) channel: String,
     pub(crate) required: bool,
     pub(crate) notes_url: Option<String>,
+    pub(crate) min_daemon_api: Option<u64>,
     pub(crate) download: ClientDownload,
 }
 
@@ -338,12 +339,7 @@ impl UpdatesState {
         {
             return None;
         }
-        if let Some(min) = entry.min_daemon_api {
-            let api = daemon_api?;
-            if min > u64::from(api) {
-                return None;
-            }
-        }
+        check_min_daemon_api(&entry.version, entry.min_daemon_api, daemon_api).ok()?;
         Some(DesktopUpdate {
             version: entry.version.clone(),
             channel: resolve_desktop_channel(
@@ -354,6 +350,7 @@ impl UpdatesState {
             ),
             required: entry.required == Some(true),
             notes_url: entry.notes_url.clone(),
+            min_daemon_api: entry.min_daemon_api,
             download: entry.download(target)?,
         })
     }
@@ -496,7 +493,9 @@ fn parse_cursor_seq(cursor: &str) -> Option<(String, u64)> {
 /// This build's version, as registered and compared against the catalogue.
 #[must_use]
 pub(crate) fn current_desktop_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    option_env!("SOMEWHERE_DESKTOP_VERSION")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 /// The release catalogue target key for this host (`linux-x64`, `macos-arm64`, ...).
@@ -555,6 +554,28 @@ pub(crate) fn presence_input(client_id: &str) -> ClientPresenceInput {
     }
 }
 
+/// Checks whether a desktop release requiring `min_daemon_api` may be offered or activated
+/// against the running daemon's `api_max`. Fails closed when `min_daemon_api` is set and
+/// `daemon_api` is unknown or older than `min_daemon_api`.
+pub(crate) fn check_min_daemon_api(
+    version: &str,
+    min_daemon_api: Option<u64>,
+    daemon_api: Option<u32>,
+) -> Result<(), String> {
+    let Some(min) = min_daemon_api else {
+        return Ok(());
+    };
+    match daemon_api {
+        Some(api) if u64::from(api) >= min => Ok(()),
+        Some(api) => Err(format!(
+            "Somewhere Desktop {version} requires host daemon (swd) API {min}, but the running swd serves API {api}. Update swd first, then retry."
+        )),
+        None => Err(format!(
+            "Somewhere Desktop {version} requires host daemon (swd) API {min}, but the running swd API version is unknown. Reconnect to or update swd first."
+        )),
+    }
+}
+
 /// True when `candidate` is a strictly newer `MAJOR.MINOR.PATCH[-pre]` than `current`.
 /// A leading `v` is ignored; pre-release dot-separated identifiers compare numerically per
 /// SemVer 2.0.0 §11.4 (e.g. `beta.10 > beta.2`); unparseable is never newer.
@@ -571,9 +592,19 @@ pub(crate) fn version_is_newer(candidate: &str, current: &str) -> bool {
         let triple = [parts.next()??, parts.next()??, parts.next()??];
         parts.next().is_none().then_some((triple, pre))
     }
+    fn pre_channel_rank(tag: &str) -> Option<u8> {
+        match tag {
+            "canary" => Some(0),
+            "alpha" => Some(1),
+            "beta" => Some(2),
+            "rc" => Some(3),
+            _ => None,
+        }
+    }
     fn cmp_pre(a: &str, b: &str) -> std::cmp::Ordering {
         let mut ia = a.split('.');
         let mut ib = b.split('.');
+        let mut idx = 0usize;
         loop {
             match (ia.next(), ib.next()) {
                 (None, None) => return std::cmp::Ordering::Equal,
@@ -586,13 +617,19 @@ pub(crate) fn version_is_newer(candidate: &str, current: &str) -> bool {
                         (Some(x), Some(y)) => x.cmp(&y),
                         (Some(_), None) => std::cmp::Ordering::Less,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => sa.cmp(sb),
+                        (None, None) => {
+                            match (idx == 0).then(|| (pre_channel_rank(sa), pre_channel_rank(sb))) {
+                                Some((Some(ra), Some(rb))) => ra.cmp(&rb),
+                                _ => sa.cmp(sb),
+                            }
+                        }
                     };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
                     }
                 }
             }
+            idx += 1;
         }
     }
     let (Some((cand, cand_pre)), Some((cur, cur_pre))) = (parse(candidate), parse(current)) else {
@@ -607,118 +644,6 @@ pub(crate) fn version_is_newer(candidate: &str, current: &str) -> bool {
             _ => false,
         },
     }
-}
-
-/// Where this desktop keeps its stable client ID: next to its client-core store.
-#[must_use]
-pub(crate) fn client_id_path(store_path: &Path) -> PathBuf {
-    store_path.with_file_name(CLIENT_ID_FILE)
-}
-
-/// Reads and validates an existing client ID file without following symlinks and enforcing
-/// owner-only (`0600`) permissions on Unix.
-fn read_verified_client_id(path: &Path) -> Result<Option<String>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(format!(
-                "Couldn't inspect the client ID at {}: {err}",
-                path.display()
-            ));
-        }
-    };
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "Refusing non-regular file or symlink for client ID at {}",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if (meta.permissions().mode() & 0o077) != 0 {
-            return Err(format!(
-                "Refusing overly permissive client ID file at {} (expected owner-only 0600)",
-                path.display()
-            ));
-        }
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("Couldn't read the client ID at {}: {e}", path.display()))?;
-    let trimmed = text.trim();
-    if is_valid_client_id(trimmed) {
-        Ok(Some(trimmed.to_owned()))
-    } else {
-        Err(format!("Malformed client ID at {}", path.display()))
-    }
-}
-
-/// Loads this desktop's client ID, or publishes one atomically (`desk_` + 32 hex digits, 0600)
-/// via a temp file + `hard_link` so concurrent launches never observe a half-written file.
-pub(crate) fn load_or_create_client_id(path: &Path) -> Result<String, String> {
-    if let Some(id) = read_verified_client_id(path)? {
-        return Ok(id);
-    }
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| format!("Couldn't make a client ID: {e}"))?;
-    let id: String = std::iter::once(CLIENT_ID_PREFIX.to_owned())
-        .chain(bytes.iter().map(|b| format!("{b:02x}")))
-        .collect();
-    match publish_new_private(path, id.as_bytes()) {
-        Ok(()) => Ok(id),
-        // Another process won the atomic link race: validate and adopt its ID.
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            read_verified_client_id(path)?.ok_or_else(|| {
-                format!(
-                    "Client ID disappeared after concurrent creation at {}",
-                    path.display()
-                )
-            })
-        }
-        Err(err) => Err(format!(
-            "Couldn't save the client ID at {}: {err}",
-            path.display()
-        )),
-    }
-}
-
-fn is_valid_client_id(id: &str) -> bool {
-    id.strip_prefix(CLIENT_ID_PREFIX)
-        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "debt(files): desktop client atomically publishes its 0600 client ID via temp file + hard_link"
-)]
-fn publish_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut suffix = [0u8; 8];
-    getrandom::fill(&mut suffix).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = parent.join(format!(".{CLIENT_ID_FILE}.tmp.{hex}"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    if let Err(err) = write_res {
-        drop(std::fs::remove_file(&tmp));
-        return Err(err);
-    }
-    let link_res = std::fs::hard_link(&tmp, path);
-    drop(std::fs::remove_file(&tmp));
-    link_res
 }
 
 #[cfg(test)]
@@ -1099,6 +1024,17 @@ mod tests {
         assert!(version_is_newer("v1.0.0", "0.9.9"));
         assert!(version_is_newer("0.2.0", "0.2.0-beta.1"));
         assert!(version_is_newer("0.2.0-beta.2", "0.2.0-beta.1"));
+        assert!(version_is_newer(
+            "0.2.0-canary.10.bbb",
+            "0.2.0-canary.9.aaa"
+        ));
+        assert!(!version_is_newer(
+            "0.2.0-canary.9.aaa",
+            "0.2.0-canary.10.bbb"
+        ));
+        assert!(version_is_newer("0.2.0-beta.1", "0.2.0-canary.10.bbb"));
+        assert!(!version_is_newer("0.2.0-canary.10.bbb", "0.2.0-beta.1"));
+        assert!(!version_is_newer("0.2.0-canary.10.bbb", "0.2.0"));
         assert!(!version_is_newer("0.2.0", "0.2.0"));
         assert!(!version_is_newer("0.2.0-beta.1", "0.2.0"));
         assert!(!version_is_newer("0.1.9", "0.2.0"));

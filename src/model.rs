@@ -48,8 +48,8 @@ pub(crate) struct DaemonInfoView {
     pub(crate) id: String,
     pub(crate) build: String,
     pub(crate) epoch: i64,
-    pub(crate) api_min: u32,
-    pub(crate) api_max: u32,
+    pub(crate) api_min: Option<u32>,
+    pub(crate) api_max: Option<u32>,
     pub(crate) cached: bool,
     pub(crate) age_ms: u64,
 }
@@ -57,10 +57,12 @@ pub(crate) struct DaemonInfoView {
 impl DaemonInfoView {
     #[must_use]
     pub(crate) fn contract_label(&self) -> String {
-        if self.api_min == self.api_max {
-            format!("v{} (epoch {})", self.api_max, self.epoch)
-        } else {
-            format!("v{}–v{} (epoch {})", self.api_min, self.api_max, self.epoch)
+        match (self.api_min, self.api_max) {
+            (Some(min), Some(max)) if min == max => format!("v{max} (epoch {})", self.epoch),
+            (Some(min), Some(max)) => format!("v{min}–v{max} (epoch {})", self.epoch),
+            (None, Some(max)) => format!("v{max} (epoch {})", self.epoch),
+            (Some(min), None) => format!("v{min}+ (epoch {})", self.epoch),
+            (None, None) => format!("unknown API (epoch {})", self.epoch),
         }
     }
 }

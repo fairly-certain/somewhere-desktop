@@ -40,6 +40,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(15);
 pub(super) struct Coupled {
     pub(super) request: HostUpgradeRequest,
     pub(super) request_id: u64,
+    pub(super) expect_clear_dev_override: bool,
 }
 
 /// What a host row must report before the desktop update is staged.
@@ -51,15 +52,22 @@ pub(super) struct HostExpectation {
     /// The daemon ID the upgrade Intent was submitted to. Live evidence from a different
     /// daemon (or when no authority is known) is never accepted.
     pub(super) authority: Option<String>,
+    /// When `true`, confirmation also requires `state.dev_override.is_none()`.
+    pub(super) expect_clear_dev_override: bool,
 }
 
 impl HostExpectation {
-    fn of(request: &HostUpgradeRequest, authority: Option<String>) -> Self {
+    fn of(
+        request: &HostUpgradeRequest,
+        authority: Option<String>,
+        expect_clear_dev_override: bool,
+    ) -> Self {
         Self {
             target: request.target_version.trim().to_owned(),
             manifest_digest: request.manifest_digest.clone(),
             channel: request.channel.clone(),
             authority: authority.filter(|a| !a.trim().is_empty()),
+            expect_clear_dev_override,
         }
     }
 }
@@ -68,6 +76,66 @@ impl HostExpectation {
 /// Fails closed when no authority was recorded or when a replacement daemon answers the socket.
 pub(super) fn authority_matches(expected: Option<&str>, actual: &str) -> bool {
     expected.is_some_and(|exp| !exp.is_empty() && exp == actual)
+}
+
+/// Returns `true` when the local `updates` View page reports an unreadable/corrupt
+/// `dev-override.json` — via a local `component:dev-override` error row or via `error`/`errors`
+/// entries on the local host row mentioning `dev-override` / `dev_override`.
+fn has_local_dev_override_error(page: &ViewPage, state: &UpdatesState) -> bool {
+    if state.components.iter().any(|c| {
+        c.host.is_none()
+            && c.component == "dev-override"
+            && matches!(&c.state, crate::updates_inventory::ComponentState::Other(s) if s.eq_ignore_ascii_case("error"))
+    }) {
+        return true;
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(&page.body) else {
+        return true;
+    };
+    let local_authority = page
+        .cursor
+        .as_deref()
+        .and_then(crate::updates_inventory::parse_cursor_authority);
+    let mentions_dev_override = |val: &serde_json::Value| {
+        let lower = val.to_string().to_ascii_lowercase();
+        lower.contains("dev-override") || lower.contains("dev_override")
+    };
+    if let Some(host) = crate::updates_inventory::local_host_row(&body, local_authority) {
+        if host.get("error").is_some_and(mentions_dev_override) {
+            return true;
+        }
+        if host
+            .get("errors")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|errs| errs.iter().any(mentions_dev_override))
+        {
+            return true;
+        }
+    }
+    if let Some(rows) = body.get("rows").and_then(serde_json::Value::as_array) {
+        for row in rows {
+            let cur = row.get("current").unwrap_or(row);
+            if !crate::updates_inventory::is_local_row(row, cur, local_authority) {
+                continue;
+            }
+            let key = cur.get("key").and_then(serde_json::Value::as_str);
+            let comp = cur.get("component").and_then(serde_json::Value::as_str);
+            if key == Some("component:dev-override") || comp == Some("dev-override") {
+                let status_err = cur
+                    .get("status")
+                    .or_else(|| cur.get("state"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("error"));
+                let has_error_field = cur
+                    .get("error")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+                if status_err || has_error_field {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// `Some(desktop update the row offers)` when the fresh `page`'s cursor authority matches
@@ -106,7 +174,10 @@ pub(super) fn confirm_host_release(
         .channel
         .as_deref()
         .is_none_or(|c| host.channel.as_str() == c);
-    (on_target && digest_ok && channel_ok).then(|| state.available_desktop_download(daemon_api))
+    let override_cleared = !expect.expect_clear_dev_override
+        || (state.dev_override.is_none() && !has_local_dev_override_error(page, &state));
+    (on_target && digest_ok && channel_ok && override_cleared)
+        .then(|| state.available_desktop_download(daemon_api))
 }
 
 /// A daemon's identity: its installation epoch and build. A restart into a new release
@@ -212,7 +283,7 @@ pub(super) enum Reconciled {
     /// The authority accepted the Intent: follow this Operation.
     Operation(String),
     /// The live host already runs the target release (with the desktop update it offers).
-    HostConfirmed(Option<DesktopUpdate>),
+    HostConfirmed(Option<Box<DesktopUpdate>>),
     /// The authority refused it: nothing ran.
     Refused(String),
     /// Nothing settled before the deadline, or the worker is stopping.
@@ -249,7 +320,7 @@ pub(super) fn reconcile_acceptance(
             return if expired() {
                 Reconciled::TimedOut
             } else {
-                Reconciled::HostConfirmed(found)
+                Reconciled::HostConfirmed(found.map(Box::new))
             };
         }
         if wait() {
@@ -294,7 +365,11 @@ pub(super) fn run(
         .as_ref()
         .map(|d| d.id.clone())
         .filter(|a| !a.trim().is_empty());
-    let mut expect = HostExpectation::of(&job.request, initial_authority);
+    let mut expect = HostExpectation::of(
+        &job.request,
+        initial_authority,
+        job.expect_clear_dev_override,
+    );
     let client_id =
         crate::updates::load_or_create_client_id(&client_id_path(store)).unwrap_or_default();
     let timed_out = || {
@@ -330,7 +405,7 @@ pub(super) fn run(
             ) {
                 Reconciled::Operation(op) => op,
                 Reconciled::HostConfirmed(found) => {
-                    confirmed = Some(found);
+                    confirmed = Some(found.map(|d| *d));
                     String::new()
                 }
                 Reconciled::Refused(msg) => return advance(refused(&msg)),
@@ -490,6 +565,7 @@ mod tests {
             manifest_digest: digest.map(str::to_owned),
             channel: Some("stable".into()),
             authority: Some("dmn_test".into()),
+            expect_clear_dev_override: false,
         }
     }
 
@@ -700,6 +776,175 @@ mod tests {
         assert!(blind.due(new.clone(), secs(15), false));
         assert!(!blind.due(new.clone(), secs(29), false));
         assert!(blind.due(new, secs(30), false));
+    }
+
+    #[test]
+    fn confirm_host_release_enforces_clear_dev_override_and_min_daemon_api() {
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let mut req = expect(Some(&digest));
+        req.channel = Some("canary".into());
+        req.expect_clear_dev_override = true;
+
+        let active_override = json!({
+            "active": true,
+            "version": "dev-20261227T010000Z-abcdef1",
+            "commit": "abcdef1",
+            "dirty": false,
+            "installed_at": "2026-12-27T01:00:00Z",
+            "return_channel": "canary"
+        });
+        let still_overridden = json!({
+            "current_version": "v0.45.0",
+            "channel": "canary",
+            "manifest_digest": digest,
+            "dev_override": active_override,
+        });
+        assert_eq!(
+            confirm_host_release(&page(still_overridden, false, false), &req, ME, Some(12)),
+            None,
+            "must refuse confirmation while dev_override is still active"
+        );
+
+        let cleared_with_min_api = page(
+            json!({
+                "current_version": "v0.45.0",
+                "channel": "canary",
+                "manifest_digest": digest,
+                "clients": {
+                    CLIENT_KIND: {
+                        "version": "9.0.0",
+                        "archive": "d.tar.zst",
+                        "archive_sha256": "a".repeat(64),
+                        "min_daemon_api": 12,
+                        "targets": {
+                            (host_target_key().unwrap_or("linux-x64")): {
+                                "url": "https://dl.example.invalid/desktop",
+                                "sha256": "b".repeat(64)
+                            }
+                        }
+                    }
+                }
+            }),
+            false,
+            false,
+        );
+        // Host cleared dev_override, but desktop catalog entry requires newer daemon API:
+        // confirms the host release with NO desktop update staged (`Some(None)`).
+        assert_eq!(
+            confirm_host_release(&cleared_with_min_api, &req, ME, Some(9)),
+            Some(None)
+        );
+        assert_eq!(
+            confirm_host_release(&cleared_with_min_api, &req, ME, None),
+            Some(None)
+        );
+
+        // Once dev_override is cleared AND daemon_api >= min_daemon_api, returns the desktop cut.
+        let confirmed = confirm_host_release(&cleared_with_min_api, &req, ME, Some(12))
+            .expect("host confirmed after dev_override cleared");
+        if host_target_key().is_some() {
+            let desktop = confirmed.expect("desktop update offered when daemon_api satisfies min");
+            assert_eq!(desktop.version, "9.0.0");
+            assert_eq!(desktop.min_daemon_api, Some(12));
+        }
+
+        // Omitted `dev_override` alongside a local `component:dev-override` error row (state or
+        // status or error field) MUST refuse confirmation when expect_clear_dev_override is true.
+        let make_page_with_rows = |rows: serde_json::Value| ViewPage {
+            name: UPDATES_VIEW.into(),
+            cursor: Some("dmn_test:1:10".into()),
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+            body: json!({ "rows": rows }).to_string(),
+        };
+        let host_base = json!({
+            "key": "host",
+            "kind": "release",
+            "current_version": "v0.45.0",
+            "channel": "canary",
+            "manifest_digest": digest,
+        });
+        for err_row in [
+            json!({
+                "key": "component:dev-override",
+                "kind": "component",
+                "component": "dev-override",
+                "state": "error",
+                "detail": "dev-override.json does not read"
+            }),
+            json!({
+                "key": "component:dev-override",
+                "kind": "component",
+                "component": "dev-override",
+                "status": "error"
+            }),
+            json!({
+                "key": "component:dev-override",
+                "kind": "component",
+                "component": "dev-override",
+                "error": "corrupt lease"
+            }),
+        ] {
+            let p = make_page_with_rows(json!([host_base, err_row]));
+            assert_eq!(
+                confirm_host_release(&p, &req, ME, Some(12)),
+                None,
+                "must refuse confirmation when component:dev-override error row is present"
+            );
+        }
+
+        // Host row `errors` mentioning `dev-override` also refuses confirmation.
+        let host_with_err = json!({
+            "key": "host",
+            "kind": "release",
+            "current_version": "v0.45.0",
+            "channel": "canary",
+            "manifest_digest": digest,
+            "errors": [{ "reason": "SW_UPDATES_STATE_UNREADABLE", "message": "dev-override.json corrupt" }]
+        });
+        assert_eq!(
+            confirm_host_release(
+                &make_page_with_rows(json!([host_with_err])),
+                &req,
+                ME,
+                Some(12)
+            ),
+            None
+        );
+
+        // An unrelated remote peer's `component:dev-override` error row does not block local host,
+        // even when `owner` is null and peer ownership is carried in `origin`.
+        for peer_err in [
+            json!({
+                "owner": "dmn_other",
+                "key": "component:dev-override",
+                "kind": "component",
+                "component": "dev-override",
+                "state": "error",
+                "detail": "peer dev-override.json corrupt"
+            }),
+            json!({
+                "owner": null,
+                "origin": "dmn_peer",
+                "key": "component:dev-override",
+                "kind": "component",
+                "component": "dev-override",
+                "state": "error",
+                "detail": "peer dev-override.json corrupt"
+            }),
+        ] {
+            assert_eq!(
+                confirm_host_release(
+                    &make_page_with_rows(json!([host_base.clone(), peer_err])),
+                    &req,
+                    ME,
+                    Some(12)
+                ),
+                Some(None)
+            );
+        }
     }
 
     #[test]

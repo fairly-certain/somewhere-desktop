@@ -19,7 +19,7 @@ pub(crate) fn updates_card(state: &AppState, p: Paint) -> Option<El> {
     if !u.loaded {
         return None;
     }
-    let daemon_api = state.daemon_info.as_ref().map(|d| d.api_max);
+    let daemon_api = state.daemon_info.as_ref().and_then(|d| d.api_max);
     let desktop = u.available_desktop_download(daemon_api);
     let check_error = u.host_check_error();
     let badge = if check_error.is_some() {
