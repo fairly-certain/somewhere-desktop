@@ -125,11 +125,17 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libpipewire-0.3-dev pkg-config mold
       - name: Ensure rust-toolchain.toml toolchain is installed
         run: rustc -vV
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - id: mbx
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           # Separate cache entry per matrix variant so parallel jobs never clobber each other.
           cache-generation: v1-check-${{ matrix.variant }}
           save-on-workflow-dispatch: true
+      - name: Install sccache (cross-host Coreload fallback on cold mbx box)
+        if: steps.mbx.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: sccache
       - name: Fetch locked dependencies
         shell: bash
         env:
@@ -137,18 +143,31 @@ jobs:
           PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
           PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
         run: bash scripts/fetch-locked.sh
-      - name: Clippy (default)
-        if: matrix.variant == 'default'
-        run: mbx clippy --locked --offline --all-targets -- -D warnings
-      - name: Test (default)
-        if: matrix.variant == 'default'
-        run: mbx test --locked --offline
-      - name: Clippy (plugged-in-live)
-        if: matrix.variant == 'plugged-in-live'
-        run: mbx clippy --locked --offline --all-targets --features plugged-in-live -- -D warnings
-      - name: Test (plugged-in-live)
-        if: matrix.variant == 'plugged-in-live'
-        run: mbx test --locked --offline --features plugged-in-live
+      - name: Clippy and tests (${{ matrix.variant }})
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+          MBX_CACHE_HIT: ${{ steps.mbx.outputs.cache-hit }}
+          SCCACHE_WEBDAV_ENDPOINT: https://app.coreload.com/v2/remotecache/sccache
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.CORELOAD_SCCACHE_TOKEN }}
+          SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true"
+          SCCACHE_IDLE_TIMEOUT: "0"
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$VARIANT" == "plugged-in-live" ]]; then
+            EXTRA_ARGS=(--features plugged-in-live)
+          fi
+          if [[ "$MBX_CACHE_HIT" != "true" && -n "${SCCACHE_WEBDAV_TOKEN:-}" ]] && command -v sccache >/dev/null 2>&1; then
+            export RUSTC_WRAPPER=sccache
+            export CARGO_INCREMENTAL=0
+            cargo clippy --locked --offline --all-targets "${EXTRA_ARGS[@]}" -- -D warnings
+            cargo test --locked --offline "${EXTRA_ARGS[@]}"
+            sccache --show-stats
+          else
+            mbx clippy --locked --offline --all-targets "${EXTRA_ARGS[@]}" -- -D warnings
+            mbx test --locked --offline "${EXTRA_ARGS[@]}"
+          fi
 
   mobile-check:
     # Only trusted main runs may use private dependency keys.
