@@ -266,6 +266,7 @@ pub(super) fn stage_desktop(
                     install,
                     platform,
                     &version,
+                    &update.channel,
                     &fetched,
                     &TrustAnchors::pinned(),
                     &run_tool,

@@ -55,6 +55,7 @@ mod theme;
 mod ui;
 mod updater;
 mod updates;
+mod updates_inventory;
 mod vpn_discover;
 mod vpn_gateway;
 mod vpn_gateway_setup;

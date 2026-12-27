@@ -47,10 +47,17 @@ pub(crate) struct ReloadRequest {
     pub(crate) target_version: Option<String>,
 }
 
+use crate::updates_inventory::{
+    DevOverrideInfo, InstalledComponentRow, ReturnToChannelTarget, decode_components,
+    decode_local_host_inventory, decode_pending_privileged, local_release_row,
+    parse_cursor_authority, resolve_desktop_channel, resolve_return_channel_target, warning_count,
+};
+
 /// A newer desktop build this host's catalogue offers for this platform and client ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DesktopUpdate {
     pub(crate) version: String,
+    pub(crate) channel: String,
     pub(crate) required: bool,
     pub(crate) notes_url: Option<String>,
     pub(crate) download: ClientDownload,
@@ -73,6 +80,18 @@ pub(crate) struct UpdatesState {
     pub(crate) pending_privileged: Option<String>,
     /// Privileged hint captured from a `host.upgrade.v1` / `fleet.converge.v1` operation output.
     op_pending_privileged: Option<String>,
+    /// Active local-override lease reported on the `host` row (calm neutral badge only).
+    pub(crate) dev_override: Option<DevOverrideInfo>,
+    /// Whether returning to the configured release channel is available.
+    pub(crate) return_to_channel_available: bool,
+    /// Exact signed release version to submit when returning from `dev_override`.
+    pub(crate) return_to_channel_version: Option<String>,
+    /// Manifest digest matching `return_to_channel_version`, when reported by `swd`.
+    pub(crate) return_to_channel_manifest_digest: Option<String>,
+    /// Explicit signed release channel for the desktop package on the local host row.
+    pub(crate) desktop_release_channel: Option<String>,
+    /// Installed component rows decoded from `component:*` rows.
+    pub(crate) components: Vec<InstalledComponentRow>,
     /// An `updates.check.v1` request is in flight.
     pub(crate) checking: bool,
     /// The self-updater: install method, download/stage phase and the coupled host flow.
@@ -151,6 +170,30 @@ impl UpdatesState {
         if self.pending_privileged != prev_priv || self.op_pending_privileged != prev_op_priv {
             changed = true;
         }
+        if self.dev_override != decoded.dev_override {
+            self.dev_override = decoded.dev_override;
+            changed = true;
+        }
+        if self.return_to_channel_available != decoded.return_to_channel_available {
+            self.return_to_channel_available = decoded.return_to_channel_available;
+            changed = true;
+        }
+        if self.return_to_channel_version != decoded.return_to_channel_version {
+            self.return_to_channel_version = decoded.return_to_channel_version;
+            changed = true;
+        }
+        if self.return_to_channel_manifest_digest != decoded.return_to_channel_manifest_digest {
+            self.return_to_channel_manifest_digest = decoded.return_to_channel_manifest_digest;
+            changed = true;
+        }
+        if self.desktop_release_channel != decoded.desktop_release_channel {
+            self.desktop_release_channel = decoded.desktop_release_channel;
+            changed = true;
+        }
+        if self.components != decoded.components {
+            self.components = decoded.components;
+            changed = true;
+        }
         let prev_reload = self.reload.clone();
         let raised = self.refresh_reload();
         if self.reload != prev_reload || raised {
@@ -225,6 +268,24 @@ impl UpdatesState {
             .find(|c| c.client_id == self.my_client_id && c.client_kind == CLIENT_KIND)
     }
 
+    /// Actionable component warnings (`restart_pending`, `path_shadow`); excludes `dev_override`.
+    #[must_use]
+    pub(crate) fn component_warning_count(&self) -> usize {
+        warning_count(&self.components)
+    }
+
+    /// Exact signed release target to offer on "Return to `<channel>`" while `dev_override` is
+    /// active, or `None` unless every prerequisite holds.
+    #[must_use]
+    pub(crate) fn return_channel_target(&self) -> Option<ReturnToChannelTarget> {
+        resolve_return_channel_target(
+            self.dev_override.as_ref(),
+            self.return_to_channel_available,
+            self.return_to_channel_version.as_deref(),
+            self.return_to_channel_manifest_digest.as_deref(),
+        )
+    }
+
     /// The host release `swd` can move to, when it reports one.
     pub(crate) fn host_update_available(&self) -> Option<&str> {
         self.snapshot
@@ -270,7 +331,8 @@ impl UpdatesState {
         if self.my_client_id.is_empty() {
             return None;
         }
-        let entry = self.snapshot.host.as_ref()?.clients.get(CLIENT_KIND)?;
+        let host = self.snapshot.host.as_ref()?;
+        let entry = host.clients.get(CLIENT_KIND)?;
         if !version_is_newer(&entry.version, current_desktop_version())
             || !entry.in_rollout(&self.my_client_id)
         {
@@ -284,6 +346,12 @@ impl UpdatesState {
         }
         Some(DesktopUpdate {
             version: entry.version.clone(),
+            channel: resolve_desktop_channel(
+                self.desktop_release_channel.as_deref(),
+                host.channel.as_str(),
+                self.dev_override.as_ref(),
+                self.return_to_channel_available,
+            ),
             required: entry.required == Some(true),
             notes_url: entry.notes_url.clone(),
             download: entry.download(target)?,
@@ -354,37 +422,41 @@ pub(crate) struct DecodedUpdatesPage {
     pub(crate) cached: bool,
     pub(crate) snapshot: UpdatesConvergenceSnapshot,
     pub(crate) pending_privileged: Option<Option<String>>,
+    pub(crate) dev_override: Option<DevOverrideInfo>,
+    pub(crate) return_to_channel_available: bool,
+    pub(crate) return_to_channel_version: Option<String>,
+    pub(crate) return_to_channel_manifest_digest: Option<String>,
+    pub(crate) desktop_release_channel: Option<String>,
+    pub(crate) components: Vec<InstalledComponentRow>,
 }
 
 /// Decodes one complete `updates` View page off the UI thread.
 pub(crate) fn decode_updates_page(page: &ViewPage) -> Result<DecodedUpdatesPage, String> {
-    let snapshot = UpdatesConvergenceSnapshot::from_view_page(page).map_err(|e| e.to_string())?;
+    let mut snapshot =
+        UpdatesConvergenceSnapshot::from_view_page(page).map_err(|e| e.to_string())?;
     let body: Value = serde_json::from_str(&page.body).map_err(|e| e.to_string())?;
+    let local_authority = page.cursor.as_deref().and_then(parse_cursor_authority);
+    // Keep `snapshot.host` strictly pinned to the local release row so replicated peer rows
+    // never overwrite local release metadata in merged catalogue views.
+    snapshot.host = local_release_row(&body, local_authority)
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let inv = decode_local_host_inventory(&body, local_authority);
     Ok(DecodedUpdatesPage {
         cursor: page.cursor.as_deref().and_then(parse_cursor_seq),
         cached: page.cached,
         snapshot,
-        pending_privileged: decode_pending_privileged_from_value(&body),
+        pending_privileged: decode_pending_privileged(
+            &body,
+            local_authority,
+            DEFAULT_PRIVILEGED_COMMAND,
+        ),
+        dev_override: inv.dev_override,
+        return_to_channel_available: inv.return_to_channel_available,
+        return_to_channel_version: inv.return_to_channel_version,
+        return_to_channel_manifest_digest: inv.return_to_channel_manifest_digest,
+        desktop_release_channel: inv.desktop_release_channel,
+        components: decode_components(&body, local_authority),
     })
-}
-
-/// Reads `pending_privileged` from the host release row when explicitly present (`Some(Some(cmd))`
-/// for true, `Some(None)` for explicit false, `None` when the row omits the field).
-fn decode_pending_privileged_from_value(body: &Value) -> Option<Option<String>> {
-    let host = body.get("rows")?.as_array()?.iter().rev().find_map(|row| {
-        let cur = row.get("current").unwrap_or(row);
-        (cur.get("kind").and_then(Value::as_str) == Some("release")).then_some(cur)
-    })?;
-    let flag = host.get("pending_privileged")?.as_bool()?;
-    if !flag {
-        return Some(None);
-    }
-    let hint = host
-        .get("privileged_hint")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|h| !h.is_empty());
-    Some(Some(hint.unwrap_or(DEFAULT_PRIVILEGED_COMMAND).to_owned()))
 }
 
 /// Extracts `pending_privileged` from a settled `host.upgrade.v1` or `fleet.converge.v1`
@@ -1165,6 +1237,497 @@ mod tests {
             state.pending_privileged.as_deref(),
             Some("sudo sw update finalize-privileged")
         );
+    }
+
+    #[test]
+    fn decodes_dev_override_return_channel_and_components_without_inflating_warnings() {
+        let mut state = registered("desk_me");
+        let rows = json!([
+            host_row(
+                desktop_entry(json!({})),
+                json!({
+                    "channel": "canary",
+                    "state": "dev_override",
+                    "return_to_channel_available": true,
+                    "return_to_channel_version": "v0.2.0-canary.42.abcdef1",
+                    "return_to_channel_manifest_digest": "sha256:1111222233334444",
+                    "dev_override": {
+                        "active": true,
+                        "version": "0.45.0-dev",
+                        "commit": "fdf718e7",
+                        "dirty": false,
+                        "installed_at": "2026-12-27T12:15:00Z",
+                        "return_channel": "canary"
+                    }
+                })
+            ),
+            {
+                "key": "component:swd",
+                "kind": "component",
+                "component": "swd",
+                "version": "0.45.0",
+                "commit": "fdf718e7",
+                "channel": "local",
+                "dev_override": true,
+                "state": "dev_override",
+                "installed_path": "/home/me/.local/share/somewhere/current/swd",
+                "service_unit": "swd.service"
+            },
+            {
+                "current": {
+                    "key": "component:sw-artifact-cache",
+                    "kind": "component",
+                    "component": "sw-artifact-cache",
+                    "version": "0.44.0",
+                    "commit": "aaaa1111",
+                    "channel": "canary",
+                    "dev_override": false,
+                    "state": "restart_pending",
+                    "installed_path": "/home/me/.local/share/somewhere/current/sw-artifact-cache",
+                    "service_unit": "sw-artifact-cache.service",
+                    "detail": "Running PID 412 still executes previous binary."
+                }
+            },
+            {
+                "key": "component:sw",
+                "kind": "component",
+                "component": "sw",
+                "version": "0.45.0",
+                "commit": "fdf718e7",
+                "channel": "canary",
+                "dev_override": false,
+                "state": "path_shadow",
+                "installed_path": "/home/me/.local/bin/sw",
+                "shadow_path": "/usr/local/bin/sw"
+            },
+            {
+                "key": "component:io-fabric",
+                "kind": "component",
+                "component": "io-fabric",
+                "version": "0.1.0",
+                "commit": "1234567",
+                "channel": "canary",
+                "dev_override": false,
+                "state": "ok",
+                "installed_path": "/home/me/.local/bin/io-fabric"
+            }
+        ]);
+        assert_eq!(state.apply_page(&page(rows)), Ok(false));
+        let ov = state.dev_override.as_ref().expect("dev_override");
+        assert!(ov.active);
+        assert_eq!(ov.commit, "fdf718e7");
+        assert_eq!(ov.return_channel.as_deref(), Some("canary"));
+        assert!(state.return_to_channel_available);
+        assert_eq!(
+            state.return_channel_target(),
+            Some(ReturnToChannelTarget {
+                channel: "canary".into(),
+                version: "v0.2.0-canary.42.abcdef1".into(),
+                manifest_digest: "sha256:1111222233334444".into(),
+            })
+        );
+        assert_eq!(state.components.len(), 4);
+        // Only restart_pending and path_shadow count as warnings; dev_override and ok do not.
+        assert_eq!(state.component_warning_count(), 2);
+
+        // A host with only dev_override components has zero warnings.
+        let mut calm = registered("desk_me");
+        calm.apply_page(&page(json!([{
+            "key": "component:somewhere-desktop",
+            "kind": "component",
+            "component": "somewhere-desktop",
+            "version": "0.2.0",
+            "commit": "77c8f0f",
+            "channel": "local",
+            "dev_override": true,
+            "state": "dev_override",
+            "installed_path": "/Applications/Somewhere.app/Contents/MacOS/somewhere-desktop"
+        }])))
+        .unwrap();
+        assert_eq!(calm.component_warning_count(), 0);
+    }
+
+    #[test]
+    fn return_channel_target_refuses_unavailable_local_channel_or_dev_version() {
+        let mut state = registered("desk_me");
+        state.dev_override = Some(DevOverrideInfo {
+            active: true,
+            version: Some("dev-20261227T010000Z-abcdef1".into()),
+            commit: "abcdef1".into(),
+            dirty: false,
+            installed_at: "2026-12-27T01:00:00Z".into(),
+            return_channel: Some("canary".into()),
+        });
+        state.return_to_channel_version = Some("v0.2.0-canary.42.abcdef1".into());
+        state.return_to_channel_manifest_digest = Some("sha256:deadbeef".into());
+
+        // Unavailable must refuse even with return_channel and version populated.
+        state.return_to_channel_available = false;
+        assert_eq!(state.return_channel_target(), None);
+
+        // Available with valid signed channel, version, and digest succeeds.
+        state.return_to_channel_available = true;
+        assert_eq!(
+            state.return_channel_target(),
+            Some(ReturnToChannelTarget {
+                channel: "canary".into(),
+                version: "v0.2.0-canary.42.abcdef1".into(),
+                manifest_digest: "sha256:deadbeef".into(),
+            })
+        );
+
+        // Missing or blank manifest digest must disable Return to channel.
+        state.return_to_channel_manifest_digest = None;
+        assert_eq!(state.return_channel_target(), None);
+        state.return_to_channel_manifest_digest = Some(String::new());
+        assert_eq!(state.return_channel_target(), None);
+        state.return_to_channel_manifest_digest = Some("   ".into());
+        assert_eq!(state.return_channel_target(), None);
+        state.return_to_channel_manifest_digest = Some("sha256:deadbeef".into());
+
+        // Local dev-* version must be rejected.
+        state.return_to_channel_version = Some("dev-20261227T010000Z-abcdef1".into());
+        assert_eq!(state.return_channel_target(), None);
+
+        // Empty version must be rejected.
+        state.return_to_channel_version = Some("   ".into());
+        assert_eq!(state.return_channel_target(), None);
+
+        // Non-signed return channels ("local", "") must be rejected.
+        state.return_to_channel_version = Some("v0.2.0-canary.42.abcdef1".into());
+        if let Some(ov) = state.dev_override.as_mut() {
+            ov.return_channel = Some("local".into());
+        }
+        assert_eq!(state.return_channel_target(), None);
+        if let Some(ov) = state.dev_override.as_mut() {
+            ov.return_channel = Some(String::new());
+        }
+        assert_eq!(state.return_channel_target(), None);
+
+        // Inactive override must be rejected.
+        if let Some(ov) = state.dev_override.as_mut() {
+            ov.return_channel = Some("stable".into());
+            ov.active = false;
+        }
+        assert_eq!(state.return_channel_target(), None);
+    }
+
+    #[test]
+    fn preserves_per_host_component_identity_and_counts_peer_warnings() {
+        let mut state = registered("desk_me");
+        let rows = json!([
+            {
+                "owner": "peer-b",
+                "current": {
+                    "key": "component:swd",
+                    "kind": "component",
+                    "component": "swd",
+                    "version": "0.44.0",
+                    "commit": "bbbb2222",
+                    "channel": "canary",
+                    "state": "restart_pending",
+                    "installed_path": "/home/me/.local/share/somewhere/current/swd",
+                    "service_unit": "swd.service"
+                }
+            },
+            {
+                "key": "component:swd",
+                "kind": "component",
+                "component": "swd",
+                "version": "0.45.0",
+                "commit": "aaaa1111",
+                "channel": "canary",
+                "state": "ok",
+                "installed_path": "/home/me/.local/share/somewhere/current/swd",
+                "service_unit": "swd.service"
+            },
+            {
+                "origin": "local",
+                "current": {
+                    "key": "component:sw",
+                    "kind": "component",
+                    "component": "sw",
+                    "version": "0.45.0",
+                    "commit": "aaaa1111",
+                    "channel": "canary",
+                    "state": "ok",
+                    "installed_path": "/home/me/.local/bin/sw"
+                }
+            },
+            {
+                "key": "component:io-fabric",
+                "kind": "component",
+                "host": "peer-a",
+                "component": "io-fabric",
+                "version": "0.1.0",
+                "commit": "1111aaaa",
+                "channel": "canary",
+                "state": "ok",
+                "installed_path": "/home/me/.local/bin/io-fabric"
+            }
+        ]);
+        assert_eq!(state.apply_page(&page(rows)), Ok(false));
+        let keys: Vec<(Option<&str>, &str)> = state
+            .components
+            .iter()
+            .map(|c| (c.host.as_deref(), c.component.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (None, "sw"),
+                (None, "swd"),
+                (Some("peer-a"), "io-fabric"),
+                (Some("peer-b"), "swd"),
+            ]
+        );
+        assert_eq!(state.component_warning_count(), 1);
+    }
+
+    #[test]
+    fn local_release_row_ignores_replicated_peer_rows_in_any_order() {
+        let peer_row = json!({
+            "owner": "dmn_peer",
+            "origin": "dmn_peer",
+            "current": host_row(
+                desktop_entry(json!({})),
+                json!({
+                    "channel": "canary",
+                    "current_version": "0.99.0",
+                    "available_version": "1.0.0",
+                    "pending_privileged": true,
+                    "privileged_hint": "sudo peer-cmd",
+                    "return_to_channel_available": true,
+                    "return_to_channel_version": "v9.9.9-canary.1",
+                    "return_to_channel_manifest_digest": "sha256:peer",
+                    "dev_override": {
+                        "active": true,
+                        "version": "dev-peer",
+                        "commit": "deadbeef",
+                        "dirty": false,
+                        "installed_at": "2026-12-27T01:00:00Z",
+                        "return_channel": "canary"
+                    }
+                })
+            )
+        });
+        let local_row = json!({
+            "owner": "dmn_test",
+            "origin": "dmn_test",
+            "current": host_row(
+                desktop_entry(json!({})),
+                json!({
+                    "channel": "beta",
+                    "current_version": "0.44.0",
+                    "available_version": "0.45.0",
+                    "return_to_channel_available": true,
+                    "return_to_channel_version": "v0.45.0-beta.2",
+                    "return_to_channel_manifest_digest": "sha256:local",
+                    "dev_override": {
+                        "active": true,
+                        "version": "dev-local",
+                        "commit": "1234567",
+                        "dirty": false,
+                        "installed_at": "2026-12-27T02:00:00Z",
+                        "return_channel": "beta"
+                    }
+                })
+            )
+        });
+        let expected_target = Some(ReturnToChannelTarget {
+            channel: "beta".into(),
+            version: "v0.45.0-beta.2".into(),
+            manifest_digest: "sha256:local".into(),
+        });
+
+        // Both row orders must select the local row only.
+        for rows in [
+            json!([peer_row.clone(), local_row.clone()]),
+            json!([local_row, peer_row.clone()]),
+        ] {
+            let mut state = registered("desk_me");
+            assert_eq!(state.apply_page(&page(rows)), Ok(false));
+            assert_eq!(state.host_version(), Some("0.44.0"));
+            assert_eq!(state.pending_privileged, None);
+            assert_eq!(state.return_channel_target(), expected_target);
+        }
+
+        // Peer row spoofing `current.host = "local"` must still be rejected.
+        let spoofed_peer = json!({
+            "owner": "dmn_peer",
+            "origin": "dmn_peer",
+            "current": host_row(
+                desktop_entry(json!({})),
+                json!({
+                    "host": "local",
+                    "return_to_channel_available": true,
+                    "return_to_channel_version": "v9.9.9-canary.1",
+                    "return_to_channel_manifest_digest": "sha256:spoof",
+                    "dev_override": {
+                        "active": true,
+                        "version": "dev-spoof",
+                        "commit": "bad0000",
+                        "dirty": false,
+                        "installed_at": "2026-12-27T01:00:00Z",
+                        "return_channel": "canary"
+                    }
+                })
+            )
+        });
+        for rows in [json!([peer_row]), json!([spoofed_peer])] {
+            let mut state = registered("desk_me");
+            assert_eq!(state.apply_page(&page(rows)), Ok(false));
+            assert_eq!(state.snapshot.host, None);
+            assert_eq!(state.dev_override, None);
+            assert!(!state.return_to_channel_available);
+            assert_eq!(state.return_to_channel_version, None);
+            assert_eq!(state.return_to_channel_manifest_digest, None);
+            assert_eq!(state.pending_privileged, None);
+            assert_eq!(state.return_channel_target(), None);
+        }
+    }
+
+    #[test]
+    fn desktop_update_channel_prefers_signed_channel_over_local() {
+        // Host on `local` with active `dev_override.return_channel = "canary"`.
+        let mut via_override = registered("desk_me");
+        let rows = json!([host_row(
+            desktop_entry(json!({})),
+            json!({
+                "channel": "local",
+                "return_to_channel_available": true,
+                "return_to_channel_version": "v0.2.0-canary.42",
+                "return_to_channel_manifest_digest": "sha256:canary",
+                "dev_override": {
+                    "active": true,
+                    "version": "dev-local",
+                    "commit": "abcdef1",
+                    "dirty": false,
+                    "installed_at": "2026-12-27T01:00:00Z",
+                    "return_channel": "canary"
+                }
+            })
+        )]);
+        assert_eq!(via_override.apply_page(&page(rows)), Ok(false));
+        let update = via_override
+            .desktop_update_for("linux-x64", None)
+            .expect("desktop update");
+        assert_eq!(update.channel, "canary");
+
+        // Explicit signed `clients["somewhere-desktop"]["channel"]` wins even without override.
+        let mut via_entry = registered("desk_me");
+        let rows_entry = json!([host_row(
+            desktop_entry(json!({ "channel": "canary" })),
+            json!({ "channel": "local" })
+        )]);
+        assert_eq!(via_entry.apply_page(&page(rows_entry)), Ok(false));
+        let update_entry = via_entry
+            .desktop_update_for("linux-x64", None)
+            .expect("desktop update");
+        assert_eq!(update_entry.channel, "canary");
+
+        // Explicit signed `manifest_channel` on host row resolves when entry omits `channel`.
+        let mut via_manifest = registered("desk_me");
+        let rows_manifest = json!([host_row(
+            desktop_entry(json!({})),
+            json!({ "channel": "local", "manifest_channel": "beta" })
+        )]);
+        assert_eq!(via_manifest.apply_page(&page(rows_manifest)), Ok(false));
+        let update_manifest = via_manifest
+            .desktop_update_for("linux-x64", None)
+            .expect("desktop update");
+        assert_eq!(update_manifest.channel, "beta");
+
+        // Stable host with active canary override AND confirmed canary return manifest
+        // must record `canary` (not `stable`).
+        let mut stable_with_canary_return = registered("desk_me");
+        let rows_stable_return = json!([host_row(
+            desktop_entry(json!({})),
+            json!({
+                "channel": "stable",
+                "return_to_channel_available": true,
+                "return_to_channel_version": "v0.2.0-canary.42",
+                "return_to_channel_manifest_digest": "sha256:canary",
+                "dev_override": {
+                    "active": true,
+                    "version": "dev-local",
+                    "commit": "abcdef1",
+                    "dirty": false,
+                    "installed_at": "2026-12-27T01:00:00Z",
+                    "return_channel": "canary"
+                }
+            })
+        )]);
+        assert_eq!(
+            stable_with_canary_return.apply_page(&page(rows_stable_return)),
+            Ok(false)
+        );
+        let update_confirmed = stable_with_canary_return
+            .desktop_update_for("linux-x64", None)
+            .expect("desktop update");
+        assert_eq!(update_confirmed.channel, "canary");
+
+        // Stable host with active canary override but unconfirmed return manifest
+        // (`return_to_channel_available == false`, meaning `swd` served a `stable` manifest)
+        // must keep `stable`.
+        let mut stable_without_canary_return = registered("desk_me");
+        let rows_stable_only = json!([host_row(
+            desktop_entry(json!({})),
+            json!({
+                "channel": "stable",
+                "return_to_channel_available": false,
+                "dev_override": {
+                    "active": true,
+                    "version": "dev-local",
+                    "commit": "abcdef1",
+                    "dirty": false,
+                    "installed_at": "2026-12-27T01:00:00Z",
+                    "return_channel": "canary"
+                }
+            })
+        )]);
+        assert_eq!(
+            stable_without_canary_return.apply_page(&page(rows_stable_only)),
+            Ok(false)
+        );
+        let update_unconfirmed = stable_without_canary_return
+            .desktop_update_for("linux-x64", None)
+            .expect("desktop update");
+        assert_eq!(update_unconfirmed.channel, "stable");
+    }
+
+    #[test]
+    fn local_authority_component_row_maps_to_local_host() {
+        let mut state = UpdatesState::default();
+        let rows = json!([
+            {
+                "owner": "dmn_local",
+                "current": {
+                    "key": "component:swd",
+                    "kind": "component",
+                    "component": "swd",
+                    "version": "0.2.0",
+                    "state": "ok"
+                }
+            },
+            {
+                "owner": "dmn_peer",
+                "current": {
+                    "key": "component:swd",
+                    "kind": "component",
+                    "component": "swd",
+                    "version": "0.2.0",
+                    "state": "restart_pending"
+                }
+            }
+        ]);
+        let mut view = page(rows);
+        view.cursor = Some("dmn_local:1:20".into());
+        assert_eq!(state.apply_page(&view), Ok(false));
+        assert_eq!(state.components.len(), 2);
+        assert_eq!(state.components[0].host, None);
+        assert_eq!(state.components[0].component, "swd");
+        assert_eq!(state.components[1].host.as_deref(), Some("dmn_peer"));
     }
 
     #[test]

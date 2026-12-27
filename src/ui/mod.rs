@@ -43,6 +43,7 @@ mod sharing;
 mod sidebar;
 mod sidebar_update;
 mod updates;
+mod updates_components;
 mod updates_fleet;
 mod vpn;
 mod vpn_discover;

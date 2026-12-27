@@ -9,6 +9,7 @@ use crate::state::{AppState, ConfirmAction};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::{card, copy_button, kv_row, neutral_badge, status_pill, warning_banner};
+use crate::ui::updates_components;
 use crate::ui::updates_fleet;
 use crate::updater::InstallMethod;
 use crate::updates::{Presence, current_desktop_version, host_target_key};
@@ -41,7 +42,15 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     if state.fleet.show_fleet {
         out.child(updates_fleet::view(state, p))
     } else {
-        out.child(desktop_card(state, p)).child(host_card(state, p))
+        out = out.child(desktop_card(state, p)).child(host_card(state, p));
+        if !state.updates.components.is_empty() {
+            out = out.child(updates_components::components_card(
+                &state.updates.components,
+                state.updates.component_warning_count(),
+                p,
+            ));
+        }
+        out
     }
 }
 
@@ -252,11 +261,20 @@ fn host_card(state: &AppState, p: Paint) -> El {
     let u = &state.updates;
     let host = u.snapshot.host.as_ref();
     let available = u.host_update_available();
-    let badge = match (u.host_check_error(), available) {
-        (Some(_), _) => status_pill("Check failed", p.warning_colors(), p),
-        (None, Some(v)) => status_pill(&format!("{v} available"), p.info_colors(), p),
-        (None, None) if host.is_some() => status_pill("Up to date", p.success_colors(), p),
-        (None, None) => neutral_badge("Not reported", p),
+    let dev_override = u.dev_override.as_ref().filter(|d| d.active);
+    let badge = match (u.host_check_error(), available, dev_override) {
+        (Some(_), _, _) => status_pill("Check failed", p.warning_colors(), p),
+        (None, Some(v), _) => status_pill(&format!("{v} available"), p.info_colors(), p),
+        (None, None, Some(ov)) => {
+            let label = if ov.commit.is_empty() {
+                "Dev override".to_owned()
+            } else {
+                format!("Dev override · {}", ov.commit)
+            };
+            neutral_badge(&label, p).key("updates-dev-override-badge")
+        }
+        (None, None, None) if host.is_some() => status_pill("Up to date", p.success_colors(), p),
+        (None, None, None) => neutral_badge("Not reported", p),
     };
     let coupled = &u.self_update.coupled;
     let check = button(
@@ -296,6 +314,22 @@ fn host_card(state: &AppState, p: Paint) -> El {
             p,
         ))
         .child(kv_row("Available version", available.unwrap_or("—"), p));
+    if let Some(ov) = dev_override
+        && (u.host_check_error().is_some() || available.is_some())
+    {
+        let label = if ov.commit.is_empty() {
+            "Dev override".to_owned()
+        } else {
+            format!("Dev override · {}", ov.commit)
+        };
+        c = c.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .child(neutral_badge(&label, p).key("updates-dev-override-badge")),
+        );
+    }
     if let Some(line) = coupled.status_line() {
         c = c.child(
             text(line)
@@ -355,6 +389,18 @@ fn host_card(state: &AppState, p: Paint) -> El {
         .items_center()
         .flex_wrap()
         .child(check);
+    if let Some(target) = u.return_channel_target() {
+        let blocked = !state.is_live() || coupled.is_active();
+        actions = actions.child(button(
+            &format!("Return to {}", target.channel),
+            ButtonVariant::Outline,
+            blocked,
+            "updates-return-to-channel",
+            p,
+            None,
+            |s, _| s.return_to_channel(),
+        ));
+    }
     if let Some(target) = available {
         let blocked = !state.is_live() || coupled.is_active();
         let (t1, t2) = (target.to_owned(), target.to_owned());
@@ -683,6 +729,140 @@ mod tests {
         assert!(rt.state.is_copied("updates-desktop-package-cmd"));
         click(&mut rt, "updates-privileged-cmd");
         assert!(rt.state.is_copied("updates-privileged-cmd"));
+    }
+
+    #[test]
+    fn dev_override_shows_calm_badge_return_button_and_components() {
+        use crate::updates_inventory::{ComponentState, DevOverrideInfo, InstalledComponentRow};
+
+        let mut s = AppState::scene_updates();
+        s.updates.pending_privileged = None;
+        s.updates.reload = None;
+        s.updates.dev_override = Some(DevOverrideInfo {
+            active: true,
+            version: Some("0.45.0-dev".into()),
+            commit: "fdf718e7".into(),
+            dirty: false,
+            installed_at: "2026-12-27T12:15:00Z".into(),
+            return_channel: Some("canary".into()),
+        });
+        s.updates.return_to_channel_available = true;
+        s.updates.return_to_channel_version = Some("v0.2.0-canary.42.abcdef1".into());
+        s.updates.return_to_channel_manifest_digest = Some("sha256:112233445566".into());
+        s.updates.components = vec![
+            InstalledComponentRow {
+                host: None,
+                component: "somewhere-desktop".into(),
+                version: "0.2.0".into(),
+                commit: "77c8f0f".into(),
+                channel: "local".into(),
+                dev_override: true,
+                state: ComponentState::DevOverride,
+                installed_path: "/Applications/Somewhere.app/Contents/MacOS/somewhere-desktop"
+                    .into(),
+                shadow_path: None,
+                service_unit: None,
+                detail: None,
+            },
+            InstalledComponentRow {
+                host: None,
+                component: "sw-artifact-cache".into(),
+                version: "0.44.0".into(),
+                commit: "aaaa1111".into(),
+                channel: "canary".into(),
+                dev_override: false,
+                state: ComponentState::RestartPending,
+                installed_path: "/home/me/.local/share/somewhere/current/sw-artifact-cache".into(),
+                shadow_path: None,
+                service_unit: Some("sw-artifact-cache.service".into()),
+                detail: None,
+            },
+            InstalledComponentRow {
+                host: None,
+                component: "sw".into(),
+                version: "0.45.0".into(),
+                commit: "fdf718e7".into(),
+                channel: "canary".into(),
+                dev_override: false,
+                state: ComponentState::PathShadow,
+                installed_path: "/home/me/.local/bin/sw".into(),
+                shadow_path: Some("/usr/local/bin/sw".into()),
+                service_unit: None,
+                detail: None,
+            },
+        ];
+        let mut rt = rt(s);
+        assert!(rt.find("updates-dev-override-badge").is_some());
+        assert!(rt.find("updates-return-to-channel").is_some());
+        assert!(rt.find("updates-components").is_some());
+        assert!(rt.find("updates-components-warning-badge").is_some());
+        assert!(rt.find("updates-component-somewhere-desktop").is_some());
+        assert!(rt.find("updates-component-sw-artifact-cache").is_some());
+        assert!(rt.find("updates-component-sw").is_some());
+        let before = rt.state.operations.len();
+        click(&mut rt, "updates-return-to-channel");
+        assert_eq!(rt.state.operations.len(), before + 1);
+        assert_eq!(last_capability(&rt), Some(sw_names::HOST_UPGRADE_V1));
+        assert_eq!(rt.state.operations[0].summary, "Return to canary");
+
+        // With only dev_override components, no warning badge appears.
+        rt.update(|s, _| s.updates.components.truncate(1));
+        rt.frame(0.0);
+        assert_eq!(rt.state.updates.component_warning_count(), 0);
+        assert!(rt.find("updates-components-warning-badge").is_none());
+
+        // When return_to_channel_available is false, the Return button is not rendered.
+        rt.update(|s, _| s.updates.return_to_channel_available = false);
+        rt.frame(0.0);
+        assert!(rt.find("updates-return-to-channel").is_none());
+    }
+
+    #[test]
+    fn multi_host_components_render_in_updates_and_fleet_views() {
+        use crate::updates_inventory::{ComponentState, InstalledComponentRow};
+
+        let mut s = AppState::scene_fleet_convergence();
+        s.fleet.show_fleet = false;
+        s.updates.components = vec![
+            InstalledComponentRow {
+                host: None,
+                component: "swd".into(),
+                version: "0.45.0".into(),
+                commit: "aaaa1111".into(),
+                channel: "canary".into(),
+                dev_override: false,
+                state: ComponentState::Ok,
+                installed_path: "/home/me/.local/share/somewhere/current/swd".into(),
+                shadow_path: None,
+                service_unit: Some("swd.service".into()),
+                detail: None,
+            },
+            InstalledComponentRow {
+                host: Some("peer-b".into()),
+                component: "swd".into(),
+                version: "0.44.0".into(),
+                commit: "bbbb2222".into(),
+                channel: "canary".into(),
+                dev_override: false,
+                state: ComponentState::RestartPending,
+                installed_path: "/home/me/.local/share/somewhere/current/swd".into(),
+                shadow_path: None,
+                service_unit: Some("swd.service".into()),
+                detail: None,
+            },
+        ];
+        let mut rt = rt(s);
+        assert_eq!(rt.state.updates.component_warning_count(), 1);
+        assert!(rt.find("updates-components-warning-badge").is_some());
+        assert!(rt.find("updates-component-swd").is_some());
+        assert!(rt.find("updates-component-peer-b-swd").is_some());
+
+        rt.update(|s, _| s.fleet.show_fleet = true);
+        rt.frame(0.0);
+        assert!(rt.find("fleet-components").is_some());
+        assert!(rt.find("fleet-components-warning-badge").is_some());
+        assert!(rt.find("fleet-component-swd").is_some());
+        assert!(rt.find("fleet-component-peer-b-swd").is_some());
     }
 
     #[test]

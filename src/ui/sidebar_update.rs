@@ -187,6 +187,7 @@ mod tests {
             root: "/r".into(),
             platform: Platform::Linux,
             sha256: "a".repeat(64),
+            channel: "stable".into(),
         });
     }
 
@@ -195,6 +196,23 @@ mod tests {
         assert_eq!(cta(&base()), None);
         assert_eq!(nav_badge(&base()), None);
         assert_eq!(label_of(base()), None);
+    }
+
+    #[test]
+    fn dev_override_alone_shows_no_sidebar_cta_or_badge() {
+        let mut s = base();
+        s.updates.dev_override = Some(crate::updates_inventory::DevOverrideInfo {
+            active: true,
+            version: Some("0.45.0-dev".into()),
+            commit: "fdf718e7".into(),
+            dirty: false,
+            installed_at: "2026-12-27T12:15:00Z".into(),
+            return_channel: Some("canary".into()),
+        });
+        s.updates.return_to_channel_available = true;
+        assert_eq!(cta(&s), None);
+        assert_eq!(nav_badge(&s), None);
+        assert_eq!(label_of(s), None);
     }
 
     #[test]

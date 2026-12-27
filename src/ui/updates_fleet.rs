@@ -26,13 +26,20 @@ const FLEET_CAPS: [&str; 3] = [
 /// The Fleet Convergence block of the Updates section.
 #[must_use]
 pub(crate) fn view(state: &AppState, p: Paint) -> El {
-    col()
+    let mut out = col()
         .key("fleet-convergence")
         .w_full()
         .min_w(0.0)
         .gap(METRICS.gap_md)
-        .child(drift_card(state, p))
-        .child(rollout_card(state, p))
+        .child(drift_card(state, p));
+    if !state.updates.components.is_empty() {
+        out = out.child(crate::ui::updates_components::fleet_components_card(
+            &state.updates.components,
+            state.updates.component_warning_count(),
+            p,
+        ));
+    }
+    out.child(rollout_card(state, p))
         .child(clients_card(state, p))
         .child(quarantine_card(state, p))
         .child(operations_card(state, p))

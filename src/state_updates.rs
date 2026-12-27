@@ -146,6 +146,25 @@ impl AppState {
         self.send_update(UpdateCommand::RestartToApplyDesktopUpdate(staged), &summary);
     }
 
+    /// Returns the host from a local `dev_override` lease back to its configured signed channel.
+    pub(crate) fn return_to_channel(&mut self) {
+        let Some(target) = self.updates.return_channel_target() else {
+            self.set_error("No signed release is available to return to.");
+            return;
+        };
+        let summary = format!("Return to {}", target.channel);
+        self.send_update(
+            UpdateCommand::SubmitHostUpgrade {
+                target_version: target.version,
+                host: None,
+                channel: Some(target.channel),
+                manifest_digest: Some(target.manifest_digest),
+                dry_run: false,
+            },
+            &summary,
+        );
+    }
+
     /// Runs a confirmed `UpgradeHost` or `ConvergeFleet` action.
     pub(crate) fn run_update_confirm(&mut self, action: &ConfirmAction) {
         let host = self.updates.snapshot.host.as_ref();
@@ -329,5 +348,89 @@ mod tests {
             sw_names::UPDATES_CLIENT_REGISTER_V1
         );
         assert_eq!(state.updates.presence, Presence::Submitting);
+    }
+
+    #[test]
+    fn return_to_channel_submits_exact_signed_target_and_refuses_when_unavailable() {
+        use crate::updates_inventory::DevOverrideInfo;
+
+        let (backend, rx) = crate::backend::BackendHandle::test_channel();
+        let mut state = AppState::scene_updates();
+        state.backend = Some(backend);
+        state.updates.dev_override = Some(DevOverrideInfo {
+            active: true,
+            version: Some("dev-20261227T010000Z-abcdef1".into()),
+            commit: "abcdef1".into(),
+            dirty: false,
+            installed_at: "2026-12-27T01:00:00Z".into(),
+            return_channel: Some("canary".into()),
+        });
+        state.updates.return_to_channel_available = false;
+        state.updates.return_to_channel_version = Some("v0.2.0-canary.42.abcdef1".into());
+        state.updates.return_to_channel_manifest_digest = Some("sha256:cafebabe".into());
+
+        // Unavailable: must refuse cleanly without submitting anything.
+        state.return_to_channel();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("No signed release"))
+        );
+
+        // Local dev-* version: must refuse cleanly without submitting anything.
+        state.last_error = None;
+        state.updates.return_to_channel_available = true;
+        state.updates.return_to_channel_version = Some("dev-20261227T010000Z-abcdef1".into());
+        state.return_to_channel();
+        assert!(rx.try_recv().is_err());
+        assert!(state.last_error.is_some());
+
+        // Missing or blank manifest digest: must refuse cleanly without submitting anything.
+        state.last_error = None;
+        state.updates.return_to_channel_version = Some("v0.2.0-canary.42.abcdef1".into());
+        state.updates.return_to_channel_manifest_digest = None;
+        state.return_to_channel();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("No signed release"))
+        );
+
+        state.last_error = None;
+        state.updates.return_to_channel_manifest_digest = Some("   ".into());
+        state.return_to_channel();
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("No signed release"))
+        );
+
+        // Valid signed version and digest: must submit exact version, channel, and digest.
+        state.last_error = None;
+        state.updates.return_to_channel_manifest_digest = Some("sha256:cafebabe".into());
+        state.return_to_channel();
+        let cmd = rx.try_recv().expect("expected SubmitHostUpgrade command");
+        match cmd {
+            BackendCommand::Update(UpdateCommand::SubmitHostUpgrade {
+                target_version,
+                host,
+                channel,
+                manifest_digest,
+                dry_run,
+            }) => {
+                assert_eq!(target_version, "v0.2.0-canary.42.abcdef1");
+                assert_eq!(host, None);
+                assert_eq!(channel.as_deref(), Some("canary"));
+                assert_eq!(manifest_digest.as_deref(), Some("sha256:cafebabe"));
+                assert!(!dry_run);
+            }
+            other => panic!("unexpected backend command: {other:?}"),
+        }
     }
 }

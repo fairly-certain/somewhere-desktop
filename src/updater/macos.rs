@@ -127,6 +127,99 @@ pub(crate) fn sh_quote(text: &str) -> String {
 /// and opens whichever bundle ends up in place.
 #[must_use]
 pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str) -> String {
+    swap_script_with_receipt(bundle, staged, pid, team_id, None)
+}
+
+/// Shell snippet that verifies no managed receipt directory or destination is a symlink (and
+/// destination is not a directory), then atomically moves `tmp` into `dst`. On refusal or
+/// `mv` failure it logs to stderr and removes `tmp` without aborting the caller's relaunch.
+#[must_use]
+fn receipt_publish_shell(dst: &Path) -> String {
+    let dir_list = dst
+        .parent()
+        .map(fsops::managed_receipt_dir_paths)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| sh_quote(&p.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "if [ \"$swap_rc\" -eq 0 ]; then\n\
+           receipt_ok=1\n\
+           for d in {dir_list}; do\n\
+             if [ -L \"$d\" ] || [ ! -d \"$d\" ]; then\n\
+               echo \"somewhere-desktop updater: refusing receipt publish: $d is a symlink or not a directory\" >&2\n\
+               receipt_ok=0\n\
+               break\n\
+             fi\n\
+           done\n\
+           if [ \"$receipt_ok\" -eq 1 ] && [ -L \"$receipt_tmp\" ]; then\n\
+             echo \"somewhere-desktop updater: refusing receipt publish: $receipt_tmp is a symlink\" >&2\n\
+             receipt_ok=0\n\
+           fi\n\
+           if [ \"$receipt_ok\" -eq 1 ] && {{ [ -L \"$receipt_dst\" ] || [ -d \"$receipt_dst\" ]; }}; then\n\
+             echo \"somewhere-desktop updater: refusing receipt publish: $receipt_dst is a symlink or directory\" >&2\n\
+             receipt_ok=0\n\
+           fi\n\
+           if [ \"$receipt_ok\" -eq 1 ]; then\n\
+             if ! mv -f -- \"$receipt_tmp\" \"$receipt_dst\"; then\n\
+               echo \"somewhere-desktop updater: failed to publish component receipt to $receipt_dst\" >&2\n\
+               rm -f -- \"$receipt_tmp\"\n\
+             fi\n\
+           else\n\
+             rm -f -- \"$receipt_tmp\"\n\
+           fi\n\
+         else\n\
+           rm -f -- \"$receipt_tmp\"\n\
+         fi\n"
+    )
+}
+
+const PID_WAIT_TICKS: u32 = 600;
+
+/// Shell loop that waits for `$pid` to exit. On timeout it logs to stderr, removes
+/// `$receipt_tmp` when `has_receipt` is true, and exits non-zero.
+#[must_use]
+fn pid_wait_shell(has_receipt: bool, max_wait_ticks: u32) -> String {
+    let cleanup = if has_receipt {
+        "rm -f -- \"$receipt_tmp\"; "
+    } else {
+        ""
+    };
+    format!(
+        "i=0\n\
+         while kill -0 \"$pid\" 2>/dev/null; do\n  \
+           i=$((i+1)); if [ \"$i\" -gt {max_wait_ticks} ]; then \
+             echo \"somewhere-desktop updater: timed out waiting for pid $pid\" >&2; \
+             {cleanup}exit 1; \
+           fi\n  \
+           sleep 0.1\n\
+         done\n"
+    )
+}
+
+/// Like [`swap_script`], optionally moving a prepared `receipt_tmp` atomically into
+/// `receipt_dst` only after the swap succeeds (and removing `receipt_tmp` on rollback/failure
+/// or PID-wait timeout).
+#[must_use]
+pub(crate) fn swap_script_with_receipt(
+    bundle: &Path,
+    staged: &Path,
+    pid: u32,
+    team_id: &str,
+    receipt: Option<(&Path, &Path)>,
+) -> String {
+    swap_script_with_receipt_and_wait(bundle, staged, pid, team_id, receipt, PID_WAIT_TICKS)
+}
+
+fn swap_script_with_receipt_and_wait(
+    bundle: &Path,
+    staged: &Path,
+    pid: u32,
+    team_id: &str,
+    receipt: Option<(&Path, &Path)>,
+    max_wait_ticks: u32,
+) -> String {
     let app = sh_quote(&bundle.display().to_string());
     let staged = sh_quote(&staged.display().to_string());
     let previous = sibling(bundle, PREVIOUS_SUFFIX)
@@ -136,10 +229,27 @@ pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str)
         .map(|p| sh_quote(&p.display().to_string()))
         .unwrap_or_default();
     let req = sh_quote(&format!("-R{}", macos_requirement(team_id)));
+    let (receipt_vars, receipt_publish) = match receipt {
+        Some((tmp, dst)) => (
+            format!(
+                "receipt_tmp={}\nreceipt_dst={}\n",
+                sh_quote(&tmp.display().to_string()),
+                sh_quote(&dst.display().to_string())
+            ),
+            receipt_publish_shell(dst),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let wait_loop = pid_wait_shell(receipt.is_some(), max_wait_ticks);
+    let (capture_rc, reopen_and_exit) = if receipt.is_some() {
+        ("swap_rc=$?\n", "open -n \"$app\"\nexit \"$swap_rc\"\n")
+    } else {
+        ("", "exec open -n \"$app\"\n")
+    };
     format!(
         "pid={pid}\napp={app}\nstaged={staged}\nprevious={previous}\nlock={lock}\nreq={req}\n\
-         i=0\n\
-         while kill -0 \"$pid\" 2>/dev/null; do\n  i=$((i+1)); [ \"$i\" -gt 600 ] && exit 1\n  sleep 0.1\ndone\n\
+         {receipt_vars}\
+         {wait_loop}\
          /usr/bin/perl -e '\n\
          use Fcntl qw(:DEFAULT :flock);\n\
          my ($lock, $app, $staged, $previous, $req) = @ARGV;\n\
@@ -162,7 +272,7 @@ pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str)
          close($fh);\n\
          exit($rc == 0 ? 0 : 1);\n\
          ' -- \"$lock\" \"$app\" \"$staged\" \"$previous\" \"$req\"\n\
-         exec open -n \"$app\"\n"
+         {capture_rc}{receipt_publish}{reopen_and_exit}"
     )
 }
 
@@ -175,6 +285,18 @@ pub(crate) fn swap_args(
     staged: &Path,
     pid: u32,
     team_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    swap_args_with_receipt(bundle, staged, pid, team_id, None)
+}
+
+/// Like [`swap_args`], optionally publishing a prepared receipt file only after the swap
+/// succeeds.
+pub(crate) fn swap_args_with_receipt(
+    bundle: &Path,
+    staged: &Path,
+    pid: u32,
+    team_id: Option<&str>,
+    receipt: Option<(&Path, &Path)>,
 ) -> Result<Vec<String>, String> {
     let team_id = apple_team_id(team_id)?;
     let _parent = bundle
@@ -191,7 +313,10 @@ pub(crate) fn swap_args(
     if staged_path(bundle, &release).as_deref() != Some(staged) {
         return Err("The staged update is not beside this app bundle.".into());
     }
-    Ok(vec!["-c".into(), swap_script(bundle, staged, pid, team_id)])
+    Ok(vec![
+        "-c".into(),
+        swap_script_with_receipt(bundle, staged, pid, team_id, receipt),
+    ])
 }
 
 /// Under the updater lock: removes `Somewhere.app.previous` from a finished swap, unpack
@@ -464,6 +589,154 @@ mod tests {
         );
         assert!(script.contains("O_NOFOLLOW"));
         assert_eq!(sh_quote("a b"), "'a b'");
+
+        let receipt_tmp = Path::new(
+            "/Users/o'neil/.local/state/somewhere/components/.somewhere-desktop.json.tmp",
+        );
+        let receipt_dst =
+            Path::new("/Users/o'neil/.local/state/somewhere/components/somewhere-desktop.json");
+        let r_script = swap_script_with_receipt(
+            bundle,
+            &staged,
+            999_999,
+            TEAM,
+            Some((receipt_tmp, receipt_dst)),
+        );
+        assert!(r_script.contains("receipt_tmp='/Users/o'\\''neil/.local/state/somewhere/components/.somewhere-desktop.json.tmp'"));
+        assert!(r_script.contains("receipt_dst='/Users/o'\\''neil/.local/state/somewhere/components/somewhere-desktop.json'"));
+        assert!(r_script.contains("swap_rc=$?"));
+        assert!(r_script.contains("if [ \"$swap_rc\" -eq 0 ]; then"));
+        assert!(r_script.contains("for d in '/Users/o'\\''neil/.local' '/Users/o'\\''neil/.local/state' '/Users/o'\\''neil/.local/state/somewhere' '/Users/o'\\''neil/.local/state/somewhere/components'; do"));
+        assert!(r_script.contains("if [ -L \"$d\" ] || [ ! -d \"$d\" ]; then"));
+        assert!(r_script.contains("if ! mv -f -- \"$receipt_tmp\" \"$receipt_dst\"; then"));
+        assert!(r_script.contains("\nopen -n \"$app\"\nexit \"$swap_rc\"\n"));
+        assert!(!r_script.contains("exec open -n"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn receipt_publish_shell_refuses_symlinked_destination_and_ancestor_dir() {
+        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let receipt_dir = home.path().join(".local/state/somewhere/components");
+        std::fs::create_dir_all(&receipt_dir).unwrap();
+        let dst = receipt_dir.join("somewhere-desktop.json");
+        let tmp = receipt_dir.join(".somewhere-desktop.json.tmp-1");
+        let target = outside.path().join("victim.json");
+        fsops::write_atomic(&tmp, b"{\"ok\":true}\n").unwrap();
+        std::os::unix::fs::symlink(&target, &dst).unwrap();
+
+        let shell = format!(
+            "swap_rc=0\nreceipt_tmp={}\nreceipt_dst={}\n{}",
+            sh_quote(&tmp.display().to_string()),
+            sh_quote(&dst.display().to_string()),
+            receipt_publish_shell(&dst)
+        );
+        let out = crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell], &[]).unwrap();
+        assert!(out.success, "refusal must not abort relaunch");
+        assert!(
+            out.stderr.contains("refusing receipt publish"),
+            "{}",
+            out.stderr
+        );
+        assert!(!target.exists(), "must never write through symlink");
+        assert!(!tmp.exists(), "temp receipt must be cleaned up");
+
+        // Now symlink the `somewhere` ancestor directory itself.
+        let home2 = tempfile::tempdir().unwrap();
+        let outside2 = tempfile::tempdir().unwrap();
+        let state2 = home2.path().join(".local/state");
+        std::fs::create_dir_all(&state2).unwrap();
+        std::os::unix::fs::symlink(outside2.path(), state2.join("somewhere")).unwrap();
+        std::fs::create_dir_all(outside2.path().join("components")).unwrap();
+        let dst2 = home2
+            .path()
+            .join(".local/state/somewhere/components/somewhere-desktop.json");
+        let tmp2 = home2
+            .path()
+            .join(".local/state/somewhere/components/.somewhere-desktop.json.tmp-2");
+        // Stage the temp file directly in outside2 so we test the shell's symlink check on `somewhere`.
+        let staged_tmp2 = outside2
+            .path()
+            .join("components/.somewhere-desktop.json.tmp-2");
+        fsops::write_atomic(&staged_tmp2, b"{\"ok\":true}\n").unwrap();
+        let shell2 = format!(
+            "swap_rc=0\nreceipt_tmp={}\nreceipt_dst={}\n{}",
+            sh_quote(&tmp2.display().to_string()),
+            sh_quote(&dst2.display().to_string()),
+            receipt_publish_shell(&dst2)
+        );
+        let out2 =
+            crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell2], &[]).unwrap();
+        assert!(out2.success);
+        assert!(
+            out2.stderr.contains("refusing receipt publish"),
+            "{}",
+            out2.stderr
+        );
+        assert!(
+            !outside2
+                .path()
+                .join("components/somewhere-desktop.json")
+                .exists()
+        );
+        assert!(!tmp2.exists());
+
+        // Clean real directory publishes atomically.
+        std::fs::remove_file(&dst).unwrap();
+        fsops::write_atomic(&tmp, b"{\"ok\":true}\n").unwrap();
+        let shell_ok = format!(
+            "swap_rc=0\nreceipt_tmp={}\nreceipt_dst={}\n{}",
+            sh_quote(&tmp.display().to_string()),
+            sh_quote(&dst.display().to_string()),
+            receipt_publish_shell(&dst)
+        );
+        let out_ok =
+            crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell_ok], &[]).unwrap();
+        assert!(out_ok.success, "{}", out_ok.stderr);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"{\"ok\":true}\n");
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pid_wait_timeout_cleans_up_temp_receipt_and_logs_to_stderr() {
+        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Somewhere.app");
+        let staged = staged_path(&bundle, RELEASE).unwrap();
+        let dst = dir.path().join("somewhere-desktop.json");
+        let tmp = dir.path().join(".somewhere-desktop.json.tmp-timeout");
+        fsops::write_atomic(&tmp, b"{\"pending\":true}\n").unwrap();
+
+        let full_script = swap_script_with_receipt_and_wait(
+            &bundle,
+            &staged,
+            std::process::id(),
+            TEAM,
+            Some((&tmp, &dst)),
+            1,
+        );
+        assert!(
+            full_script.contains("rm -f -- \"$receipt_tmp\"; exit 1;"),
+            "{full_script}"
+        );
+
+        let shell = format!(
+            "pid={}\nreceipt_tmp={}\n{}",
+            std::process::id(),
+            sh_quote(&tmp.display().to_string()),
+            pid_wait_shell(true, 1)
+        );
+        let out = crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell], &[]).unwrap();
+        assert!(!out.success, "timeout must exit non-zero");
+        assert!(
+            out.stderr.contains("timed out waiting for pid"),
+            "{}",
+            out.stderr
+        );
+        assert!(!tmp.exists(), "temp receipt must be removed on PID timeout");
     }
 
     #[test]

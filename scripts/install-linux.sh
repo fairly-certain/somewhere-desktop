@@ -330,6 +330,143 @@ fi
 install -d -m 0755 "$BIN_DIR"
 link_atomic "$ROOT/current/$EXE_NAME" "$BIN_DIR/$EXE_NAME"
 
+write_component_receipt() {
+  local component="$1" version="$2" commit="$3" channel="$4" dev_override="$5" installed_path="$6" service_unit="${7:-}"
+  local home_dir="${HOME%/}"
+  [[ -n "$home_dir" ]] || die "HOME is not set"
+  [[ "$dev_override" == "true" || "$dev_override" == "false" ]] || {
+    die "invalid dev_override value '$dev_override'"
+  }
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I - "$home_dir" "$component" "$version" "$commit" "$channel" "$dev_override" "$installed_path" "$service_unit" <<'PY'
+import datetime, hashlib, json, os, pathlib, stat, sys, tempfile
+
+home_dir = pathlib.Path(sys.argv[1])
+component, version, commit, channel, dev_override_raw, installed_path, service_unit = sys.argv[2:9]
+if not component or "/" in component or "\\" in component or component in (".", ".."):
+    raise SystemExit(f"install-linux: invalid component name {component!r}")
+installed_path = os.path.abspath(installed_path)
+receipt_dir = home_dir
+for part in (".local", "state", "somewhere", "components"):
+    receipt_dir = receipt_dir / part
+    try:
+        st = os.lstat(receipt_dir)
+    except FileNotFoundError:
+        try:
+            os.mkdir(receipt_dir, 0o755)
+        except FileExistsError:
+            pass
+        st = os.lstat(receipt_dir)
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit(f"install-linux: refusing symlink receipt directory {receipt_dir}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"install-linux: refusing non-directory receipt path {receipt_dir}")
+os.chmod(receipt_dir, 0o755)
+h = hashlib.sha256()
+with open(installed_path, "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(chunk)
+payload = {
+    "schema_version": 1,
+    "component": component,
+    "version": version,
+    "commit": commit,
+    "channel": channel,
+    "dev_override": dev_override_raw == "true",
+    "installed_path": installed_path,
+    "binary_sha256": f"sha256:{h.hexdigest()}",
+    "service_unit": service_unit or None,
+    "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+dest = receipt_dir / f"{component}.json"
+try:
+    dest_st = os.lstat(dest)
+except FileNotFoundError:
+    dest_st = None
+if dest_st is not None:
+    if stat.S_ISLNK(dest_st.st_mode):
+        raise SystemExit(f"install-linux: refusing symlink receipt file {dest}")
+    if not stat.S_ISREG(dest_st.st_mode):
+        raise SystemExit(f"install-linux: refusing non-regular receipt path {dest}")
+fd, tmp_name = tempfile.mkstemp(prefix=f".{component}.json.tmp-", dir=str(receipt_dir))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+        tmp.write(json.dumps(payload, indent=2) + "\n")
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.chmod(tmp_name, 0o644)
+    os.replace(tmp_name, dest)
+except BaseException:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
+  elif command -v jq >/dev/null 2>&1; then
+    local receipt_dir="$home_dir" seg
+    for seg in .local state somewhere components; do
+      receipt_dir="${receipt_dir}/${seg}"
+      [[ ! -L "$receipt_dir" ]] || die "refusing symlink receipt directory $receipt_dir"
+      if [[ -e "$receipt_dir" && ! -d "$receipt_dir" ]]; then
+        die "refusing non-directory receipt path $receipt_dir"
+      fi
+      if [[ ! -d "$receipt_dir" ]]; then
+        mkdir -m 0755 -- "$receipt_dir" || return 1
+        [[ ! -L "$receipt_dir" && -d "$receipt_dir" ]] || die "refusing symlink or non-directory receipt path $receipt_dir"
+      fi
+    done
+    chmod 0755 "$receipt_dir"
+    local sha ts dest tmp
+    sha="$(sha256sum -- "$installed_path" | awk '{print $1}')"
+    [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || die "failed to hash $installed_path"
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    dest="$receipt_dir/${component}.json"
+    [[ ! -L "$dest" ]] || die "refusing symlink receipt file $dest"
+    if [[ -e "$dest" && ! -f "$dest" ]]; then
+      die "refusing non-regular receipt path $dest"
+    fi
+    tmp="$(mktemp "${receipt_dir}/.${component}.json.tmp-XXXXXX")"
+    tmp_links+=("$tmp")
+    jq -n \
+      --arg component "$component" \
+      --arg version "$version" \
+      --arg commit "$commit" \
+      --arg channel "$channel" \
+      --argjson dev_override "$dev_override" \
+      --arg installed_path "$installed_path" \
+      --arg binary_sha256 "sha256:${sha}" \
+      --arg service_unit "$service_unit" \
+      --arg installed_at "$ts" \
+      '{
+        schema_version: 1,
+        component: $component,
+        version: $version,
+        commit: $commit,
+        channel: $channel,
+        dev_override: $dev_override,
+        installed_path: $installed_path,
+        binary_sha256: $binary_sha256,
+        service_unit: (if $service_unit == "" then null else $service_unit end),
+        installed_at: $installed_at
+      }' >"$tmp"
+    chmod 0644 "$tmp"
+    mv -f -- "$tmp" "$dest"
+  else
+    die "python3 or jq is required to write component receipt"
+  fi
+}
+
+git_sha="$(git -C "$DESKTOP_DIR" rev-parse --short HEAD 2>/dev/null || echo "dev")"
+write_component_receipt \
+  "somewhere-desktop" \
+  "$version" \
+  "$git_sha" \
+  "local" \
+  "true" \
+  "${ROOT}/current/${EXE_NAME}" \
+  ""
+
 if [[ "$desktop_integration" == 1 ]]; then
   install -d -m 0755 "$APP_DIR"
   for size in 16 32 48 64 128 256 512; do
