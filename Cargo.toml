@@ -121,7 +121,7 @@ sha2 = { version = "0.11", default-features = false }
 ed25519-dalek = { version = "3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["event", "pipe"] }
+rustix = { version = "1", features = ["event", "pipe", "process"] }
 
 [dev-dependencies]
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "c2a895f2db641ba4b9519214829c6a7fc65c9573", features = ["fake-daemon"] }

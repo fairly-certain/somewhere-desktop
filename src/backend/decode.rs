@@ -571,6 +571,10 @@ pub(crate) fn decode_issues_from_value(root: &Value) -> Vec<IssueItem> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let instance = str_at(cur, &["instance"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let machine = str_at(cur, &["machine"])
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -584,17 +588,28 @@ pub(crate) fn decode_issues_from_value(root: &Value) -> Vec<IssueItem> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let remediation = str_at(cur, &["remediation"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let technical_detail = str_at(cur, &["technical_detail"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let stale = bool_at(cur, &["stale"]).unwrap_or(false);
         out.push(IssueItem {
             id,
             category,
             severity,
             host,
+            instance,
             machine,
             context,
             title,
             detail,
             hint,
+            remediation,
+            technical_detail,
             stale,
         });
     }
@@ -1019,6 +1034,67 @@ mod tests {
         assert_eq!(items[1].machine.as_deref(), Some("firecracker/dev"));
         assert_eq!(items[1].host.as_deref(), Some("host-a"));
         assert!(items[1].stale);
+        assert_eq!(items[0].instance, None);
+        assert_eq!(items[0].remediation, None);
+        assert_eq!(items[0].technical_detail, None);
+        assert_eq!(items[1].instance, None);
+        assert_eq!(items[1].remediation, None);
+        assert_eq!(items[1].technical_detail, None);
+    }
+
+    #[test]
+    fn decodes_issues_structured_remediation_fields_and_ignores_blank_values() {
+        let page = ViewPage {
+            name: "issues".into(),
+            body: serde_json::json!({
+                "rows": [
+                    {
+                        "id": "provider:apple:unhealthy",
+                        "category": "provider",
+                        "severity": "warn",
+                        "instance": "apple",
+                        "title": "Apple containers are turned off",
+                        "detail": "Start the container service on this Mac to launch local machines.",
+                        "hint": "/usr/local/bin/container system start",
+                        "remediation": "start_apple_container",
+                        "technical_detail": "SW_PROVIDER_UNHEALTHY capability=machine.list.v1 consecutive_failures=3",
+                        "stale": false
+                    },
+                    {
+                        "id": "provider:modal:404",
+                        "category": "provider",
+                        "severity": "warn",
+                        "host": "linux-box",
+                        "instance": "  ",
+                        "title": "Modal returned HTTP 404",
+                        "detail": "Check your Modal configuration in Compute settings.",
+                        "remediation": "   ",
+                        "technical_detail": "",
+                        "stale": false
+                    }
+                ]
+            })
+            .to_string(),
+            cursor: None,
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        };
+        let items = decode_issues(&page);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].instance.as_deref(), Some("apple"));
+        assert_eq!(
+            items[0].remediation.as_deref(),
+            Some("start_apple_container")
+        );
+        assert_eq!(
+            items[0].technical_detail.as_deref(),
+            Some("SW_PROVIDER_UNHEALTHY capability=machine.list.v1 consecutive_failures=3")
+        );
+        assert_eq!(items[1].instance, None);
+        assert_eq!(items[1].remediation, None);
+        assert_eq!(items[1].technical_detail, None);
     }
 
     #[test]

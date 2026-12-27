@@ -98,6 +98,7 @@ pub(crate) struct AppState {
     pub(crate) machine_readiness_by_instance: BTreeMap<String, Vec<ReadinessStep>>,
     pub(crate) daemon_readiness: Vec<ReadinessStep>,
     pub(crate) tailscale_reauth_busy: bool,
+    pub(crate) apple_container_start_busy: bool,
 
     pub(crate) decisions: Vec<DecisionItem>,
     pub(crate) issues: Vec<IssueItem>,
@@ -211,6 +212,7 @@ impl Default for AppState {
             machine_readiness_by_instance: BTreeMap::new(),
             daemon_readiness: Vec::new(),
             tailscale_reauth_busy: false,
+            apple_container_start_busy: false,
             decisions: Vec::new(),
             issues: Vec::new(),
             providers: Vec::new(),

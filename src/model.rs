@@ -101,11 +101,14 @@ pub(crate) struct IssueItem {
     pub(crate) category: String,
     pub(crate) severity: String,
     pub(crate) host: Option<String>,
+    pub(crate) instance: Option<String>,
     pub(crate) machine: Option<String>,
     pub(crate) context: Option<String>,
     pub(crate) title: String,
     pub(crate) detail: String,
     pub(crate) hint: Option<String>,
+    pub(crate) remediation: Option<String>,
+    pub(crate) technical_detail: Option<String>,
     pub(crate) stale: bool,
 }
 

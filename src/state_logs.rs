@@ -173,4 +173,78 @@ impl AppState {
             self.set_toast("Tailscale re-authentication requested");
         }
     }
+
+    /// Starts the local macOS Apple container service (`container system start`) off the UI thread.
+    pub(crate) fn start_apple_container(&mut self, instance: Option<String>) {
+        if !self.is_live() || self.apple_container_start_busy {
+            return;
+        }
+        self.apple_container_start_busy = true;
+        if let Some(backend) = &self.backend {
+            if backend.send(BackendCommand::StartAppleContainer { instance }) {
+                self.set_toast("Starting Apple container service…");
+            } else {
+                self.apple_container_start_busy = false;
+                self.set_error(
+                    "Could not reach background worker to start Apple container service.",
+                );
+            }
+        } else {
+            self.apple_container_start_busy = false;
+            self.set_toast("Apple container service start requested");
+        }
+    }
+
+    /// Refreshes provider, machine, issue, and readiness views after a transient provider issue.
+    pub(crate) fn refresh_provider_health(&mut self, instance: Option<String>) {
+        if !self.is_live() || self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        if let Some(backend) = &self.backend {
+            if backend.send(BackendCommand::RefreshProviderHealth { instance }) {
+                self.set_toast("Refreshing providers…");
+            } else {
+                self.refreshing = false;
+                self.set_error("Could not reach background worker to refresh provider health.");
+            }
+        } else {
+            self.refreshing = false;
+            self.set_toast("Providers refreshed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendHandle;
+    use crate::model::DaemonStatus;
+
+    #[test]
+    fn dropped_backend_resets_busy_flags_and_sets_error() {
+        let (backend, rx) = BackendHandle::test_channel();
+        drop(rx);
+
+        let mut state = AppState {
+            daemon_status: DaemonStatus::Connected,
+            backend: Some(backend),
+            ..AppState::default()
+        };
+
+        state.start_apple_container(Some("apple".into()));
+        assert!(!state.apple_container_start_busy);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Could not reach background worker to start Apple container service.")
+        );
+
+        state.last_error = None;
+        state.refresh_provider_health(Some("modal".into()));
+        assert!(!state.refreshing);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Could not reach background worker to refresh provider health.")
+        );
+    }
 }

@@ -2436,11 +2436,14 @@ mod tests {
                 category: "diagnostic".into(),
                 severity: "warn".into(),
                 host: None,
+                instance: None,
                 machine: None,
                 context: None,
                 title: "host: clock sync".into(),
                 detail: "System clock offset is 2.400s (chrony).".into(),
                 hint: Some("sudo timedatectl set-ntp true".into()),
+                remediation: None,
+                technical_detail: None,
                 stale: false,
             },
             crate::model::IssueItem {
@@ -2448,11 +2451,14 @@ mod tests {
                 category: "drift".into(),
                 severity: "warn".into(),
                 host: Some("mac-local".into()),
+                instance: None,
                 machine: Some("apple/int-9313".into()),
                 context: Some("vsware".into()),
                 title: "apple/int-9313: version drift".into(),
                 detail: "guest running v0.24.0 (differs from host)".into(),
                 hint: Some("sw machine sync-cli apple/int-9313".into()),
+                remediation: None,
+                technical_detail: None,
                 stale: false,
             },
         ];
@@ -2499,11 +2505,14 @@ mod tests {
             category: "diagnostic".into(),
             severity: "warn".into(),
             host: None,
+            instance: None,
             machine: None,
             context: None,
             title: "host: tailscale".into(),
             detail: "Tailscale node key expires in 14 hour(s) (2026-12-08T16:23:36Z); re-authenticate or disable key expiry for unattended hosts.".into(),
             hint: Some("sudo tailscale up --force-reauth".into()),
+            remediation: None,
+            technical_detail: None,
             stale: false,
         }];
         state.daemon_readiness = vec![crate::model::ReadinessStep {
@@ -2551,6 +2560,190 @@ mod tests {
         );
         assert!(rt.find("daemon-readiness-check-ts-reauth-0").is_some());
         assert!(rt.find("daemon-readiness-check-ts-admin-0").is_some());
+    }
+
+    #[test]
+    fn overview_local_apple_container_issue_shows_start_action_without_raw_cli_hint() {
+        let (backend, rx) = crate::backend::BackendHandle::test_channel();
+        let mut state = AppState::scene_overview();
+        state.backend = Some(backend);
+        state.issues = vec![crate::model::IssueItem {
+            id: "provider:apple:unhealthy".into(),
+            category: "provider".into(),
+            severity: "warn".into(),
+            host: None,
+            instance: Some("apple".into()),
+            machine: None,
+            context: None,
+            title: "Apple containers are turned off".into(),
+            detail: "Start the container service on this Mac to launch local machines.".into(),
+            hint: Some("/usr/local/bin/container system start".into()),
+            remediation: Some("start_apple_container".into()),
+            technical_detail: Some("SW_PROVIDER_UNHEALTHY capability=machine.list.v1".into()),
+            stale: false,
+        }];
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        assert!(rt.find("overview-issue-provider:apple:unhealthy").is_some());
+        let text = a11y_text(&rt.a11y_json());
+        assert!(
+            text.contains("Apple containers are turned off"),
+            "expected human title in Overview: {text}"
+        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                rt.find("overview-issue-start-apple-provider:apple:unhealthy")
+                    .is_some()
+            );
+            assert!(
+                rt.find("overview-issue-compute-provider:apple:unhealthy")
+                    .is_some()
+            );
+            assert!(
+                !text.contains("/usr/local/bin/container system start"),
+                "raw CLI hint should not clutter Home beside remediation button: {text}"
+            );
+            click(
+                &mut rt,
+                "overview-issue-start-apple-provider:apple:unhealthy",
+            );
+            assert!(rt.state.apple_container_start_busy);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(crate::backend::BackendCommand::StartAppleContainer { instance })
+                    if instance.as_deref() == Some("apple")
+            ));
+        } else {
+            assert!(
+                rt.find("overview-issue-start-apple-provider:apple:unhealthy")
+                    .is_none()
+            );
+        }
+
+        // Technical detail remains visible in Settings -> Diagnostics.
+        rt.update(|s, tx| {
+            s.settings_pane = crate::state::SettingsPane::Diagnostics;
+            s.set_section(Section::Settings, tx);
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("settings-diag-issue-tech-provider:apple:unhealthy")
+                .is_some()
+        );
+        let diag_text = a11y_text(&rt.a11y_json());
+        assert!(
+            diag_text.contains("SW_PROVIDER_UNHEALTHY capability=machine.list.v1"),
+            "expected technical_detail in Diagnostics: {diag_text}"
+        );
+    }
+
+    #[test]
+    fn overview_remote_peer_mac_container_issue_names_peer_and_hides_local_start() {
+        let mut state = AppState::scene_overview();
+        state.issues = vec![crate::model::IssueItem {
+            id: "provider:michels-macbook-pro:apple:unhealthy".into(),
+            category: "provider".into(),
+            severity: "warn".into(),
+            host: Some("michels-macbook-pro".into()),
+            instance: Some("apple".into()),
+            machine: None,
+            context: None,
+            title: "Apple containers are turned off".into(),
+            detail: "Start the container service on that Mac to launch machines there.".into(),
+            hint: Some("/usr/local/bin/container system start".into()),
+            remediation: None,
+            technical_detail: None,
+            stale: false,
+        }];
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        assert!(
+            rt.find("overview-issue-provider:michels-macbook-pro:apple:unhealthy")
+                .is_some()
+        );
+        assert!(
+            rt.find("overview-issue-start-apple-provider:michels-macbook-pro:apple:unhealthy")
+                .is_none(),
+            "remote peer issue must never show local Start container service button"
+        );
+        let text = a11y_text(&rt.a11y_json());
+        assert!(
+            text.contains("michels-macbook-pro"),
+            "expected peer host name in Overview row: {text}"
+        );
+        assert!(
+            !text.contains("Start container service"),
+            "remote peer issue must not expose Start container service label: {text}"
+        );
+        assert!(
+            rt.find("overview-issue-provider-provider:michels-macbook-pro:apple:unhealthy")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn overview_modal_404_issue_shows_retry_and_compute_actions() {
+        let (backend, rx) = crate::backend::BackendHandle::test_channel();
+        let mut state = AppState::scene_overview();
+        state.backend = Some(backend);
+        state.issues = vec![crate::model::IssueItem {
+            id: "provider:modal:404".into(),
+            category: "provider".into(),
+            severity: "warn".into(),
+            host: None,
+            instance: Some("modal".into()),
+            machine: None,
+            context: None,
+            title: "Modal returned HTTP 404".into(),
+            detail: "Check the Modal configuration in Compute settings or retry.".into(),
+            hint: Some("sw provider health modal".into()),
+            remediation: Some("open_compute".into()),
+            technical_detail: Some("HTTP 404 consecutive_failures=2".into()),
+            stale: false,
+        }];
+        let mut rt = Runtime::new(
+            state,
+            view,
+            (METRICS.window_w, METRICS.window_h),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        assert!(rt.find("overview-issue-provider:modal:404").is_some());
+        assert!(rt.find("overview-issue-retry-provider:modal:404").is_some());
+        assert!(
+            rt.find("overview-issue-compute-provider:modal:404")
+                .is_some()
+        );
+        let text = a11y_text(&rt.a11y_json());
+        assert!(
+            !text.contains("sw provider health modal"),
+            "raw CLI hint should not clutter Home beside Retry/Compute buttons: {text}"
+        );
+
+        click(&mut rt, "overview-issue-retry-provider:modal:404");
+        assert!(rt.state.refreshing);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::backend::BackendCommand::RefreshProviderHealth { instance })
+                if instance.as_deref() == Some("modal")
+        ));
+
+        click(&mut rt, "overview-issue-compute-provider:modal:404");
+        assert_eq!(rt.state.section, Section::Settings);
+        assert_eq!(rt.state.settings_pane, crate::state::SettingsPane::Compute);
     }
 
     #[test]

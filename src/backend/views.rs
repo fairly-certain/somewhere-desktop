@@ -495,6 +495,28 @@ impl ViewSnapshotCache {
         true
     }
 
+    /// Fences pre-existing in-flight reads for `view_names` (both `ApplyGuard` reads via
+    /// `snapshot_gen` and already-issued `SnapshotClaim` tokens via `view_fences`) while
+    /// preserving `applied_sig` and `applied_live_cursor` so monotonic cursor ordering holds
+    /// even if the subsequent refresh fails.
+    pub(crate) fn fence_views_preserving_cursors(&self, view_names: &[&str]) {
+        let mut state = self.lock_state();
+        if !view_names.is_empty() {
+            state.next_gen = state.next_gen.wrapping_add(1);
+            let fence = state.next_gen;
+            for &view_name in view_names {
+                state.view_fences.insert(view_name.to_owned(), fence);
+                for (key, entry) in &mut state.entries {
+                    if key.view_name == view_name {
+                        entry.applied_gen = fence;
+                    }
+                }
+            }
+        }
+        self.snapshot_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// Invalidates cached signatures and fences already-in-flight claims (including first claims
     /// with no committed entry yet) whenever operation results mutate projected UI state.
     pub(crate) fn invalidate_views(&self, view_names: &[&str]) {
@@ -954,11 +976,45 @@ pub(crate) fn read_full_view_merged(
     view_name: &str,
     subject: Option<&str>,
 ) -> Result<MergedViewPage, Box<CoreError>> {
+    read_full_view_merged_with_refresh(core, view_name, subject, false)
+}
+
+/// Like [`read_full_view_merged`], optionally passing `refresh=true` on the initial page so
+/// `swd` triggers `refresh_view_if_stale` before returning rows.
+pub(crate) fn read_full_view_merged_with_refresh(
+    core: &Core,
+    view_name: &str,
+    subject: Option<&str>,
+    refresh: bool,
+) -> Result<MergedViewPage, Box<CoreError>> {
+    read_full_view_merged_with_scope(core, view_name, subject, refresh, ViewContextScope::Default)
+}
+
+fn read_full_view_merged_with_scope(
+    core: &Core,
+    view_name: &str,
+    subject: Option<&str>,
+    refresh: bool,
+    initial_scope: ViewContextScope,
+) -> Result<MergedViewPage, Box<CoreError>> {
+    let mut prev_scope = initial_scope;
     for attempt in 0..=MAX_CURSOR_RESTARTS {
-        let first = fetch_single_page(core, view_name, subject, None, None, None)?;
+        let (first, scope) = fetch_single_page_with_scope(
+            core,
+            view_name,
+            subject,
+            PageOptions {
+                cursor: None,
+                rows: None,
+                bytes: None,
+                refresh: refresh && attempt == 0,
+                scope: prev_scope,
+            },
+        )?;
+        prev_scope = scope;
         let first_cached = first.cached;
         let (merged, moved) =
-            collect_remaining_pages_merged(core, view_name, subject, first, None, None)?;
+            collect_remaining_pages_merged(core, view_name, subject, first, None, None, scope)?;
         if !moved {
             return Ok(merged);
         }
@@ -990,15 +1046,39 @@ pub(crate) fn read_full_view_paged(
     rows_per_page: Option<u32>,
     bytes_per_page: Option<u32>,
 ) -> Result<ViewPage, Box<CoreError>> {
+    read_full_view_paged_with_scope(
+        core,
+        view_name,
+        subject,
+        rows_per_page,
+        bytes_per_page,
+        ViewContextScope::Default,
+    )
+}
+
+fn read_full_view_paged_with_scope(
+    core: &Core,
+    view_name: &str,
+    subject: Option<&str>,
+    rows_per_page: Option<u32>,
+    bytes_per_page: Option<u32>,
+    initial_scope: ViewContextScope,
+) -> Result<ViewPage, Box<CoreError>> {
+    let mut prev_scope = initial_scope;
     for attempt in 0..=MAX_CURSOR_RESTARTS {
-        let first = fetch_single_page(
+        let (first, scope) = fetch_single_page_with_scope(
             core,
             view_name,
             subject,
-            None,
-            rows_per_page,
-            bytes_per_page,
+            PageOptions {
+                cursor: None,
+                rows: rows_per_page,
+                bytes: bytes_per_page,
+                refresh: false,
+                scope: prev_scope,
+            },
         )?;
+        prev_scope = scope;
         let first_cached = first.cached;
         let (merged, moved) = collect_remaining_pages(
             core,
@@ -1007,6 +1087,7 @@ pub(crate) fn read_full_view_paged(
             first,
             rows_per_page,
             bytes_per_page,
+            scope,
         )?;
         if !moved {
             return Ok(merged);
@@ -1027,6 +1108,18 @@ pub(crate) fn read_full_view_paged(
     }))
 }
 
+fn snapshot_scope(core: &Core, view_name: &str, subject: Option<&str>) -> ViewContextScope {
+    if subject.is_none() && supports_all_contexts(view_name) {
+        if core.all_contexts() {
+            ViewContextScope::AllContexts
+        } else {
+            ViewContextScope::SingleContextFallback
+        }
+    } else {
+        ViewContextScope::Default
+    }
+}
+
 /// Completes a `ViewPage` delivered by `StreamListener::on_snapshot` when `continuation` is set.
 ///
 /// On live snapshots, returns `Err` if continuation pagination fails or exhausts restarts so the
@@ -1042,10 +1135,11 @@ pub(crate) fn complete_view_page(
         return Ok(first_page);
     }
     let first_cached = first_page.cached;
+    let scope = snapshot_scope(core, view_name, subject);
     let (merged, moved) =
-        collect_remaining_pages(core, view_name, subject, first_page, None, None)?;
+        collect_remaining_pages(core, view_name, subject, first_page, None, None, scope)?;
     if moved {
-        match read_full_view(core, view_name, subject) {
+        match read_full_view_paged_with_scope(core, view_name, subject, None, None, scope) {
             Ok(full) => Ok(full),
             Err(err) if !first_cached => Err(err),
             Err(_) => Ok(merged),
@@ -1067,10 +1161,11 @@ pub(crate) fn complete_view_page_merged(
         return Ok(MergedViewPage::from_single(first_page));
     }
     let first_cached = first_page.cached;
+    let scope = snapshot_scope(core, view_name, subject);
     let (merged, moved) =
-        collect_remaining_pages_merged(core, view_name, subject, first_page, None, None)?;
+        collect_remaining_pages_merged(core, view_name, subject, first_page, None, None, scope)?;
     if moved {
-        match read_full_view_merged(core, view_name, subject) {
+        match read_full_view_merged_with_scope(core, view_name, subject, false, scope) {
             Ok(full) => Ok(full),
             Err(err) if !first_cached => Err(err),
             Err(_) => Ok(merged),
@@ -1080,57 +1175,211 @@ pub(crate) fn complete_view_page_merged(
     }
 }
 
+/// Context scope selected on page 0 and reused across all continuation pages so pagination
+/// never switches scopes mid-read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewContextScope {
+    Default,
+    AllContexts,
+    SingleContextFallback,
+}
+
+struct PageOptions {
+    cursor: Option<String>,
+    rows: Option<u32>,
+    bytes: Option<u32>,
+    refresh: bool,
+    scope: ViewContextScope,
+}
+
 /// Returns true for Views that support cross-context human overviews (`?all_contexts=1`).
 fn supports_all_contexts(view_name: &str) -> bool {
     matches!(view_name, "machines" | "endpoints" | "issues")
 }
 
-fn fetch_single_page(
+/// Returns `true` only when `err` indicates `swd` does not support or forbids cross-context
+/// reads (`all_contexts=1` / `X-Sw-All-Contexts: 1`). HTTP 5xx and unrelated errors must never
+/// silently downgrade to single-context.
+fn should_fallback_all_contexts(err: &CoreError) -> bool {
+    let CoreError::Refused {
+        status,
+        reason,
+        message,
+        body,
+        ..
+    } = err
+    else {
+        return false;
+    };
+    if *status >= 500 {
+        return false;
+    }
+    let mentions_all_contexts = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("all_contexts")
+            || lower.contains("x-sw-all-contexts")
+            || lower.contains("all contexts")
+            || lower.contains("cross-context")
+    };
+    match reason.as_deref() {
+        Some("SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN" | "SW_CONTEXT_FORBIDDEN") => true,
+        Some("SW_REQUEST_QUERY" | "SW_REQUEST_CONTEXT") => mentions_all_contexts(message),
+        None if matches!(*status, 400 | 403) => {
+            mentions_all_contexts(message)
+                || mentions_all_contexts(body)
+                || body.contains("SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN")
+                || body.contains("SW_CONTEXT_FORBIDDEN")
+        }
+        _ => false,
+    }
+}
+
+fn fetch_single_context_fallback(
     core: &Core,
     view_name: &str,
-    subject: Option<&str>,
+    opts: PageOptions,
+) -> Result<ViewPage, Box<CoreError>> {
+    let mut args = HashMap::new();
+    if core.all_contexts() {
+        // Older swd refusing `X-Sw-All-Contexts`: pass explicit `context=` so
+        // `sw-client-core` suppresses the `X-Sw-All-Contexts` header on fallback.
+        args.insert(
+            "context".to_owned(),
+            core.context().unwrap_or_else(|| "default".to_owned()),
+        );
+    }
+    if opts.refresh {
+        args.insert("refresh".to_owned(), "true".to_owned());
+    }
+    if args.is_empty() {
+        core.view(view_name.to_owned(), opts.cursor, opts.rows, opts.bytes)
+            .map_err(Box::new)
+    } else {
+        core.view_with(
+            view_name.to_owned(),
+            args,
+            opts.cursor,
+            opts.rows,
+            opts.bytes,
+        )
+        .map_err(Box::new)
+    }
+}
+
+fn fetch_all_contexts_page(
+    core: &Core,
+    view_name: &str,
     cursor: Option<String>,
     rows: Option<u32>,
     bytes: Option<u32>,
+    refresh: bool,
 ) -> Result<ViewPage, Box<CoreError>> {
+    let mut args = HashMap::new();
+    if !core.all_contexts() {
+        args.insert("all_contexts".to_owned(), "1".to_owned());
+    }
+    if refresh {
+        args.insert("refresh".to_owned(), "true".to_owned());
+    }
+    if args.is_empty() {
+        // Match `core.subscribe` by relying on `X-Sw-All-Contexts: 1` so explicit reads
+        // and subscriptions share the exact `::all_contexts` offline SQLite cache key.
+        core.view(view_name.to_owned(), cursor, rows, bytes)
+            .map_err(Box::new)
+    } else {
+        core.view_with(view_name.to_owned(), args, cursor, rows, bytes)
+            .map_err(Box::new)
+    }
+}
+
+fn fetch_single_page_with_scope(
+    core: &Core,
+    view_name: &str,
+    subject: Option<&str>,
+    opts: PageOptions,
+) -> Result<(ViewPage, ViewContextScope), Box<CoreError>> {
     match subject {
-        Some(subj) => core
-            .view_of(view_name.to_owned(), subj.to_owned(), cursor, rows, bytes)
-            .map_err(Box::new),
-        None if supports_all_contexts(view_name) => {
-            if core.all_contexts() {
-                // Match `core.subscribe` by relying on `X-Sw-All-Contexts: 1` so explicit reads
-                // and subscriptions share the exact `::all_contexts` offline SQLite cache key.
-                match core.view(view_name.to_owned(), cursor.clone(), rows, bytes) {
-                    Ok(page) => Ok(page),
-                    // Older swd refusing `X-Sw-All-Contexts`: pass explicit `context=` so
-                    // `sw-client-core` suppresses the `X-Sw-All-Contexts` header on fallback.
-                    Err(CoreError::Refused { .. }) => {
-                        let mut args = HashMap::new();
-                        args.insert(
-                            "context".to_owned(),
-                            core.context().unwrap_or_else(|| "default".to_owned()),
-                        );
-                        core.view_with(view_name.to_owned(), args, cursor, rows, bytes)
-                            .map_err(Box::new)
+        Some(subj) if opts.refresh => {
+            let mut args = HashMap::new();
+            args.insert("subject".to_owned(), subj.to_owned());
+            args.insert("refresh".to_owned(), "true".to_owned());
+            let page = core
+                .view_with(
+                    view_name.to_owned(),
+                    args,
+                    opts.cursor,
+                    opts.rows,
+                    opts.bytes,
+                )
+                .map_err(Box::new)?;
+            Ok((page, ViewContextScope::Default))
+        }
+        Some(subj) => {
+            let page = core
+                .view_of(
+                    view_name.to_owned(),
+                    subj.to_owned(),
+                    opts.cursor,
+                    opts.rows,
+                    opts.bytes,
+                )
+                .map_err(Box::new)?;
+            Ok((page, ViewContextScope::Default))
+        }
+        None if supports_all_contexts(view_name) => match opts.scope {
+            ViewContextScope::SingleContextFallback => {
+                let page = fetch_single_context_fallback(core, view_name, opts)?;
+                Ok((page, ViewContextScope::SingleContextFallback))
+            }
+            ViewContextScope::AllContexts => {
+                let page = fetch_all_contexts_page(
+                    core,
+                    view_name,
+                    opts.cursor,
+                    opts.rows,
+                    opts.bytes,
+                    opts.refresh,
+                )?;
+                Ok((page, ViewContextScope::AllContexts))
+            }
+            ViewContextScope::Default => {
+                match fetch_all_contexts_page(
+                    core,
+                    view_name,
+                    opts.cursor.clone(),
+                    opts.rows,
+                    opts.bytes,
+                    opts.refresh,
+                ) {
+                    Ok(page) => Ok((page, ViewContextScope::AllContexts)),
+                    Err(err) if should_fallback_all_contexts(&err) => {
+                        let page = fetch_single_context_fallback(core, view_name, opts)?;
+                        Ok((page, ViewContextScope::SingleContextFallback))
                     }
-                    Err(err) => Err(Box::new(err)),
-                }
-            } else {
-                let mut args = HashMap::new();
-                args.insert("all_contexts".to_owned(), "1".to_owned());
-                match core.view_with(view_name.to_owned(), args, cursor.clone(), rows, bytes) {
-                    Ok(page) => Ok(page),
-                    Err(CoreError::Refused { .. }) => core
-                        .view(view_name.to_owned(), cursor, rows, bytes)
-                        .map_err(Box::new),
-                    Err(err) => Err(Box::new(err)),
+                    Err(err) => Err(err),
                 }
             }
+        },
+        None if opts.refresh => {
+            let mut args = HashMap::new();
+            args.insert("refresh".to_owned(), "true".to_owned());
+            let page = core
+                .view_with(
+                    view_name.to_owned(),
+                    args,
+                    opts.cursor,
+                    opts.rows,
+                    opts.bytes,
+                )
+                .map_err(Box::new)?;
+            Ok((page, ViewContextScope::Default))
         }
-        None => core
-            .view(view_name.to_owned(), cursor, rows, bytes)
-            .map_err(Box::new),
+        None => {
+            let page = core
+                .view(view_name.to_owned(), opts.cursor, opts.rows, opts.bytes)
+                .map_err(Box::new)?;
+            Ok((page, ViewContextScope::Default))
+        }
     }
 }
 
@@ -1150,6 +1399,7 @@ fn collect_remaining_pages_merged(
     first: ViewPage,
     rows_per_page: Option<u32>,
     bytes_per_page: Option<u32>,
+    initial_scope: ViewContextScope,
 ) -> Result<(MergedViewPage, bool), Box<CoreError>> {
     if first.continuation.is_none() {
         let first_cached = first.cached;
@@ -1168,6 +1418,7 @@ fn collect_remaining_pages_merged(
     let mut pages = vec![first];
     let mut seen_cursors = BTreeSet::new();
     let mut cursor_moved = false;
+    let mut scope = initial_scope;
 
     while let Some(cursor) = next_cursor.take() {
         if pages.len() >= MAX_VIEW_PAGES {
@@ -1196,15 +1447,19 @@ fn collect_remaining_pages_merged(
             }
             break;
         }
-        let page = match fetch_single_page(
+        let (page, next_scope) = match fetch_single_page_with_scope(
             core,
             view_name,
             subject,
-            Some(cursor),
-            rows_per_page,
-            bytes_per_page,
+            PageOptions {
+                cursor: Some(cursor),
+                rows: rows_per_page,
+                bytes: bytes_per_page,
+                refresh: false,
+                scope,
+            },
         ) {
-            Ok(p) => p,
+            Ok(res) => res,
             Err(err) => {
                 if !first_cached {
                     return Err(err);
@@ -1212,6 +1467,7 @@ fn collect_remaining_pages_merged(
                 break;
             }
         };
+        scope = next_scope;
         if !first_cached && (page.cached || page.cursor != expected_cursor) {
             cursor_moved = true;
             break;
@@ -1260,6 +1516,7 @@ fn collect_remaining_pages(
     first: ViewPage,
     rows_per_page: Option<u32>,
     bytes_per_page: Option<u32>,
+    initial_scope: ViewContextScope,
 ) -> Result<(ViewPage, bool), Box<CoreError>> {
     let (merged, moved) = collect_remaining_pages_merged(
         core,
@@ -1268,6 +1525,7 @@ fn collect_remaining_pages(
         first,
         rows_per_page,
         bytes_per_page,
+        initial_scope,
     )?;
     Ok((merged.to_view_page(), moved))
 }
@@ -2471,5 +2729,512 @@ mod tests {
 
         drop(controller);
         observer.wait_closed_and_idle(std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn should_fallback_all_contexts_rejects_5xx_and_unrelated_errors() {
+        let refused =
+            |status: u16, code: &str, reason: Option<&str>, message: &str| CoreError::Refused {
+                status,
+                code: code.to_owned(),
+                reason: reason.map(str::to_owned),
+                message: message.to_owned(),
+                hint: None,
+                body: String::new(),
+            };
+
+        // Supported / disallowed cross-context refusals fall back.
+        assert!(should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            Some("SW_REQUEST_QUERY"),
+            "unknown query argument all_contexts"
+        )));
+        assert!(should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            Some("SW_REQUEST_CONTEXT"),
+            "delegated runs cannot read Views across all contexts"
+        )));
+        assert!(should_fallback_all_contexts(&refused(
+            403,
+            "decision-denied",
+            Some("SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN"),
+            "client device may not read across every Context"
+        )));
+        assert!(should_fallback_all_contexts(&refused(
+            403,
+            "decision-denied",
+            Some("SW_CONTEXT_FORBIDDEN"),
+            "forbidden"
+        )));
+
+        // Unrelated 4xx / reasonless errors must NOT silently downgrade.
+        assert!(!should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            Some("SW_REQUEST_CONTEXT"),
+            "bad context selector"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            403,
+            "decision-denied",
+            Some("SW_FORBIDDEN"),
+            "forbidden"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            404,
+            "not_found",
+            Some("SW_UNSUPPORTED"),
+            "unsupported"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            None,
+            "bad request"
+        )));
+
+        // 5xx and unrelated refusals NEVER fall back.
+        assert!(!should_fallback_all_contexts(&refused(
+            500,
+            "failed",
+            Some("SW_INTERNAL"),
+            "database locked"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            500,
+            "failed",
+            Some("SW_REQUEST_QUERY"),
+            "server bug"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            502,
+            "failed",
+            None,
+            "bad gateway"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            503,
+            "failed",
+            None,
+            "unavailable"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            401,
+            "unauthorized",
+            Some("SW_AUTH_REQUIRED"),
+            "auth required"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            429,
+            "budget_exceeded",
+            Some("SW_RATE_LIMITED"),
+            "slow down"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            Some("SW_BAD_CURSOR"),
+            "invalid cursor"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            None,
+            "missing workspace"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            403,
+            "decision-denied",
+            None,
+            "forbidden"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            404,
+            "not_found",
+            None,
+            "view not found"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            Some("SW_REQUEST_QUERY"),
+            "unknown field `limit`"
+        )));
+        assert!(!should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            Some("SW_BAD_QUERY"),
+            "query syntax unsupported in this context"
+        )));
+        assert!(should_fallback_all_contexts(&refused(
+            400,
+            "failed",
+            None,
+            "unknown query parameter: all_contexts"
+        )));
+        assert!(should_fallback_all_contexts(&CoreError::Refused {
+            status: 400,
+            code: "failed".to_owned(),
+            reason: None,
+            message: "swd answered 400".to_owned(),
+            hint: None,
+            body: r#"{"contract_version":8,"error":{"code":"failed","reason":"SW_REQUEST_QUERY","message":"unknown query parameter all_contexts"}}"#.to_owned(),
+        }));
+        assert!(!should_fallback_all_contexts(&CoreError::Unreachable {
+            socket: "/tmp/x".into(),
+            detail: "closed".into(),
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock Unix socket server serves deterministic HTTP responses and is joined before exit"
+    )]
+    fn all_contexts_fallback_propagates_500_and_keeps_scope_across_continuation_pages() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        type SeenRequests = Arc<Mutex<Vec<(String, bool)>>>;
+
+        fn spawn_server(
+            sock: &std::path::Path,
+            count: usize,
+            handler: impl Fn(usize, &str, bool) -> (&'static str, String) + Send + 'static,
+        ) -> (SeenRequests, std::thread::JoinHandle<()>) {
+            let listener = UnixListener::bind(sock).expect("bind mock swd socket");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_bg = Arc::clone(&seen);
+            let handle = std::thread::spawn(move || {
+                for idx in 0..count {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        break;
+                    }
+                    let mut has_all_ctx_header = false;
+                    let mut header = String::new();
+                    loop {
+                        header.clear();
+                        match reader.read_line(&mut header) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if header == "\r\n" || header == "\n" => break,
+                            Ok(_) => {
+                                if let Some((k, v)) = header.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("x-sw-all-contexts")
+                                    && v.trim() == "1"
+                                {
+                                    has_all_ctx_header = true;
+                                }
+                            }
+                        }
+                    }
+                    let target = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned();
+                    seen_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((target.clone(), has_all_ctx_header));
+                    let (status, body) = handler(idx, &target, has_all_ctx_header);
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()));
+                    drop(stream.flush());
+                }
+            });
+            (seen, handle)
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("sw-all-ctx-fallback-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+
+        // Case 1: HTTP 500 on ?all_contexts=1 propagates without falling back.
+        let sock_500 = dir.path().join("500.sock");
+        let store_500 = dir.path().join("500.db");
+        let (seen_500, srv_500) = spawn_server(&sock_500, 1, |_idx, _target, _hdr| {
+            (
+                "500 Internal Server Error",
+                json!({
+                    "contract_version": 9,
+                    "error": {
+                        "code": "failed",
+                        "reason": "SW_INTERNAL",
+                        "message": "internal server error"
+                    }
+                })
+                .to_string(),
+            )
+        });
+        let core_500 = Core::new(crate::backend::make_core_config(
+            sock_500.display().to_string(),
+            &store_500,
+        ))
+        .expect("core 500");
+        let err = read_full_view_merged(&core_500, "machines", None)
+            .expect_err("HTTP 500 must propagate instead of falling back");
+        assert!(
+            matches!(*err, CoreError::Refused { status: 500, .. }),
+            "expected Refused(500), got {err:?}"
+        );
+        srv_500.join().expect("srv_500 join");
+        assert_eq!(
+            seen_500
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec![("/v1/views/machines?all_contexts=1".to_owned(), false)]
+        );
+
+        // Case 2: HTTP 400 SW_REQUEST_QUERY on page 0 falls back; page 2 stays single-context.
+        let sock_400 = dir.path().join("400.sock");
+        let store_400 = dir.path().join("400.db");
+        let fold = "sha256:0000000000000000000000000000000000000000000000000000000000000020";
+        let (seen_400, srv_400) = spawn_server(&sock_400, 3, move |_idx, target, _hdr| {
+            if target.contains("all_contexts=1") {
+                (
+                    "400 Bad Request",
+                    json!({
+                        "contract_version": 9,
+                        "error": {
+                            "code": "failed",
+                            "reason": "SW_REQUEST_QUERY",
+                            "message": "unknown query parameter all_contexts"
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if target.contains("cursor=cur-2") {
+                (
+                    "200 OK",
+                    json!({
+                        "contract_version": 9,
+                        "view": "machines",
+                        "cursor": "dmn_01:1:20",
+                        "fold": fold,
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 10 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": [{ "key": "m2", "current": { "id": "m2" } }],
+                        "omissions": { "rows": 0 }
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "contract_version": 9,
+                        "view": "machines",
+                        "cursor": "dmn_01:1:20",
+                        "fold": fold,
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 10 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": [{ "key": "m1", "current": { "id": "m1" } }],
+                        "omissions": { "rows": 1, "continuation": "cur-2" }
+                    })
+                    .to_string(),
+                )
+            }
+        });
+        let core_400 = Core::new(crate::backend::make_core_config(
+            sock_400.display().to_string(),
+            &store_400,
+        ))
+        .expect("core 400");
+        let merged = read_full_view_merged(&core_400, "machines", None)
+            .expect("400 fallback should merge both single-context pages");
+        srv_400.join().expect("srv_400 join");
+        let rows = merged
+            .value
+            .get("rows")
+            .and_then(Value::as_array)
+            .expect("merged rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            seen_400
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec![
+                ("/v1/views/machines?all_contexts=1".to_owned(), false),
+                ("/v1/views/machines".to_owned(), false),
+                ("/v1/views/machines?cursor=cur-2".to_owned(), false),
+            ]
+        );
+
+        // Case 3: core.all_contexts() == true with HTTP 403 SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN
+        // falls back to explicit context= and keeps that scope on continuation pages.
+        let sock_403 = dir.path().join("403.sock");
+        let store_403 = dir.path().join("403.db");
+        let (seen_403, srv_403) = spawn_server(&sock_403, 3, move |_idx, target, hdr| {
+            if hdr {
+                (
+                    "403 Forbidden",
+                    json!({
+                        "contract_version": 9,
+                        "error": {
+                            "code": "decision-denied",
+                            "reason": "SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN",
+                            "message": "client device may not read across every Context"
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if target.contains("cursor=cur-2") {
+                (
+                    "200 OK",
+                    json!({
+                        "contract_version": 9,
+                        "view": "machines",
+                        "cursor": "dmn_01:1:30",
+                        "fold": fold,
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 10 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": [{ "key": "m2", "current": { "id": "m2" } }],
+                        "omissions": { "rows": 0 }
+                    })
+                    .to_string(),
+                )
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "contract_version": 9,
+                        "view": "machines",
+                        "cursor": "dmn_01:1:30",
+                        "fold": fold,
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 10 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": [{ "key": "m1", "current": { "id": "m1" } }],
+                        "omissions": { "rows": 1, "continuation": "cur-2" }
+                    })
+                    .to_string(),
+                )
+            }
+        });
+        let core_403 = Core::new(crate::backend::make_core_config(
+            sock_403.display().to_string(),
+            &store_403,
+        ))
+        .expect("core 403");
+        core_403
+            .set_context(Some("work".to_owned()))
+            .expect("set context");
+        core_403.set_all_contexts(true);
+        let merged_403 = read_full_view_merged(&core_403, "machines", None)
+            .expect("403 fallback should merge both context=work pages");
+        srv_403.join().expect("srv_403 join");
+        assert_eq!(
+            merged_403
+                .value
+                .get("rows")
+                .and_then(Value::as_array)
+                .expect("rows")
+                .len(),
+            2
+        );
+        assert_eq!(
+            seen_403
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec![
+                ("/v1/views/machines".to_owned(), true),
+                ("/v1/views/machines?context=work".to_owned(), false),
+                (
+                    "/v1/views/machines?context=work&cursor=cur-2".to_owned(),
+                    false
+                ),
+            ]
+        );
+
+        // Case 4: complete_view_page_merged preserves AllContexts scope on continuation
+        // (never silently falling back to single-context and merging mismatched scopes).
+        let sock_snap = dir.path().join("snap.sock");
+        let store_snap = dir.path().join("snap.db");
+        let (seen_snap, srv_snap) = spawn_server(&sock_snap, 1, |_idx, _target, _hdr| {
+            (
+                "403 Forbidden",
+                json!({
+                    "contract_version": 9,
+                    "error": {
+                        "code": "decision-denied",
+                        "reason": "SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN",
+                        "message": "client device may not read across every Context"
+                    }
+                })
+                .to_string(),
+            )
+        });
+        let core_snap = Core::new(crate::backend::make_core_config(
+            sock_snap.display().to_string(),
+            &store_snap,
+        ))
+        .expect("core snap");
+        core_snap.set_all_contexts(true);
+        let first_snap = ViewPage {
+            name: "machines".into(),
+            cursor: Some("dmn_01:1:40".into()),
+            fold: Some(fold.into()),
+            continuation: Some("cur-2".into()),
+            cached: false,
+            age_ms: 0,
+            body: json!({
+                "contract_version": 9,
+                "view": "machines",
+                "cursor": "dmn_01:1:40",
+                "fold": fold,
+                "arguments": {},
+                "budget": { "bytes": 16384, "rows": 10 },
+                "contradictions": [],
+                "coverage": [],
+                "rows": [{ "key": "m1", "current": { "id": "m1" } }],
+                "omissions": { "rows": 1, "continuation": "cur-2" }
+            })
+            .to_string(),
+        };
+        let err_snap = complete_view_page_merged(&core_snap, "machines", None, first_snap)
+            .expect_err(
+                "all-context snapshot continuation must not silently mix single-context rows",
+            );
+        srv_snap.join().expect("srv_snap join");
+        assert!(
+            matches!(
+                &*err_snap,
+                CoreError::Refused {
+                    status: 403,
+                    reason: Some(reason),
+                    ..
+                } if reason == "SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN"
+            ),
+            "expected Refused(403, SW_CLIENT_DEVICE_CONTEXT_FORBIDDEN), got {err_snap:?}"
+        );
+        assert_eq!(
+            seen_snap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec![("/v1/views/machines?cursor=cur-2".to_owned(), true)]
+        );
     }
 }

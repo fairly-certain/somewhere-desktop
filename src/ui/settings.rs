@@ -429,6 +429,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             .min_w(0.0)
             .gap(METRICS.gap_md)
             .child(diagnostics_card)
+            .child(diagnostics_issues_card(state, p))
             .child(daemon_ready),
     };
 
@@ -438,4 +439,113 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .gap(METRICS.gap_md)
         .child(pane_tabs)
         .child(body)
+}
+
+fn diagnostics_issues_card(state: &AppState, p: Paint) -> El {
+    let mut header = row()
+        .w_full()
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .child(card_heading("Active issues", p).grow(1.0));
+    if !state.issues.is_empty() {
+        let has_critical = state.issues.iter().any(|i| i.severity == "critical");
+        let has_warn = state.issues.iter().any(|i| i.severity == "warn");
+        let colors = if has_critical {
+            p.danger_colors()
+        } else if has_warn {
+            p.warning_colors()
+        } else {
+            p.info_colors()
+        };
+        header = header.child(status_pill(
+            &format_count(state.issues.len() as u64, "issue", "issues"),
+            colors,
+            p,
+        ));
+    }
+
+    let mut box_el = card(p)
+        .key("settings-diagnostics-issues-card")
+        .child(header)
+        .child(Divider::horizontal().build(p.k));
+
+    if state.issues.is_empty() {
+        return box_el.child(
+            text("No active issues reported.")
+                .font(p.k.ty.ui)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    for issue in &state.issues {
+        let sev_colors = match issue.severity.as_str() {
+            "critical" => p.danger_colors(),
+            "warn" => p.warning_colors(),
+            _ => p.info_colors(),
+        };
+        let mut head = row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .flex_wrap()
+            .gap(METRICS.gap_xs)
+            .child(status_pill(&issue.severity, sev_colors, p))
+            .child(
+                text(&issue.title)
+                    .font(p.k.ty.ui_medium)
+                    .color(p.text())
+                    .wrap(),
+            );
+        if let Some(host) = issue.host.as_deref() {
+            let friendly = state.peer_display_name(host);
+            if !issue.title.contains(host) && !issue.title.contains(&friendly) {
+                head = head.child(neutral_badge(&friendly, p));
+            }
+        }
+        if let Some(ctx) = issue.context.as_deref() {
+            head = head.child(neutral_badge(ctx, p));
+        }
+        if issue.stale {
+            head = head.child(neutral_badge("stale", p));
+        }
+
+        let mut item = col()
+            .key(format!("settings-diag-issue-{}", issue.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_xs)
+            .child(head);
+        if !issue.detail.is_empty() {
+            item = item.child(
+                text(&issue.detail)
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        if let Some(tech) = &issue.technical_detail {
+            item = item.child(
+                text(tech)
+                    .key(format!("settings-diag-issue-tech-{}", issue.id))
+                    .font(p.k.ty.mono)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        if let Some(hint) = &issue.hint {
+            item = item.child(
+                text(hint)
+                    .font(p.k.ty.mono)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        box_el = box_el.child(item);
+    }
+    box_el
 }

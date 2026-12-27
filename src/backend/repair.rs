@@ -449,6 +449,66 @@ pub(crate) fn handle_reauth_tailscale(
     }
 }
 
+/// Resolves the macOS Apple `container` CLI, preferring `/usr/local/bin/container`.
+#[cfg(target_os = "macos")]
+fn find_apple_container_cli() -> PathBuf {
+    let preferred = PathBuf::from("/usr/local/bin/container");
+    if preferred.is_file() {
+        preferred
+    } else {
+        PathBuf::from("container")
+    }
+}
+
+/// Starts the local macOS Apple container service (`container system start`) with a bounded
+/// timeout, then refreshes providers, machines, readiness, and issues on success.
+pub(crate) fn handle_start_apple_container(
+    _core: &Arc<Core>,
+    app: &AppHandle<AppState>,
+    worker_tx: &std::sync::mpsc::Sender<BackendCommand>,
+    instance: Option<String>,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let cli = find_apple_container_cli();
+        let path_env = enriched_path();
+        let result = super::repair_worker::run_command_with_timeout(
+            &cli,
+            &["system", "start"],
+            &path_env,
+            super::repair_worker::APPLE_CONTAINER_START_TIMEOUT,
+        );
+        app.update_if(|s, _tx| std::mem::replace(&mut s.apple_container_start_busy, false));
+        match result {
+            Ok(_) => {
+                push_notice(
+                    app,
+                    "Apple container service started. Refreshing providers…".into(),
+                    false,
+                );
+                drop(worker_tx.send(BackendCommand::RefreshProviderHealth { instance }));
+            }
+            Err(err) => {
+                push_notice(
+                    app,
+                    format!("Could not start Apple container service: {err}"),
+                    true,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (worker_tx, instance);
+        app.update_if(|s, _tx| std::mem::replace(&mut s.apple_container_start_busy, false));
+        push_notice(
+            app,
+            "Apple container service is only available on macOS.".into(),
+            true,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

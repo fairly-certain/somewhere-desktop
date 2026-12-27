@@ -76,6 +76,7 @@ pub(super) fn run_worker(
     ));
     let io_fabric_worker = Arc::new(super::io_fabric::IoFabricWorker::start(app.clone()));
     io_fabric_worker.enqueue_poll();
+    let repair_worker = super::repair_worker::RepairWorker::new(app.clone());
     let update_worker = super::updates_worker::UpdateWorker::start(
         app.clone(),
         std::path::PathBuf::from(&config.store_path),
@@ -605,6 +606,32 @@ pub(super) fn run_worker(
                     repair::handle_reauth_tailscale(&core, &app, &worker_tx);
                 } else {
                     app.update_if(|s, _tx| std::mem::replace(&mut s.tailscale_reauth_busy, false));
+                }
+            }
+            BackendCommand::StartAppleContainer { instance } => {
+                if let Some(core) = ensure!() {
+                    repair_worker.enqueue_start_apple_container(
+                        core,
+                        app.clone(),
+                        worker_tx.clone(),
+                        instance,
+                    );
+                } else {
+                    app.update_if(|s, _tx| {
+                        std::mem::replace(&mut s.apple_container_start_busy, false)
+                    });
+                }
+            }
+            BackendCommand::RefreshProviderHealth { instance } => {
+                if let Some(core) = ensure!() {
+                    super::refresh_provider_health_cached(
+                        &core,
+                        &app,
+                        Some(&view_cache),
+                        instance.as_deref(),
+                    );
+                } else {
+                    app.update_if(|s, _tx| std::mem::replace(&mut s.refreshing, false));
                 }
             }
             BackendCommand::RefreshDeviceSeats => {

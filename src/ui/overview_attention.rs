@@ -50,12 +50,29 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
                 .color(p.text())
                 .wrap(),
         );
+    if let Some(host) = issue.host.as_deref() {
+        let friendly = state.peer_display_name(host);
+        if !issue.title.contains(host) && !issue.title.contains(&friendly) {
+            head = head.child(neutral_badge(&friendly, p));
+        }
+    }
     if let Some(ctx) = issue.context.as_deref() {
         head = head.child(neutral_badge(ctx, p));
     }
     if issue.stale {
         head = head.child(neutral_badge("stale", p));
     }
+    let has_start_apple = issue.remediation.as_deref() == Some("start_apple_container")
+        && cfg!(target_os = "macos")
+        && issue.host.is_none();
+    let is_compute_retry = matches!(
+        issue.remediation.as_deref(),
+        Some("open_compute" | "refresh_providers")
+    );
+    let is_tailscale = issue.remediation.as_deref() == Some("reauth_tailscale")
+        || issue.id == "readiness:daemon:tailscale";
+    let has_remediation_button = has_start_apple || is_compute_retry || is_tailscale;
+
     let mut body = col().grow(1.0).min_w(0.0).gap(METRICS.gap_xs).child(head);
     if !issue.detail.is_empty() {
         body = body.child(
@@ -66,7 +83,7 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
                 .w_full(),
         );
     }
-    if let Some(hint) = &issue.hint {
+    if !has_remediation_button && let Some(hint) = &issue.hint {
         body = body.child(
             text(hint)
                 .font(p.k.ty.mono)
@@ -77,7 +94,61 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
     }
 
     let mut actions: Vec<El> = Vec::new();
-    if issue.id == "readiness:daemon:tailscale" {
+    if has_start_apple {
+        let key_id = issue.id.clone();
+        let instance = issue.instance.clone();
+        actions.push(
+            Button::new(if state.apple_container_start_busy {
+                "Starting…"
+            } else {
+                "Start container service"
+            })
+            .variant(ButtonVariant::Contrast)
+            .icon(&icons::PLAY)
+            .disabled(state.apple_container_start_busy || !state.is_live())
+            .on_press(move |s: &mut AppState| s.start_apple_container(instance.clone()))
+            .build(p.k)
+            .key(format!("overview-issue-start-apple-{key_id}")),
+        );
+        actions.push(
+            Button::new("Compute")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.settings_pane = SettingsPane::Compute;
+                    s.set_section(Section::Settings, tx);
+                })
+                .build(p.k)
+                .key(format!("overview-issue-compute-{key_id}")),
+        );
+    } else if is_compute_retry {
+        let key_id = issue.id.clone();
+        let instance = issue.instance.clone();
+        actions.push(
+            Button::new(if state.refreshing {
+                "Refreshing…"
+            } else {
+                "Retry"
+            })
+            .variant(ButtonVariant::Neutral)
+            .icon(&icons::REFRESH)
+            .disabled(state.refreshing || !state.is_live())
+            .on_press(move |s: &mut AppState| s.refresh_provider_health(instance.clone()))
+            .build(p.k)
+            .key(format!("overview-issue-retry-{key_id}")),
+        );
+        actions.push(
+            Button::new("Compute")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.settings_pane = SettingsPane::Compute;
+                    s.set_section(Section::Settings, tx);
+                })
+                .build(p.k)
+                .key(format!("overview-issue-compute-{key_id}")),
+        );
+    }
+
+    if is_tailscale {
         actions.push(
             Button::new(if state.tailscale_reauth_busy {
                 "Re-authenticating…"
@@ -118,30 +189,32 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
                 .build(p.k)
                 .key(format!("overview-issue-machine-{key_id}")),
         );
-    } else if matches!(issue.category.as_str(), "diagnostic" | "resource" | "host") {
-        let key_id = issue.id.clone();
-        actions.push(
-            Button::new("Diagnostics")
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState, tx: &mut Tx| {
-                    s.settings_pane = SettingsPane::Diagnostics;
-                    s.set_section(Section::Settings, tx);
-                })
-                .build(p.k)
-                .key(format!("overview-issue-diag-{key_id}")),
-        );
-    } else if issue.category == "provider" {
-        let key_id = issue.id.clone();
-        actions.push(
-            Button::new("Compute")
-                .variant(ButtonVariant::Outline)
-                .on_press(|s: &mut AppState, tx: &mut Tx| {
-                    s.settings_pane = SettingsPane::Compute;
-                    s.set_section(Section::Settings, tx);
-                })
-                .build(p.k)
-                .key(format!("overview-issue-provider-{key_id}")),
-        );
+    } else if !has_start_apple && !is_compute_retry {
+        if matches!(issue.category.as_str(), "diagnostic" | "resource" | "host") {
+            let key_id = issue.id.clone();
+            actions.push(
+                Button::new("Diagnostics")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.settings_pane = SettingsPane::Diagnostics;
+                        s.set_section(Section::Settings, tx);
+                    })
+                    .build(p.k)
+                    .key(format!("overview-issue-diag-{key_id}")),
+            );
+        } else if issue.category == "provider" {
+            let key_id = issue.id.clone();
+            actions.push(
+                Button::new("Compute")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.settings_pane = SettingsPane::Compute;
+                        s.set_section(Section::Settings, tx);
+                    })
+                    .build(p.k)
+                    .key(format!("overview-issue-provider-{key_id}")),
+            );
+        }
     }
 
     let mut r = row()

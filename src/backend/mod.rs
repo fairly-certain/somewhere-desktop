@@ -17,6 +17,7 @@ mod listeners;
 mod network;
 mod operations;
 pub(crate) mod repair;
+mod repair_worker;
 mod retirement;
 pub(crate) mod updates;
 mod updates_actions;
@@ -129,6 +130,12 @@ pub(crate) enum BackendCommand {
         open_in_browser: bool,
     },
     ReauthTailscale,
+    StartAppleContainer {
+        instance: Option<String>,
+    },
+    RefreshProviderHealth {
+        instance: Option<String>,
+    },
     ConnectDevice(crate::network_setup::Enrollment, String),
     RefreshDeviceSeats,
     DeviceShare {
@@ -1004,6 +1011,154 @@ fn probe_and_refresh_inner(
     });
 }
 
+/// Refreshes `machines`, `providers`, `readiness` (including `machine:<instance>` when scoped),
+/// and `issues` in strict causal order, passing `refresh=true` so `swd` triggers fresh upstream
+/// observations before downstream Views are read.
+pub(crate) fn refresh_provider_health_cached(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: Option<&Arc<views::ViewSnapshotCache>>,
+    instance: Option<&str>,
+) {
+    if let Some(cache) = view_cache {
+        cache.fence_views_preserving_cursors(&["providers", "machines", "issues", "readiness"]);
+    }
+    let mut errors = Vec::new();
+    for view_name in ["machines", "providers"] {
+        if let Err(err) =
+            apply_refreshed_view(core, app, view_cache, view_name, None, None, None, true)
+        {
+            errors.push(err.into_message());
+        }
+    }
+    if let Err(err) = apply_refreshed_view(
+        core,
+        app,
+        view_cache,
+        "readiness",
+        Some("daemon"),
+        Some("daemon"),
+        None,
+        true,
+    ) {
+        match err {
+            RefreshViewError::Cached(msg) => errors.push(msg),
+            RefreshViewError::Other(msg) => {
+                eprintln!("Provider health readiness refresh skipped for daemon: {msg}");
+            }
+        }
+    }
+    let scoped_instance = instance
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("machine:").unwrap_or(s));
+    if let Some(inst) = scoped_instance {
+        let query_subject = format!("machine:{inst}");
+        if let Err(err) = apply_refreshed_view(
+            core,
+            app,
+            view_cache,
+            "readiness",
+            Some(&query_subject),
+            Some("machine"),
+            Some(inst),
+            true,
+        ) {
+            match err {
+                RefreshViewError::Cached(msg) => errors.push(msg),
+                RefreshViewError::Other(msg) => {
+                    eprintln!(
+                        "Provider health readiness refresh skipped for {query_subject}: {msg}"
+                    );
+                }
+            }
+        }
+    } else if let Err(err) = apply_refreshed_view(
+        core,
+        app,
+        view_cache,
+        "readiness",
+        Some("machine"),
+        Some("machine"),
+        None,
+        true,
+    ) {
+        match err {
+            RefreshViewError::Cached(msg) => errors.push(msg),
+            RefreshViewError::Other(msg) => {
+                eprintln!("Provider health readiness refresh skipped for machine: {msg}");
+            }
+        }
+    }
+    if let Err(err) = apply_refreshed_view(core, app, view_cache, "issues", None, None, None, false)
+    {
+        errors.push(err.into_message());
+    }
+    app.update_if(|s, _tx| std::mem::replace(&mut s.refreshing, false));
+    if !errors.is_empty() {
+        push_notice(
+            app,
+            format!(
+                "Could not refresh all provider health views ({})",
+                errors.join("; ")
+            ),
+            true,
+        );
+    }
+}
+
+enum RefreshViewError {
+    Cached(String),
+    Other(String),
+}
+
+impl RefreshViewError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Cached(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating query subject from AppState cache key"
+)]
+fn apply_refreshed_view(
+    core: &Core,
+    app: &AppHandle<AppState>,
+    view_cache: Option<&Arc<views::ViewSnapshotCache>>,
+    view_name: &str,
+    query_subject: Option<&str>,
+    apply_subject: Option<&str>,
+    apply_instance: Option<&str>,
+    refresh: bool,
+) -> Result<(), RefreshViewError> {
+    let guard = view_cache.map(|cache| cache.snapshot_guard());
+    let merged = views::read_full_view_merged_with_refresh(core, view_name, query_subject, refresh)
+        .map_err(|err| RefreshViewError::Other(format!("{view_name}: {err}")))?;
+    if merged.meta.cached {
+        return Err(RefreshViewError::Cached(format!(
+            "{view_name}: daemon unreachable; could not refresh live {view_name}"
+        )));
+    }
+    if let Some(cache) = view_cache {
+        apply_merged_view_cached_guarded(
+            app,
+            view_name,
+            apply_subject,
+            apply_instance,
+            &merged,
+            cache,
+            guard,
+        );
+    } else {
+        let payload = decode_merged_view(view_name, apply_subject, apply_instance, &merged);
+        apply_decoded_view(app, merged.meta.cached, merged.meta.age_ms, payload, None);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn apply_vpn_view_snapshot(s: &mut AppState, page: &ViewPage) {
     s.vpn_age_ms = page.age_ms;
@@ -1453,5 +1608,542 @@ mod tests {
                 op.body
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_provider_health_requests_refresh_in_causal_order_and_surfaces_errors() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        fn spawn_mock_swd(
+            sock: &Path,
+            expected_requests: usize,
+            fail_prefix: Option<&'static str>,
+        ) -> (
+            std::sync::Arc<Mutex<Vec<String>>>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let listener = UnixListener::bind(sock).expect("bind mock swd socket");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_bg = Arc::clone(&seen);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "mock Unix socket server joined at the end of this unit test"
+            )]
+            let handle = std::thread::spawn(move || {
+                for _ in 0..expected_requests {
+                    let Ok((stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        break;
+                    }
+                    let mut header = String::new();
+                    loop {
+                        header.clear();
+                        match reader.read_line(&mut header) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if header == "\r\n" || header == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let target = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned();
+                    seen_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(target.clone());
+
+                    let (status, body) = if fail_prefix
+                        .is_some_and(|prefix| target.starts_with(prefix))
+                    {
+                        (
+                            "500 Internal Server Error",
+                            serde_json::json!({
+                                "code": "failed",
+                                "reason": "SW_PROVIDER_UNHEALTHY",
+                                "message": "provider health check failed"
+                            })
+                            .to_string(),
+                        )
+                    } else if target.starts_with("/v1/views/readiness")
+                        && target.contains("machine%3Aapple")
+                    {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "contract_version": 9,
+                                "view": "readiness",
+                                "cursor": "dmn_01:1:10",
+                                "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000010",
+                                "arguments": { "subject": "machine:apple" },
+                                "budget": { "bytes": 16384, "rows": 10 },
+                                "contradictions": [],
+                                "coverage": [],
+                                "rows": [{
+                                    "step": "service_running",
+                                    "subject": "machine:apple",
+                                    "holds": true,
+                                    "detail": "ok",
+                                    "freshness": "current",
+                                    "checked_at": "2026-12-27T00:00:00Z"
+                                }],
+                                "omissions": { "rows": 0 }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "contract_version": 9,
+                                "view": "generic",
+                                "cursor": "dmn_01:1:10",
+                                "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                                "arguments": {},
+                                "budget": { "bytes": 16384, "rows": 10 },
+                                "contradictions": [],
+                                "coverage": [],
+                                "rows": [],
+                                "omissions": { "rows": 0 }
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let mut writer = stream;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(writer.write_all(resp.as_bytes()));
+                    drop(writer.flush());
+                }
+            });
+            (seen, handle)
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("sw-refresh-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+
+        // Case 1: scoped instance ("apple") refreshes machines -> providers -> daemon readiness ->
+        // machine:apple readiness -> issues, and updates machine_readiness_by_instance.
+        let sock_ok = dir.path().join("ok.sock");
+        let store_ok = dir.path().join("ok.db");
+        let (seen_ok, server_ok) = spawn_mock_swd(&sock_ok, 5, None);
+        let core_ok =
+            Core::new(make_core_config(sock_ok.display().to_string(), &store_ok)).expect("core");
+        let app_ok_host = rune::App::new(rune::AppSpec::new(
+            "test-ok",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let app_ok = app_ok_host.handle();
+        let mut rt_ok = app_ok_host.headless_runtime((800.0, 600.0), rune::Env::new(true, 1.0));
+        app_ok.update(|s, _| s.refreshing = true);
+        let cache_ok = Arc::new(views::ViewSnapshotCache::default());
+        refresh_provider_health_cached(&core_ok, &app_ok, Some(&cache_ok), Some("apple"));
+        server_ok.join().expect("mock server ok join");
+        let reqs = seen_ok.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            reqs,
+            vec![
+                "/v1/views/machines?all_contexts=1&refresh=true",
+                "/v1/views/providers?refresh=true",
+                "/v1/views/readiness?refresh=true&subject=daemon",
+                "/v1/views/readiness?refresh=true&subject=machine%3Aapple",
+                "/v1/views/issues?all_contexts=1",
+            ]
+        );
+        rt_ok.frame(0.0);
+        assert!(!rt_ok.state.refreshing);
+        assert!(rt_ok.state.last_error.is_none());
+        let apple_steps = rt_ok
+            .state
+            .machine_readiness_by_instance
+            .get("local:apple")
+            .expect("scoped apple readiness populated");
+        assert_eq!(apple_steps.len(), 1);
+        assert_eq!(apple_steps[0].step, "service_running");
+        assert!(apple_steps[0].holds);
+
+        // Case 2: failure in a critical step (providers) clears refreshing and surfaces an error.
+        let sock_err = dir.path().join("err.sock");
+        let store_err = dir.path().join("err.db");
+        let (_seen_err, server_err) = spawn_mock_swd(&sock_err, 5, Some("/v1/views/providers"));
+        let core_err =
+            Core::new(make_core_config(sock_err.display().to_string(), &store_err)).expect("core");
+        let app_err_host = rune::App::new(rune::AppSpec::new(
+            "test-err",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let app_err = app_err_host.handle();
+        let mut rt_err = app_err_host.headless_runtime((800.0, 600.0), rune::Env::new(true, 1.0));
+        app_err.update(|s, _| s.refreshing = true);
+        let cache_err = Arc::new(views::ViewSnapshotCache::default());
+        refresh_provider_health_cached(&core_err, &app_err, Some(&cache_err), None);
+        server_err.join().expect("mock server err join");
+        rt_err.frame(0.0);
+        assert!(!rt_err.state.refreshing);
+        let err_msg = rt_err
+            .state
+            .last_error
+            .as_deref()
+            .expect("critical refresh error must be surfaced");
+        assert!(
+            err_msg.contains("providers"),
+            "expected failing view name in error notice: {err_msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_provider_health_rejects_cached_fallback_and_preserves_live_state() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sw-refresh-cached-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let sock = dir.path().join("swd.sock");
+        let store = dir.path().join("core.db");
+        let listener = UnixListener::bind(&sock).expect("bind mock swd socket");
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "mock Unix socket server serves 5 cache-warming responses and is joined below"
+        )]
+        let server = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    break;
+                }
+                let mut header = String::new();
+                loop {
+                    header.clear();
+                    match reader.read_line(&mut header) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if header == "\r\n" || header == "\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let target = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let body = if target.starts_with("/v1/views/providers") {
+                    serde_json::json!({
+                        "contract_version": 9,
+                        "view": "providers",
+                        "cursor": "dmn_01:1:1",
+                        "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 10 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": [{
+                            "key": "stale-prov",
+                            "current": { "instance": "stale-prov", "kind": "local", "health": "ready" }
+                        }],
+                        "omissions": { "rows": 0 }
+                    })
+                    .to_string()
+                } else if target.starts_with("/v1/views/readiness") {
+                    serde_json::json!({
+                        "contract_version": 9,
+                        "view": "readiness",
+                        "cursor": "dmn_01:1:1",
+                        "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 10 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": [{
+                            "step": "stale_step",
+                            "subject": "machine",
+                            "holds": false,
+                            "detail": "stale",
+                            "freshness": "current",
+                            "checked_at": "2026-12-27T00:00:00Z"
+                        }],
+                        "omissions": { "rows": 0 }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "contract_version": 9,
+                        "view": "generic",
+                        "cursor": "dmn_01:1:1",
+                        "fold": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                        "arguments": {},
+                        "budget": { "bytes": 16384, "rows": 10 },
+                        "contradictions": [],
+                        "coverage": [],
+                        "rows": [],
+                        "omissions": { "rows": 0 }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()));
+                drop(stream.flush());
+            }
+        });
+
+        let core = Core::new(make_core_config(sock.display().to_string(), &store)).expect("core");
+        // Warm offline SQLite cache with the exact keys used by refresh_provider_health_cached.
+        let warm_host = rune::App::new(rune::AppSpec::new(
+            "test-warm",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let warm_app = warm_host.handle();
+        let warm_cache = Arc::new(views::ViewSnapshotCache::default());
+        refresh_provider_health_cached(&core, &warm_app, Some(&warm_cache), None);
+        server.join().expect("mock server join");
+        drop(std::fs::remove_file(&sock));
+
+        // Sanity check: daemon is now unreachable, so sw-client-core serves Ok(cached = true).
+        let probe_cached =
+            views::read_full_view_merged_with_refresh(&core, "providers", None, true)
+                .expect("sw-client-core should fall back to cached providers page");
+        assert!(probe_cached.meta.cached, "expected cached fallback page");
+
+        // Seed AppState with distinct live state and run an explicit health refresh.
+        let app_host = rune::App::new(rune::AppSpec::new(
+            "test-cached-reject",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let app = app_host.handle();
+        let mut rt = app_host.headless_runtime((800.0, 600.0), rune::Env::new(true, 1.0));
+        let live_providers_page = ViewPage {
+            name: "providers".into(),
+            cursor: Some("dmn_01:1:10".into()),
+            fold: Some(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000010".into(),
+            ),
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+            body: serde_json::json!({
+                "rows": [{
+                    "key": "live-prov",
+                    "current": { "instance": "live-prov", "kind": "local", "health": "ready" }
+                }]
+            })
+            .to_string(),
+        };
+        let live_readiness_page = ViewPage {
+            name: "readiness".into(),
+            cursor: Some("dmn_01:1:10".into()),
+            fold: Some(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000011".into(),
+            ),
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+            body: serde_json::json!({
+                "rows": [{
+                    "step": "live_step",
+                    "subject": "machine",
+                    "holds": true,
+                    "detail": "ok",
+                    "freshness": "current",
+                    "checked_at": "2026-12-27T00:00:00Z"
+                }]
+            })
+            .to_string(),
+        };
+        let cache = Arc::new(views::ViewSnapshotCache::default());
+        apply_view_page_cached(&app, "providers", None, live_providers_page, &cache);
+        apply_view_page_cached(
+            &app,
+            "readiness",
+            Some("machine"),
+            live_readiness_page,
+            &cache,
+        );
+        app.update(|s, _| s.refreshing = true);
+        rt.frame(0.0);
+        assert_eq!(rt.state.providers.len(), 1);
+        assert_eq!(rt.state.providers[0].instance, "live-prov");
+        assert_eq!(rt.state.machine_readiness.len(), 1);
+        assert_eq!(rt.state.machine_readiness[0].step, "live_step");
+
+        refresh_provider_health_cached(&core, &app, Some(&cache), None);
+        rt.frame(0.0);
+
+        assert!(
+            !rt.state.refreshing,
+            "refreshing must be cleared on failure"
+        );
+        let err_msg = rt
+            .state
+            .last_error
+            .as_deref()
+            .expect("cached fallback must surface refresh error notice");
+        assert!(
+            err_msg.contains("daemon unreachable; could not refresh live"),
+            "unexpected error notice: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("machines")
+                && err_msg.contains("providers")
+                && err_msg.contains("readiness")
+                && err_msg.contains("issues"),
+            "expected all cached views in error notice: {err_msg}"
+        );
+        assert_eq!(rt.state.providers.len(), 1);
+        assert_eq!(
+            rt.state.providers[0].instance, "live-prov",
+            "stale cached providers must not overwrite live state"
+        );
+        assert_eq!(rt.state.machine_readiness.len(), 1);
+        assert_eq!(
+            rt.state.machine_readiness[0].step, "live_step",
+            "stale cached readiness must not overwrite live state"
+        );
+    }
+
+    #[test]
+    fn refresh_provider_health_fences_preexisting_reads_and_preserves_cursor_order() {
+        let dir = tempfile::Builder::new()
+            .prefix("sw-refresh-fence-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let sock = dir.path().join("missing.sock");
+        let store = dir.path().join("core.db");
+        let core = Core::new(make_core_config(sock.display().to_string(), &store)).expect("core");
+
+        let app_host = rune::App::new(rune::AppSpec::new(
+            "test-fence",
+            (800.0, 600.0),
+            AppState::default,
+            crate::ui::view,
+        ));
+        let app = app_host.handle();
+        let mut rt = app_host.headless_runtime((800.0, 600.0), rune::Env::new(true, 1.0));
+        let cache = Arc::new(views::ViewSnapshotCache::default());
+
+        let make_providers = |seq: u64, instance: &str| {
+            views::MergedViewPage::from_single(ViewPage {
+                name: "providers".into(),
+                cursor: Some(format!("dmn_01:1:{seq}")),
+                fold: Some(format!("sha256:{seq:064x}")),
+                continuation: None,
+                cached: false,
+                age_ms: 0,
+                body: serde_json::json!({
+                    "rows": [{
+                        "key": instance,
+                        "current": { "instance": instance, "kind": "local", "health": "ready" }
+                    }]
+                })
+                .to_string(),
+            })
+        };
+
+        // Commit live seq=10.
+        let v10 = make_providers(10, "live-v10");
+        apply_merged_view_cached(&app, "providers", None, None, &v10, &cache);
+        rt.frame(0.0);
+        assert_eq!(rt.state.providers[0].instance, "live-v10");
+
+        // Capture a pre-existing guarded read and a pre-existing unguarded claim before refresh.
+        let pre_guard = cache.snapshot_guard();
+        let v11_pre = make_providers(11, "stale-pre-claim");
+        let pre_claim = cache
+            .claim("providers", None, None, &v11_pre.meta, v11_pre.body_hash)
+            .expect("pre-refresh claim succeeds");
+
+        // Run refresh against missing socket so every read fails.
+        app.update(|s, _| s.refreshing = true);
+        refresh_provider_health_cached(&core, &app, Some(&cache), None);
+        rt.frame(0.0);
+        assert!(!rt.state.refreshing);
+        assert!(rt.state.last_error.is_some());
+
+        // Pre-existing guarded read and pre-existing claim must both be fenced.
+        assert!(
+            !pre_guard.is_current(),
+            "refresh must advance snapshot_gen to fence pre-existing guarded reads"
+        );
+        assert!(
+            !cache.try_commit(&pre_claim),
+            "refresh must fence pre-existing unguarded claims even on failure"
+        );
+        apply_merged_view_cached_guarded(
+            &app,
+            "providers",
+            None,
+            None,
+            &v11_pre,
+            &cache,
+            Some(pre_guard),
+        );
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.providers[0].instance, "live-v10",
+            "fenced pre-existing read must not commit after failed refresh"
+        );
+
+        // Live cursor ordering (seq=10) must be preserved so older seq=9 is rejected.
+        let v9 = make_providers(9, "older-v9");
+        assert!(
+            cache
+                .claim("providers", None, None, &v9.meta, v9.body_hash)
+                .is_none(),
+            "older live cursor seq=9 must be rejected after failed refresh"
+        );
+        let fresh_guard = cache.snapshot_guard();
+        apply_merged_view_cached_guarded(
+            &app,
+            "providers",
+            None,
+            None,
+            &v9,
+            &cache,
+            Some(fresh_guard),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.providers[0].instance, "live-v10");
+
+        // A genuinely newer live read (seq=12) still commits normally.
+        let v12 = make_providers(12, "newer-v12");
+        let fresh_guard = cache.snapshot_guard();
+        apply_merged_view_cached_guarded(
+            &app,
+            "providers",
+            None,
+            None,
+            &v12,
+            &cache,
+            Some(fresh_guard),
+        );
+        rt.frame(0.0);
+        assert_eq!(rt.state.providers[0].instance, "newer-v12");
     }
 }
