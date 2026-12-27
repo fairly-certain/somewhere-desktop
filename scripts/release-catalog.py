@@ -25,7 +25,7 @@ import re
 import stat
 import sys
 import tempfile
-import urllib.parse
+import unicodedata
 
 TARGETS = ("macos-arm64", "macos-x64", "linux-x64", "linux-arm64", "windows-x64")
 CHANNELS = ("stable", "beta", "canary")
@@ -36,63 +36,73 @@ VERSION_RE = re.compile(
 )
 REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-# `min_daemon_api` and `seat_wire_protocol` are u64 values.
-U64_MAX = (1 << 64) - 1
+# `min_daemon_api` and `seat_wire_protocol` must fit signed 32-bit int (Go SuiteComponentRelease).
+I32_MAX = (1 << 31) - 1
 
 
-def has_ws_or_ctrl(value: str) -> bool:
-    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+def is_valid_https_url(url: str) -> bool:
+    """Strictly match somewhere/clients/core/src/updates/catalog.rs::is_https_url."""
+    if not url.startswith("https://"):
+        return False
+    if any(ch.isspace() or unicodedata.category(ch) == "Cc" or ch == "\\" for ch in url):
+        return False
+    rest = url[len("https://") :]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in authority:
+        return False
+    if authority.startswith("["):
+        literal = authority[1:]
+        if "]" not in literal:
+            return False
+        inside, after = literal.split("]", 1)
+        if "%" in inside:
+            return False
+        try:
+            ipaddress.IPv6Address(inside)
+        except ValueError:
+            return False
+        if after == "":
+            port: str | None = None
+        elif after.startswith(":"):
+            port = after[1:]
+        else:
+            return False
+        host = inside
+    else:
+        if ":" in authority:
+            host, port = authority.rsplit(":", 1)
+        else:
+            host, port = authority, None
+        if ":" in host:
+            return False
+    if port is not None and not (
+        1 <= len(port) <= 5
+        and all("0" <= ch <= "9" for ch in port)
+        and 1 <= int(port) <= 65535
+    ):
+        return False
+    if authority.startswith("["):
+        return True
+    if not host:
+        return False
+    for label in host.split("."):
+        if (
+            not 1 <= len(label) <= 63
+            or label.startswith("-")
+            or label.endswith("-")
+            or not all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in label)
+        ):
+            return False
+    return True
 
 
 def validate_https_url(url: str, label: str) -> str | None:
-    if not url or has_ws_or_ctrl(url):
-        return f"{label} must be a valid https:// URL without whitespace or control characters"
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https":
-        return f"{label} must be https://"
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-        return f"{label} must not contain userinfo"
-    try:
-        port = parsed.port
-    except ValueError:
-        return f"{label} has an invalid port"
-    if port is not None and not 1 <= port <= 65535:
-        return f"{label} port must be 1-65535"
-    netloc = parsed.netloc
-    if netloc.startswith("["):
-        end = netloc.find("]")
-        if end == -1:
-            return f"{label} has an invalid IPv6 host"
-        rest = netloc[end + 1 :]
-        if rest and not re.fullmatch(r":[0-9]+", rest):
-            return f"{label} has an invalid port"
-    elif ":" in netloc:
-        _, port_str = netloc.rsplit(":", 1)
-        if not re.fullmatch(r"[0-9]+", port_str):
-            return f"{label} has an invalid port"
-    hostname = parsed.hostname
-    if not hostname or has_ws_or_ctrl(hostname):
-        return f"{label} must include a valid hostname"
-    if not is_valid_hostname(hostname):
-        return f"{label} has an invalid hostname {hostname!r}"
-    if has_ws_or_ctrl(parsed.path) or has_ws_or_ctrl(parsed.query) or has_ws_or_ctrl(parsed.fragment):
-        return f"{label} must not contain whitespace or control characters"
+    if not is_valid_https_url(url):
+        return (
+            f"{label} must be a valid https:// URL without userinfo, backslashes, "
+            "whitespace, or control characters"
+        )
     return None
-
-
-HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-
-
-def is_valid_hostname(hostname: str) -> bool:
-    try:
-        ipaddress.ip_address(hostname)
-        return True
-    except ValueError:
-        pass
-    stripped = hostname[:-1] if hostname.endswith(".") else hostname
-    if not stripped or len(stripped) > 253:
-        return False
-    return all(HOST_LABEL_RE.fullmatch(label) is not None for label in stripped.split("."))
 
 
 def paths_conflict(a: pathlib.Path, b: pathlib.Path) -> bool:
@@ -213,15 +223,15 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    if args.min_daemon_api is not None and not 0 <= args.min_daemon_api <= U64_MAX:
+    if args.min_daemon_api is not None and not 0 <= args.min_daemon_api <= I32_MAX:
         print(
-            f"release-catalog: --min-daemon-api must be 0-{U64_MAX}, got {args.min_daemon_api}",
+            f"release-catalog: --min-daemon-api must be 0-{I32_MAX}, got {args.min_daemon_api}",
             file=sys.stderr,
         )
         return 1
-    if args.seat_wire_protocol is not None and not 0 <= args.seat_wire_protocol <= U64_MAX:
+    if args.seat_wire_protocol is not None and not 0 <= args.seat_wire_protocol <= I32_MAX:
         print(
-            f"release-catalog: --seat-wire-protocol must be 0-{U64_MAX}, got {args.seat_wire_protocol}",
+            f"release-catalog: --seat-wire-protocol must be 0-{I32_MAX}, got {args.seat_wire_protocol}",
             file=sys.stderr,
         )
         return 1

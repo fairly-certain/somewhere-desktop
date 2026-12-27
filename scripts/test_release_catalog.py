@@ -41,8 +41,10 @@ def main() -> int:
         suite_out = root / "suite-entry-somewhere-desktop.json"
         bad = [
             ("--min-daemon-api", "-1"),
+            ("--min-daemon-api", str(2**31)),
             ("--min-daemon-api", str(2**64)),
             ("--seat-wire-protocol", "-1"),
+            ("--seat-wire-protocol", str(2**31)),
             ("--seat-wire-protocol", str(2**64)),
             ("--rollout-percent", "-1"),
             ("--rollout-percent", "101"),
@@ -69,16 +71,62 @@ def main() -> int:
             "https://:443/file",
             "https://host:99999/",
             "https://host:/file",
+            "https://host:0/file",
+            "https://host:000001/file",
+            "https://bad..host/file",
+            "https://host./file",
+            "https://-host.example/file",
+            "https://host-.example/file",
             "https://bad|host/file",
             "https://%/notes",
             "https://user:pass@host/file",
             "https://user@host/file",
             "https://host/with space",
+            "https://host/a\\b",
+            "https://host/a\u0085b",
+            "https://host/a\u009bb",
+            "https://[dead]/file",
+            "https://[fe80::1%eth0]/file",
+            "https://::1/file",
+            "HTTPS://host/file",
             "http://host/file",
             "https://host/a\nb",
         ]:
             result = run(dist, out, "--notes-url", bad_url)
             assert result.returncode != 0, f"bad --notes-url accepted: {bad_url!r}"
+            assert not out.exists()
+
+        # Valid bracketed IPv6 URL with port passes against populated --dist.
+        ipv6_out = root / "ipv6-clients.json"
+        ipv6_result = run(dist, ipv6_out, "--notes-url", "https://[::1]:8443/notes")
+        assert ipv6_result.returncode == 0, ipv6_result.stderr
+        assert json.loads(ipv6_out.read_text(encoding="utf-8"))["notes_url"] == "https://[::1]:8443/notes"
+        ipv6_out.unlink()
+        (root / "SHA256SUMS").unlink()
+
+        # Zero-width format char (category Cf) and >253-char valid-label host match catalog.rs.
+        cf_out = root / "cf-clients.json"
+        cf_url = "https://host/a\u200bb"
+        cf_result = run(dist, cf_out, "--notes-url", cf_url)
+        assert cf_result.returncode == 0, cf_result.stderr
+        assert json.loads(cf_out.read_text(encoding="utf-8"))["notes_url"] == cf_url
+        cf_out.unlink()
+        (root / "SHA256SUMS").unlink()
+
+        long_host_out = root / "long-host-clients.json"
+        long_host = ".".join(["a" * 60] * 5)  # 304 chars, every label <= 63
+        long_url = f"https://{long_host}/notes"
+        long_result = run(dist, long_host_out, "--notes-url", long_url)
+        assert long_result.returncode == 0, long_result.stderr
+        assert json.loads(long_host_out.read_text(encoding="utf-8"))["notes_url"] == long_url
+        long_host_out.unlink()
+        (root / "SHA256SUMS").unlink()
+
+        # Signed 32-bit overflow rejected even against a populated --dist.
+        for flag in ("--min-daemon-api", "--seat-wire-protocol"):
+            overflow = run(dist, out, flag, str(2**31))
+            assert overflow.returncode != 0, f"{flag} 2**31 accepted with populated --dist"
+            assert "must be 0-2147483647" in overflow.stderr, overflow.stderr
             assert not out.exists()
 
         for bad_ver in ["vv0.1.0-..", "0.1.0-..", "0.1.0-", "01.2.3", "0.2.0-beta..1", "0.2.0-"]:
@@ -188,7 +236,7 @@ def main() -> int:
             dist,
             out,
             "--min-daemon-api",
-            str(2**64 - 1),
+            str(2**31 - 1),
             "--seat-wire-protocol",
             "0",
             "--rollout-percent",
@@ -199,7 +247,7 @@ def main() -> int:
         assert result.returncode == 0, result.stderr
         catalog = json.loads(out.read_text(encoding="utf-8"))
         assert catalog["channel"] == "stable"
-        assert catalog["min_daemon_api"] == 2**64 - 1
+        assert catalog["min_daemon_api"] == 2**31 - 1
         assert catalog["seat_wire_protocol"] == 0
         assert catalog["rollout_percent"] == 0
         assert set(catalog["targets"]) == {"linux-x64"}
@@ -225,7 +273,7 @@ def main() -> int:
             == "https://github.com/fairly-certain/somewhere-desktop/releases/download/v0.3.0/clients-somewhere-desktop.json"
         )
         assert suite_entry["manifest_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
-        assert suite_entry["min_daemon_api"] == 2**64 - 1
+        assert suite_entry["min_daemon_api"] == 2**31 - 1
         assert suite_entry["seat_wire_protocol"] == 0
         assert suite_entry["channel"] == "stable"
         assert suite_entry["required"] is False
@@ -254,7 +302,7 @@ def main() -> int:
             "--min-daemon-api",
             "9",
             "--seat-wire-protocol",
-            str(2**64 - 1),
+            str(2**31 - 1),
             "--required",
             "--out",
             str(canary_out),
@@ -265,7 +313,7 @@ def main() -> int:
         assert result.returncode == 0, result.stderr
         canary_catalog = json.loads(canary_out.read_text(encoding="utf-8"))
         assert canary_catalog["channel"] == "canary"
-        assert canary_catalog["seat_wire_protocol"] == 2**64 - 1
+        assert canary_catalog["seat_wire_protocol"] == 2**31 - 1
         assert canary_catalog["required"] is True
 
         canary_suite = json.loads(canary_suite_out.read_text(encoding="utf-8"))
@@ -274,7 +322,7 @@ def main() -> int:
         assert canary_suite["tag"] == canary_tag
         assert canary_suite["channel"] == "canary"
         assert canary_suite["min_daemon_api"] == 9
-        assert canary_suite["seat_wire_protocol"] == 2**64 - 1
+        assert canary_suite["seat_wire_protocol"] == 2**31 - 1
         assert canary_suite["required"] is True
         assert (
             canary_suite["manifest_url"]
