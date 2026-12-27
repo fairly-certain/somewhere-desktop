@@ -54,7 +54,7 @@ jobs:
   # bare commit is refused, and every later checkout uses the SHA this job outputs.
   resolve:
     name: resolve release tag
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     permissions:
       contents: read
     outputs:
@@ -105,11 +105,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: macos-arm64, os: blacksmith-6vcpu-macos-15, rust: aarch64-apple-darwin, features: plugged-in-live }
-          - { target: macos-x64, os: blacksmith-6vcpu-macos-15, rust: x86_64-apple-darwin, features: plugged-in-live }
-          - { target: linux-x64, os: blacksmith-8vcpu-ubuntu-2404, rust: x86_64-unknown-linux-gnu, features: plugged-in-live }
-          - { target: linux-arm64, os: blacksmith-8vcpu-ubuntu-2404-arm, rust: aarch64-unknown-linux-gnu, features: plugged-in-live }
-          - { target: windows-x64, os: blacksmith-8vcpu-windows-2025, rust: x86_64-pc-windows-msvc, features: '' }
+          - { target: macos-arm64, os: avrea-macos-26-8-vcpu, rust: aarch64-apple-darwin, features: plugged-in-live }
+          - { target: macos-x64, os: avrea-macos-26-8-vcpu, rust: x86_64-apple-darwin, features: plugged-in-live }
+          - { target: linux-x64, os: avrea-ubuntu-24.04-4-vcpu, rust: x86_64-unknown-linux-gnu, features: plugged-in-live }
+          - { target: linux-arm64, os: avrea-ubuntu-24.04-arm-4-vcpu-8gb, rust: aarch64-unknown-linux-gnu, features: plugged-in-live }
+          - { target: windows-x64, os: avrea-windows-2025-4-vcpu, rust: x86_64-pc-windows-msvc, features: '' }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -261,7 +261,7 @@ jobs:
             <key>CFBundleShortVersionString</key><string>${version}</string>
             <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
             <key>SWBuildSHA</key><string>${GITHUB_SHA::7}</string>
-            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>LSMinimumSystemVersion</key><string>26.0</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
@@ -304,7 +304,7 @@ jobs:
 
   publish:
     needs: [resolve, build]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     permissions:
       contents: write
     env:

@@ -76,7 +76,7 @@ ensure_target() {
 
 if [[ "$DO_IOS" -eq 1 ]]; then
   [[ "$(uname -s)" == "Darwin" ]] || { echo "--ios needs macOS" >&2; exit 1; }
-  export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
+  export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
   LIBS=()
   for target in aarch64-apple-ios aarch64-apple-ios-sim; do
     ensure_target "$target"
@@ -134,7 +134,7 @@ import PackageDescription
 
 let package = Package(
     name: "PluggedInAppleSurface",
-    platforms: [.iOS(.v16)],
+    platforms: [.iOS("26.0")],
     products: [
         .library(name: "PluggedInAppleSurface", targets: ["PluggedInAppleSurface"]),
         .library(name: "SomewhereAppFFI", targets: ["SomewhereAppFFI"]),

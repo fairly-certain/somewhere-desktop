@@ -73,7 +73,7 @@ final class MobileCameraCapturer: NSObject, @unchecked Sendable {
     private var videoOutput: AVCaptureVideoDataOutput?
     private var outputDelegate: GenerationOutputDelegate?
     private var activeDevice: AVCaptureDevice?
-    private var rotationCoordinatorStorage: Any?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     private var orientationObserver: NSObjectProtocol?
     private var captureGeneration: UInt64 = 0
     private var activePhysicalFacing: PluggedInCameraFacing?
@@ -444,7 +444,7 @@ final class MobileCameraCapturer: NSObject, @unchecked Sendable {
             videoOutput = nil
             outputDelegate = nil
             activeDevice = nil
-            rotationCoordinatorStorage = nil
+            rotationCoordinator = nil
             activePhysicalFacing = nil
         }
         stateLock.unlock()
@@ -473,14 +473,10 @@ final class MobileCameraCapturer: NSObject, @unchecked Sendable {
     }
 
     private func updateRotationCoordinator(for device: AVCaptureDevice) {
-        if #available(iOS 17.0, *) {
-            rotationCoordinatorStorage = AVCaptureDevice.RotationCoordinator(
-                device: device,
-                previewLayer: nil
-            )
-        } else {
-            rotationCoordinatorStorage = nil
-        }
+        rotationCoordinator = AVCaptureDevice.RotationCoordinator(
+            device: device,
+            previewLayer: nil
+        )
     }
 
     private func configureFrameRate(device: AVCaptureDevice, targetFps: Double) {
@@ -501,35 +497,11 @@ final class MobileCameraCapturer: NSObject, @unchecked Sendable {
 
     private func applyConnectionOrientation(output: AVCaptureVideoDataOutput, device: AVCaptureDevice) {
         guard let connection = output.connection(with: .video) else { return }
-        if #available(iOS 17.0, *) {
-            let coordinator = (rotationCoordinatorStorage as? AVCaptureDevice.RotationCoordinator)
-                ?? AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
-            let angle = coordinator.videoRotationAngleForHorizonLevelCapture
-            if connection.isVideoRotationAngleSupported(angle) {
-                connection.videoRotationAngle = angle
-            }
-        } else if connection.isVideoOrientationSupported {
-            if let orientation = Self.videoOrientation(for: UIDevice.current.orientation) {
-                connection.videoOrientation = orientation
-            }
-        }
-    }
-
-    private static func videoOrientation(for deviceOrientation: UIDeviceOrientation) -> AVCaptureVideoOrientation? {
-        switch deviceOrientation {
-        case .portrait:
-            return .portrait
-        case .portraitUpsideDown:
-            return .portraitUpsideDown
-        case .landscapeLeft:
-            // Device rotated left means the camera needs landscapeRight output to stay upright.
-            return .landscapeRight
-        case .landscapeRight:
-            return .landscapeLeft
-        case .faceUp, .faceDown, .unknown:
-            return nil
-        @unknown default:
-            return nil
+        let coordinator = rotationCoordinator
+            ?? AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        let angle = coordinator.videoRotationAngleForHorizonLevelCapture
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
         }
     }
 
