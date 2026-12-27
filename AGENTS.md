@@ -25,7 +25,7 @@
 
 ## Remote Desktop UI QA (Any `sw` Provider)
 - After non-trivial UI, modal, toast, theme, or daemon-interaction changes, verify in an isolated Linux sandbox (Xvfb + openbox + lavapipe + live `swd --foreground` + MIT `cua-driver`) without touching the host display or daemon:
-  - `make qa-remote` takes ~3–5 min cold; run it asynchronously / in background (defaults to `boat` `included_pool`; check `sw provider list` before overriding `QA_INSTANCE=<provider>` since `daytona` (15m TTL) and `modal` are `payg`; set `SOMEWHERE_DIR=/path/to/somewhere` from linked worktrees; leave `QA_OUT` unset for a unique per-run temp dir; pass `--swd-bin` to `boat-desktop-qa.py` if testing an uninstalled local `swd` build).
+  - `make qa-remote` takes ~3–5 min cold; run it asynchronously / in background (defaults to `boat` `included_pool`; `daytona` with a 15m TTL is pre-approved as `payg` with credits when `boat` is full; ask before `modal` or other paid extras; set `SOMEWHERE_DIR=/path/to/somewhere` from linked worktrees; leave `QA_OUT` unset for a unique per-run temp dir; pass `--swd-bin` to `boat-desktop-qa.py` if testing an uninstalled local `swd` build).
   - Treat `report.json` (AT-SPI element assertions, geometry audits, and live daemon checks) as the executable pass/fail oracle; pulled screenshots serve as human or independent visual-review evidence rather than agent self-verification.
   - Keep physical hardware for GPU zero-copy / 120 Hz streaming, Wayland portals, and macOS `Somewhere.app` checks.
 
