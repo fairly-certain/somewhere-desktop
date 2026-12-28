@@ -1,6 +1,6 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check fmt clippy clippy-live test pins tokens path-deps codesign mobile ast-grep hooks snap snap-all qa-remote install install-dev open clean
+.PHONY: run build check check-fast fmt clippy clippy-live test pins tokens path-deps codesign mobile ast-grep ruff hooks snap snap-all qa-remote install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -8,7 +8,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, install/install-dev, codesign,
 # qa-remote, hooks, open, clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run build check fmt clippy clippy-live test pins tokens path-deps mobile ast-grep snap snap-all
+OHM_DEV_GOALS := run build check check-fast fmt clippy clippy-live test pins tokens path-deps mobile ast-grep ruff snap snap-all
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -72,7 +72,16 @@ mobile:
 ast-grep:
 	bash scripts/ast-grep.sh
 
-check: pins tokens path-deps codesign mobile ast-grep fmt clippy clippy-live test
+ruff:
+	@if command -v ruff >/dev/null 2>&1; then \
+		ruff check scripts/; \
+	else \
+		uvx ruff@0.17.8 check scripts/; \
+	fi
+
+check-fast: fmt clippy build
+
+check: pins tokens path-deps codesign mobile ast-grep ruff fmt clippy clippy-live test
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

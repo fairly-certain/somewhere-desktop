@@ -105,7 +105,7 @@ jobs:
           print(f"classifier: {len(files)} files -> code={str(code).lower()} android={str(android).lower()} ios={str(ios).lower()}")
           PY
       - run: python3 scripts/check-path-deps.py
-      - run: npm install -g @ast-grep/cli@0.51.1
+      - run: npm install -g @ast-grep/cli@0.51.4
       - run: make pins tokens ast-grep fmt
 
   check:
