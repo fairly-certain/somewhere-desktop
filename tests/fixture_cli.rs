@@ -28,6 +28,10 @@ fn release_and_debug_list_screen_scenes_without_a_window() {
     let listing = String::from_utf8(result.stdout).expect("scene list");
     for scene in [
         "machines-mobile-embedded",
+        "machines-folder",
+        "machines-attached-port",
+        "machines-fan-in",
+        "machines-binding-stale",
         "devices-screen",
         "devices-starting",
         "devices-mixed",

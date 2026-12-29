@@ -16,6 +16,7 @@ mod emulator_viewer;
 mod errors;
 mod fixtures;
 mod fixtures_devices;
+mod fixtures_lanes;
 mod fixtures_mesh;
 mod fixtures_mobile;
 mod fixtures_updates;
@@ -138,6 +139,18 @@ fn main() {
         }),
         ("machines-controls", |s| {
             *s = AppState::scene_machines_controls()
+        }),
+        ("machines-folder", |s| {
+            *s = AppState::scene_machines_folder()
+        }),
+        ("machines-attached-port", |s| {
+            *s = AppState::scene_machines_attached_port()
+        }),
+        ("machines-fan-in", |s| {
+            *s = AppState::scene_machines_fan_in()
+        }),
+        ("machines-binding-stale", |s| {
+            *s = AppState::scene_machines_binding_stale()
         }),
         ("federated-mesh", |s| *s = AppState::scene_federated_mesh()),
         ("vpn", |s| *s = AppState::scene_vpn()),
