@@ -234,9 +234,17 @@ pub(crate) fn selected_machine_header(
                         .level(2),
                 )
                 .child(
-                    text(format!("{} · {} · {}", m.provider, host_label, m.platform))
-                        .font(p.k.ty.small)
-                        .color(p.muted()),
+                    text(if m.is_folder() {
+                        format!(
+                            "Folder · {} · {}",
+                            m.display_folder_root().as_deref().unwrap_or(host_label),
+                            m.platform
+                        )
+                    } else {
+                        format!("{} · {} · {}", m.provider, host_label, m.platform)
+                    })
+                    .font(p.k.ty.small)
+                    .color(p.muted()),
                 ),
         );
 
@@ -283,7 +291,79 @@ pub(crate) fn controls_tab(
     let key_rev = unique_key.clone();
     let target_rev = m.machine.clone();
     let rev_args = machine_args_json(m, false);
-    let key_del = unique_key;
+    let key_del = unique_key.clone();
+
+    let peer_name = state.peer_display_name(&m.owner);
+    if m.is_folder() {
+        let remove_key = unique_key;
+        let folder_path = m.display_folder_root().unwrap_or_else(|| m.machine.clone());
+        let mut folder_card = card(p)
+            .key("folder-controls-card")
+            .child(
+                text("Folder")
+                    .font(p.card_title())
+                    .color(p.text())
+                    .role("heading")
+                    .level(3),
+            )
+            .child(Divider::horizontal().build(p.k));
+        if !reachable {
+            folder_card = folder_card.child(warning_banner(
+                "machine-unreachable-banner",
+                &format!(
+                    "Peer {peer_name} ({}) is currently unreachable (freshness: {}). Controls are disabled until this peer reconnects.",
+                    m.host, m.owner_freshness
+                ),
+                p,
+            ));
+        } else if ambiguous {
+            folder_card = folder_card.child(warning_banner(
+                "machine-ambiguous-banner",
+                &state.ambiguous_remote_machine_notice(m),
+                p,
+            ));
+        }
+        folder_card = folder_card
+            .child(kv_row("Path", &folder_path, p))
+            .child(kv_row("Host", &format!("{peer_name} · {}", m.platform), p))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .flex_wrap()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text("Files stay on disk. Processes Somewhere started here will stop.")
+                            .font(p.k.ty.small)
+                            .color(p.muted())
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("Remove folder…")
+                            .variant(ButtonVariant::Danger)
+                            .icon(&icons::TRASH)
+                            .disabled(!actionable || busy)
+                            .on_press(move |s: &mut AppState| {
+                                s.confirm_action =
+                                    Some(ConfirmAction::RemoveFolder(remove_key.clone()));
+                            })
+                            .build(p.k)
+                            .key("folder-action-remove"),
+                    ),
+            );
+        let mut body = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(METRICS.gap_md)
+            .child(folder_card);
+        for dec in machine_decisions {
+            body = body.child(decisions::decision_card(state, dec, p));
+        }
+        return body;
+    }
 
     let primary_row = row()
         .w_full()
@@ -428,7 +508,6 @@ pub(crate) fn controls_tab(
         )
         .child(Divider::horizontal().build(p.k));
 
-    let peer_name = state.peer_display_name(&m.owner);
     if !reachable {
         let msg = if let Some(warn) = state.coverage_warning_for(m) {
             if warn.detail.starts_with("Syncing catalogue")

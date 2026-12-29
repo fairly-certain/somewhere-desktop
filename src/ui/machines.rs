@@ -13,7 +13,9 @@ use crate::ui::shared::{
     card, field_group, neutral_badge, readiness_card, scroll_pane, selection_bar, status_pill,
     warning_banner,
 };
-use crate::ui::{decisions, icons, machine_controls, machine_logs, machine_tabs, onboarding};
+use crate::ui::{
+    decisions, icons, machine_controls, machine_ingress, machine_logs, machine_tabs, onboarding,
+};
 
 fn machine_list_row(
     state: &AppState,
@@ -58,7 +60,15 @@ fn machine_list_row(
     } else {
         state.peer_display_name(&m.owner)
     };
-    let mut meta = format!("{} · {}", m.provider, host_label);
+    let mut meta = if m.is_folder() {
+        format!(
+            "Folder · {} · {}",
+            m.display_folder_root().as_deref().unwrap_or(&host_label),
+            m.platform
+        )
+    } else {
+        format!("{} · {}", m.provider, host_label)
+    };
     if !reachable {
         meta.push_str(" · unreachable");
     } else if m.is_stale() {
@@ -100,6 +110,7 @@ fn machine_list_row(
         .border(1.0, border)
         .on_press(move |s: &mut AppState| {
             s.selected_machine = Some(target.clone());
+            s.selected_attached_port = None;
             s.check_emulator();
             s.interactive_emulator = None;
             if s.current_machine().is_some_and(|m| !m.emulators.is_empty()) {
@@ -156,6 +167,7 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .min_h(0.0)
         .gap(METRICS.gap_md);
 
+    let (folder_btn, port_btn) = machine_ingress::attach::lane_toolbar_buttons(state, live, p);
     let toolbar = row()
         .w_full()
         .min_w(0.0)
@@ -172,6 +184,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
+        .child(folder_btn)
+        .child(port_btn)
         .child(
             Button::new(if state.show_create_machine {
                 "Close"
@@ -185,7 +199,14 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
                 &icons::PLUS
             })
             .disabled(!live)
-            .on_press(|s: &mut AppState| s.show_create_machine = !s.show_create_machine)
+            .on_press(|s: &mut AppState| {
+                let open = !s.show_create_machine;
+                s.show_create_machine = open;
+                if open {
+                    s.lane_forms.add_folder.open = false;
+                    s.lane_forms.attach_port.open = false;
+                }
+            })
             .build(p.k)
             .key("machines-toggle-create"),
         )
@@ -210,6 +231,10 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     root = root.child(toolbar);
     if state.show_create_machine {
         root = root.child(machine_controls::create_machine_drawer(state, p));
+    } else if state.lane_forms.add_folder.open {
+        root = root.child(machine_ingress::attach::add_folder_drawer(state, p));
+    } else if state.lane_forms.attach_port.open {
+        root = root.child(machine_ingress::attach::attach_port_drawer(state, p));
     }
 
     let filter_controls = col()
@@ -370,6 +395,8 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         }
     }
 
+    rows_col = machine_ingress::attach::append_attached_ports_section(state, rows_col, p);
+
     let list_col = col()
         .w(METRICS.list_w)
         .h_full()
@@ -383,7 +410,9 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
             p,
         ));
 
-    let detail_col = if let Some(m) = state.current_machine() {
+    let detail_col = if let Some(group) = state.selected_attached_group() {
+        machine_ingress::attach::standalone_attached_detail(state, &group, p)
+    } else if let Some(m) = state.current_machine() {
         let activity = state.machine_activity(m);
         let machine_decisions = state.decisions_for_machine(m);
         let tabs = SegmentedControl::new(

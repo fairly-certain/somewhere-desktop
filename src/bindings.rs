@@ -8,7 +8,6 @@ use crate::platform::HostOs;
 use crate::state::AppState;
 
 /// Selection key prefix for standalone attached-port groups in the Machines list.
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 pub(crate) const ATTACHED_SELECTION_PREFIX: &str = "attached:";
 
 /// One recorded incarnation transition on a [`ServiceBindingRow`].
@@ -50,7 +49,6 @@ pub(crate) struct ServiceBindingRow {
     pub(crate) transitions: Vec<IncarnationTransitionRow>,
 }
 
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 impl ServiceBindingRow {
     #[must_use]
     pub(crate) fn is_local_owner(&self, self_daemon_id: Option<&str>) -> bool {
@@ -113,7 +111,6 @@ pub(crate) struct ServiceWitnessView {
 ///
 /// `active` returns `None` intentionally so the UI never infers a green "healthy" badge
 /// from stored status alone.
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 #[must_use]
 pub(crate) fn binding_status_display(status: &str) -> Option<(&'static str, bool)> {
     match status {
@@ -141,7 +138,6 @@ pub(crate) fn witness_status_label(w: &ServiceWitnessView) -> String {
 }
 
 /// Group of standalone `_observed` endpoints that do not match any row in `machines`.
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AttachedPortGroup {
     pub(crate) key: String,
@@ -152,7 +148,6 @@ pub(crate) struct AttachedPortGroup {
 }
 
 /// Local endpoint candidate shown in the **Connect backend...** picker.
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BindTargetOption {
     pub(crate) key: String,
@@ -164,7 +159,6 @@ pub(crate) struct BindTargetOption {
 }
 
 /// Form state for **Add folder...** (`machine.enroll.v1`).
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AddFolderForm {
     pub(crate) open: bool,
@@ -174,7 +168,6 @@ pub(crate) struct AddFolderForm {
 }
 
 /// Form state for **Attach port...** (`ingress.attach.v1`).
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AttachPortForm {
     pub(crate) open: bool,
@@ -185,7 +178,6 @@ pub(crate) struct AttachPortForm {
 }
 
 /// Grouped interactive forms for folder enrolment, port attachment, and backend wiring.
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LaneForms {
     pub(crate) add_folder: AddFolderForm,
@@ -194,7 +186,6 @@ pub(crate) struct LaneForms {
 }
 
 /// Form state for **Connect backend...** (`ingress.bind.v1`).
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ConnectBackendForm {
     pub(crate) open: bool,
@@ -205,7 +196,6 @@ pub(crate) struct ConnectBackendForm {
     pub(crate) target_port_override: Option<u16>,
 }
 
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 fn binding_matches_owner(
     b: &ServiceBindingRow,
     is_local: bool,
@@ -235,7 +225,6 @@ fn normalize_folder_name(raw: &str) -> &str {
         .map_or(trimmed, |(_, tail)| tail.trim())
 }
 
-#[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
 impl AppState {
     /// Applies a fresh `bindings` View snapshot and clears cached witnesses whenever a binding's
     /// observed or pinned incarnation changes (or when the binding disappears).

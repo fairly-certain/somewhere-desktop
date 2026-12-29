@@ -68,7 +68,6 @@ impl IngressEndpointRow {
             .unwrap_or(DEFAULT_MUX_PORT)
     }
 
-    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
     #[must_use]
     pub(crate) fn pin_unavailable_reason(&self) -> Option<&'static str> {
         self.requires_mux_url().then_some(
@@ -76,7 +75,6 @@ impl IngressEndpointRow {
         )
     }
 
-    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
     #[must_use]
     pub(crate) fn share_unavailable_reason(&self) -> Option<&'static str> {
         self.observed.then_some(
@@ -197,7 +195,6 @@ impl IngressEndpointRow {
     ///
     /// Always uses [`DEFAULT_MUX_PORT`] (`7480`) because the owner cannot inspect a remote
     /// viewer's configured mux port.
-    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
     #[must_use]
     pub(crate) fn tailscale_peer_mux_url(
         &self,

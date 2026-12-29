@@ -123,9 +123,7 @@ pub(crate) struct AppState {
     pub(crate) local_tailscale_peer: Option<String>,
     pub(crate) bindings: Vec<crate::bindings::ServiceBindingRow>,
     pub(crate) binding_witnesses: BTreeMap<String, crate::bindings::ServiceWitnessView>,
-    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
     pub(crate) selected_attached_port: Option<String>,
-    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
     pub(crate) lane_forms: crate::bindings::LaneForms,
     pub(crate) logs: LogStreamState,
 

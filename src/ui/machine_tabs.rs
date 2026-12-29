@@ -78,29 +78,56 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .collect();
     let has_any_endpoints = !ingress_eps.is_empty() || !legacy_endpoints.is_empty();
 
-    let mut url_card = card(p).child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(METRICS.gap_sm)
-            .child(
-                text("Open a port in browser")
-                    .font(p.card_title())
-                    .color(p.text())
-                    .role("heading")
-                    .level(3)
-                    .grow(1.0),
-            )
-            .child(
-                Button::new("Refresh ingress")
-                    .variant(ButtonVariant::Outline)
-                    .icon(&icons::REFRESH)
-                    .disabled(!live)
-                    .on_press(|s: &mut AppState| s.submit_ingress_observe(true))
-                    .build(p.k)
-                    .key("machine-check-proxy"),
-            ),
+    let mut url_card_header = row()
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(METRICS.gap_sm)
+        .child(
+            text(if m.is_folder() {
+                "Ports & URLs"
+            } else {
+                "Open a port in browser"
+            })
+            .font(p.card_title())
+            .color(p.text())
+            .role("heading")
+            .level(3)
+            .grow(1.0),
+        );
+    if m.is_folder() && is_local {
+        let prefill_name = m.name.clone();
+        url_card_header = url_card_header.child(
+            Button::new("Attach port…")
+                .variant(ButtonVariant::Neutral)
+                .disabled(!live)
+                .on_press(move |s: &mut AppState| {
+                    s.show_create_machine = false;
+                    s.lane_forms.add_folder.open = false;
+                    let f = &mut s.lane_forms.attach_port;
+                    f.open = true;
+                    f.name.text = prefill_name.clone();
+                    f.service = rune::TextEdit::default();
+                    f.port = rune::TextEdit::default();
+                    f.host_rewrite_localhost = true;
+                })
+                .build(p.k)
+                .key("folder-attach-port"),
+        );
+    }
+    url_card_header = url_card_header.child(
+        Button::new("Refresh ingress")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::REFRESH)
+            .disabled(!live)
+            .on_press(|s: &mut AppState| {
+                s.submit_ingress_observe(true);
+                s.submit_ingress_bindings_observe();
+            })
+            .build(p.k)
+            .key("machine-check-proxy"),
     );
+    let mut url_card = card(p).child(url_card_header);
     url_card = url_card.child(Divider::horizontal().build(p.k));
     if ambiguous {
         url_card = url_card.child(warning_banner(
@@ -134,55 +161,65 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let m_btn = m.machine.clone();
     let i_btn = Some(m.provider_instance.clone());
 
-    url_card = url_card
-        .child(
-            text("Enter any web port running inside this machine. Somewhere automatically chooses direct proxy, Tailnet tunnel, or cloud preview.")
+    if m.is_folder() {
+        url_card = url_card.child(
+            text("Ports attached to this folder open through the local mux URL without restarting your terminal server.")
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()
                 .w_full(),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .gap(METRICS.gap_sm)
-                .child(
-                    field_group(
-                        "Port",
-                        TextInput::new(&state.preview_port_input)
-                            .label("Preview port")
-                            .placeholder("e.g. 3000, 8080, 30000")
-                            .width(None)
+        );
+    } else {
+        url_card = url_card
+            .child(
+                text("Enter any web port running inside this machine. Somewhere automatically chooses direct proxy, Tailnet tunnel, or cloud preview.")
+                    .font(p.k.ty.small)
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_end()
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        field_group(
+                            "Port",
+                            TextInput::new(&state.preview_port_input)
+                                .label("Preview port")
+                                .placeholder("e.g. 3000, 8080, 30000")
+                                .width(None)
+                                .disabled(!actionable)
+                                .on_edit(|s: &mut AppState| &mut s.preview_port_input)
+                                .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                                    submit_preview_port(s, &mk_submit, &m_submit, i_submit.clone());
+                                })
+                                .build(p.k)
+                                .key("machine-preview-port-input")
+                                .w_full(),
+                            p,
+                        )
+                        .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Resolve & open")
+                            .variant(if !has_any_endpoints {
+                                ButtonVariant::Contrast
+                            } else {
+                                ButtonVariant::Neutral
+                            })
+                            .icon(&icons::EXTERNAL)
                             .disabled(!actionable)
-                            .on_edit(|s: &mut AppState| &mut s.preview_port_input)
-                            .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
-                                submit_preview_port(s, &mk_submit, &m_submit, i_submit.clone());
+                            .on_press(move |s: &mut AppState| {
+                                submit_preview_port(s, &mk_btn, &m_btn, i_btn.clone());
                             })
                             .build(p.k)
-                            .key("machine-preview-port-input")
-                            .w_full(),
-                        p,
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    Button::new("Resolve & open")
-                        .variant(if !has_any_endpoints {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Neutral
-                        })
-                        .icon(&icons::EXTERNAL)
-                        .disabled(!actionable)
-                        .on_press(move |s: &mut AppState| {
-                            submit_preview_port(s, &mk_btn, &m_btn, i_btn.clone());
-                        })
-                        .build(p.k)
-                        .key("machine-preview-resolve-open"),
-                ),
-        );
+                            .key("machine-preview-resolve-open"),
+                    ),
+            );
+    }
 
     if let Some(res) = &state.resolved_preview
         && (res.machine_key == unique_key
@@ -466,12 +503,30 @@ pub(crate) fn access_tab(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     }
     stack = stack
         .child(url_card)
-        .child(machine_ingress::shares_card(state, m, p));
+        .child(machine_ingress::bindings::backends_card(
+            state, &m.name, is_local, &m.owner, p,
+        ));
+    if let Some(used_by) = machine_ingress::bindings::used_by_card(
+        state,
+        &m.name,
+        &m.machine,
+        is_local,
+        &m.owner,
+        m.is_folder(),
+        p,
+    ) {
+        stack = stack.child(used_by);
+    }
+    stack = stack.child(machine_ingress::shares_card(state, m, p));
     if is_local || state.active_persona_for(m).is_some() {
         stack = stack.child(machine_ingress::persona_card(state, m, p));
     }
     if let Some(grants_el) = machine_ingress::grants_card(state, m, p) {
         stack = stack.child(grants_el);
     }
-    stack.child(fwd_card)
+    if m.is_folder() {
+        stack
+    } else {
+        stack.child(fwd_card)
+    }
 }

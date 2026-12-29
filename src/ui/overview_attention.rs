@@ -178,16 +178,42 @@ fn attention_row(state: &AppState, issue: &IssueItem, p: Paint) -> El {
         && let Some(machine_key) = find_matching_machine_key(state, target)
     {
         let key_id = issue.id.clone();
+        let open_access =
+            issue.remediation.as_deref() == Some("open_access") || issue.id.starts_with("binding:");
         actions.push(
             Button::new("Inspect")
                 .variant(ButtonVariant::Outline)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.selected_machine = Some(machine_key.clone());
-                    s.machine_tab = MachineDetailTab::Controls;
+                    s.selected_attached_port = None;
+                    s.machine_tab = if open_access {
+                        MachineDetailTab::Access
+                    } else {
+                        MachineDetailTab::Controls
+                    };
                     s.set_section(Section::Machines, tx);
                 })
                 .build(p.k)
                 .key(format!("overview-issue-machine-{key_id}")),
+        );
+    } else if let Some(target) = issue.machine.as_deref()
+        && let Some(group_key) = state
+            .standalone_attached_groups()
+            .into_iter()
+            .find(|g| g.machine == target)
+            .map(|g| g.key)
+    {
+        let key_id = issue.id.clone();
+        actions.push(
+            Button::new("Inspect")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.selected_attached_port = Some(group_key.clone());
+                    s.selected_machine = None;
+                    s.set_section(Section::Machines, tx);
+                })
+                .build(p.k)
+                .key(format!("overview-issue-attached-{key_id}")),
         );
     } else if !has_start_apple && !is_compute_retry {
         if matches!(issue.category.as_str(), "diagnostic" | "resource" | "host") {

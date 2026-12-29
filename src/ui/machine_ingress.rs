@@ -9,175 +9,19 @@ use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Divider};
 
 use crate::format::{format_count, format_deadline_label};
-use crate::ingress::{IngressEndpointRow, open_validated_url};
+use crate::ingress::open_validated_url;
 use crate::model::MachineInfo;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
 use crate::ui::shared::{card, copy_button, neutral_badge, status_pill};
 
+pub(crate) mod attach;
+pub(crate) mod bindings;
+mod endpoint_row;
 mod preview;
+pub(crate) use endpoint_row::{ingress_endpoint_row, standalone_endpoint_row};
 pub(crate) use preview::{preview_access_pill, resolved_preview_row};
-
-/// Renders one `IngressEndpointRow` from `sw://views/endpoints`.
-#[must_use]
-pub(crate) fn ingress_endpoint_row(
-    state: &AppState,
-    m: &MachineInfo,
-    ep: &IngressEndpointRow,
-    idx: usize,
-    live: bool,
-    p: Paint,
-) -> Option<El> {
-    let self_id = state.self_daemon_id();
-    let direct_url = ep.projected_url(self_id, &state.peer_labels)?;
-    let projected =
-        ep.preferred_browser_url(self_id, &state.peer_labels, &state.ingress_runtime)?;
-    let using_mux = projected != direct_url;
-    let local_ep = ep.is_local_owner(self_id);
-    let mux_url = ep.projected_mux_url(self_id, &state.peer_labels, state.ingress_runtime.mux_port);
-    let pinned_url = ep.pinned_url(self_id);
-
-    let mut header = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .flex_wrap()
-        .gap(METRICS.gap_sm)
-        .child(
-            text(format!("{} (:{})", ep.service, ep.port))
-                .font(p.k.ty.ui_medium)
-                .color(p.text()),
-        )
-        .child(if local_ep {
-            neutral_badge("*.sw.localhost", p)
-        } else {
-            status_pill("Tailnet peer", p.info_colors(), p)
-        });
-
-    if !ep.state.is_empty() && !ep.state.eq_ignore_ascii_case("running") {
-        header = header.child(status_pill(&ep.state, p.warning_colors(), p));
-    }
-    if ep.pinned_localhost {
-        header = header.child(status_pill(
-            &format!("Pinned :{}", ep.port),
-            p.success_colors(),
-            p,
-        ));
-    }
-    if ep.host_rewrite.eq_ignore_ascii_case("localhost") {
-        header = header.child(neutral_badge("Host→localhost", p));
-    }
-
-    let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(header).child(
-        text(&projected)
-            .font(p.k.ty.mono)
-            .color(p.muted())
-            .truncate_middle(),
-    );
-
-    if let Some(pin_u) = pinned_url {
-        info = info.child(
-            text(format!("Bare localhost: {pin_u}"))
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .truncate_middle(),
-        );
-    } else if using_mux {
-        info = info.child(
-            text(format!("Direct (port {} unbound): {direct_url}", ep.port))
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .truncate_middle(),
-        );
-    } else if let Some(mux_u) = mux_url {
-        info = info.child(
-            text(format!("Mux: {mux_u}"))
-                .font(p.k.ty.small)
-                .color(p.muted())
-                .truncate_middle(),
-        );
-    }
-
-    let open_url = projected.clone();
-    let mut action_bar = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .flex_wrap()
-        .gap(METRICS.gap_sm);
-
-    if local_ep {
-        let port = ep.port;
-        let machine_name = m.name.clone();
-        if ep.pinned_localhost {
-            action_bar = action_bar.child(
-                Button::new("Unpin")
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!live)
-                    .on_press(move |s: &mut AppState| s.submit_ingress_unpin(port))
-                    .build(p.k)
-                    .key(format!("ingress-ep-unpin-{idx}")),
-            );
-        } else {
-            action_bar = action_bar.child(
-                Button::new("Pin")
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!live || !m.is_running())
-                    .on_press(move |s: &mut AppState| {
-                        s.submit_ingress_pin(&machine_name, port, false);
-                    })
-                    .build(p.k)
-                    .key(format!("ingress-ep-pin-{idx}")),
-            );
-        }
-
-        let share_machine = m.name.clone();
-        let share_service = ep.service.clone();
-        action_bar = action_bar.child(
-            Button::new("Share")
-                .variant(ButtonVariant::Outline)
-                .disabled(!live || !m.is_running())
-                .on_press(move |s: &mut AppState| {
-                    s.submit_ingress_share(&share_machine, Some(&share_service), Some(port));
-                })
-                .build(p.k)
-                .key(format!("ingress-ep-share-{idx}")),
-        );
-    }
-
-    action_bar = action_bar
-        .child(copy_button(
-            state,
-            &format!("machine-url-copy-{idx}"),
-            projected,
-            p,
-        ))
-        .child(
-            Button::new("Open")
-                .variant(if idx == 0 {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .icon(&icons::EXTERNAL)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    open_validated_url(s, tx, &open_url);
-                })
-                .build(p.k)
-                .key(format!("machine-url-open-{idx}")),
-        );
-
-    Some(
-        col()
-            .w_full()
-            .min_w(0.0)
-            .py(METRICS.gap_xs)
-            .gap(METRICS.gap_xs)
-            .child(info)
-            .child(action_bar),
-    )
-}
 
 /// Renders the `Mobile & HTTPS shares` card for a machine.
 #[must_use]
@@ -185,7 +29,9 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
     let live = state.is_live();
     let is_local = m.is_local_owner(state.self_daemon_id());
     let shares = state.ingress_shares_for(m);
-    let first_ep = state.ingress_endpoints_for(m).into_iter().next();
+    let endpoints = state.ingress_endpoints_for(m);
+    let folder_only_observed = m.is_folder() && endpoints.iter().all(|ep| ep.observed);
+    let first_ep = endpoints.into_iter().next();
     let default_service = first_ep.map(|ep| ep.service.clone());
     let default_port = first_ep.map(|ep| ep.port);
 
@@ -212,7 +58,7 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         ));
     }
 
-    if is_local {
+    if is_local && !folder_only_observed {
         let machine_name = m.name.clone();
         header = header.child(
             Button::new("Share to mobile (1h)")
@@ -232,13 +78,24 @@ pub(crate) fn shares_card(state: &AppState, m: &MachineInfo, p: Paint) -> El {
         .child(Divider::horizontal().build(p.k));
 
     if shares.is_empty() {
-        let note = if is_local {
+        let note = if is_local && folder_only_observed {
+            "Attached ports cannot be shared directly. Enrol this folder with declared routes to share over HTTPS."
+        } else if is_local {
             "No active shares. Share to mobile exposes this machine's primary service over Tailscale Serve HTTPS for 1 hour (auto-revoked on recreate; dev paths blocked)."
         } else {
             "No active shares observed on this peer machine."
         };
         return box_el.child(
             text(note)
+                .font(p.k.ty.small)
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        );
+    }
+    if is_local && folder_only_observed {
+        box_el = box_el.child(
+            text("Attached ports cannot be shared directly. Enrol this folder with declared routes to share over HTTPS.")
                 .font(p.k.ty.small)
                 .color(p.muted())
                 .wrap()

@@ -252,7 +252,6 @@ impl MachineInfo {
     }
 
     /// Returns the enrolled folder root, abbreviating the current `$HOME` prefix to `~`.
-    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
     #[must_use]
     pub(crate) fn display_folder_root(&self) -> Option<String> {
         let root = self.folder_root.as_deref()?.trim();
