@@ -4,7 +4,9 @@ use serde_json::Value;
 #[cfg(test)]
 use sw_client_core::ViewPage;
 
-use crate::bindings::{IncarnationTransitionRow, ServiceBindingRow, ServiceWitnessView};
+use crate::bindings::{
+    IncarnationTransitionRow, LocalListenerItem, ServiceBindingRow, ServiceWitnessView,
+};
 
 fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut cur = val;
@@ -185,6 +187,42 @@ pub(crate) fn decode_witness_result(res: &Value) -> Option<ServiceWitnessView> {
         observed_at: str_at(res, &["observed_at"]).unwrap_or("-").to_owned(),
         source: str_at(res, &["source"]).unwrap_or("probe").to_owned(),
     })
+}
+
+/// Decodes `listeners` from an `ingress.listeners.observe.v1` Operation result.
+///
+/// Unattached ports are sorted before attached ones, then by `(port, pid)`.
+#[must_use]
+pub(crate) fn decode_local_listeners_result(res: &Value) -> Vec<LocalListenerItem> {
+    let Some(arr) = res.get("listeners").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(port) = u64_at(item, &["port"])
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p >= 1024)
+        else {
+            continue;
+        };
+        let pid = u64_at(item, &["pid"])
+            .and_then(|p| u32::try_from(p).ok())
+            .unwrap_or(0);
+        let process_name =
+            opt_trimmed_str(item, &["process_name"]).unwrap_or_else(|| "unknown".into());
+        out.push(LocalListenerItem {
+            port,
+            pid,
+            process_name,
+            cwd: opt_trimmed_str(item, &["cwd"]),
+            incarnation: opt_trimmed_str(item, &["incarnation"]),
+            attached: bool_at(item, &["attached"]).unwrap_or(false),
+            attached_machine: opt_trimmed_str(item, &["attached_machine"]),
+            attached_service: opt_trimmed_str(item, &["attached_service"]),
+        });
+    }
+    out.sort_by_key(|item| (item.attached, item.port, item.pid));
+    out
 }
 
 #[cfg(test)]
@@ -545,5 +583,87 @@ mod tests {
         assert!(state.can_pin_target(&obs_with_inc));
         state.capabilities.os = HostOs::Linux;
         assert!(state.can_pin_target(&obs_no_inc));
+    }
+
+    #[test]
+    fn decodes_local_listeners_and_suggests_labels_without_argv_or_env() {
+        let payload = serde_json::json!({
+            "authority": "dmn_1",
+            "listeners": [
+                {
+                    "port": 5173,
+                    "pid": 200,
+                    "process_name": "node",
+                    "cwd": "/home/dev/fe-9758/",
+                    "incarnation": "boot:pid:200:1",
+                    "attached": true,
+                    "attached_machine": "fe-9758",
+                    "attached_service": "web",
+                    "argv": ["node", "--secret=token"],
+                    "env": {"SECRET": "should-not-be-kept"}
+                },
+                {
+                    "port": 8080,
+                    "pid": 150,
+                    "process_name": "  uvicorn  ",
+                    "cwd": "/srv/My_API.Service",
+                    "attached": false
+                },
+                {
+                    "port": 3000,
+                    "pid": 120,
+                    "process_name": "",
+                    "cwd": "/",
+                    "attached": false
+                },
+                {
+                    "port": 80,
+                    "pid": 10,
+                    "process_name": "nginx",
+                    "attached": false
+                }
+            ]
+        });
+        let items = decode_local_listeners_result(&payload);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].port, 3000);
+        assert_eq!(items[0].process_name, "unknown");
+        assert!(!items[0].attached);
+        assert_eq!(items[0].suggested_label(), None);
+
+        assert_eq!(items[1].port, 8080);
+        assert_eq!(items[1].process_name, "uvicorn");
+        assert_eq!(
+            items[1].suggested_label().as_deref(),
+            Some("my-api-service")
+        );
+
+        assert_eq!(items[2].port, 5173);
+        assert!(items[2].attached);
+        assert_eq!(items[2].attached_machine.as_deref(), Some("fe-9758"));
+        assert_eq!(items[2].attached_service.as_deref(), Some("web"));
+        assert_eq!(items[2].suggested_label().as_deref(), Some("fe-9758"));
+
+        let empty_item = LocalListenerItem {
+            port: 9000,
+            pid: 1,
+            process_name: "app".into(),
+            cwd: Some("   ".into()),
+            incarnation: None,
+            attached: false,
+            attached_machine: None,
+            attached_service: None,
+        };
+        assert_eq!(empty_item.suggested_label(), None);
+        assert_eq!(
+            LocalListenerItem {
+                cwd: Some("C:\\work\\Demo App\\".into()),
+                ..empty_item
+            }
+            .suggested_label()
+            .as_deref(),
+            Some("demo-app")
+        );
+        assert!(decode_local_listeners_result(&serde_json::json!({})).is_empty());
     }
 }

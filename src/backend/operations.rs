@@ -124,6 +124,8 @@ pub(crate) fn update_operation_record_cached(
                 s.vpn_gateway.setup.clear_pending_store();
             } else if capability == sw_names::VPN_PROFILES_DISCOVER_V1 {
                 s.vpn_discover.scanning = false;
+            } else if capability == sw_names::INGRESS_LISTENERS_OBSERVE_V1 {
+                s.lane_forms.attach_port.scanning = false;
             } else if capability.starts_with("vpn.") {
                 s.pending_vpn_submit = None;
             }
@@ -352,5 +354,10 @@ pub(crate) fn apply_ingress_operation_update(
             s.binding_witnesses.insert(binding_id.clone(), witness);
         }
         s.set_toast(format!("Check result: {label}"));
+    }
+    if let Some(listeners) = update.local_listeners {
+        s.lane_forms.attach_port.discovered = listeners;
+        s.lane_forms.attach_port.scanning = false;
+        s.lane_forms.attach_port.scanned_once = true;
     }
 }

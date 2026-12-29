@@ -7,7 +7,7 @@ use crate::bindings::{AddFolderForm, AttachPortForm, AttachedPortGroup};
 use crate::ingress::sanitize_dns_label;
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::machine_ingress::{bindings, standalone_endpoint_row};
+use crate::ui::machine_ingress::{bindings, listeners, standalone_endpoint_row};
 use crate::ui::shared::{card, field_group, neutral_badge, scroll_pane, selection_bar};
 
 fn parse_routes(raw: &str) -> Vec<String> {
@@ -198,14 +198,24 @@ pub(crate) fn attach_port_drawer(state: &AppState, p: Paint) -> El {
     let form = &state.lane_forms.attach_port;
     let rewrite_on = form.host_rewrite_localhost;
 
-    card(p)
+    let mut drawer = card(p)
         .key("attach-port-form")
         .child(
-            text("Attach port")
-                .font(p.card_title())
-                .color(p.text())
-                .role("heading")
-                .level(3),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .flex_wrap()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Attach port")
+                        .font(p.card_title())
+                        .color(p.text())
+                        .role("heading")
+                        .level(3)
+                        .grow(1.0),
+                )
+                .child(listeners::scan_ports_button(state, live, p)),
         )
         .child(
             text("Expose a server you already started in your terminal through the local mux URL.")
@@ -260,51 +270,54 @@ pub(crate) fn attach_port_drawer(state: &AppState, p: Paint) -> El {
                         .key("attach-port-number"),
                     p,
                 )),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .flex_wrap()
-                .gap(METRICS.gap_sm)
-                .child(
-                    Button::new(if rewrite_on {
-                        "Host → localhost: On"
-                    } else {
-                        "Host → localhost: Off"
-                    })
-                    .variant(if rewrite_on {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
+        );
+    if let Some(picker) = listeners::discovered_ports_picker(state, live, p) {
+        drawer = drawer.child(picker);
+    }
+    drawer.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .flex_wrap()
+            .gap(METRICS.gap_sm)
+            .child(
+                Button::new(if rewrite_on {
+                    "Host → localhost: On"
+                } else {
+                    "Host → localhost: Off"
+                })
+                .variant(if rewrite_on {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .disabled(!live)
+                .on_press(|s: &mut AppState| {
+                    s.lane_forms.attach_port.host_rewrite_localhost =
+                        !s.lane_forms.attach_port.host_rewrite_localhost;
+                })
+                .build(p.k)
+                .key("attach-port-host-rewrite"),
+            )
+            .child(
+                Button::new("Attach port")
+                    .variant(ButtonVariant::Contrast)
                     .disabled(!live)
+                    .on_press(submit_attach_port)
+                    .build(p.k)
+                    .key("attach-port-submit"),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
                     .on_press(|s: &mut AppState| {
-                        s.lane_forms.attach_port.host_rewrite_localhost =
-                            !s.lane_forms.attach_port.host_rewrite_localhost;
+                        s.lane_forms.attach_port.open = false;
                     })
                     .build(p.k)
-                    .key("attach-port-host-rewrite"),
-                )
-                .child(
-                    Button::new("Attach port")
-                        .variant(ButtonVariant::Contrast)
-                        .disabled(!live)
-                        .on_press(submit_attach_port)
-                        .build(p.k)
-                        .key("attach-port-submit"),
-                )
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| {
-                            s.lane_forms.attach_port.open = false;
-                        })
-                        .build(p.k)
-                        .key("attach-port-cancel"),
-                ),
-        )
+                    .key("attach-port-cancel"),
+            ),
+    )
 }
 
 /// Appends the `ATTACHED PORTS · N` section to the Machines list pane when present.

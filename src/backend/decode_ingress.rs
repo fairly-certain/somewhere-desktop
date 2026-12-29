@@ -55,6 +55,7 @@ pub(crate) struct IngressOperationUpdate {
     pub(crate) persona_catalog: Option<Vec<IngressPersonaSpec>>,
     pub(crate) shared_url: Option<String>,
     pub(crate) witness_result: Option<crate::bindings::ServiceWitnessView>,
+    pub(crate) local_listeners: Option<Vec<crate::bindings::LocalListenerItem>>,
     pub(crate) bindings_changed: bool,
     pub(crate) machines_changed: bool,
 }
@@ -542,6 +543,10 @@ pub(crate) fn decode_ingress_operation(op: &OperationRecord) -> IngressOperation
         }
         Some(sw_names::INGRESS_WITNESS_V1) => {
             update.witness_result = super::decode_bindings::decode_witness_result(res);
+        }
+        Some(sw_names::INGRESS_LISTENERS_OBSERVE_V1) => {
+            update.local_listeners =
+                Some(super::decode_bindings::decode_local_listeners_result(res));
         }
         Some(
             sw_names::INGRESS_BIND_V1

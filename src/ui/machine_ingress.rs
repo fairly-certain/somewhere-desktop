@@ -19,6 +19,7 @@ use crate::ui::shared::{card, copy_button, neutral_badge, status_pill};
 pub(crate) mod attach;
 pub(crate) mod bindings;
 mod endpoint_row;
+mod listeners;
 mod preview;
 pub(crate) use endpoint_row::{ingress_endpoint_row, standalone_endpoint_row};
 pub(crate) use preview::{preview_access_pill, resolved_preview_row};

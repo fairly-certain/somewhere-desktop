@@ -167,6 +167,40 @@ pub(crate) struct AddFolderForm {
     pub(crate) routes: TextEdit,
 }
 
+/// One local listening TCP port discovered on demand by `ingress.listeners.observe.v1`.
+///
+/// Never exposes process argv or environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalListenerItem {
+    pub(crate) port: u16,
+    pub(crate) pid: u32,
+    pub(crate) process_name: String,
+    pub(crate) cwd: Option<String>,
+    pub(crate) incarnation: Option<String>,
+    pub(crate) attached: bool,
+    pub(crate) attached_machine: Option<String>,
+    pub(crate) attached_service: Option<String>,
+}
+
+impl LocalListenerItem {
+    /// Optional DNS-safe folder label suggestion derived from the last segment of `cwd`.
+    ///
+    /// Used only when the user's `Name` field is blank; never infers ownership.
+    #[must_use]
+    pub(crate) fn suggested_label(&self) -> Option<String> {
+        let cwd = self.cwd.as_deref()?.trim();
+        if cwd.is_empty() {
+            return None;
+        }
+        let tail = cwd
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()?;
+        let label = crate::ingress::sanitize_dns_label(tail);
+        (!label.is_empty()).then_some(label)
+    }
+}
+
 /// Form state for **Attach port...** (`ingress.attach.v1`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AttachPortForm {
@@ -175,6 +209,9 @@ pub(crate) struct AttachPortForm {
     pub(crate) service: TextEdit,
     pub(crate) port: TextEdit,
     pub(crate) host_rewrite_localhost: bool,
+    pub(crate) scanning: bool,
+    pub(crate) scanned_once: bool,
+    pub(crate) discovered: Vec<LocalListenerItem>,
 }
 
 /// Grouped interactive forms for folder enrolment, port attachment, and backend wiring.
@@ -573,6 +610,17 @@ impl AppState {
             sw_names::INGRESS_BINDINGS_OBSERVE_V1,
             "{}".into(),
             "Refresh backend connections",
+            None,
+            None,
+        );
+    }
+
+    pub(crate) fn submit_ingress_listeners_observe(&mut self) {
+        self.lane_forms.attach_port.scanning = true;
+        self.submit_intent(
+            sw_names::INGRESS_LISTENERS_OBSERVE_V1,
+            "{}".into(),
+            "Scan local listening ports",
             None,
             None,
         );
