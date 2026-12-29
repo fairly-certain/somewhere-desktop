@@ -244,6 +244,17 @@ pub(crate) fn decode_machines_from_value(root: &Value) -> Vec<MachineInfo> {
                 .filter_map(decode_emulator)
                 .collect(),
             preview_capable: bool_at(current, &["preview_capable"]).unwrap_or(false),
+            folder_root: str_at(current, &["metadata", "root"])
+                .or_else(|| str_at(current, &["fleet", "metadata", "root"]))
+                .or_else(|| str_at(current, &["root"]))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            folder_mode: str_at(current, &["metadata", "mode"])
+                .or_else(|| str_at(current, &["fleet", "metadata", "mode"]))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         });
     }
     out.sort_by(|a, b| {
@@ -1144,5 +1155,43 @@ mod tests {
         );
         assert_eq!(items[1].operation, "op_legacy");
         assert_eq!(items[1].addressed_to, None);
+    }
+
+    #[test]
+    fn decodes_hostdir_metadata_root_and_mode() {
+        let page = ViewPage {
+            name: "machines".into(),
+            body: serde_json::json!({
+                "rows": [{
+                    "key": "res_hostdir_fe",
+                    "owner": "dmn_01linux",
+                    "source": "local",
+                    "current": {
+                        "machine": "hostdir/fe-9758",
+                        "provider_instance": "hostdir",
+                        "observed": "running",
+                        "metadata": {
+                            "mode": "enrolled",
+                            "root": "/home/dev/fe-9758"
+                        },
+                        "fleet": { "name": "fe-9758", "provider": "hostdir", "state": "running" }
+                    }
+                }]
+            })
+            .to_string(),
+            cursor: None,
+            fold: None,
+            continuation: None,
+            cached: false,
+            age_ms: 0,
+        };
+        let machines = decode_machines(&page);
+        assert_eq!(machines.len(), 1);
+        assert!(machines[0].is_folder());
+        assert_eq!(
+            machines[0].folder_root.as_deref(),
+            Some("/home/dev/fe-9758")
+        );
+        assert_eq!(machines[0].folder_mode.as_deref(), Some("enrolled"));
     }
 }

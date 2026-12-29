@@ -19,8 +19,11 @@ pub(crate) const DEFAULT_PERSONA_TTL_SECONDS: u64 = 14_400;
 /// Default Tailnet HTTPS share provider.
 pub(crate) const DEFAULT_SHARE_PROVIDER: &str = "tailscale-serve";
 
+/// Default `swd` local ingress mux port used when projecting fallback and Tailscale peer URLs.
+pub(crate) const DEFAULT_MUX_PORT: u16 = 7480;
+
 /// One abstract web/TCP service endpoint folded from `sw://views/endpoints`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IngressEndpointRow {
     pub(crate) key: String,
     pub(crate) source: String,
@@ -36,9 +39,50 @@ pub(crate) struct IngressEndpointRow {
     pub(crate) state: String,
     pub(crate) pinned_localhost: bool,
     pub(crate) exposure: String,
+    pub(crate) observed: bool,
+    pub(crate) incarnation: Option<String>,
+    pub(crate) mux_port: Option<u16>,
 }
 
 impl IngressEndpointRow {
+    #[must_use]
+    pub(crate) fn is_hostdir(&self) -> bool {
+        self.provider_instance.eq_ignore_ascii_case("hostdir")
+            || self
+                .provider_instance
+                .to_ascii_lowercase()
+                .starts_with("hostdir-")
+    }
+
+    #[must_use]
+    pub(crate) fn requires_mux_url(&self) -> bool {
+        self.observed || self.is_hostdir()
+    }
+
+    #[must_use]
+    pub(crate) fn effective_mux_port(&self, runtime: &IngressRuntimeInfo) -> u16 {
+        runtime
+            .mux_port
+            .filter(|p| *p > 0)
+            .or_else(|| self.mux_port.filter(|p| *p > 0))
+            .unwrap_or(DEFAULT_MUX_PORT)
+    }
+
+    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
+    #[must_use]
+    pub(crate) fn pin_unavailable_reason(&self) -> Option<&'static str> {
+        self.requires_mux_url().then_some(
+            "Folders and attached ports use the named mux URL instead of bare localhost.",
+        )
+    }
+
+    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
+    #[must_use]
+    pub(crate) fn share_unavailable_reason(&self) -> Option<&'static str> {
+        self.observed.then_some(
+            "Attached ports cannot be shared directly. Enrol the folder with declared routes to share over HTTPS.",
+        )
+    }
     #[must_use]
     pub(crate) fn is_local_owner(&self, self_daemon_id: Option<&str>) -> bool {
         if self.source.contains('/') {
@@ -142,13 +186,43 @@ impl IngressEndpointRow {
         }
         let peer = self.peer_label(self_daemon_id, peer_labels)?;
         let domain = sw_peer_localhost_domain(machine, &peer, self.realm.as_deref());
+        let service = self.service.trim();
+        if self.requires_mux_url() && !service.is_empty() {
+            return Some(format!("http://{service}--{domain}:{mux_port}/"));
+        }
         Some(format!("http://{}--{domain}:{mux_port}/", self.port))
     }
 
-    /// Selects the URL most likely to answer immediately on this host: prefers the direct
-    /// `*.sw.localhost:<port>` URL when bound (or before runtime observation completes), and
-    /// falls back seamlessly to the conflict-free `:mux_port` URL whenever the local proxy is
-    /// serving and `self.port` is not bound (e.g. a local port conflict or an unbound peer port).
+    /// Projects the Tailscale peer mux URL for a local endpoint when host Tailscale is running.
+    ///
+    /// Always uses [`DEFAULT_MUX_PORT`] (`7480`) because the owner cannot inspect a remote
+    /// viewer's configured mux port.
+    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
+    #[must_use]
+    pub(crate) fn tailscale_peer_mux_url(
+        &self,
+        self_daemon_id: Option<&str>,
+        local_ts_peer: Option<&str>,
+        _runtime: &IngressRuntimeInfo,
+    ) -> Option<String> {
+        if !self.is_local_owner(self_daemon_id) {
+            return None;
+        }
+        let peer = sanitize_dns_label(local_ts_peer?);
+        let machine = self.machine.trim();
+        let service = self.service.trim();
+        if peer.is_empty() || machine.is_empty() || service.is_empty() {
+            return None;
+        }
+        let domain = sw_peer_localhost_domain(machine, &peer, self.realm.as_deref());
+        Some(format!("http://{service}--{domain}:{DEFAULT_MUX_PORT}/"))
+    }
+
+    /// Selects the URL most likely to answer immediately on this host.
+    ///
+    /// For `hostdir` and `_observed` endpoints, always projects the named mux URL (defaulting
+    /// to `:7480` even before `ingress.observe.v1` completes) so browsers never bypass `swd`
+    /// or hit the viewer's own local server on the same port.
     #[must_use]
     pub(crate) fn preferred_browser_url(
         &self,
@@ -156,6 +230,10 @@ impl IngressEndpointRow {
         peer_labels: &BTreeMap<String, String>,
         runtime: &IngressRuntimeInfo,
     ) -> Option<String> {
+        if self.requires_mux_url() {
+            let mux_port = self.effective_mux_port(runtime);
+            return self.projected_mux_url(self_daemon_id, peer_labels, Some(mux_port));
+        }
         let direct = self.projected_url(self_daemon_id, peer_labels)?;
         if runtime.observed
             && runtime.serving
@@ -363,7 +441,7 @@ fn source_peer_prefix(source: &str) -> Option<&str> {
     source.split_once('/').map(|(peer, _)| peer)
 }
 
-fn endpoint_matches_machine(
+pub(crate) fn endpoint_matches_machine(
     ep: &IngressEndpointRow,
     m: &MachineInfo,
     self_id: Option<&str>,
@@ -399,6 +477,11 @@ fn endpoint_matches_machine(
     }
     if ep.machine != m.name {
         return false;
+    }
+    // Observed host ports attach to enrolled hostdir folders sharing the same bare name,
+    // without shadowing cloud sandboxes or VMs.
+    if ep.observed && m.is_folder() {
+        return true;
     }
     // Bare machine names (e.g. "app") must also match provider_instance so a local VM endpoint
     // never shadows a cloud sandbox preview endpoint with the same bare name.
@@ -495,138 +578,6 @@ impl AppState {
                 && authority_matches_machine(&b.authority, m, self_id)
         })
     }
-
-    pub(crate) fn submit_ingress_observe(&mut self, reread: bool) {
-        let args = serde_json::json!({ "reread": reread }).to_string();
-        self.submit_intent(
-            sw_names::INGRESS_OBSERVE_V1,
-            args,
-            "Refresh ingress endpoints",
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_personas_observe(&mut self) {
-        self.submit_intent(
-            sw_names::INGRESS_PERSONAS_OBSERVE_V1,
-            "{}".into(),
-            "Refresh dev SSO personas",
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_pin(&mut self, machine_name: &str, port: u16, force: bool) {
-        let args = serde_json::json!({
-            "machine": machine_name,
-            "port": port,
-            "force": force,
-        })
-        .to_string();
-        self.submit_intent(
-            sw_names::INGRESS_PIN_V1,
-            args,
-            format!("Pin localhost:{port} → {machine_name}"),
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_unpin(&mut self, port: u16) {
-        let args = serde_json::json!({ "port": port }).to_string();
-        self.submit_intent(
-            sw_names::INGRESS_UNPIN_V1,
-            args,
-            format!("Unpin localhost:{port}"),
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_share(
-        &mut self,
-        machine_name: &str,
-        service: Option<&str>,
-        port: Option<u16>,
-    ) {
-        let mut payload = serde_json::json!({
-            "machine": machine_name,
-            "provider": DEFAULT_SHARE_PROVIDER,
-            "scope": "tailnet",
-            "ttl_seconds": DEFAULT_SHARE_TTL_SECONDS,
-            "block_dev_paths": true,
-        });
-        if let Some(svc) = service.map(str::trim).filter(|s| !s.is_empty()) {
-            payload["service"] = serde_json::Value::String(svc.to_owned());
-        }
-        if let Some(p) = port.filter(|p| *p >= 1024) {
-            payload["port"] = serde_json::Value::from(p);
-        }
-        let target_label = service
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || port.map_or_else(|| "default".into(), |p| format!(":{p}")),
-                str::to_owned,
-            );
-        self.submit_intent(
-            sw_names::INGRESS_SHARE_V1,
-            payload.to_string(),
-            format!("Share {machine_name}/{target_label} (Tailnet 1h)"),
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_revoke(&mut self, share_id: &str) {
-        let args = serde_json::json!({ "share_id": share_id }).to_string();
-        self.submit_intent(
-            sw_names::INGRESS_REVOKE_V1,
-            args,
-            format!("Revoke share {share_id}"),
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_grant_revoke(&mut self, grant_id: &str) {
-        let args = serde_json::json!({ "grant_id": grant_id }).to_string();
-        self.submit_intent(
-            sw_names::INGRESS_GRANT_REVOKE_V1,
-            args,
-            format!("Revoke agent grant {grant_id}"),
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_persona_set(&mut self, machine_name: &str, persona: &str) {
-        let args = serde_json::json!({
-            "machine": machine_name,
-            "persona": persona,
-            "ttl_seconds": DEFAULT_PERSONA_TTL_SECONDS,
-        })
-        .to_string();
-        self.submit_intent(
-            sw_names::INGRESS_PERSONA_SET_V1,
-            args,
-            format!("Set persona {persona} on {machine_name}"),
-            None,
-            None,
-        );
-    }
-
-    pub(crate) fn submit_ingress_persona_clear(&mut self, machine_name: &str) {
-        let args = serde_json::json!({ "machine": machine_name }).to_string();
-        self.submit_intent(
-            sw_names::INGRESS_PERSONA_CLEAR_V1,
-            args,
-            format!("Clear persona on {machine_name}"),
-            None,
-            None,
-        );
-    }
 }
 
 #[cfg(test)]
@@ -649,6 +600,9 @@ mod tests {
             state: "running".into(),
             pinned_localhost: true,
             exposure: "local-only".into(),
+            observed: false,
+            incarnation: None,
+            mux_port: None,
         }
     }
 
@@ -727,6 +681,9 @@ mod tests {
                     state: "running".into(),
                     pinned_localhost: false,
                     exposure: "local-only".into(),
+                    observed: false,
+                    incarnation: None,
+                    mux_port: None,
                 },
                 IngressEndpointRow {
                     key: "dmn_02mac/app/web".into(),
@@ -743,6 +700,9 @@ mod tests {
                     state: "running".into(),
                     pinned_localhost: false,
                     exposure: "tailnet".into(),
+                    observed: false,
+                    incarnation: None,
+                    mux_port: None,
                 },
             ],
             ..AppState::default()
@@ -777,6 +737,8 @@ mod tests {
             }],
             emulators: Vec::new(),
             preview_capable: true,
+            folder_root: None,
+            folder_mode: None,
         };
         let mac_local = MachineInfo {
             key: "res_apple_app".into(),
@@ -802,6 +764,8 @@ mod tests {
             endpoints: Vec::new(),
             emulators: Vec::new(),
             preview_capable: false,
+            folder_root: None,
+            folder_mode: None,
         };
 
         let boat_ep = state
@@ -922,5 +886,59 @@ mod tests {
                 "expected invalid URL: {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn hostdir_and_observed_always_project_mux_urls_and_tailscale_peer_url() {
+        let peers = BTreeMap::from([("dmn_02linux".into(), "actuallymaybe-linux".into())]);
+        let unobserved_rt = IngressRuntimeInfo::default();
+
+        let mut local_obs = sample_ep("actuallymaybe-linux", "ingress");
+        local_obs.provider_instance = "_observed".into();
+        local_obs.machine = "fe-9758".into();
+        local_obs.service = "web".into();
+        local_obs.port = 5173;
+        local_obs.observed = true;
+        local_obs.pinned_localhost = false;
+        assert_eq!(
+            local_obs
+                .preferred_browser_url(Some("dmn_01linux"), &peers, &unobserved_rt)
+                .as_deref(),
+            Some("http://web--fe-9758.sw.localhost:7480/")
+        );
+        assert_eq!(
+            local_obs
+                .tailscale_peer_mux_url(
+                    Some("dmn_01linux"),
+                    Some("ActuallyMaybe_Linux"),
+                    &unobserved_rt
+                )
+                .as_deref(),
+            Some("http://web--fe-9758.actuallymaybe-linux.sw.localhost:7480/")
+        );
+        assert!(local_obs.pin_unavailable_reason().is_some());
+        assert!(local_obs.share_unavailable_reason().is_some());
+
+        let mut remote_hostdir = sample_ep("dmn_02linux", "dmn_02linux/endpoints");
+        remote_hostdir.provider_instance = "hostdir".into();
+        remote_hostdir.machine = "fe-9758".into();
+        remote_hostdir.service = "web".into();
+        remote_hostdir.port = 5173;
+        assert_eq!(
+            remote_hostdir
+                .preferred_browser_url(Some("dmn_01mac"), &peers, &unobserved_rt)
+                .as_deref(),
+            Some("http://web--fe-9758.actuallymaybe-linux.sw.localhost:7480/")
+        );
+        assert_eq!(
+            remote_hostdir.tailscale_peer_mux_url(
+                Some("dmn_01mac"),
+                Some("michels-macbook-pro"),
+                &unobserved_rt
+            ),
+            None
+        );
+        assert!(remote_hostdir.pin_unavailable_reason().is_some());
+        assert!(remote_hostdir.share_unavailable_reason().is_none());
     }
 }

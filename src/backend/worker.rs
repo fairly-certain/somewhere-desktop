@@ -1007,6 +1007,8 @@ mod tests {
             endpoints: Vec::new(),
             emulators: Vec::new(),
             preview_capable: false,
+            folder_root: None,
+            folder_mode: None,
         });
         s.selected_machine = Some("local:machine:a".into());
         s.section = crate::nav::Section::Machines;

@@ -11,29 +11,46 @@ pub(crate) fn update_operation_record(app: &AppHandle<AppState>, record: &Operat
     update_operation_record_cached(app, record, None);
 }
 
+/// Flags describing which cached Views an Operation result invalidates.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OperationInvalidations {
+    pub(crate) vpn_profiles: bool,
+    pub(crate) vpn_gateway: bool,
+    pub(crate) vpn_packs: bool,
+    pub(crate) secrets_providers: bool,
+    pub(crate) secrets_bindings: bool,
+    pub(crate) ingress_update: bool,
+    pub(crate) bindings_update: bool,
+    pub(crate) machines_update: bool,
+    pub(crate) privileged_update: bool,
+}
+
 pub(crate) fn collect_operation_invalidated_views(
-    has_vpn_profiles: bool,
-    has_vpn_gateway: bool,
-    has_vpn_packs: bool,
-    has_secrets_providers: bool,
-    has_secrets_bindings: bool,
-    has_ingress_update: bool,
-    has_privileged_update: bool,
+    flags: OperationInvalidations,
 ) -> Vec<&'static str> {
     let mut views = Vec::new();
-    if has_vpn_profiles || has_vpn_gateway || has_vpn_packs {
+    if flags.vpn_profiles || flags.vpn_gateway || flags.vpn_packs {
         views.push("vpn");
     }
-    if has_secrets_providers {
+    if flags.secrets_providers {
         views.push("secrets_providers");
     }
-    if has_secrets_bindings {
+    if flags.secrets_bindings {
         views.push("secrets_bindings");
     }
-    if has_ingress_update {
-        views.extend_from_slice(&["endpoints", "shares", "grants", "personas"]);
+    if flags.ingress_update {
+        views.extend_from_slice(&["endpoints", "shares", "grants", "personas", "bindings"]);
+    } else if flags.bindings_update {
+        views.push("bindings");
     }
-    if has_privileged_update {
+    if flags.machines_update {
+        for view in ["machines", "endpoints"] {
+            if !views.contains(&view) {
+                views.push(view);
+            }
+        }
+    }
+    if flags.privileged_update {
         views.push("updates");
     }
     views
@@ -55,17 +72,19 @@ pub(crate) fn update_operation_record_cached(
     let vpn_log_update = crate::vpn_profiles::decode_vpn_log_operation(record);
     let secrets_update = crate::secrets::decode_secrets_operation(record);
     let privileged_update = crate::updates::decode_operation_pending_privileged(record);
-    let mutated = collect_operation_invalidated_views(
-        vpn_profiles_update.is_some(),
-        vpn_gateway_update.gateway_split_dns.is_some(),
-        vpn_gateway_update.packs.is_some(),
-        secrets_update.providers.is_some(),
-        secrets_update.bindings.is_some(),
-        ingress_update.runtime_info.is_some()
+    let mutated = collect_operation_invalidated_views(OperationInvalidations {
+        vpn_profiles: vpn_profiles_update.is_some(),
+        vpn_gateway: vpn_gateway_update.gateway_split_dns.is_some(),
+        vpn_packs: vpn_gateway_update.packs.is_some(),
+        secrets_providers: secrets_update.providers.is_some(),
+        secrets_bindings: secrets_update.bindings.is_some(),
+        ingress_update: ingress_update.runtime_info.is_some()
             || ingress_update.persona_catalog.is_some()
             || ingress_update.shared_url.is_some(),
-        privileged_update.is_some(),
-    );
+        bindings_update: ingress_update.bindings_changed,
+        machines_update: ingress_update.machines_changed,
+        privileged_update: privileged_update.is_some(),
+    });
     let op_id = record.id.clone();
     let capability = record.capability.clone().unwrap_or_default();
     let state = record.state.clone();
@@ -326,5 +345,12 @@ pub(crate) fn apply_ingress_operation_update(
     }
     if let Some(url) = update.shared_url {
         s.set_toast(format!("Shared at {url}"));
+    }
+    if let Some(witness) = update.witness_result {
+        let label = crate::bindings::witness_status_label(&witness);
+        if let Some(ref binding_id) = witness.binding_id {
+            s.binding_witnesses.insert(binding_id.clone(), witness);
+        }
+        s.set_toast(format!("Check result: {label}"));
     }
 }

@@ -120,6 +120,13 @@ pub(crate) struct AppState {
     pub(crate) peer_names: BTreeMap<String, String>,
     /// Peer reachability keyed by daemon ULID, folded from the `peers` View.
     pub(crate) peer_reachable: BTreeMap<String, bool>,
+    pub(crate) local_tailscale_peer: Option<String>,
+    pub(crate) bindings: Vec<crate::bindings::ServiceBindingRow>,
+    pub(crate) binding_witnesses: BTreeMap<String, crate::bindings::ServiceWitnessView>,
+    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
+    pub(crate) selected_attached_port: Option<String>,
+    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
+    pub(crate) lane_forms: crate::bindings::LaneForms,
     pub(crate) logs: LogStreamState,
 
     // Interactive form buffers (empty by default so placeholders and visible labels stay crisp).
@@ -229,6 +236,11 @@ impl Default for AppState {
             peer_labels: BTreeMap::new(),
             peer_names: BTreeMap::new(),
             peer_reachable: BTreeMap::new(),
+            local_tailscale_peer: None,
+            bindings: Vec::new(),
+            binding_witnesses: BTreeMap::new(),
+            selected_attached_port: None,
+            lane_forms: crate::bindings::LaneForms::default(),
             logs: LogStreamState::default(),
             code_input: TextEdit::default(),
             rule_filter_input: TextEdit::default(),

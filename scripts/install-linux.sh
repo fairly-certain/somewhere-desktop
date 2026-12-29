@@ -19,11 +19,12 @@
 # staging.json names. This script holds the lock while it changes the layout, and names the
 # new version in staging.json before recording it, so a running desktop never prunes it.
 #
-# Usage: install-linux.sh [--binary PATH] [--version VERSION] [--no-desktop-integration] [--no-deps]
+# Usage: install-linux.sh [--profile fast-release|release|dev] [--binary PATH] [--version VERSION] [--no-desktop-integration] [--no-deps]
+#   --profile P     build profile: fast-release (default), release, or dev (ignored with --binary)
 #   --binary PATH   install this executable instead of building one with cargo
 #   --version V     the release version (default: Cargo.toml's)
 #   --no-deps       skip installing Linux build dependencies before building from source
-#   PROFILE=dev     build a debug binary (ignored with --binary)
+#   PROFILE=P       fallback env var for --profile (default: fast-release)
 
 set -euo pipefail
 umask 022
@@ -31,7 +32,7 @@ umask 022
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-fast-release}"
 ROOT="${HOME}/.local/share/somewhere-desktop"
 BIN_DIR="${HOME}/.local/bin"
 ICON_ROOT="${HOME}/.local/share/icons/hicolor"
@@ -124,6 +125,11 @@ ensure_linux_build_deps() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--profile needs a value"
+      PROFILE="$2"
+      shift 2
+      ;;
     --binary)
       [[ $# -ge 2 ]] || die "--binary needs a path"
       binary="$2"
@@ -143,7 +149,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h | --help)
-      sed -n '2,26p' "${BASH_SOURCE[0]}"
+      sed -n '2,27p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *) die "unknown argument: $1" ;;
@@ -162,19 +168,34 @@ if [[ -z "$binary" ]]; then
   if [[ "$install_deps" == 1 ]]; then
     ensure_linux_build_deps
   fi
-  CARGO_FLAGS=(--release)
-  TARGET_SUBDIR="release"
-  if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-    CARGO_FLAGS=()
-    TARGET_SUBDIR="debug"
+  case "$PROFILE" in
+    fast-release)
+      CARGO_PROFILE="fast-release"
+      TARGET_SUBDIR="fast-release"
+      ;;
+    release)
+      CARGO_PROFILE="release"
+      TARGET_SUBDIR="release"
+      ;;
+    dev | debug)
+      CARGO_PROFILE="dev"
+      TARGET_SUBDIR="debug"
+      ;;
+    *)
+      die "unsupported profile: $PROFILE (use fast-release, release, or dev)"
+      ;;
+  esac
+  CARGO_CONFIG_ARGS=()
+  if [[ -f "$DESKTOP_DIR/.cargo/config.toml" ]]; then
+    CARGO_CONFIG_ARGS=(--config "$DESKTOP_DIR/.cargo/config.toml")
   fi
   TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/target}"
   echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
-  if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-    cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+  if [[ "$CARGO_PROFILE" == "dev" ]]; then
+    cargo build "${CARGO_CONFIG_ARGS[@]}" --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live --profile "$CARGO_PROFILE"
   else
     env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-      cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+      cargo build "${CARGO_CONFIG_ARGS[@]}" --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live --profile "$CARGO_PROFILE"
   fi
   binary="$TARGET_DIR/$TARGET_SUBDIR/$EXE_NAME"
 fi

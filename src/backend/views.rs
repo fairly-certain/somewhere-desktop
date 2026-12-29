@@ -25,7 +25,7 @@ pub(crate) const MAX_VIEW_PAGES: usize = 32;
 ///
 /// An older `swd` that refuses a View (such as `updates`) is tolerated: probe reads skip a View
 /// that errors, and its subscription never touches daemon status (only `machines` does).
-pub(crate) const LIVE_VIEW_NAMES: [&str; 15] = [
+pub(crate) const LIVE_VIEW_NAMES: [&str; 16] = [
     "daemon",
     "contexts",
     "peers",
@@ -38,6 +38,7 @@ pub(crate) const LIVE_VIEW_NAMES: [&str; 15] = [
     "shares",
     "grants",
     "personas",
+    "bindings",
     "secrets_providers",
     "secrets_bindings",
     "updates",
@@ -65,11 +66,12 @@ pub(crate) const SHELL_LIVE_VIEW_NAMES: [&str; 8] = [
 /// Views deferred until the user opens a section that renders them, avoiding 7 idle SSE threads
 /// at boot.
 #[cfg(test)]
-pub(crate) const DEFERRED_VIEW_NAMES: [&str; 7] = [
+pub(crate) const DEFERRED_VIEW_NAMES: [&str; 8] = [
     "daemon",
     "shares",
     "grants",
     "personas",
+    "bindings",
     "secrets_providers",
     "secrets_bindings",
     "updates",
@@ -78,10 +80,11 @@ pub(crate) const DEFERRED_VIEW_NAMES: [&str; 7] = [
 /// Deferred Views read once at connect/reconnect (and refreshed periodically while unsubscribed)
 /// so sidebar badges (Sharing, Secrets, Updates) and daemon metadata stay accurate before their
 /// SSE streams are opened lazily.
-pub(crate) const STARTUP_SNAPSHOT_VIEW_NAMES: [&str; 6] = [
+pub(crate) const STARTUP_SNAPSHOT_VIEW_NAMES: [&str; 7] = [
     "daemon",
     "shares",
     "grants",
+    "bindings",
     "secrets_providers",
     "secrets_bindings",
     "updates",
@@ -90,9 +93,8 @@ pub(crate) const STARTUP_SNAPSHOT_VIEW_NAMES: [&str; 6] = [
 /// Returns the deferred Views to subscribe lazily when `section` is opened.
 pub(crate) const fn section_live_views(section: crate::nav::Section) -> &'static [&'static str] {
     match section {
-        crate::nav::Section::Machines | crate::nav::Section::Sharing => {
-            &["shares", "grants", "personas"]
-        }
+        crate::nav::Section::Machines => &["shares", "grants", "personas", "bindings"],
+        crate::nav::Section::Sharing => &["shares", "grants", "personas"],
         crate::nav::Section::Vpn | crate::nav::Section::Routing | crate::nav::Section::Secrets => {
             &["secrets_providers", "secrets_bindings"]
         }

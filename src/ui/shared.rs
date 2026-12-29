@@ -305,6 +305,18 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                     ambiguous,
                 )
             }
+            ConfirmAction::RemoveFolder(key) => {
+                let found = state.find_machine_by_key(key);
+                let name = found.map_or(key.as_str(), |row| row.name.as_str());
+                (
+                    format!("Remove folder {name}?"),
+                    "Files stay on disk. Processes Somewhere started here will stop.".to_owned(),
+                    "Remove folder",
+                    ButtonVariant::Danger,
+                    Some(&icons::TRASH),
+                    false,
+                )
+            }
             ConfirmAction::DeleteVpnProfile(id) => (
                 format!("Delete VPN profile {id}?"),
                 "This removes the saved profile, imported config file, and stored credentials from this host.".to_owned(),
@@ -402,6 +414,11 @@ pub(crate) fn mount_confirm_dialog(state: &AppState, p: Paint, layer: &mut Vec<E
                         Some(track_key),
                         None,
                     );
+                }
+                ConfirmAction::RemoveFolder(key) => {
+                    if let Some(m) = s.find_machine_by_key(key).cloned() {
+                        s.submit_remove_folder(&m.machine, &m.provider_instance);
+                    }
                 }
                 ConfirmAction::DeleteVpnProfile(id) => {
                     s.submit_vpn_profile_delete(id);

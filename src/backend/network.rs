@@ -25,14 +25,32 @@ pub(super) struct Observer {
     worker: IdleWorker<Option<Arc<Core>>, Arc<Core>>,
 }
 
+fn decode_local_tailscale_peer(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let state = val.get("backend_state")?.as_str()?;
+    if !state.eq_ignore_ascii_case("Running") {
+        return None;
+    }
+    let dns_name = val.get("dns_name")?.as_str()?.trim().trim_end_matches('.');
+    let first_label = dns_name.split('.').next()?;
+    let sanitized = crate::ingress::sanitize_dns_label(first_label);
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
 impl Observer {
     pub(super) fn start(app: AppHandle<AppState>) -> Self {
         Self::start_inner(IDLE_EXIT, move |core| {
-            let setup = core
-                .host_tailscale_status_json()
-                .ok()
-                .and_then(|raw| Snapshot::decode(&raw));
-            app.update_if(move |s, _| s.network_setup.observe_changed(setup));
+            let raw = core.host_tailscale_status_json().ok();
+            let setup = raw.as_deref().and_then(Snapshot::decode);
+            let local_peer = raw.as_deref().and_then(decode_local_tailscale_peer);
+            app.update_if(move |s, _| {
+                let mut changed = s.network_setup.observe_changed(setup);
+                if s.local_tailscale_peer != local_peer {
+                    s.local_tailscale_peer = local_peer;
+                    changed = true;
+                }
+                changed
+            });
         })
     }
 
@@ -198,5 +216,28 @@ mod tests {
         assert!(observer.wait_until_idle(Duration::from_secs(2)));
         assert_eq!(observer.spawn_count(), 2);
         assert_eq!(calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn decode_local_tailscale_peer_requires_running_and_ignores_auth_url() {
+        let running = r#"{
+            "backend_state": "Running",
+            "dns_name": "ActuallyMaybe-Linux.taile1200.ts.net.",
+            "auth_url": "https://login.tailscale.com/a/secret"
+        }"#;
+        assert_eq!(
+            decode_local_tailscale_peer(running).as_deref(),
+            Some("actuallymaybe-linux")
+        );
+
+        let needs_login = r#"{
+            "backend_state": "NeedsLogin",
+            "dns_name": "actuallymaybe-linux.taile1200.ts.net."
+        }"#;
+        assert_eq!(decode_local_tailscale_peer(needs_login), None);
+        assert_eq!(
+            decode_local_tailscale_peer(r#"{"backend_state":"Running","dns_name":""}"#),
+            None
+        );
     }
 }

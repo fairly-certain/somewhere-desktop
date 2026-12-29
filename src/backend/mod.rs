@@ -5,6 +5,7 @@
 
 mod custody;
 pub(crate) mod decode;
+pub(crate) mod decode_bindings;
 pub(crate) mod decode_ingress;
 mod decode_op;
 mod devices;
@@ -40,7 +41,7 @@ pub(crate) use custody::SeatCommand;
 use operations::merge_vpn_gateway_state;
 use operations::merge_vpn_gateway_state_changed;
 pub(crate) use operations::{
-    apply_ingress_operation_update, apply_secrets_operation_update,
+    OperationInvalidations, apply_ingress_operation_update, apply_secrets_operation_update,
     apply_vpn_gateway_operation_update, apply_vpn_log_update, apply_vpn_operation_updates,
     collect_operation_invalidated_views, settle_vpn_operation, update_operation_record,
     update_operation_record_cached,
@@ -452,6 +453,7 @@ enum DecodedViewPayload {
     Shares(Vec<crate::ingress::IngressShareRow>),
     Grants(Vec<crate::ingress::IngressGrantRow>),
     Personas(Vec<crate::ingress::IngressPersonaBinding>),
+    Bindings(Vec<crate::bindings::ServiceBindingRow>),
     Updates(Box<Result<crate::updates::DecodedUpdatesPage, String>>),
     Peers {
         labels: std::collections::BTreeMap<String, String>,
@@ -506,6 +508,9 @@ fn decode_merged_view(
         "grants" => DecodedViewPayload::Grants(decode_ingress::decode_grants_from_value(root)),
         "personas" => {
             DecodedViewPayload::Personas(decode_ingress::decode_personas_from_value(root))
+        }
+        "bindings" => {
+            DecodedViewPayload::Bindings(decode_bindings::decode_bindings_from_value(root))
         }
         "updates" => {
             let page = merged.to_view_page();
@@ -703,6 +708,9 @@ fn apply_decoded_view_guarded(
                     s.ingress_personas = personas;
                     changed = true;
                 }
+            }
+            DecodedViewPayload::Bindings(bindings) => {
+                changed |= s.apply_bindings(bindings);
             }
             DecodedViewPayload::Updates(decoded) => {
                 changed |= updates::apply_decoded_page(s, *decoded);

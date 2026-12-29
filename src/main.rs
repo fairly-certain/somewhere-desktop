@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod bindings;
 mod emulator_stream;
 mod emulator_viewer;
 mod errors;
@@ -23,6 +24,7 @@ mod format;
 mod host_approvals;
 mod host_config;
 mod ingress;
+mod ingress_actions;
 mod io_routing;
 mod link_hud;
 mod model;

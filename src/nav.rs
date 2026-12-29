@@ -241,6 +241,8 @@ impl MachineDetailTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfirmAction {
     DeleteMachine(String),
+    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
+    RemoveFolder(String),
     DeleteVpnProfile(String),
     DeleteSecretProvider(String),
     UnbindSecret(String),

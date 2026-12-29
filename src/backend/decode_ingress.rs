@@ -54,6 +54,9 @@ pub(crate) struct IngressOperationUpdate {
     pub(crate) runtime_info: Option<IngressRuntimeInfo>,
     pub(crate) persona_catalog: Option<Vec<IngressPersonaSpec>>,
     pub(crate) shared_url: Option<String>,
+    pub(crate) witness_result: Option<crate::bindings::ServiceWitnessView>,
+    pub(crate) bindings_changed: bool,
+    pub(crate) machines_changed: bool,
 }
 
 /// Decodes the `endpoints` View into sorted `IngressEndpointRow` items.
@@ -93,11 +96,21 @@ pub(crate) fn decode_endpoints_from_value(root: &Value) -> Vec<IngressEndpointRo
             .or_else(|| str_at(row, &["key"]))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{authority}/{machine}/{service}"));
+        let provider_instance = str_at(cur, &["provider_instance"]).unwrap_or("").to_owned();
+        let observed = bool_at(cur, &["observed"]).unwrap_or(false)
+            || provider_instance.eq_ignore_ascii_case("_observed");
+        let incarnation = str_at(cur, &["incarnation"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mux_port = u64_at(cur, &["mux_port"])
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0);
         out.push(IngressEndpointRow {
             key,
             source: str_at(row, &["source"]).unwrap_or("local").to_owned(),
             authority,
-            provider_instance: str_at(cur, &["provider_instance"]).unwrap_or("").to_owned(),
+            provider_instance,
             machine,
             machine_generation: str_at(cur, &["machine_generation"])
                 .filter(|s| !s.is_empty())
@@ -116,6 +129,9 @@ pub(crate) fn decode_endpoints_from_value(root: &Value) -> Vec<IngressEndpointRo
             exposure: str_at(cur, &["exposure"])
                 .unwrap_or("local-only")
                 .to_owned(),
+            observed,
+            incarnation,
+            mux_port,
         });
     }
     out.sort_by(|a, b| {
@@ -524,6 +540,25 @@ pub(crate) fn decode_ingress_operation(op: &OperationRecord) -> IngressOperation
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
         }
+        Some(sw_names::INGRESS_WITNESS_V1) => {
+            update.witness_result = super::decode_bindings::decode_witness_result(res);
+        }
+        Some(
+            sw_names::INGRESS_BIND_V1
+            | sw_names::INGRESS_REBIND_V1
+            | sw_names::INGRESS_UNBIND_V1
+            | sw_names::INGRESS_BINDINGS_OBSERVE_V1,
+        ) => {
+            update.bindings_changed = true;
+        }
+        Some(
+            sw_names::MACHINE_ENROLL_V1
+            | sw_names::MACHINE_DETACH_V1
+            | sw_names::INGRESS_ATTACH_V1
+            | sw_names::INGRESS_DETACH_V1,
+        ) => {
+            update.machines_changed = true;
+        }
         _ => {}
     }
     update
@@ -720,5 +755,33 @@ mod tests {
             names.get("dmn_mac").map(String::as_str),
             Some("michels-macbook-pro")
         );
+    }
+
+    #[test]
+    fn decodes_observed_incarnation_and_mux_port_on_endpoints() {
+        let ep_page = page(
+            "endpoints",
+            serde_json::json!({
+                "rows": [{
+                    "key": "dmn_1/fe-9758/web",
+                    "source": "ingress",
+                    "owner": "dmn_1",
+                    "current": {
+                        "authority": "dmn_1",
+                        "provider_instance": "_observed",
+                        "machine": "fe-9758",
+                        "service": "web",
+                        "port": 5173,
+                        "mux_port": 7480,
+                        "incarnation": " boot:pid:12:34 "
+                    }
+                }]
+            }),
+        );
+        let endpoints = decode_endpoints(&ep_page);
+        assert_eq!(endpoints.len(), 1);
+        assert!(endpoints[0].observed);
+        assert_eq!(endpoints[0].incarnation.as_deref(), Some("boot:pid:12:34"));
+        assert_eq!(endpoints[0].mux_port, Some(7480));
     }
 }

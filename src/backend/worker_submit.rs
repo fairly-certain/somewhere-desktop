@@ -7,10 +7,10 @@ use sw_client_core::{Core, Outcome, Subscription};
 
 use crate::backend::listeners::OpListener;
 use crate::backend::{
-    BackendCommand, apply_ingress_operation_update, apply_secrets_operation_update,
-    apply_view_page_cached, apply_vpn_gateway_operation_update, apply_vpn_log_update,
-    apply_vpn_operation_updates, collect_operation_invalidated_views, decode, decode_ingress,
-    probe_and_refresh_cached, push_notice, settle_vpn_operation, views,
+    BackendCommand, OperationInvalidations, apply_ingress_operation_update,
+    apply_secrets_operation_update, apply_view_page_cached, apply_vpn_gateway_operation_update,
+    apply_vpn_log_update, apply_vpn_operation_updates, collect_operation_invalidated_views, decode,
+    decode_ingress, probe_and_refresh_cached, push_notice, settle_vpn_operation, views,
 };
 use crate::model::{MAX_OPERATIONS, OperationItem, ProxyStatusView, ResolvedPreview};
 use crate::state::AppState;
@@ -102,17 +102,19 @@ pub(super) fn handle_submit_intent(
                     let vpn_log_update = crate::vpn_profiles::decode_vpn_log_operation(&op);
                     let settled = op.terminal.then(|| (op.state.clone(), error.clone()));
                     let secrets_update = crate::secrets::decode_secrets_operation(&op);
-                    let invalidated = collect_operation_invalidated_views(
-                        vpn_profiles_update.is_some(),
-                        vpn_gateway_update.gateway_split_dns.is_some(),
-                        vpn_gateway_update.packs.is_some(),
-                        secrets_update.providers.is_some(),
-                        secrets_update.bindings.is_some(),
-                        ingress_update.runtime_info.is_some()
+                    let invalidated = collect_operation_invalidated_views(OperationInvalidations {
+                        vpn_profiles: vpn_profiles_update.is_some(),
+                        vpn_gateway: vpn_gateway_update.gateway_split_dns.is_some(),
+                        vpn_packs: vpn_gateway_update.packs.is_some(),
+                        secrets_providers: secrets_update.providers.is_some(),
+                        secrets_bindings: secrets_update.bindings.is_some(),
+                        ingress_update: ingress_update.runtime_info.is_some()
                             || ingress_update.persona_catalog.is_some()
                             || ingress_update.shared_url.is_some(),
-                        false,
-                    );
+                        bindings_update: ingress_update.bindings_changed,
+                        machines_update: ingress_update.machines_changed,
+                        privileged_update: false,
+                    });
                     view_cache.invalidate_views(&invalidated);
                     let launch_now = open_when_ready
                         .then(|| forward_listen.clone())

@@ -182,6 +182,8 @@ pub(crate) struct MachineInfo {
     pub(crate) endpoints: Vec<MachineEndpointInfo>,
     pub(crate) emulators: Vec<MachineEmulatorInfo>,
     pub(crate) preview_capable: bool,
+    pub(crate) folder_root: Option<String>,
+    pub(crate) folder_mode: Option<String>,
 }
 
 fn url_authority(raw: &str) -> &str {
@@ -232,6 +234,46 @@ impl MachineInfo {
     #[must_use]
     pub(crate) fn is_running(&self) -> bool {
         self.observed.eq_ignore_ascii_case("running")
+    }
+
+    #[must_use]
+    pub(crate) fn is_folder(&self) -> bool {
+        self.provider.eq_ignore_ascii_case("hostdir")
+            || self.provider_instance.eq_ignore_ascii_case("hostdir")
+            || self
+                .provider_instance
+                .to_ascii_lowercase()
+                .starts_with("hostdir-")
+            || self
+                .folder_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("enrolled"))
+            || self.folder_root.is_some()
+    }
+
+    /// Returns the enrolled folder root, abbreviating the current `$HOME` prefix to `~`.
+    #[allow(dead_code, reason = "consumed by Wave 2B Machines UI")]
+    #[must_use]
+    pub(crate) fn display_folder_root(&self) -> Option<String> {
+        let root = self.folder_root.as_deref()?.trim();
+        if root.is_empty() {
+            return None;
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            .and_then(|v| v.into_string().ok())
+            .map(|h| h.trim_end_matches('/').to_owned())
+            .filter(|h| !h.is_empty())
+        {
+            if root == home {
+                return Some("~".into());
+            }
+            if let Some(rest) = root.strip_prefix(&home)
+                && rest.starts_with('/')
+            {
+                return Some(format!("~{rest}"));
+            }
+        }
+        Some(root.to_owned())
     }
 
     #[must_use]

@@ -46,6 +46,8 @@ impl AppState {
                 endpoints: Vec::new(),
                 emulators: Vec::new(),
                 preview_capable: false,
+                folder_root: None,
+                folder_mode: None,
             },
             MachineInfo {
                 key: "res_firecracker_linux-01".into(),
@@ -71,6 +73,8 @@ impl AppState {
                 endpoints: Vec::new(),
                 emulators: Vec::new(),
                 preview_capable: false,
+                folder_root: None,
+                folder_mode: None,
             },
             MachineInfo {
                 key: "res_boat_sandbox-04".into(),
@@ -101,6 +105,8 @@ impl AppState {
                 }],
                 emulators: Vec::new(),
                 preview_capable: true,
+                folder_root: None,
+                folder_mode: None,
             },
         ];
 
@@ -320,6 +326,7 @@ impl AppState {
                     state: "running".into(),
                     pinned_localhost: true,
                     exposure: "local-only".into(),
+                    ..IngressEndpointRow::default()
                 },
                 IngressEndpointRow {
                     key: "dmn_01mac/int-9313/mis".into(),
@@ -336,6 +343,7 @@ impl AppState {
                     state: "running".into(),
                     pinned_localhost: false,
                     exposure: "local-only".into(),
+                    ..IngressEndpointRow::default()
                 },
                 IngressEndpointRow {
                     key: "dmn_02linux/linux-builder-01/frontend".into(),
@@ -352,6 +360,7 @@ impl AppState {
                     state: "running".into(),
                     pinned_localhost: false,
                     exposure: "tailnet".into(),
+                    ..IngressEndpointRow::default()
                 },
             ],
             ingress_shares: vec![IngressShareRow {

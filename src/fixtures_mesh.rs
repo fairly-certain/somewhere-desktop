@@ -124,6 +124,8 @@ impl AppState {
                 endpoints: Vec::new(),
                 emulators: Vec::new(),
                 preview_capable: false,
+                folder_root: None,
+                folder_mode: None,
             },
             MachineInfo {
                 key: "res_apple_ios-runner".into(),
@@ -154,6 +156,8 @@ impl AppState {
                 }],
                 emulators: Vec::new(),
                 preview_capable: false,
+                folder_root: None,
+                folder_mode: None,
             },
             MachineInfo {
                 key: "res_boat_web-us".into(),
@@ -184,6 +188,8 @@ impl AppState {
                 }],
                 emulators: Vec::new(),
                 preview_capable: true,
+                folder_root: None,
+                folder_mode: None,
             },
             MachineInfo {
                 key: "res_daytona_eu-sandbox".into(),
@@ -214,6 +220,8 @@ impl AppState {
                 }],
                 emulators: Vec::new(),
                 preview_capable: true,
+                folder_root: None,
+                folder_mode: None,
             },
         ];
         s.ingress_endpoints = vec![
@@ -232,6 +240,9 @@ impl AppState {
                 state: "running".into(),
                 pinned_localhost: false,
                 exposure: "local-only".into(),
+                observed: false,
+                incarnation: None,
+                mux_port: None,
             },
             IngressEndpointRow {
                 key: "dmn_02mac/ios-runner/app".into(),
@@ -248,6 +259,9 @@ impl AppState {
                 state: "running".into(),
                 pinned_localhost: false,
                 exposure: "tailnet".into(),
+                observed: false,
+                incarnation: None,
+                mux_port: None,
             },
         ];
         s.ingress_shares.clear();

@@ -2,7 +2,7 @@
 # Build, bundle, ad-hoc sign, and install Somewhere.app on macOS.
 #
 # Usage:
-#   scripts/install-macos.sh [--profile release|dev] [--dir /Applications] [--open]
+#   scripts/install-macos.sh [--profile fast-release|release|dev] [--dir /Applications] [--open]
 #
 # Re-run at any time after pulling or editing code to update /Applications/Somewhere.app
 # in place (if Somewhere is currently running, it is quit cleanly and relaunched when --open
@@ -18,8 +18,9 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-fast-release}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/target}"
 APP_NAME="Somewhere.app"
 BUNDLE_ID="dev.fairlycertain.somewhere"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -46,7 +47,11 @@ fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile)
-      PROFILE="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for --profile" >&2
+        exit 2
+      fi
+      PROFILE="$2"
       shift 2
       ;;
     --dir)
@@ -69,29 +74,38 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
+  fast-release)
+    CARGO_PROFILE="fast-release"
+    TARGET_SUBDIR="fast-release"
+    ;;
   release)
-    CARGO_FLAGS=(--release)
+    CARGO_PROFILE="release"
     TARGET_SUBDIR="release"
     ;;
   dev|debug)
-    CARGO_FLAGS=()
+    CARGO_PROFILE="dev"
     TARGET_SUBDIR="debug"
     ;;
   *)
-    echo "Unsupported profile: $PROFILE (use release or dev)" >&2
+    echo "Unsupported profile: $PROFILE (use fast-release, release, or dev)" >&2
     exit 2
     ;;
 esac
 
-echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
-if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
-else
-  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live "${CARGO_FLAGS[@]}"
+CARGO_CONFIG_ARGS=()
+if [[ -f "$DESKTOP_DIR/.cargo/config.toml" ]]; then
+  CARGO_CONFIG_ARGS=(--config "$DESKTOP_DIR/.cargo/config.toml")
 fi
 
-BIN_PATH="$DESKTOP_DIR/target/$TARGET_SUBDIR/somewhere-desktop"
+echo "Building somewhere-desktop ($PROFILE, plugged-in-live)..."
+if [[ "$CARGO_PROFILE" == "dev" ]]; then
+  cargo build "${CARGO_CONFIG_ARGS[@]}" --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live --profile "$CARGO_PROFILE"
+else
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build "${CARGO_CONFIG_ARGS[@]}" --manifest-path "$DESKTOP_DIR/Cargo.toml" --features plugged-in-live --profile "$CARGO_PROFILE"
+fi
+
+BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/somewhere-desktop"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Expected binary at $BIN_PATH" >&2
   exit 1
