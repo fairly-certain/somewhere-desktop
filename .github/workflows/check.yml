@@ -159,6 +159,7 @@ jobs:
             EXTRA_ARGS=(--features plugged-in-live)
           fi
           if [[ "$MBX_CACHE_HIT" != "true" && -n "${SCCACHE_WEBDAV_TOKEN:-}" ]] && command -v sccache >/dev/null 2>&1; then
+            export CARGO_TARGET_DIR="${RUNNER_TEMP}/sccache-target"
             export RUSTC_WRAPPER=sccache
             export CARGO_INCREMENTAL=0
             cargo clippy --locked --offline --all-targets "${EXTRA_ARGS[@]}" -- -D warnings
