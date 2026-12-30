@@ -1,8 +1,9 @@
-# Workspace clippy configuration (rust-workspace.md, "Lints"). A test may unwrap: a panic
+# Workspace clippy configuration (rust-workspace.md, "Lints"). A test may unwrap or expect: a panic
 # there is the failure report. Library code may not.
 #
 # This is the only clippy.toml: a member's own file would replace this one, not merge with it.
 allow-unwrap-in-tests = true
+allow-expect-in-tests = true
 
 # The bans of the development loop plan, phase 2 ("Defect classes a static check can catch").
 # Four classes: time, files, process and spawn. A site outside its home carries

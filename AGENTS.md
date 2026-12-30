@@ -16,6 +16,7 @@
   - `no-bare-thread-spawn-backend`: use `IdleWorker<Q, W>` (`src/backend/idle_worker.rs`) for backend workers (lazy spawn, idle exit, non-blocking `Drop`), and reserve bare thread spawns for documented long-lived homes.
   - `no-cursor-parse-u64`: parse daemon cursors with `LiveCursor` (`authority:epoch:seq`), never `.parse::<u64>()`.
   - `no-unconditional-ui-update`: default to `.update_if(|s, tx| ...)` and guard async view reads with `snapshot_gen` / `ApplyGuard` fencing so stale or unchanged snapshots never rebuild the UI.
+- Root `clippy.toml` enforces the 4-class boundary bans (`time`, `files`/`sqlite`, `process`, `spawn`, with `allow-unwrap/expect-in-tests = true`); `bash lint/planted/check.sh` proves every entry fires.
 - Run `RUSTUP_TOOLCHAIN=ohm make check` for local dev loops (see `../AGENTS.md` and `Makefile` for Ohm build-dir and stock-cargo release/CI rules; `make check` runs `pins`, `tokens`, `path-deps`, `codesign`, `mobile`, `ast-grep`, `fmt`, `clippy`, `clippy-live`, and `test`).
 - Run `make hooks` to install `.githooks` (`core.hooksPath=.githooks`; refuses to overwrite a different path unless `FORCE=1`) for fast pre-commit checks on the staged index snapshot (pins, tokens, path deps, codesign, `rustfmt --edition 2024 --check`, and `ast-grep scan --error=unused-suppression` on staged `.rs` files).
 

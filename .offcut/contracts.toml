@@ -78,3 +78,14 @@ fact = "Prefix plain-Cargo commands with env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u
 fix = "Match DIST_CARGO_ENV in Makefile for stock Cargo and isolate CARGO_TARGET_DIR across parallel agents."
 path_globs = ["Makefile", "Cargo.toml", "src/**"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml enforces 4-class boundary bans (time, files/sqlite, process, spawn) with allow-unwrap/expect-in-tests = true; bash lint/planted/check.sh proves every entry fires."
+fix = "Keep I/O in canonical owners (IdleWorker, daemon client/IPC, screen viewer) and annotate approved sites with #[expect(clippy::disallowed_methods, reason = \"home(<class>): ...\")]."
+error_regex = "clippy::disallowed[_-]methods"
+path_globs = ["clippy.toml", "lint/planted/**", "src/**"]
+trust = "human-authored"
