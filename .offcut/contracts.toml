@@ -1,0 +1,80 @@
+# Verified operational invariants for `somewhere-desktop`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "somewhere-desktop"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Keep all fairly-certain/plugged-in git pins at one exact 40-char SHA matching plugged-in-desktop-surface so Cargo.lock never splits into duplicate plugged-in-media or plugged-in-wgpu copies."
+fix = "Update pins together and run make pins tokens path-deps codesign fmt after manifest or lockfile edits."
+path_globs = ["Cargo.toml", "Cargo.lock", "scripts/check-*pins*.py", "Makefile"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Backend workers must use IdleWorker<Q, W> (src/backend/idle_worker.rs) for lazy spawn, idle exit, and non-blocking Drop; ast-grep no-bare-thread-spawn-backend rejects bare thread spawns."
+fix = "Use IdleWorker<Q, W> or annotate genuine long-lived homes with // ast-grep-ignore: no-bare-thread-spawn-backend -- home(<why>)."
+error_needle = "no-bare-thread-spawn-backend"
+path_globs = ["src/backend/**", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Daemon view cursors use scoped authority:epoch:seq format; parsing them with .parse::<u64>() silently drops live cursors and fails ast-grep no-cursor-parse-u64."
+fix = "Parse daemon cursors with LiveCursor (parse_live_cursor in src/backend/views.rs)."
+error_needle = "no-cursor-parse-u64"
+path_globs = ["src/**", "tests/**", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Default to .update_if(|s, tx| ...) and fence async view reads with snapshot_gen/ApplyGuard so stale or unchanged snapshots never rebuild the UI; ast-grep no-unconditional-ui-update enforces this."
+fix = "Return true from .update_if(...) only on visible change, or suppress genuine one-shot transitions with rationale."
+error_needle = "no-unconditional-ui-update"
+path_globs = ["src/backend/**", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Never strip or clamp max_fps below the negotiated receiver ceiling on live screen-share paths."
+fix = "Forward the negotiated receiver max_fps ceiling intact across screen-viewer and offer paths."
+path_globs = ["src/screen_viewer/**", "src/screen_viewer*.rs"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Never overwrite ~/.local/bin/somewhere-desktop directly with install or mv; it is a managed symlink into ~/.local/share/somewhere-desktop/current/somewhere-desktop."
+fix = "Use make install / ./scripts/install-linux.sh --no-deps on Linux, and ./scripts/install-macos.sh plus codesign --verify --deep --strict on macOS."
+path_globs = ["scripts/install-linux.sh", "scripts/install-macos.sh", "Makefile"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Prefix plain-Cargo commands with env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR (or use RUSTUP_TOOLCHAIN=ohm make check); give parallel agents distinct CARGO_TARGET_DIR paths."
+fix = "Match DIST_CARGO_ENV in Makefile for stock Cargo and isolate CARGO_TARGET_DIR across parallel agents."
+path_globs = ["Makefile", "Cargo.toml", "src/**"]
+trust = "human-authored"
