@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_protocol::{
-    ActiveScreenSession, ActiveSeatSession, Edge, PermissionKind, PermissionReport,
+    ActiveScreenSession, ActiveSeatSession, Edge, NetworkPath, PermissionKind, PermissionReport,
     PermissionStatus, SeatSourceStatus,
 };
 use serde_json::Value;
@@ -96,6 +96,21 @@ impl PeerNetworkPath {
     #[must_use]
     pub(crate) fn is_degraded(&self) -> bool {
         matches!(self, Self::TailscaleDerp { .. } | Self::Unavailable)
+    }
+}
+
+impl From<&PeerNetworkPath> for NetworkPath {
+    fn from(path: &PeerNetworkPath) -> Self {
+        match path {
+            PeerNetworkPath::DirectLan => Self::DirectLan,
+            PeerNetworkPath::TailscaleDirect => Self::TailscaleDirect,
+            PeerNetworkPath::TailscalePeerRelay => Self::TailscalePeerRelay,
+            PeerNetworkPath::TailscaleDerp { region } => Self::TailscaleDerp {
+                region: region.clone(),
+            },
+            PeerNetworkPath::Idle => Self::Idle,
+            PeerNetworkPath::Unavailable => Self::Unavailable,
+        }
     }
 }
 

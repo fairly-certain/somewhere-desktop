@@ -26,6 +26,98 @@ use host_stats::stats_indicate_media_progress;
 #[cfg(test)]
 use plugged_in_session::SessionLinkStatus;
 
+/// Latest-wins slot with an edge-triggered scheduled flag for coalescing UI wakes.
+///
+/// `store` replaces the pending value and returns `true` only on the false→true scheduled
+/// edge so the producer schedules a single UI update. `take` extracts the latest value and
+/// clears the scheduled flag atomically under the slot lock, so a concurrent `store` either
+/// lands before `take` (and is returned by it) or observes the cleared flag and schedules a
+/// fresh wake. No update can be lost between `take` and `store`.
+pub(crate) struct CoalescedSlot<T> {
+    state: Mutex<CoalescedSlotState<T>>,
+}
+
+struct CoalescedSlotState<T> {
+    value: Option<T>,
+    scheduled: bool,
+}
+
+impl<T> CoalescedSlot<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(CoalescedSlotState {
+                value: None,
+                scheduled: false,
+            }),
+        }
+    }
+
+    /// Stores `value` as the latest pending item, returning `true` only when a UI wake must
+    /// be scheduled for it.
+    fn store(&self, value: T) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.value = Some(value);
+        if state.scheduled {
+            false
+        } else {
+            state.scheduled = true;
+            true
+        }
+    }
+
+    /// Takes the latest pending item and clears the scheduled flag atomically under the lock.
+    fn take(&self) -> Option<T> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.scheduled = false;
+        state.value.take()
+    }
+
+    /// Clones the latest pending value and clears the scheduled flag while retaining the value
+    /// for idempotent reconciliations.
+    fn load(&self) -> Option<T>
+    where
+        T: Clone,
+    {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.scheduled = false;
+        state.value.clone()
+    }
+
+    /// Clears the pending value, returning `true` only when a new UI wake must be scheduled.
+    fn clear(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.value.take().is_none() {
+            return false;
+        }
+        if state.scheduled {
+            false
+        } else {
+            state.scheduled = true;
+            true
+        }
+    }
+
+    #[cfg(test)]
+    fn is_scheduled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scheduled
+    }
+}
+
 pub(super) struct SomewhereScreenHost {
     /// Session flight recorder fed one 10 Hz waterfall snapshot per stats tick.
     pub(super) recorder: Arc<SessionFlightRecorder>,
@@ -43,9 +135,8 @@ pub(super) struct SomewhereScreenHost {
     /// Set synchronously before local `PinnedViewerHandle::shutdown` so intentional teardown never
     /// fires a trailing duplicate `DeviceScreenStop` from `on_peer_disconnected`.
     pub(super) intentional_shutdown: Arc<AtomicBool>,
-    /// Latest-wins cursor slot + coalescing flag so 120 Hz `PICR` updates never flood Rune UI.
-    pub(super) pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
-    pub(super) cursor_update_scheduled: Arc<AtomicBool>,
+    /// Latest-wins cursor slot with coalescing flag so 120 Hz `PICR` updates never flood Rune UI.
+    pub(super) pending_cursor: Arc<CoalescedSlot<CursorUpdate>>,
     pub(super) attempt: Arc<crate::screen_viewer::attempt::Attempt>,
     /// Latest control RTT (ms) as `f64::to_bits` (`f64::NAN` before first sample), coalesced into
     /// `on_stats` ticks instead of triggering unsynchronized UI rebuilds.
@@ -54,18 +145,15 @@ pub(super) struct SomewhereScreenHost {
     pub(super) last_present_us: AtomicU64,
     /// Latest desired `(seq, message)` decode-error banner, updated under `attempt.receiver()` and
     /// reconciled idempotently onto `ScreenViewerState` on the UI thread.
-    pub(super) desired_decode_error: Arc<Mutex<Option<(u64, String)>>>,
+    pub(super) desired_decode_error: Arc<CoalescedSlot<(u64, String)>>,
 }
 
 fn reconcile_decode_error_banner(
     state: &mut AppState,
     owner: &Arc<crate::screen_viewer::attempt::Attempt>,
-    desired: &Mutex<Option<(u64, String)>>,
+    desired: &CoalescedSlot<(u64, String)>,
 ) -> bool {
-    let latest = desired
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let latest = desired.load();
     let sv = &mut state.devices.screen_viewer;
     if !sv.owns(owner) {
         return false;
@@ -137,11 +225,7 @@ impl SomewhereScreenHost {
             return false;
         }
         receiver.decode_error_notice = None;
-        *self
-            .desired_decode_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        true
+        self.desired_decode_error.clear()
     }
 
     fn finish_presented_locked(
@@ -533,49 +617,37 @@ impl ScreenShareHost for SomewhereScreenHost {
                         epoch,
                         after_seq,
                     });
-                *self
-                    .desired_decode_error
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((seq, msg.clone()));
-                changed.then_some(msg)
+                if changed {
+                    let scheduled = self.desired_decode_error.store((seq, msg.clone()));
+                    (Some(msg), scheduled)
+                } else {
+                    (None, false)
+                }
             } else {
-                None
+                (None, false)
             }
         };
         self.media_log
             .log_drop_event(self.attempt.id, stage, detail);
-        if let Some(msg) = decode_notice_changed {
-            eprintln!("[somewhere-desktop] {msg}");
-            let owner = Arc::clone(&self.attempt);
-            let desired = Arc::clone(&self.desired_decode_error);
-            self.app
-                .update_if(move |s, _tx| reconcile_decode_error_banner(s, &owner, &desired));
+        match decode_notice_changed {
+            (Some(msg), true) => {
+                eprintln!("[somewhere-desktop] {msg}");
+                let owner = Arc::clone(&self.attempt);
+                let desired = Arc::clone(&self.desired_decode_error);
+                self.app
+                    .update_if(move |s, _tx| reconcile_decode_error_banner(s, &owner, &desired));
+            }
+            (Some(msg), false) => eprintln!("[somewhere-desktop] {msg}"),
+            (None, _) => {}
         }
     }
 
     fn on_cursor(&self, cursor: CursorUpdate) {
-        {
-            let mut slot = self
-                .pending_cursor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some(cursor);
-        }
-        if self
-            .cursor_update_scheduled
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if self.pending_cursor.store(cursor) {
             let pending = Arc::clone(&self.pending_cursor);
-            let scheduled = Arc::clone(&self.cursor_update_scheduled);
             let owner = Arc::clone(&self.attempt);
             self.app.update_if(move |s, tx| {
-                scheduled.store(false, Ordering::Release);
-                let latest = pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                let Some(c) = latest else {
+                let Some(c) = pending.take() else {
                     return false;
                 };
                 if !s.devices.screen_viewer.owns(&owner) {
@@ -633,6 +705,93 @@ mod tests {
     use plugged_in_transport::{PathKind, QuicPeer};
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
+
+    #[test]
+    fn coalesced_slot_coalesces_latest_value_and_rearms_on_take() {
+        let slot = CoalescedSlot::new();
+        assert!(slot.store(1), "first store schedules a UI wake");
+        assert!(
+            !slot.store(2),
+            "store while scheduled coalesces without a second wake"
+        );
+        assert!(!slot.store(3), "latest value replaces older pending values");
+        assert_eq!(slot.take(), Some(3), "take returns the latest value");
+        assert!(!slot.is_scheduled(), "take clears the scheduled flag");
+        assert_eq!(slot.take(), None, "empty take is a no-op");
+        assert!(slot.store(4), "store after take schedules a fresh wake");
+        assert_eq!(slot.take(), Some(4));
+    }
+
+    #[test]
+    fn coalesced_slot_does_not_lose_store_after_take_or_clear() {
+        let slot = CoalescedSlot::new();
+        assert!(slot.store("a"));
+        assert_eq!(slot.take(), Some("a"));
+        // The scheduled flag was cleared atomically under the slot lock with `take`, so a
+        // store landing immediately after take must rearm the wake rather than be lost.
+        assert!(!slot.is_scheduled());
+        assert!(slot.store("b"));
+        assert!(slot.is_scheduled());
+        assert_eq!(slot.take(), Some("b"));
+
+        assert!(slot.store("c"));
+        assert_eq!(slot.load(), Some("c"), "load retains the latest value");
+        assert!(!slot.is_scheduled(), "load clears the scheduled flag");
+        assert!(slot.store("d"), "store after load rearms the wake");
+        assert_eq!(slot.load(), Some("d"));
+
+        assert!(slot.clear(), "clearing a pending value schedules a wake");
+        assert_eq!(slot.load(), None);
+        assert!(!slot.clear(), "clearing an already-empty slot is a no-op");
+        assert!(!slot.is_scheduled());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn coalesced_slot_concurrent_take_and_store_never_drop_final_value() {
+        use std::sync::Barrier;
+
+        let slot = Arc::new(CoalescedSlot::new());
+        let barrier = Arc::new(Barrier::new(2));
+        let producer = {
+            let slot = Arc::clone(&slot);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for value in 0..20_000_u32 {
+                    let _ = slot.store(value);
+                }
+                slot.store(u32::MAX)
+            })
+        };
+        let consumer = {
+            let slot = Arc::clone(&slot);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut last = None;
+                for _ in 0..40_000 {
+                    if let Some(value) = slot.take() {
+                        last = Some(value);
+                        if value == u32::MAX {
+                            break;
+                        }
+                    }
+                }
+                last
+            })
+        };
+        let _ = producer.join().expect("producer thread");
+        let consumed_last = consumer.join().expect("consumer thread");
+        // After the producer has stored the marker, the marker must either still be pending
+        // or have been consumed by the consumer; no earlier value may survive it.
+        let remaining = slot.take();
+        assert!(
+            consumed_last == Some(u32::MAX) || remaining == Some(u32::MAX),
+            "final marker must be consumed or still pending (last={consumed_last:?}, remaining={remaining:?})"
+        );
+        assert!(remaining.is_none() || remaining == Some(u32::MAX));
+    }
 
     #[test]
     fn dual_channel_viewer_completes_magic_bind_and_drops_cleanly_from_sync_thread() {
@@ -854,12 +1013,11 @@ mod tests {
             bridge: Mutex::new(RuneVideoBridge::without_wgpu()),
             app: app.handle(),
             intentional_shutdown: Arc::new(AtomicBool::new(false)),
-            pending_cursor: Arc::new(Mutex::new(None)),
-            cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
+            pending_cursor: Arc::new(CoalescedSlot::new()),
             attempt,
             latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
             last_present_us: AtomicU64::new(0),
-            desired_decode_error: Arc::new(Mutex::new(None)),
+            desired_decode_error: Arc::new(CoalescedSlot::new()),
         }
     }
 

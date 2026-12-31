@@ -7,6 +7,7 @@ use sw_client_core::OperationRecord;
 #[cfg(test)]
 use sw_client_core::ViewPage;
 
+use crate::json_fields::{str_field, str_vec_field};
 use crate::state::AppState;
 use crate::vpn_gateway_setup::{
     CAP_SECRETS_STORE, CAP_VPN_GATEWAY_VERIFY, GatewayVerifyReportItem, VpnGatewaySetupState,
@@ -162,25 +163,6 @@ pub(crate) struct VpnGatewayOperationUpdate {
     pub(crate) verify_op_id: Option<String>,
     pub(crate) verify_report: Option<GatewayVerifyReportItem>,
     pub(crate) oauth_secret_stored: bool,
-}
-
-fn str_field(v: &Value, key: &str) -> Option<String> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn str_vec_field(v: &Value, key: &str) -> Vec<String> {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn decode_findings(arr: Option<&Vec<Value>>) -> Vec<SplitDnsFindingItem> {

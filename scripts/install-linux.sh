@@ -13,7 +13,7 @@
 #     previous -> versions/<older>              (kept for rollback)
 #   ~/.local/bin/somewhere-desktop -> ~/.local/share/somewhere-desktop/current/somewhere-desktop
 #
-# The desktop detects this layout as a `Direct` install (src/updater/install.rs) and updates
+# The desktop detects this layout as a `Direct` install (crates/sw-desktop-updater/src/install.rs) and updates
 # itself in place; startup cleanup only prunes directories listed in managed-versions.json,
 # skips everything while another process holds .updater.lock, and keeps the version that
 # staging.json names. This script holds the lock while it changes the layout, and names the

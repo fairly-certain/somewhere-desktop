@@ -64,21 +64,6 @@ pub(crate) const fn stress_preset_label(preset: StressPreset) -> &'static str {
     }
 }
 
-/// Map the canonical peer route onto the `plugged-in` `NetworkPath`.
-#[must_use]
-pub(crate) fn network_path_of(path: &PeerNetworkPath) -> NetworkPath {
-    match path {
-        PeerNetworkPath::DirectLan => NetworkPath::DirectLan,
-        PeerNetworkPath::TailscaleDirect => NetworkPath::TailscaleDirect,
-        PeerNetworkPath::TailscalePeerRelay => NetworkPath::TailscalePeerRelay,
-        PeerNetworkPath::TailscaleDerp { region } => NetworkPath::TailscaleDerp {
-            region: region.clone(),
-        },
-        PeerNetworkPath::Idle => NetworkPath::Idle,
-        PeerNetworkPath::Unavailable => NetworkPath::Unavailable,
-    }
-}
-
 /// Carrier tier plus whether media is relayed (DERP, peer relay or `iroh` relay).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LinkRoute {
@@ -152,7 +137,7 @@ impl LinkRoute {
     /// Map the canonical peer route. `Idle` / `Unavailable` carry no media.
     #[must_use]
     pub(crate) fn from_peer_path(path: &PeerNetworkPath) -> Option<Self> {
-        let path = network_path_of(path);
+        let path = NetworkPath::from(path);
         match CarrierTier::from_network_path(&path) {
             CarrierTier::Idle | CarrierTier::Unavailable => None,
             tier => Some(Self::from_carrier(tier, &path)),
@@ -304,32 +289,46 @@ impl WaterfallHud {
         if n == 0 {
             return WaterfallSummary::default();
         }
-        let mut rtts: Vec<f64> = self.samples.iter().filter_map(|s| s.rtt_ms).collect();
+        let mut rtts = [0.0_f64; WATERFALL_CAPACITY];
+        let mut rtt_count = 0;
+        let mut fps_sum = 0.0;
+        let mut bitrate_peak = 0.0_f64;
+        let mut cap_breaches = 0;
+        let mut idle_bins = 0;
+        for s in &self.samples {
+            fps_sum += s.fps;
+            bitrate_peak = bitrate_peak.max(s.bitrate_mbps);
+            if s.breaches_cap() {
+                cap_breaches += 1;
+            }
+            if s.bitrate_mbps <= f64::EPSILON {
+                idle_bins += 1;
+            }
+            if let Some(rtt) = s.rtt_ms
+                && rtt_count < WATERFALL_CAPACITY
+            {
+                rtts[rtt_count] = rtt;
+                rtt_count += 1;
+            }
+        }
+        let rtts = &mut rtts[..rtt_count];
         rtts.sort_by(f64::total_cmp);
         let pct = |q: f64| {
-            let n = rtts.len();
-            if n == 0 {
+            let len = rtts.len();
+            if len == 0 {
                 return None;
             }
-            let idx = ((n - 1) as f64 * q).round() as usize;
+            let idx = ((len - 1) as f64 * q).round() as usize;
             rtts.get(idx).copied()
         };
         WaterfallSummary {
             samples: n,
-            fps_mean: self.samples.iter().map(|s| s.fps).sum::<f64>() / n as f64,
-            bitrate_peak_mbps: self
-                .samples
-                .iter()
-                .map(|s| s.bitrate_mbps)
-                .fold(0.0, f64::max),
+            fps_mean: fps_sum / n as f64,
+            bitrate_peak_mbps: bitrate_peak,
             rtt_p50_ms: pct(0.50),
             rtt_p99_ms: pct(0.99),
-            cap_breaches: self.samples.iter().filter(|s| s.breaches_cap()).count(),
-            idle_bins: self
-                .samples
-                .iter()
-                .filter(|s| s.bitrate_mbps <= f64::EPSILON)
-                .count(),
+            cap_breaches,
+            idle_bins,
         }
     }
 }

@@ -4,7 +4,7 @@
 # Usage: scripts/sign-linux-artifact.sh <artifact> <ed25519-private-key.pem>
 #
 # Writes <artifact>.sig: a raw 64-byte Ed25519 signature over the domain-separated message
-# that src/updater/verify.rs (`signed_message`) checks:
+# that crates/sw-desktop-updater/src/verify.rs (`signed_message`) checks:
 #   "fairlycertain.somewhere-desktop.linux-artifact.v1\n<artifact sha256 hex>\n"
 # then verifies it with the key's public half before returning.
 

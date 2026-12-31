@@ -11,6 +11,8 @@ use sw_client_core::OperationRecord;
 #[cfg(test)]
 use sw_client_core::ViewPage;
 
+use crate::json_fields::{str_field, str_vec_field};
+
 /// Canonical capability names re-exported from `sw-names`.
 pub(crate) const CAP_SECRETS_PROVIDERS_OBSERVE: &str = sw_names::SECRETS_PROVIDERS_OBSERVE_V1;
 pub(crate) const CAP_SECRETS_PROVIDER_UPSERT: &str = sw_names::SECRETS_PROVIDER_UPSERT_V1;
@@ -185,25 +187,6 @@ pub(crate) struct SecretsOperationUpdate {
     pub(crate) bindings: Option<Vec<SecretBindingItem>>,
     pub(crate) discovered_items: Option<(String, Vec<SecretItemMetaRow>)>,
     pub(crate) test_result: Option<(String, SecretTestBadge)>,
-}
-
-fn str_field(v: &Value, key: &str) -> Option<String> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn str_vec_field(v: &Value, key: &str) -> Vec<String> {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 fn decode_provider_object(v: &Value) -> Option<SecretProviderItem> {

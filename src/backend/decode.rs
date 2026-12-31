@@ -3,7 +3,6 @@
 //! Decoders read contract fields defensively so forward-compatible fields added by newer
 //! daemon builds never break decoding and unknown interaction kinds stay safely read-only.
 
-use serde::Deserialize as _;
 use serde_json::Value;
 #[cfg(test)]
 use sw_client_core::ViewPage;
@@ -76,53 +75,92 @@ pub(crate) fn decode_daemon_from_value(
     })
 }
 
+fn opt_nonzero_u16(value: Option<&Value>) -> Option<Option<std::num::NonZeroU16>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => {
+            let raw = u16::try_from(v.as_u64()?).ok()?;
+            Some(Some(std::num::NonZeroU16::new(raw)?))
+        }
+    }
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn opt_str_field<'a>(value: &'a Value, key: &str) -> Option<Option<&'a str>> {
+    match value.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => Some(Some(v.as_str()?)),
+    }
+}
+
 fn decode_emulator(value: &Value) -> Option<MachineEmulatorInfo> {
-    let mut device = MachineEmulatorInfo::deserialize(value).ok()?;
+    // Read borrowed fields and validate before allocating so rejected entries allocate nothing.
+    let id = value.get("id")?.as_str()?;
+    let platform = value.get("platform")?.as_str()?;
+    let serial = value.get("serial")?.as_str()?;
+    let boot_id = match value.get("boot_id") {
+        None => "",
+        Some(v) => v.as_str()?,
+    };
+    let state = value.get("state")?.as_str()?;
     // Keep Simulators without a boot ID visible but unviewable. Android requires
     // the field even when booting, since its ADB fallback can run before boot.
-    if device.platform == "android"
-        && (value.get("boot_id").is_none()
-            || (device.state == "ready" && device.boot_id.is_empty()))
+    if platform == "android"
+        && (value.get("boot_id").is_none() || (state == "ready" && boot_id.is_empty()))
     {
         return None;
     }
+    let headless = value.get("headless")?.as_bool()?;
+    let controller = value.get("controller")?.as_str()?;
+    let adb_port = opt_nonzero_u16(value.get("adb_port"))?;
+    let stream_port = opt_nonzero_u16(value.get("stream_port"))?;
+    let app_package = opt_str_field(value, "app_package")?.and_then(non_empty_trimmed);
+    let apk_sha256 = opt_str_field(value, "apk_sha256")?.and_then(non_empty_trimmed);
+    let js_revision = opt_str_field(value, "js_revision")?.and_then(non_empty_trimmed);
+    let updated_at = opt_str_field(value, "updated_at")?.and_then(non_empty_trimmed);
     let valid_id = |s: &str| {
         s.len() <= 128
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
     };
-    for opt in [
-        &mut device.app_package,
-        &mut device.apk_sha256,
-        &mut device.js_revision,
-        &mut device.updated_at,
-    ] {
-        if opt.as_deref().is_some_and(str::is_empty) {
-            *opt = None;
-        }
-    }
-    let labels = [
-        &device.app_package,
-        &device.apk_sha256,
-        &device.js_revision,
-        &device.updated_at,
-    ];
-    (!device.id.is_empty()
-        && valid_id(&device.id)
-        && !device.serial.is_empty()
-        && valid_id(&device.serial)
-        && valid_id(&device.boot_id)
-        && labels
+    let labels = [app_package, apk_sha256, js_revision, updated_at];
+    if id.is_empty()
+        || !valid_id(id)
+        || serial.is_empty()
+        || !valid_id(serial)
+        || !valid_id(boot_id)
+        || !labels
             .into_iter()
             .flatten()
             .all(|s| s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
-        && matches!(device.platform.as_str(), "android" | "ios")
-        && matches!(device.controller.as_str(), "agent" | "human" | "idle")
-        && matches!(
-            device.state.as_str(),
+        || !matches!(platform, "android" | "ios")
+        || !matches!(controller, "agent" | "human" | "idle")
+        || !matches!(
+            state,
             "booting" | "adb_ready" | "ready" | "degraded" | "stopped"
-        ))
-    .then_some(device)
+        )
+    {
+        return None;
+    }
+    Some(MachineEmulatorInfo {
+        id: id.to_owned(),
+        platform: platform.to_owned(),
+        serial: serial.to_owned(),
+        boot_id: boot_id.to_owned(),
+        state: state.to_owned(),
+        headless,
+        controller: controller.to_owned(),
+        adb_port,
+        stream_port,
+        app_package: app_package.map(str::to_owned),
+        apk_sha256: apk_sha256.map(str::to_owned),
+        js_revision: js_revision.map(str::to_owned),
+        updated_at: updated_at.map(str::to_owned),
+    })
 }
 
 /// Decodes a `machines` View page into sorted `MachineInfo` rows.
@@ -149,19 +187,14 @@ pub(crate) fn decode_machines_from_value(root: &Value) -> Vec<MachineInfo> {
         };
         let machine = str_at(current, &["machine"])
             .or_else(|| str_at(row, &["key"]))
-            .unwrap_or_default()
-            .to_owned();
+            .unwrap_or_default();
         if machine.is_empty() {
             continue;
         }
         let fleet_name = str_at(current, &["fleet", "name"]);
-        let name = fleet_name.map(str::to_owned).unwrap_or_else(|| {
-            machine
-                .split('/')
-                .next_back()
-                .unwrap_or(&machine)
-                .to_owned()
-        });
+        let name = fleet_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| machine.split('/').next_back().unwrap_or(machine).to_owned());
         let provider = str_at(current, &["fleet", "provider"])
             .or_else(|| machine.split('/').next())
             .unwrap_or("unknown")
@@ -172,9 +205,9 @@ pub(crate) fn decode_machines_from_value(root: &Value) -> Vec<MachineInfo> {
             .to_owned();
 
         out.push(MachineInfo {
-            key: str_at(row, &["key"]).unwrap_or(&machine).to_owned(),
+            key: str_at(row, &["key"]).unwrap_or(machine).to_owned(),
             source: str_at(row, &["source"]).unwrap_or("local").to_owned(),
-            machine,
+            machine: machine.to_owned(),
             name,
             provider,
             provider_instance: str_at(current, &["provider_instance"])
@@ -325,7 +358,7 @@ pub(crate) fn decode_decisions_from_value(root: &Value) -> Vec<DecisionItem> {
     };
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let operation = str_at(row, &["operation"]).unwrap_or_default().to_owned();
+        let operation = str_at(row, &["operation"]).unwrap_or_default();
         if operation.is_empty() {
             continue;
         }
@@ -352,10 +385,10 @@ pub(crate) fn decode_decisions_from_value(root: &Value) -> Vec<DecisionItem> {
 
         let tree_root = str_at(row, &["tree_root"])
             .filter(|s| !s.is_empty())
-            .unwrap_or(&operation)
+            .unwrap_or(operation)
             .to_owned();
         out.push(DecisionItem {
-            operation,
+            operation: operation.to_owned(),
             tree_root,
             action: str_at(row, &["action"]).unwrap_or("unknown").to_owned(),
             subject: str_at(row, &["subject"]).unwrap_or("-").to_owned(),
@@ -561,8 +594,8 @@ pub(crate) fn decode_issues_from_value(root: &Value) -> Vec<IssueItem> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let cur = row.get("current").unwrap_or(row);
-        let id = str_at(cur, &["id"]).unwrap_or("").trim().to_owned();
-        let title = str_at(cur, &["title"]).unwrap_or("").trim().to_owned();
+        let id = str_at(cur, &["id"]).unwrap_or("").trim();
+        let title = str_at(cur, &["title"]).unwrap_or("").trim();
         if id.is_empty() && title.is_empty() {
             continue;
         }
@@ -605,14 +638,14 @@ pub(crate) fn decode_issues_from_value(root: &Value) -> Vec<IssueItem> {
             .map(str::to_owned);
         let stale = bool_at(cur, &["stale"]).unwrap_or(false);
         out.push(IssueItem {
-            id,
+            id: id.to_owned(),
             category,
             severity,
             host,
             instance,
             machine,
             context,
-            title,
+            title: title.to_owned(),
             detail,
             hint,
             remediation,
@@ -740,6 +773,57 @@ mod tests {
         assert_eq!(device.app_package, None);
         assert_eq!(device.apk_sha256, None);
         assert_eq!(device.js_revision, None);
+    }
+
+    #[test]
+    fn emulator_decode_preserves_optional_field_strictness_and_defaults() {
+        use serde_json::json;
+        let mut page = sample_page("machines", "kernel-view-machines.json");
+        let valid = json!({"id":"emu-1","platform":"ios","serial":"serial-1",
+            "state":"ready","headless":true,"controller":"idle",
+            "adb_port":null,"stream_port":null,"app_package":null,"apk_sha256":null,
+            "js_revision":null,"updated_at":null});
+        let mut with_boot = valid.clone();
+        with_boot["boot_id"] = json!("boot-1");
+        for bad in [
+            {
+                let mut v = valid.clone();
+                v["app_package"] = json!(42);
+                v
+            },
+            {
+                let mut v = valid.clone();
+                v["boot_id"] = json!(null);
+                v
+            },
+            {
+                let mut v = valid.clone();
+                v["adb_port"] = json!(0);
+                v
+            },
+            {
+                let mut v = valid.clone();
+                v["stream_port"] = json!("27183");
+                v
+            },
+            {
+                let mut v = valid.clone();
+                v["headless"] = json!("yes");
+                v
+            },
+        ] {
+            page.body = json!({"rows":[{"current":{"machine":"boat/a",
+                "emulators":[bad, with_boot]}}]})
+            .to_string();
+            let machines = decode_machines(&page);
+            assert_eq!(machines[0].emulators.len(), 1);
+            let device = &machines[0].emulators[0];
+            assert_eq!(device.id, "emu-1");
+            assert_eq!(device.boot_id, "boot-1");
+            assert_eq!(device.adb_port, None);
+            assert_eq!(device.stream_port, None);
+            assert_eq!(device.app_package, None);
+        }
     }
 
     fn sample_page(name: &str, file: &str) -> ViewPage {

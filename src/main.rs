@@ -27,6 +27,7 @@ mod host_config;
 mod ingress;
 mod ingress_actions;
 mod io_routing;
+mod json_fields;
 mod link_hud;
 mod model;
 mod nav;

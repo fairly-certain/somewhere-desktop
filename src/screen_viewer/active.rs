@@ -31,7 +31,7 @@ use super::sound;
 use super::{generation_surface, receiver, recovery, release_before_detach, retire_generation};
 use crate::screen_input::ScreenInputSink;
 use crate::screen_viewer_grant::parse_screen_start_response;
-use crate::screen_viewer_host::SomewhereScreenHost;
+use crate::screen_viewer_host::{CoalescedSlot, SomewhereScreenHost};
 use crate::state::AppState;
 
 /// Owned handle to a live dual-channel (`VO` + `VI`) mutually-pinned screen viewer on `DeviceWorker`.
@@ -219,12 +219,11 @@ impl ActivePinnedViewer {
             bridge: Mutex::new(bridge),
             app: app.clone(),
             intentional_shutdown: Arc::clone(&intentional_shutdown),
-            pending_cursor: Arc::new(Mutex::new(None)),
-            cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
+            pending_cursor: Arc::new(CoalescedSlot::new()),
             attempt: Arc::clone(&attempt),
             latest_rtt_bits: AtomicU64::new(f64::NAN.to_bits()),
             last_present_us: AtomicU64::new(0),
-            desired_decode_error: Arc::new(Mutex::new(None)),
+            desired_decode_error: Arc::new(CoalescedSlot::new()),
         });
 
         let presenter = Arc::downgrade(&host);

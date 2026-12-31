@@ -4,6 +4,7 @@
 use serde_json::Value;
 use sw_client_core::OperationRecord;
 
+use crate::json_fields::{str_field, str_vec_field};
 use crate::state::AppState;
 use crate::vpn_profiles::{VPN_DRIVERS, VPN_MFA_MODES, VpnProfileForm};
 
@@ -62,25 +63,6 @@ pub(crate) struct VpnDiscoverState {
     pub(crate) scanned_locations: Vec<String>,
 }
 
-fn str_field(v: &Value, key: &str) -> Option<String> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn str_vec(v: &Value, key: &str) -> Vec<String> {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn decode_item(v: &Value) -> Option<DiscoveredVpnItem> {
     Some(DiscoveredVpnItem {
         source: str_field(v, "source").unwrap_or_else(|| "openvpn".into()),
@@ -99,9 +81,9 @@ fn decode_item(v: &Value) -> Option<DiscoveredVpnItem> {
             .get("has_external_files")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        domains: str_vec(v, "domains"),
-        routes: str_vec(v, "routes"),
-        dns: str_vec(v, "dns"),
+        domains: str_vec_field(v, "domains"),
+        routes: str_vec_field(v, "routes"),
+        dns: str_vec_field(v, "dns"),
         already_imported: v
             .get("already_imported")
             .and_then(Value::as_bool)
@@ -121,7 +103,7 @@ pub(crate) fn decode_vpn_discover_operation(
     let result = val.get("result")?;
     let arr = result.get("discovered")?.as_array()?;
     let items: Vec<DiscoveredVpnItem> = arr.iter().filter_map(decode_item).collect();
-    let scanned = str_vec(result, "scanned_locations");
+    let scanned = str_vec_field(result, "scanned_locations");
     Some((items, scanned))
 }
 
