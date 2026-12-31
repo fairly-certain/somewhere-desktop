@@ -1,0 +1,27 @@
+id: no-forbidden-local-module
+valid:
+  - |
+    mod state;
+    mod backend;
+  - |
+    use plugged_in_desktop_surface::keymap::Keymap;
+    use plugged_in_desktop_surface::push_errors::PushError;
+    use plugged_in_desktop_surface::rune_trace::TraceSink;
+  - |
+    mod keymap_bridge;
+    mod push_errors_ext;
+  - |
+    fn describe() -> &'static str {
+        "keymap"
+    }
+invalid:
+  - |
+    mod keymap;
+  - |
+    pub mod push_errors;
+  - |
+    pub(crate) mod rune_trace;
+  - |
+    mod keymap {
+        pub fn lookup() {}
+    }

@@ -1,0 +1,47 @@
+id: no-uncoalesced-frame-slot
+valid:
+  - |
+    struct Pending<T> {
+        slot: CoalescedSlot<T>,
+    }
+  - |
+    struct Pending {
+        frame: Arc<Mutex<Vec<u8>>>,
+    }
+  - |
+    struct Pending {
+        frame: Mutex<Option<Frame>>,
+    }
+  - |
+    struct Pending {
+        frame: Arc<RwLock<Option<Frame>>>,
+    }
+  - |
+    struct Pending {
+        frame: Arc<Mutex<Vec<Option<Frame>>>>,
+    }
+invalid:
+  - |
+    struct Pending {
+        frame: Arc<Mutex<Option<Frame>>>,
+    }
+  - |
+    fn slot() -> Arc<Mutex<Option<Vec<u8>>>> {
+        Arc::new(Mutex::new(None))
+    }
+  - |
+    struct Pending {
+        nested: Arc<Mutex<Option<Arc<Mutex<Option<Frame>>>>>>,
+    }
+  - |
+    struct Pending {
+        frame: Arc<std::sync::Mutex<Option<Frame>>>,
+    }
+  - |
+    struct Pending {
+        frame: std::sync::Mutex<Option<Frame>>,
+    }
+  - |
+    struct Pending {
+        frame: parking_lot::Mutex<Option<Frame>>,
+    }

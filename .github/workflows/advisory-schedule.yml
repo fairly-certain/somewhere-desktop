@@ -1,0 +1,32 @@
+name: Advisory schedule
+
+# Daily advisory, ban and source sweep over Cargo.lock. `check.yml` only runs on pushes and PRs,
+# so a crate that becomes vulnerable (or a source that moves) while the tree is quiet would
+# otherwise sit unnoticed until the next commit. This job is read-only and never touches code.
+
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  advisories:
+    runs-on: coreload-lite-4vcpu-8gb
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Advisory, ban and source sweep
+        run: cargo deny check --deny advisory-not-detected --deny unnecessary-skip advisories bans sources

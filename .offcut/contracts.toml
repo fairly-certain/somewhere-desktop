@@ -89,3 +89,56 @@ fix = "Keep I/O in canonical owners (IdleWorker, daemon client/IPC, screen viewe
 error_regex = "clippy::disallowed[_-]methods"
 path_globs = ["clippy.toml", "lint/planted/**", "src/**"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "keymap, push_errors and rune_trace are owned by plugged-in-desktop-surface; a local mod of any fails no-forbidden-local-module. src/screen_viewer/presentation.rs stays a thin adapter over PresentationLedger, never a duplicate ledger."
+fix = "Import from plugged_in_desktop_surface::{keymap,push_errors,rune_trace} instead of declaring a local module; keep src/screen_viewer/presentation.rs delegating to PresentationLedger rather than reimplementing it."
+error_needle = "no-forbidden-local-module"
+path_globs = ["src/**", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Screen-viewer slots use CoalescedSlot<T> (src/screen_viewer_host.rs): it overwrites unconsumed values under a short mutex, with no unbounded queue or channel backpressure. Arc<Mutex<Option<T>>> fails no-uncoalesced-frame-slot."
+fix = "Use CoalescedSlot<T>, or annotate a genuine non-frame weak handle with // ast-grep-ignore: no-uncoalesced-frame-slot -- <why>."
+error_needle = "no-uncoalesced-frame-slot"
+path_globs = ["src/screen_viewer/**", "src/screen_viewer*.rs", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "sw-desktop-updater is extracted to build without the Rune UI stack; scripts/check-crate-deps.py keeps manifests and Cargo.lock clear, and ast-grep no-rune-in-updater rejects use/pub use/::rune/extern crate/qualified rune paths."
+fix = "Keep the updater on plain std plus its small dependency set; anything Rune-shaped belongs in the desktop app."
+error_needle = "no-rune-in-updater"
+path_globs = ["crates/sw-desktop-updater/**", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "mobile/ffi must stay in workspace.exclude, never workspace.members, so the mobile async stack (tokio/quinn/noq/iroh) never joins the desktop root graph."
+fix = "Keep exclude = [\"mobile/ffi\"] in Cargo.toml; python3 scripts/check-crate-deps.py fails when it is listed as a member."
+path_globs = ["Cargo.toml", "scripts/check-crate-deps.py"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:somewhere-desktop@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Every scripts/check-*.py guard run by make check must also run in .github/workflows/check.yml; python3 scripts/check-guard-parity.py fails otherwise."
+fix = "Add the guard to both the Makefile check prerequisites and a check.yml guards step in the same commit."
+path_globs = ["Makefile", ".github/workflows/check.yml", "scripts/check-*.py"]
+trust = "human-authored"

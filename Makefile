@@ -1,6 +1,11 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check check-fast fmt clippy clippy-live test pins tokens path-deps codesign mobile ast-grep ruff lint-planted test-scripts test-video-scripts hooks snap snap-all qa-remote install install-release install-dev open clean
+.PHONY: run build check check-fast fmt clippy clippy-live test pins tokens path-deps deny codesign mobile ast-grep ruff lint-scopes guard-parity lint-planted test-scripts test-video-scripts hooks snap snap-all qa-remote install install-release install-dev open clean
+
+# Recipes assume bash. Stock macOS GNU Make 3.81 ignores `.SHELLFLAGS`, so every multi-command
+# recipe that must fail fast starts its shell with an explicit `set -eu`.
+SHELL := /bin/bash
+.SHELLFLAGS := -euo pipefail -c
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -8,7 +13,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, install/install-release, codesign,
 # qa-remote, hooks, open, clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run build check check-fast fmt clippy clippy-live test pins tokens path-deps mobile ast-grep ruff lint-planted test-scripts test-video-scripts snap snap-all install-dev
+OHM_DEV_GOALS := run build check check-fast fmt clippy clippy-live test pins tokens path-deps deny mobile ast-grep ruff lint-scopes guard-parity lint-planted test-scripts test-video-scripts snap snap-all install-dev
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -62,21 +67,47 @@ tokens:
 
 path-deps:
 	python3 scripts/check-path-deps.py
+	python3 scripts/check-crate-deps.py --self-test
 	python3 scripts/check-crate-deps.py
 	python3 scripts/check-contract-samples.py --self-test
 	python3 scripts/check-contract-samples.py
 
+# cargo-deny over deny.toml: advisories, bans, licences and sources. Optional locally, required in CI.
+deny:
+	@set -eu; \
+	if command -v cargo-deny >/dev/null 2>&1; then \
+		cargo deny check --deny advisory-not-detected --deny unnecessary-skip; \
+	elif [ -n "$${CI:-}" ]; then \
+		echo "error: cargo-deny is required in CI (cargo install cargo-deny --locked)" >&2; \
+		exit 1; \
+	else \
+		echo "warning: cargo-deny not installed; skipping deny check locally" >&2; \
+	fi
+
+# Every rule's `files:` glob must match a real file and every rule needs planted cases.
+lint-scopes:
+	python3 scripts/check-lint-scopes.py --self-test
+	python3 scripts/check-lint-scopes.py
+
+# Every scripts/check-*.py run by `make check` must also run in .github/workflows/check.yml.
+guard-parity:
+	python3 scripts/check-guard-parity.py --self-test
+	python3 scripts/check-guard-parity.py
+
 lint-planted:
 	bash lint/planted/check.sh
 
+# Runs every scripts/test_*.py suite, discovered rather than listed so a new suite cannot be
+# silently skipped. test_video_spectrogram_eval.py stays out: it needs numpy/PIL/matplotlib and
+# has its own target (test-video-scripts) with a uv fallback.
 test-scripts:
-	@set -e; \
-	for t in \
-		scripts/test_check_codesign.py \
-		scripts/test_federated_screen_probe.py \
-		scripts/test_release_catalog.py \
-		scripts/test_window_benchmark.py \
-		scripts/test_window_stalls.py; do \
+	@set -eu; \
+	suites="$$(ls scripts/test_*.py 2>/dev/null | grep -v '/test_video_spectrogram_eval\.py$$' || true)"; \
+	if [ -z "$$suites" ]; then \
+		echo "error: no scripts/test_*.py suites found; test-scripts would pass vacuously" >&2; \
+		exit 1; \
+	fi; \
+	for t in $$suites; do \
 		if [ ! -f "$$t" ]; then \
 			echo "error: missing script test suite $$t" >&2; \
 			exit 1; \
@@ -86,7 +117,7 @@ test-scripts:
 	done
 
 test-video-scripts:
-	@set -e; \
+	@set -eu; \
 	t="scripts/test_video_spectrogram_eval.py"; \
 	if [ ! -f "$$t" ]; then \
 		echo "error: missing script test suite $$t" >&2; \
@@ -112,7 +143,8 @@ ast-grep:
 	bash scripts/ast-grep.sh
 
 ruff:
-	@if command -v ruff >/dev/null 2>&1; then \
+	@set -eu; \
+	if command -v ruff >/dev/null 2>&1; then \
 		ruff check scripts/; \
 	else \
 		uvx ruff@0.17.8 check scripts/; \
@@ -120,10 +152,11 @@ ruff:
 
 check-fast: fmt clippy build
 
-check: pins tokens path-deps codesign mobile ast-grep ruff test-scripts fmt clippy clippy-live lint-planted test
+check: pins tokens path-deps deny codesign mobile ast-grep ruff lint-scopes guard-parity test-scripts fmt clippy clippy-live lint-planted test
 
 hooks:
-	@current="$$(git config --get core.hooksPath || true)"; \
+	@set -eu; \
+	current="$$(git config --get core.hooksPath || true)"; \
 	if [ -n "$$current" ] && [ "$$current" != ".githooks" ] && [ "$${FORCE:-0}" != "1" ]; then \
 		echo "error: core.hooksPath is already set to '$$current' (re-run with FORCE=1 to override)" >&2; \
 		exit 1; \
@@ -134,8 +167,9 @@ snap:
 	$(CARGO) run -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"
 
 snap-all:
-	@mkdir -p /tmp/somewhere-desktop-snaps
-	@for scene in overview machines machines-mobile machines-mobile-embedded machines-controls machines-folder machines-attached-port machines-fan-in machines-binding-stale federated-mesh vpn vpn-form vpn-discover vpn-code-entry operations devices devices-remote devices-screen devices-relayed linux-settings windows-settings settings-updates updates fleet-convergence offline; do \
+	@set -eu; \
+	mkdir -p /tmp/somewhere-desktop-snaps; \
+	for scene in overview machines machines-mobile machines-mobile-embedded machines-controls machines-folder machines-attached-port machines-fan-in machines-binding-stale federated-mesh vpn vpn-form vpn-discover vpn-code-entry operations devices devices-remote devices-screen devices-relayed linux-settings windows-settings settings-updates updates fleet-convergence offline; do \
 		for theme in dark light; do \
 			$(CARGO) run -- --snap "/tmp/somewhere-desktop-snaps/$$scene-$$theme.png" --scene "$$scene" --theme "$$theme"; \
 		done; \

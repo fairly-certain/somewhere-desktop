@@ -1,0 +1,41 @@
+id: no-rune-in-updater
+valid:
+  - |
+    use std::path::PathBuf;
+    use sha2::{Digest, Sha256};
+  - |
+    fn rune_like() -> &'static str {
+        "rune::runtime"
+    }
+  - |
+    // rune::runtime is never imported here.
+    pub fn stage() {}
+  - |
+    use crate::fsops::AtomicWrite;
+  - |
+    fn external_crate() -> &'static str {
+        "extern crate rune"
+    }
+invalid:
+  - |
+    use rune::runtime::Value;
+  - |
+    use rune::alloc::try_vec;
+  - |
+    use rune;
+  - |
+    pub use rune::X;
+  - |
+    use ::rune::X;
+  - |
+    pub(crate) use ::rune::runtime::Value;
+  - |
+    extern crate rune;
+  - |
+    fn build() -> rune::runtime::Value {
+        rune::runtime::Value::new()
+    }
+  - |
+    fn build() -> ::rune::runtime::Value {
+        ::rune::runtime::Value::new()
+    }

@@ -1,0 +1,53 @@
+# A frame/state slot shared as `Arc<Mutex<Option<T>>>` means the producer blocks on the consumer's
+# mutex, so a slow present tick drops or delays frames instead of replacing the pending one.
+# `CoalescedSlot<T>` (`src/screen_viewer_host.rs`) overwrites the pending value in place under a
+# short mutex, so only the newest value is kept.
+#
+# Matches only when `Option<...>` is the *direct* generic argument of `Mutex`, so
+# `Arc<Mutex<Vec<Option<T>>>>` (a queue of frames, not a coalescing slot) stays valid. A bare
+# `Mutex<Option<T>>` is a locally owned cell, not a shared slot; a path-qualified
+# `std::sync::Mutex<Option<T>>` / `parking_lot::Mutex<Option<T>>` is always shared, so it matches.
+#
+# file_drop_dispatch.rs is exempt on purpose: its `Arc<Mutex<Option<LiveDropTarget>>>` holds one
+# weak sink handle (latest wins is not a frame contract there), not a coalescing slot.
+id: no-uncoalesced-frame-slot
+language: rust
+severity: error
+message: shared frame/state slot uses Arc<Mutex<Option<T>>> instead of CoalescedSlot<T>
+note: "Use `CoalescedSlot<T>` (`src/screen_viewer_host.rs`) so only the newest value is kept and the producer never blocks, or annotate with `// ast-grep-ignore: no-uncoalesced-frame-slot -- <why>`."
+files:
+  - "src/screen_viewer/**/*.rs"
+  - "src/screen_viewer*.rs"
+ignores:
+  - "src/screen_viewer/file_drop_dispatch.rs"
+rule:
+  kind: generic_type
+  all:
+    - has:
+        field: type
+        regex: '(?:^|::)Mutex$'
+    - has:
+        field: type_arguments
+        stopBy: neighbor
+        has:
+          kind: generic_type
+          stopBy: neighbor
+          has:
+            field: type
+            stopBy: neighbor
+            regex: '^Option$'
+    - any:
+        - has:
+            field: type
+            stopBy: neighbor
+            regex: '::Mutex$'
+        - inside:
+            kind: type_arguments
+            stopBy: neighbor
+            inside:
+              kind: generic_type
+              stopBy: neighbor
+              has:
+                field: type
+                stopBy: neighbor
+                regex: '^Arc$'

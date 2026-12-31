@@ -14,14 +14,23 @@ yanked = "deny"
 ignore = [
     # Transitive via `rtrb` -> `portable-atomic` / `embedded` optional target on non-desktop targets.
     "RUSTSEC-2023-0089",
-    # curve25519-dalek 4.1.3 reaches the lockfile through ssh-key 0.6.7 (latest stable; 0.7 is RC).
-    # Per RUSTSEC-2026-0620, 4.0.0-4.1.3 is affected only on nightly with
-    # `--cfg curve25519_dalek_backend="unstable_avx512"`; desktop builds on pinned stable Rust
-    # without that cfg, which is the advisory's documented immune configuration.
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via latest stable ssh-key 0.6.7; requires nightly unstable_avx512 cfg to trigger, and desktop builds on pinned stable" },
     # chrono 0.4.45 reaches the lockfile only on Windows target edges through iroh 1.6.0 ->
     # netwatch 0.20.3 -> wmi 0.18.4; desktop code uses no chrono on Unix.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono 0.4.45 on Windows-only netwatch 0.20.3 -> wmi 0.18.4 edge in opt-in iroh 1.6.0 carriers" },
+    # --- Pending upstream bumps: reachable only through pinned git dependencies. ---
+    # heapless 0.7.17 arrives solely via `postcard` 1.x, which the pinned plugged-in and iroh
+    # transport crates use for wire encoding. postcard 2.x is the only path to heapless >= 0.9.4,
+    # so this clears when those pinned revs move. Remove these lines when `cargo tree -i heapless`
+    # no longer prints 0.7.x; the daily advisory workflow reports the moment they go stale.
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
 ]
 
 [licenses]

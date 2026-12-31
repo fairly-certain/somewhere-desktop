@@ -111,10 +111,22 @@ jobs:
           print(f"classifier: {len(files)} files -> code={str(code).lower()} android={str(android).lower()} ios={str(ios).lower()}")
           PY
       - run: python3 scripts/check-path-deps.py
+      - run: python3 scripts/check-crate-deps.py --self-test
       - run: python3 scripts/check-crate-deps.py
       - run: python3 scripts/check-contract-samples.py --self-test
       - run: python3 scripts/check-contract-samples.py
+      - run: python3 scripts/check-lint-scopes.py --self-test
+      - run: python3 scripts/check-lint-scopes.py
+      - run: python3 scripts/check-guard-parity.py --self-test
+      - run: python3 scripts/check-guard-parity.py
+      - run: python3 scripts/check-codesign.py
       - run: make test-scripts
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Dependency advisories, bans, licences and sources
+        run: cargo deny check --deny advisory-not-detected --deny unnecessary-skip
       - run: npm install -g @ast-grep/cli@0.51.4
       - run: make pins tokens ast-grep fmt
 
@@ -153,6 +165,8 @@ jobs:
           PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
           PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
         run: bash scripts/fetch-locked.sh
+      # `lint/planted/check.sh` builds with `cargo clippy --offline`, so it must stay after the
+      # fetch above: that step populates the registry/git caches the planted crate resolves from.
       - name: Planted clippy proof
         if: matrix.variant == 'default'
         run: make lint-planted

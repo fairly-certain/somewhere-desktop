@@ -1,0 +1,21 @@
+# `sw-desktop-updater` is extracted so it builds and tests without the Rune UI stack
+# (`scripts/check-crate-deps.py` proves the manifest and lockfile stay clear). A `use rune::`
+# line is the one way to reintroduce that dependency without touching a manifest, so it fails
+# here. Visibility modifiers (`pub`, `pub(crate)`), a leading `::`, `extern crate rune` and
+# qualified `rune::...` / `::rune::...` path references are all covered: a guard that only sees
+# `^use rune` lets every one of those spellings through.
+id: no-rune-in-updater
+language: rust
+severity: error
+message: sw-desktop-updater must stay free of the Rune UI stack
+note: "Keep the updater on plain std plus its small dependency set; anything Rune-shaped belongs in the desktop app, not the updater crate."
+files:
+  - "crates/sw-desktop-updater/**/*.rs"
+rule:
+  any:
+    - kind: use_declaration
+      regex: '^(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::)?rune\b'
+    - kind: extern_crate_declaration
+      regex: '^extern\s+crate\s+rune\b'
+    - kind: scoped_identifier
+      regex: '^(?:::)?rune\s*::'

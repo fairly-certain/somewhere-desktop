@@ -1,0 +1,15 @@
+# `keymap`, `push_errors` and `rune_trace` already have one home: `plugged-in-desktop-surface`
+# (crates/plugged-in-desktop-surface/src/{keymap,push_errors,rune_trace}.rs). A local `mod` with
+# any of those names forks the canonical owner and drifts from the shared wire and trace formats.
+id: no-forbidden-local-module
+language: rust
+severity: error
+message: local module forks the canonical owner `plugged-in-desktop-surface` (keymap / push_errors / rune_trace)
+note: "Import from `plugged_in_desktop_surface::{keymap,push_errors,rune_trace}` instead of declaring a local module, or annotate with `// ast-grep-ignore: no-forbidden-local-module -- <why>`."
+files:
+  - "src/**/*.rs"
+rule:
+  kind: mod_item
+  has:
+    field: name
+    regex: '^(keymap|push_errors|rune_trace)$'
