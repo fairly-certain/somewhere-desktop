@@ -30,13 +30,13 @@ fn bundle_name(bundle: &Path) -> Option<String> {
 
 /// The updater lock beside the bundle (`<parent>/.Somewhere.app.updater.lock`): never inside
 /// the bundle, where a stray file would break its code signature.
-pub(crate) fn lock_path(bundle: &Path) -> Option<PathBuf> {
+pub fn lock_path(bundle: &Path) -> Option<PathBuf> {
     let name = bundle_name(bundle)?;
     Some(bundle.with_file_name(format!(".{name}{LOCK_SUFFIX}")))
 }
 
 /// The staging marker beside the bundle (`<parent>/.Somewhere.app.staging.json`).
-pub(crate) fn marker_path(bundle: &Path) -> Option<PathBuf> {
+pub fn marker_path(bundle: &Path) -> Option<PathBuf> {
     let name = bundle_name(bundle)?;
     Some(bundle.with_file_name(format!(".{name}{MARKER_SUFFIX}")))
 }
@@ -49,7 +49,7 @@ fn sibling(bundle: &Path, suffix: &str) -> Option<PathBuf> {
 /// Where release `release` (`<version>-<sha12>`) waits for the swap:
 /// `<parent>/.Somewhere.app.staged-<release>`. Each release has its own path, so staging one
 /// never overwrites a bundle another release's swap script names.
-pub(crate) fn staged_path(bundle: &Path, release: &str) -> Option<PathBuf> {
+pub fn staged_path(bundle: &Path, release: &str) -> Option<PathBuf> {
     if !managed::plain_name(release) {
         return None;
     }
@@ -61,7 +61,7 @@ pub(crate) fn staged_path(bundle: &Path, release: &str) -> Option<PathBuf> {
 /// staging directory beside `bundle`, verifies the `.app` inside against `team_id`, moves it
 /// to [`staged_path`] for `release` and names it in the staging marker. The caller holds the
 /// updater lock beside the bundle. Returns the staged bundle.
-pub(crate) fn stage(
+pub fn stage(
     bundle: &Path,
     release: &str,
     zip: &Path,
@@ -115,7 +115,7 @@ fn find_app(dir: &Path) -> Result<PathBuf, String> {
 
 /// Quotes `text` for a POSIX shell.
 #[must_use]
-pub(crate) fn sh_quote(text: &str) -> String {
+pub fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
@@ -126,7 +126,7 @@ pub(crate) fn sh_quote(text: &str) -> String {
 /// `team_id`, backs up `bundle`, moves `staged` in, rolls back on failure, releases the lock,
 /// and opens whichever bundle ends up in place.
 #[must_use]
-pub(crate) fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str) -> String {
+pub fn swap_script(bundle: &Path, staged: &Path, pid: u32, team_id: &str) -> String {
     swap_script_with_receipt(bundle, staged, pid, team_id, None)
 }
 
@@ -202,7 +202,7 @@ fn pid_wait_shell(has_receipt: bool, max_wait_ticks: u32) -> String {
 /// `receipt_dst` only after the swap succeeds (and removing `receipt_tmp` on rollback/failure
 /// or PID-wait timeout).
 #[must_use]
-pub(crate) fn swap_script_with_receipt(
+pub fn swap_script_with_receipt(
     bundle: &Path,
     staged: &Path,
     pid: u32,
@@ -280,7 +280,7 @@ fn swap_script_with_receipt_and_wait(
 /// that perform the locked swap without writing a raceable script file to disk. Refuses a
 /// staged path that is not one of this bundle's per-release siblings, and fails closed without
 /// a pinned Team ID.
-pub(crate) fn swap_args(
+pub fn swap_args(
     bundle: &Path,
     staged: &Path,
     pid: u32,
@@ -291,7 +291,7 @@ pub(crate) fn swap_args(
 
 /// Like [`swap_args`], optionally publishing a prepared receipt file only after the swap
 /// succeeds.
-pub(crate) fn swap_args_with_receipt(
+pub fn swap_args_with_receipt(
     bundle: &Path,
     staged: &Path,
     pid: u32,
@@ -323,7 +323,7 @@ pub(crate) fn swap_args_with_receipt(
 /// staging, stale swap scripts, and staged bundles the staging marker does not name (a marker
 /// naming a bundle that is gone goes too). Skips everything while another process holds the
 /// lock; the staged bundle waiting for a restart is kept.
-pub(crate) fn cleanup(bundle: &Path) -> Vec<PathBuf> {
+pub fn cleanup(bundle: &Path) -> Vec<PathBuf> {
     let (Some(parent), Some(name), Some(marker)) =
         (bundle.parent(), bundle_name(bundle), marker_path(bundle))
     else {
@@ -365,9 +365,9 @@ pub(crate) fn cleanup(bundle: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::updater::verify::tests::TEAM;
-    use crate::updater::verify::{BUNDLE_ID, ToolEnv, ToolOutput};
-    use crate::updater::zipcheck::tests::{synthetic_zip, synthetic_zip_with_cd_trailer};
+    use crate::verify::tests::TEAM;
+    use crate::verify::{BUNDLE_ID, ToolEnv, ToolOutput};
+    use crate::zipcheck::tests::{synthetic_zip, synthetic_zip_with_cd_trailer};
 
     /// A well-formed update archive for the inspector (`ditto` is faked).
     fn good_zip(dir: &Path) -> PathBuf {
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn stages_each_release_at_its_own_path_and_names_it_in_the_marker() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn refuses_unsigned_or_foreign_bundles() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         let src = tempfile::tempdir().unwrap();
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn refuses_hostile_archives_before_ditto_runs() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         let src = tempfile::tempdir().unwrap();
@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn swap_script_holds_updater_lock_across_verify_swap_rollback_and_quotes_paths() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let bundle = Path::new("/Users/o'neil/Applications/Somewhere.app");
         let staged = staged_path(bundle, RELEASE).unwrap();
         let script = swap_script(bundle, &staged, 4242, TEAM);
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn receipt_publish_shell_refuses_symlinked_destination_and_ancestor_dir() {
-        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let _gate = crate::fsops::spawn_gate::spawning();
         let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let receipt_dir = home.path().join(".local/state/somewhere/components");
@@ -633,7 +633,7 @@ mod tests {
             sh_quote(&dst.display().to_string()),
             receipt_publish_shell(&dst)
         );
-        let out = crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell], &[]).unwrap();
+        let out = crate::verify::run_tool("/bin/sh", &["-c".into(), shell], &[]).unwrap();
         assert!(out.success, "refusal must not abort relaunch");
         assert!(
             out.stderr.contains("refusing receipt publish"),
@@ -667,8 +667,7 @@ mod tests {
             sh_quote(&dst2.display().to_string()),
             receipt_publish_shell(&dst2)
         );
-        let out2 =
-            crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell2], &[]).unwrap();
+        let out2 = crate::verify::run_tool("/bin/sh", &["-c".into(), shell2], &[]).unwrap();
         assert!(out2.success);
         assert!(
             out2.stderr.contains("refusing receipt publish"),
@@ -692,8 +691,7 @@ mod tests {
             sh_quote(&dst.display().to_string()),
             receipt_publish_shell(&dst)
         );
-        let out_ok =
-            crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell_ok], &[]).unwrap();
+        let out_ok = crate::verify::run_tool("/bin/sh", &["-c".into(), shell_ok], &[]).unwrap();
         assert!(out_ok.success, "{}", out_ok.stderr);
         assert_eq!(std::fs::read(&dst).unwrap(), b"{\"ok\":true}\n");
         assert!(!tmp.exists());
@@ -702,7 +700,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn pid_wait_timeout_cleans_up_temp_receipt_and_logs_to_stderr() {
-        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let _gate = crate::fsops::spawn_gate::spawning();
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("Somewhere.app");
         let staged = staged_path(&bundle, RELEASE).unwrap();
@@ -729,7 +727,7 @@ mod tests {
             sh_quote(&tmp.display().to_string()),
             pid_wait_shell(true, 1)
         );
-        let out = crate::updater::verify::run_tool("/bin/sh", &["-c".into(), shell], &[]).unwrap();
+        let out = crate::verify::run_tool("/bin/sh", &["-c".into(), shell], &[]).unwrap();
         assert!(!out.success, "timeout must exit non-zero");
         assert!(
             out.stderr.contains("timed out waiting for pid"),
@@ -742,7 +740,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn swap_script_perl_lock_interlocks_with_rust_updater_lock() {
-        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let _gate = crate::fsops::spawn_gate::spawning();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         let staged = staged_path(&bundle, RELEASE).unwrap();
@@ -758,13 +756,13 @@ mod tests {
             sysopen(my $fh, $ARGV[0], O_WRONLY | O_CREAT | O_NOFOLLOW, 0600) or exit 2; \
             exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1);";
         let args = ["-e".into(), probe.into(), lock_file.display().to_string()];
-        let locked_out = crate::updater::verify::run_tool("/usr/bin/perl", &args, &[]).unwrap();
+        let locked_out = crate::verify::run_tool("/usr/bin/perl", &args, &[]).unwrap();
         assert!(
             !locked_out.success,
             "perl flock must fail with EWOULDBLOCK while UpdaterLock is held"
         );
         drop(held);
-        let free_out = crate::updater::verify::run_tool("/usr/bin/perl", &args, &[]).unwrap();
+        let free_out = crate::verify::run_tool("/usr/bin/perl", &args, &[]).unwrap();
         assert!(
             free_out.success,
             "perl flock must succeed once UpdaterLock is dropped: {}",
@@ -774,7 +772,7 @@ mod tests {
 
     #[test]
     fn swap_args_need_a_pinned_team_and_a_per_release_sibling_and_leave_no_temp_script() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         let staged = staged_path(&bundle, RELEASE).unwrap();
@@ -798,7 +796,7 @@ mod tests {
 
     #[test]
     fn cleans_legacy_scripts_and_unreferenced_staging_on_startup() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().join("Somewhere.app");
         std::fs::create_dir_all(&bundle).unwrap();

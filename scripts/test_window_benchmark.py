@@ -380,3 +380,7 @@ class WindowBenchmark(unittest.TestCase):
             self.assertEqual(lines[-1]["rune_trace"]["droppedEvents"], 1)
             self.assertEqual(lines[-1]["rune_trace"]["unmatchedGpuTimes"], 0)
             self.assertEqual(json.loads(dest.read_text(encoding="utf-8")), fresh_payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

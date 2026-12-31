@@ -19,15 +19,15 @@ use serde::{Deserialize, Serialize};
 use super::fsops;
 
 /// The installer receipt.
-pub(crate) const RECEIPT_FILE: &str = "install.json";
+pub const RECEIPT_FILE: &str = "install.json";
 /// The list of version directories this installer created.
-pub(crate) const MANIFEST_FILE: &str = "managed-versions.json";
+pub const MANIFEST_FILE: &str = "managed-versions.json";
 /// The staged release waiting for a restart.
-pub(crate) const STAGING_FILE: &str = "staging.json";
+pub const STAGING_FILE: &str = "staging.json";
 /// The per-install updater lock.
-pub(crate) const LOCK_FILE: &str = ".updater.lock";
+pub const LOCK_FILE: &str = ".updater.lock";
 /// The `versions/` directory.
-pub(crate) const VERSIONS: &str = "versions";
+pub const VERSIONS: &str = "versions";
 /// The `app` every receipt must name.
 const APP: &str = "somewhere-desktop";
 const SCHEMA_VERSION: u32 = 1;
@@ -35,13 +35,13 @@ const MAX_JSON: u64 = 64 * 1024;
 
 /// Holds the per-install updater lock until dropped.
 #[derive(Debug)]
-pub(crate) struct UpdaterLock {
+pub struct UpdaterLock {
     _file: File,
 }
 
 impl UpdaterLock {
     /// Takes the lock at `path`; `Ok(None)` when another process (or handle) holds it.
-    pub(crate) fn try_acquire(path: &Path) -> Result<Option<Self>, String> {
+    pub fn try_acquire(path: &Path) -> Result<Option<Self>, String> {
         let file = fsops::open_lock_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
@@ -51,7 +51,7 @@ impl UpdaterLock {
     }
 
     /// Takes `<root>/.updater.lock`, refusing when another process holds it.
-    pub(crate) fn acquire(root: &Path) -> Result<Self, String> {
+    pub fn acquire(root: &Path) -> Result<Self, String> {
         Self::try_acquire(&root.join(LOCK_FILE))?
             .ok_or_else(|| "Another Somewhere Desktop is updating this install right now.".into())
     }
@@ -73,15 +73,15 @@ struct Manifest {
 
 /// The staged release waiting for a restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Staging {
+pub struct Staging {
     schema_version: u32,
-    pub(crate) version_dir: String,
-    pub(crate) sha256: String,
+    pub version_dir: String,
+    pub sha256: String,
 }
 
 /// A plain version directory name: no separators, no leading dot, not `..`.
 #[must_use]
-pub(crate) fn plain_name(name: &str) -> bool {
+pub fn plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
@@ -92,7 +92,7 @@ pub(crate) fn plain_name(name: &str) -> bool {
 
 /// A temp entry this updater creates: `.<name>.tmp-<16 hex>`.
 #[must_use]
-pub(crate) fn is_temp_name(name: &str) -> bool {
+pub fn is_temp_name(name: &str) -> bool {
     name.starts_with('.')
         && name.rsplit_once(".tmp-").is_some_and(|(head, suffix)| {
             !head.is_empty() && suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
@@ -191,7 +191,7 @@ fn check_dir_mode_0700(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), St
 
 /// Checks `version_dir` (under `root`) is a real, exact `0700` (on Unix) directory owned
 /// by the install's owner: the precondition for reusing or pointing `current` at it.
-pub(crate) fn check_version_dir(root: &Path, version_dir: &Path) -> Result<(), String> {
+pub fn check_version_dir(root: &Path, version_dir: &Path) -> Result<(), String> {
     let root_meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let meta = check_dir(version_dir)?;
     check_dir_mode_0700(version_dir, &meta)?;
@@ -219,7 +219,7 @@ fn read_json_nofollow<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, 
 
 /// Checks `root` is a managed install this process may update: real, unshared `root` and
 /// `versions/` directories, and a valid receipt naming `root`.
-pub(crate) fn validate_layout(root: &Path) -> Result<(), String> {
+pub fn validate_layout(root: &Path) -> Result<(), String> {
     let root_meta = check_dir(root)?;
     let versions_meta = check_dir(&root.join(VERSIONS))?;
     let path = root.join(RECEIPT_FILE);
@@ -243,7 +243,7 @@ pub(crate) fn validate_layout(root: &Path) -> Result<(), String> {
 
 /// The receipt the installer writes for `canonical_root` (tests and tooling).
 #[must_use]
-pub(crate) fn receipt_json(canonical_root: &Path) -> String {
+pub fn receipt_json(canonical_root: &Path) -> String {
     serde_json::to_string(&Receipt {
         schema_version: SCHEMA_VERSION,
         app: APP.into(),
@@ -254,7 +254,7 @@ pub(crate) fn receipt_json(canonical_root: &Path) -> String {
 
 /// The version directory names this installer created (plain names only).
 #[must_use]
-pub(crate) fn managed_versions(root: &Path) -> Vec<String> {
+pub fn managed_versions(root: &Path) -> Vec<String> {
     read_json_nofollow::<Manifest>(&root.join(MANIFEST_FILE))
         .ok()
         .filter(|m| m.schema_version == SCHEMA_VERSION)
@@ -272,7 +272,7 @@ fn write_manifest(root: &Path, versions: Vec<String>) -> Result<(), String> {
 }
 
 /// Records `name` as a version directory this installer created (before it is created).
-pub(crate) fn record_version(root: &Path, name: &str, _lock: &UpdaterLock) -> Result<(), String> {
+pub fn record_version(root: &Path, name: &str, _lock: &UpdaterLock) -> Result<(), String> {
     if !plain_name(name) {
         return Err(format!("{name:?} is not a version directory name."));
     }
@@ -285,7 +285,7 @@ pub(crate) fn record_version(root: &Path, name: &str, _lock: &UpdaterLock) -> Re
 }
 
 /// Marks `version_dir` (with its executable's `sha256`) as staged for the next restart.
-pub(crate) fn write_staging(
+pub fn write_staging(
     root: &Path,
     version_dir: &str,
     sha256: &str,
@@ -295,7 +295,7 @@ pub(crate) fn write_staging(
 }
 
 /// Writes a staging marker at `path` (macOS keeps its marker beside the bundle).
-pub(crate) fn write_staging_file(
+pub fn write_staging_file(
     path: &Path,
     version_dir: &str,
     sha256: &str,
@@ -312,13 +312,13 @@ pub(crate) fn write_staging_file(
 
 /// The staged release, when the marker is valid.
 #[must_use]
-pub(crate) fn staging(root: &Path) -> Option<Staging> {
+pub fn staging(root: &Path) -> Option<Staging> {
     staging_file(&root.join(STAGING_FILE))
 }
 
 /// The staging marker at `path`, when it is valid.
 #[must_use]
-pub(crate) fn staging_file(path: &Path) -> Option<Staging> {
+pub fn staging_file(path: &Path) -> Option<Staging> {
     read_json_nofollow::<Staging>(path)
         .ok()
         .filter(|s| s.schema_version == SCHEMA_VERSION && plain_name(&s.version_dir))
@@ -326,14 +326,14 @@ pub(crate) fn staging_file(path: &Path) -> Option<Staging> {
 
 /// Removes the staging marker unconditionally (tests and tooling).
 #[cfg(test)]
-pub(crate) fn clear_staging(root: &Path, _lock: &UpdaterLock) {
+pub fn clear_staging(root: &Path, _lock: &UpdaterLock) {
     drop(fsops::remove_any(&root.join(STAGING_FILE)));
 }
 
 /// After a flip, under the held lock: removes the staging marker only while it still names
 /// `version_dir` with `sha256`. A process activating an older release never clears the
 /// marker another process wrote for a newer one. Returns whether it was removed.
-pub(crate) fn clear_staging_if_matches(
+pub fn clear_staging_if_matches(
     root: &Path,
     version_dir: &str,
     sha256: &str,
@@ -345,7 +345,7 @@ pub(crate) fn clear_staging_if_matches(
 
 /// Under the lock: removes this updater's temp entries in `root` and `versions/`, and every
 /// manifest-recorded version directory not named in `retained`. Unrecognised entries stay.
-pub(crate) fn prune(root: &Path, retained: &[String], _lock: &UpdaterLock) -> Vec<PathBuf> {
+pub fn prune(root: &Path, retained: &[String], _lock: &UpdaterLock) -> Vec<PathBuf> {
     let name_of = |p: &Path| {
         p.file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -377,13 +377,13 @@ pub(crate) fn prune(root: &Path, retained: &[String], _lock: &UpdaterLock) -> Ve
 
 #[cfg(test)]
 #[cfg(unix)]
-pub(crate) mod tests {
+pub mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
 
     /// A managed root with a valid receipt (the layout `scripts/install-linux.sh` writes).
-    pub(crate) fn managed_root(dir: &Path) -> PathBuf {
+    pub fn managed_root(dir: &Path) -> PathBuf {
         let root = dir.join("somewhere-desktop");
         std::fs::create_dir_all(root.join(VERSIONS)).unwrap();
         for d in [&root, &root.join(VERSIONS)] {
@@ -400,7 +400,7 @@ pub(crate) mod tests {
 
     #[test]
     fn receipt_must_be_a_private_regular_file_naming_this_root() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         assert_eq!(validate_layout(&root), Ok(()));
@@ -463,7 +463,7 @@ pub(crate) mod tests {
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let held = UpdaterLock::acquire(tmp.path()).unwrap();
         assert!(
@@ -484,7 +484,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prune_removes_only_recorded_versions_and_temp_entries() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         let lock = UpdaterLock::acquire(&root).unwrap();
@@ -512,7 +512,7 @@ pub(crate) mod tests {
 
     #[test]
     fn staging_marker_round_trips_and_refuses_unsafe_names() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let lock = UpdaterLock::acquire(tmp.path()).unwrap();
         assert_eq!(staging(tmp.path()), None);

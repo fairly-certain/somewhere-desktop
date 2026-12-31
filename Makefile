@@ -1,6 +1,6 @@
 # Somewhere Desktop (Rune) — macOS, Linux, and Windows client.
 
-.PHONY: run build check check-fast fmt clippy clippy-live test pins tokens path-deps codesign mobile ast-grep ruff hooks snap snap-all qa-remote install install-release install-dev open clean
+.PHONY: run build check check-fast fmt clippy clippy-live test pins tokens path-deps codesign mobile ast-grep ruff lint-planted test-scripts test-video-scripts hooks snap snap-all qa-remote install install-release install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -8,7 +8,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, install/install-release, codesign,
 # qa-remote, hooks, open, clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run build check check-fast fmt clippy clippy-live test pins tokens path-deps mobile ast-grep ruff snap snap-all install-dev
+OHM_DEV_GOALS := run build check check-fast fmt clippy clippy-live test pins tokens path-deps mobile ast-grep ruff lint-planted test-scripts test-video-scripts snap snap-all install-dev
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -43,13 +43,13 @@ fmt:
 	$(CARGO) fmt --all -- --check
 
 clippy:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
 clippy-live:
-	$(CARGO) clippy --features plugged-in-live --all-targets -- -D warnings
+	$(CARGO) clippy -p somewhere-desktop --features plugged-in-live --all-targets -- -D warnings
 
 test:
-	$(CARGO) test
+	$(CARGO) test --workspace
 
 pins:
 	python3 scripts/check-rune-pins.py --self-test
@@ -62,6 +62,43 @@ tokens:
 
 path-deps:
 	python3 scripts/check-path-deps.py
+	python3 scripts/check-crate-deps.py
+
+lint-planted:
+	bash lint/planted/check.sh
+
+test-scripts:
+	@set -e; \
+	for t in \
+		scripts/test_check_codesign.py \
+		scripts/test_federated_screen_probe.py \
+		scripts/test_release_catalog.py \
+		scripts/test_window_benchmark.py \
+		scripts/test_window_stalls.py; do \
+		if [ ! -f "$$t" ]; then \
+			echo "error: missing script test suite $$t" >&2; \
+			exit 1; \
+		fi; \
+		echo "==> $$t"; \
+		python3 -B "$$t"; \
+	done
+
+test-video-scripts:
+	@set -e; \
+	t="scripts/test_video_spectrogram_eval.py"; \
+	if [ ! -f "$$t" ]; then \
+		echo "error: missing script test suite $$t" >&2; \
+		exit 1; \
+	fi; \
+	echo "==> $$t"; \
+	if python3 -c "import numpy, PIL, matplotlib, loguru" >/dev/null 2>&1; then \
+		python3 -B "$$t"; \
+	elif command -v uv >/dev/null 2>&1; then \
+		uv run --no-project --with numpy --with pillow --with matplotlib --with loguru python3 -B "$$t"; \
+	else \
+		echo "error: $$t requires numpy/pillow/matplotlib/loguru or uv" >&2; \
+		exit 1; \
+	fi
 
 codesign:
 	python3 scripts/check-codesign.py
@@ -81,7 +118,7 @@ ruff:
 
 check-fast: fmt clippy build
 
-check: pins tokens path-deps codesign mobile ast-grep ruff fmt clippy clippy-live test
+check: pins tokens path-deps codesign mobile ast-grep ruff test-scripts fmt clippy clippy-live lint-planted test
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

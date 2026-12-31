@@ -6,7 +6,7 @@ Default zero-arg mode verifies static invariants across:
   - Cargo.toml
   - ../plugged-in/crates/plugged-in-platform/src/seat_lease.rs (when present)
   - .github/workflows/release.yml and .github/workflows/canary.yml
-  - src/updater/verify.rs (when present)
+  - crates/sw-desktop-updater/src/verify.rs (when present)
 
 Live bundle modes inspect real `.app` bundles via `codesign` and `Info.plist`:
   - --app <path> [--expect-team-id <TEAM_ID>] [--require-stable-tcc] [--allow-adhoc]
@@ -409,7 +409,7 @@ def _extract_rust_fn_body(code: str, fn_name: str) -> str | None:
 
 
 def check_updater_verifier(verify_rs: Path, text: str) -> list[str]:
-    """Verify production code in src/updater/verify.rs pins bundle ID, subject.OU, and Team ID."""
+    """Verify production code in crates/sw-desktop-updater/src/verify.rs pins bundle ID, subject.OU, and Team ID."""
     errors: list[str] = []
     code = _extract_rust_production_code(text)
 
@@ -547,7 +547,7 @@ def check_static_repo(root: Path) -> list[str]:
             continue
         errors.extend(check_workflow_tcc(wf, wf.read_text(encoding="utf-8")))
 
-    verify_rs = root / "src/updater/verify.rs"
+    verify_rs = root / "crates/sw-desktop-updater/src/verify.rs"
     if not verify_rs.is_file():
         errors.append(f"missing verifier {verify_rs}")
     else:

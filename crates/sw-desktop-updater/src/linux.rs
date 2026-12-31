@@ -16,7 +16,7 @@ use super::fsops;
 use super::managed::{self, UpdaterLock, VERSIONS};
 
 /// The executable's file name inside a version directory.
-pub(crate) const EXE_NAME: &str = "somewhere-desktop";
+pub const EXE_NAME: &str = "somewhere-desktop";
 const CURRENT: &str = "current";
 const PREVIOUS: &str = "previous";
 
@@ -46,7 +46,7 @@ fn is_owner_executable(_meta: &std::fs::Metadata) -> bool {
 /// temp directory renamed into place, and marks it staged. A version directory that already
 /// holds these bytes as a `0700` directory with an executable regular file is reused. Returns
 /// the version directory.
-pub(crate) fn stage(
+pub fn stage(
     root: &Path,
     dir_name: &str,
     artifact: &Path,
@@ -101,13 +101,13 @@ fn link_target(root: &Path, link: &str) -> Option<PathBuf> {
 
 /// The version directory `<root>/current` points at.
 #[must_use]
-pub(crate) fn current_target(root: &Path) -> Option<PathBuf> {
+pub fn current_target(root: &Path) -> Option<PathBuf> {
     link_target(root, CURRENT)
 }
 
 /// The version directory `<root>/previous` points at.
 #[must_use]
-pub(crate) fn previous_target(root: &Path) -> Option<PathBuf> {
+pub fn previous_target(root: &Path) -> Option<PathBuf> {
     link_target(root, PREVIOUS)
 }
 
@@ -115,7 +115,7 @@ pub(crate) fn previous_target(root: &Path) -> Option<PathBuf> {
 /// atomically points `<root>/current` at it (relative link), moving the old target to
 /// `<root>/previous` first, and clears the staging marker.
 #[cfg(unix)]
-pub(crate) fn activate(root: &Path, version_dir: &Path, sha256: &str) -> Result<(), String> {
+pub fn activate(root: &Path, version_dir: &Path, sha256: &str) -> Result<(), String> {
     let name = version_dir
         .file_name()
         .ok_or("The staged version has no directory name.")?;
@@ -146,19 +146,19 @@ pub(crate) fn activate(root: &Path, version_dir: &Path, sha256: &str) -> Result<
 }
 
 #[cfg(not(unix))]
-pub(crate) fn activate(_root: &Path, _version_dir: &Path, _sha256: &str) -> Result<(), String> {
+pub fn activate(_root: &Path, _version_dir: &Path, _sha256: &str) -> Result<(), String> {
     Err("Symlink activation is Unix-only.".into())
 }
 
 /// The executable a relaunch starts: `<root>/current/somewhere-desktop`.
 #[must_use]
-pub(crate) fn relaunch_exe(root: &Path) -> PathBuf {
+pub fn relaunch_exe(root: &Path) -> PathBuf {
     root.join(CURRENT).join(EXE_NAME)
 }
 
 /// The `/bin/sh` arguments that wait for `pid` to exit, then start `exe`.
 #[must_use]
-pub(crate) fn relaunch_args(pid: u32, exe: &Path) -> Vec<String> {
+pub fn relaunch_args(pid: u32, exe: &Path) -> Vec<String> {
     vec![
         "-c".into(),
         "i=0; while kill -0 \"$1\" 2>/dev/null; do i=$((i+1)); [ \"$i\" -gt 600 ] && exit 1; sleep 0.1; done; exec \"$2\"".into(),
@@ -179,7 +179,7 @@ fn version_name(path: &Path) -> Option<String> {
 /// Removes temp staging and links left by an interrupted update, and recorded version
 /// directories that neither `current`, `previous`, `staging.json` nor `keep` (the running
 /// executable) names. Skips everything while another process holds the lock.
-pub(crate) fn cleanup(root: &Path, keep: Option<&Path>) -> Vec<PathBuf> {
+pub fn cleanup(root: &Path, keep: Option<&Path>) -> Vec<PathBuf> {
     let Ok(Some(lock)) = UpdaterLock::try_acquire(&root.join(managed::LOCK_FILE)) else {
         return Vec::new();
     };
@@ -204,7 +204,7 @@ pub(crate) fn cleanup(root: &Path, keep: Option<&Path>) -> Vec<PathBuf> {
 #[cfg(unix)]
 mod tests {
     use super::*;
-    use crate::updater::download::tests::sha;
+    use crate::download::tests::sha;
 
     fn elf(extra: &[u8]) -> Vec<u8> {
         let mut b = b"\x7fELF".to_vec();
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn stages_flips_current_keeps_previous_and_cleans_up() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn concurrent_launch_cleanup_keeps_the_staged_release_and_never_runs_under_a_held_lock() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn activating_an_older_release_keeps_a_newer_staging_marker() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let (v1, v2) = (elf(b"one"), elf(b"two"));
         // Process A staged release 1; process B then staged release 2.
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn activation_refuses_a_missing_or_changed_target_and_a_held_lock() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn cleanup_never_deletes_unrecognised_version_entries() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
         let d1 = stage_one(&root, &dl, "0.2.0-aaaaaaaaaaaa", &v1);
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn refuses_non_elf_bad_digest_and_foreign_dirs() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let (tmp, root, _dl) = setup();
         let lock = UpdaterLock::acquire(&root).unwrap();
         let a = artifact(tmp.path(), "a", b"#!/bin/sh\n");
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn version_dirs_are_created_0700_under_any_umask_and_shared_ones_never_activate() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         use std::os::unix::fs::PermissionsExt as _;
         let (_tmp, root, dl) = setup();
         let v1 = elf(b"one");
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn relaunch_waits_for_the_old_pid() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let args = relaunch_args(42, Path::new("/r/current/somewhere-desktop"));
         assert_eq!(args[0], "-c");
         assert!(args[1].contains("kill -0") && args[1].contains("exec \"$2\""));

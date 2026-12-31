@@ -940,6 +940,7 @@ def encode_frames_to_mp4(
         if count == 0:
             raise ValueError("Refusing to encode zero frames")
         proc.stdin.close()
+        proc.stdin = None
         _, stderr = proc.communicate(timeout=timeout_s)
         if proc.returncode != 0:
             raise RuntimeError(

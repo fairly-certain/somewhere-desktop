@@ -2,14 +2,17 @@
 #
 [workspace]
 resolver = "3"
-members = ["."]
+members = [".", "crates/sw-desktop-updater"]
 # Mobile FFI crates build with their own targets and async stacks; they must never join the
 # desktop root graph (no tokio / quinn / noq / iroh in the default build).
 exclude = ["mobile/ffi"]
 
+[workspace.package]
+version = "0.2.0"
+
 [package]
 name = "somewhere-desktop"
-version = "0.2.0"
+version.workspace = true
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -108,6 +111,7 @@ macos-fast-udp = [
 ]
 
 [dependencies]
+sw-desktop-updater = { path = "crates/sw-desktop-updater" }
 sw-client-core = { git = "https://github.com/fairly-certain/somewhere.git", rev = "0622c669654cf05775c19e8940defbcd6ff33f88" }
 sw-names = { git = "https://github.com/fairly-certain/somewhere.git", rev = "0622c669654cf05775c19e8940defbcd6ff33f88" }
 plugged-in-core = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800", default-features = false }

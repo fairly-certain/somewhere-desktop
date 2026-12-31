@@ -5,42 +5,44 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 
-# The bans of the development loop plan, phase 2 ("Defect classes a static check can catch").
-# Four classes: time, files, process and spawn. A site outside its home carries
+# Four defect classes: time, files, process and spawn. A site outside its home carries
 # #[expect(clippy::disallowed_methods, reason = "debt(<class>): <why>")], counted by the
-# scorecard; a home carries reason = "home(<class>): <why>". Test code is held to the time
-# rule by the ast-grep rule no-real-time-in-tests (lint/ast-grep/rust-time.yml) instead.
+# scorecard; a home carries reason = "home(<class>): <why>". Structural rules live in
+# lint/ast-grep/ (currently no-bare-thread-spawn-backend, no-cursor-parse-u64 and
+# no-unconditional-ui-update; there is no rust-time ast-grep rule, so test code's time
+# discipline is enforced by this list together with allow-unwrap/expect-in-tests).
 # lint/planted/check.sh proves that each path below resolves and fires: a path clippy cannot
 # resolve is silent.
 disallowed-methods = [
     # time
-    { path = "std::thread::sleep", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
-    { path = "tokio::time::sleep", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
-    { path = "tokio::time::sleep_until", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
-    { path = "std::time::Instant::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
-    { path = "tokio::time::Instant::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
-    { path = "std::time::SystemTime::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
-    { path = "jiff::Timestamp::now", reason = "take a Clock (sw_compute::deps); clients take HostClock" },
+    { path = "std::thread::sleep", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
+    { path = "tokio::time::sleep", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
+    { path = "tokio::time::sleep_until", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
+    { path = "std::time::Instant::now", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
+    { path = "tokio::time::Instant::now", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
+    { path = "std::time::SystemTime::now", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
+    { path = "jiff::Timestamp::now", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
+    { path = "jiff::Zoned::now", reason = "take a Clock (sw_client_core::Clock); private time helpers live in src/seat_custody.rs, src/format.rs and src/link_hud.rs" },
     # files: tokio's file writes bypass durable in the same way as std's
-    { path = "std::fs::write", reason = "write through sw_store::durable" },
-    { path = "std::fs::rename", reason = "write through sw_store::durable" },
-    { path = "std::fs::copy", reason = "write through sw_store::durable" },
-    { path = "std::fs::File::create", reason = "write through sw_store::durable" },
-    { path = "std::fs::OpenOptions::open", reason = "write through sw_store::durable" },
-    { path = "tokio::fs::write", reason = "write through sw_store::durable", allow-invalid = true },
-    { path = "tokio::fs::rename", reason = "write through sw_store::durable", allow-invalid = true },
-    { path = "tokio::fs::copy", reason = "write through sw_store::durable", allow-invalid = true },
-    { path = "tokio::fs::File::create", reason = "write through sw_store::durable", allow-invalid = true },
-    { path = "tokio::fs::OpenOptions::open", reason = "write through sw_store::durable", allow-invalid = true },
-    { path = "rusqlite::Connection::open", reason = "open SQLite through sw_store" },
-    { path = "rusqlite::Connection::open_with_flags", reason = "open SQLite through sw_store" },
+    { path = "std::fs::write", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config" },
+    { path = "std::fs::rename", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config" },
+    { path = "std::fs::copy", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config" },
+    { path = "std::fs::File::create", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config" },
+    { path = "std::fs::OpenOptions::open", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config" },
+    { path = "tokio::fs::write", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config", allow-invalid = true },
+    { path = "tokio::fs::rename", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config", allow-invalid = true },
+    { path = "tokio::fs::copy", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config", allow-invalid = true },
+    { path = "tokio::fs::File::create", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config", allow-invalid = true },
+    { path = "tokio::fs::OpenOptions::open", reason = "write through src/host_approvals.rs::write_private_atomic or src/private_staging.rs::stage_private_config", allow-invalid = true },
+    { path = "rusqlite::Connection::open", reason = "desktop never opens SQLite directly; read daemon views through sw_client_core" },
+    { path = "rusqlite::Connection::open_with_flags", reason = "desktop never opens SQLite directly; read daemon views through sw_client_core" },
     # process
-    { path = "std::process::Command::new", reason = "use the Runner, which kills the process group" },
-    { path = "tokio::process::Command::new", reason = "use the Runner, which kills the process group" },
+    { path = "std::process::Command::new", reason = "use src/backend/repair_worker.rs::run_command_with_timeout, which bounds and kills the process group" },
+    { path = "tokio::process::Command::new", allow-invalid = true, reason = "use src/backend/repair_worker.rs::run_command_with_timeout, which bounds and kills the process group" },
     # spawn: a named thread is as unowned as an unnamed one
-    { path = "tokio::spawn", reason = "name the owner that joins or aborts this task" },
-    { path = "tokio::task::spawn_blocking", reason = "name the owner that joins or aborts this task" },
-    { path = "tokio::runtime::Handle::spawn", reason = "name the owner that joins or aborts this task" },
-    { path = "std::thread::spawn", reason = "name the owner that joins or aborts this task" },
-    { path = "std::thread::Builder::spawn", reason = "name the owner that joins or aborts this task" },
+    { path = "tokio::spawn", reason = "use IdleWorker (src/backend/idle_worker.rs) or name the owner that joins or aborts this task" },
+    { path = "tokio::task::spawn_blocking", reason = "use IdleWorker (src/backend/idle_worker.rs) or name the owner that joins or aborts this task" },
+    { path = "tokio::runtime::Handle::spawn", reason = "use IdleWorker (src/backend/idle_worker.rs) or name the owner that joins or aborts this task" },
+    { path = "std::thread::spawn", reason = "use IdleWorker (src/backend/idle_worker.rs) or name the owner that joins or aborts this task" },
+    { path = "std::thread::Builder::spawn", reason = "use IdleWorker (src/backend/idle_worker.rs) or name the owner that joins or aborts this task" },
 ]

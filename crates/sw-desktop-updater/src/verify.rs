@@ -27,7 +27,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 /// The bundle identifier every self-update must carry.
-pub(crate) const BUNDLE_ID: &str = "dev.fairlycertain.somewhere";
+pub const BUNDLE_ID: &str = "dev.fairlycertain.somewhere";
 /// Domain separation for the Linux release signature.
 const LINUX_SIGNATURE_CONTEXT: &str = "fairlycertain.somewhere-desktop.linux-artifact.v1";
 /// The Apple Developer Team ID (leaf certificate subject OU) pinned at build time by the
@@ -43,7 +43,7 @@ const PINNED_LINUX_KEY_HEX: Option<&str> = option_env!("SOMEWHERE_RELEASE_ED2551
 
 /// Whether `digest` is a SHA-256 written as 64 lowercase hex digits.
 #[must_use]
-pub(crate) fn is_sha256_hex(digest: &str) -> bool {
+pub fn is_sha256_hex(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
@@ -66,21 +66,21 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 
 /// A running SHA-256 for streamed bytes.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct StreamingSha256(Sha256);
+pub struct StreamingSha256(Sha256);
 
 impl StreamingSha256 {
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
+    pub fn update(&mut self, bytes: &[u8]) {
         self.0.update(bytes);
     }
 
     #[must_use]
-    pub(crate) fn finish_hex(self) -> String {
+    pub fn finish_hex(self) -> String {
         hex_lower(&self.0.finalize())
     }
 }
 
 /// The SHA-256 of everything `reader` yields, as lowercase hex.
-pub(crate) fn sha256_reader(mut reader: impl Read) -> std::io::Result<String> {
+pub fn sha256_reader(mut reader: impl Read) -> std::io::Result<String> {
     let mut hasher = StreamingSha256::default();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -93,7 +93,7 @@ pub(crate) fn sha256_reader(mut reader: impl Read) -> std::io::Result<String> {
 }
 
 /// Checks `path` hashes to `expected` (64 lowercase hex).
-pub(crate) fn verify_file_sha256(path: &Path, expected: &str) -> Result<(), String> {
+pub fn verify_file_sha256(path: &Path, expected: &str) -> Result<(), String> {
     if !is_sha256_hex(expected) {
         return Err(format!("{expected:?} is not a 64-hex SHA-256"));
     }
@@ -111,18 +111,18 @@ pub(crate) fn verify_file_sha256(path: &Path, expected: &str) -> Result<(), Stri
 
 /// The trusted Ed25519 release verifying keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ReleaseKeys(Vec<[u8; 32]>);
+pub struct ReleaseKeys(Vec<[u8; 32]>);
 
 impl ReleaseKeys {
     /// The keys pinned into this build (none unless the release workflow set one).
     #[must_use]
-    pub(crate) fn pinned() -> Self {
+    pub fn pinned() -> Self {
         Self::from_hex(PINNED_LINUX_KEY_HEX.into_iter())
     }
 
     /// Keys from 64-hex strings; malformed entries are dropped.
     #[must_use]
-    pub(crate) fn from_hex<'a>(keys: impl Iterator<Item = &'a str>) -> Self {
+    pub fn from_hex<'a>(keys: impl Iterator<Item = &'a str>) -> Self {
         Self(
             keys.filter_map(|k| hex_decode(k.trim())?.try_into().ok())
                 .collect(),
@@ -131,12 +131,12 @@ impl ReleaseKeys {
 
     /// Explicit keys (tests inject their own).
     #[must_use]
-    pub(crate) fn new(keys: Vec<[u8; 32]>) -> Self {
+    pub fn new(keys: Vec<[u8; 32]>) -> Self {
         Self(keys)
     }
 
     #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
@@ -144,16 +144,16 @@ impl ReleaseKeys {
 /// Everything a self-update is checked against: the Linux release keys, the macOS Team ID
 /// and the Windows signer thumbprint. Each platform fails closed when its anchor is missing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TrustAnchors {
-    pub(crate) linux: ReleaseKeys,
-    pub(crate) apple_team_id: Option<String>,
-    pub(crate) windows_thumbprint: Option<String>,
+pub struct TrustAnchors {
+    pub linux: ReleaseKeys,
+    pub apple_team_id: Option<String>,
+    pub windows_thumbprint: Option<String>,
 }
 
 impl TrustAnchors {
     /// The anchors pinned into this build by the release workflow.
     #[must_use]
-    pub(crate) fn pinned() -> Self {
+    pub fn pinned() -> Self {
         Self {
             linux: ReleaseKeys::pinned(),
             apple_team_id: PINNED_APPLE_TEAM_ID.map(str::to_owned),
@@ -163,7 +163,7 @@ impl TrustAnchors {
 }
 
 /// A pinned Apple Team ID: exactly 10 ASCII alphanumerics. Missing or malformed fails closed.
-pub(crate) fn apple_team_id(raw: Option<&str>) -> Result<&str, String> {
+pub fn apple_team_id(raw: Option<&str>) -> Result<&str, String> {
     let id = raw
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -180,7 +180,7 @@ pub(crate) fn apple_team_id(raw: Option<&str>) -> Result<&str, String> {
 
 /// A pinned Windows signer thumbprint as uppercase hex: 40 (SHA-1) or 64 (SHA-256) hex digits,
 /// spaces and colons ignored. Missing or malformed fails closed.
-pub(crate) fn windows_thumbprint(raw: Option<&str>) -> Result<String, String> {
+pub fn windows_thumbprint(raw: Option<&str>) -> Result<String, String> {
     let raw = raw.map(str::trim).filter(|t| !t.is_empty()).ok_or(
         "This build has no pinned Windows signing certificate, so it can't verify Windows updates.",
     )?;
@@ -198,7 +198,7 @@ pub(crate) fn windows_thumbprint(raw: Option<&str>) -> Result<String, String> {
 
 /// The bytes a Linux release signature signs: context, then the artifact's SHA-256.
 #[must_use]
-pub(crate) fn signed_message(sha256_hex: &str) -> String {
+pub fn signed_message(sha256_hex: &str) -> String {
     format!("{LINUX_SIGNATURE_CONTEXT}\n{sha256_hex}\n")
 }
 
@@ -214,7 +214,7 @@ fn parse_signature(bytes: &[u8]) -> Option<Signature> {
 
 /// Verifies a Linux artifact whose SHA-256 is `artifact_sha256` against `signature`, signed by
 /// one of `keys`. Fails closed on a missing signature, no keys, or a bad signature.
-pub(crate) fn verify_linux_signature(
+pub fn verify_linux_signature(
     keys: &ReleaseKeys,
     artifact_sha256: &str,
     signature: Option<&[u8]>,
@@ -244,29 +244,24 @@ pub(crate) fn verify_linux_signature(
 
 /// What a verification tool printed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ToolOutput {
-    pub(crate) success: bool,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
+pub struct ToolOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 /// Extra environment variables for a tool: how paths reach a constant PowerShell script.
-pub(crate) type ToolEnv<'a> = &'a [(&'a str, String)];
+pub type ToolEnv<'a> = &'a [(&'a str, String)];
 
 /// Runs a verification tool with `args` and extra `env`; tests pass a fake.
-pub(crate) type ToolRunner<'a> =
-    &'a dyn Fn(&str, &[String], ToolEnv<'_>) -> Result<ToolOutput, String>;
+pub type ToolRunner<'a> = &'a dyn Fn(&str, &[String], ToolEnv<'_>) -> Result<ToolOutput, String>;
 
 /// Runs `program` with `args` and `env` added, and captures its output.
 #[expect(
     clippy::disallowed_methods,
     reason = "debt(process): the self-updater runs codesign/ditto/PowerShell to verify and unpack releases; each call waits for exit"
 )]
-pub(crate) fn run_tool(
-    program: &str,
-    args: &[String],
-    env: ToolEnv<'_>,
-) -> Result<ToolOutput, String> {
+pub fn run_tool(program: &str, args: &[String], env: ToolEnv<'_>) -> Result<ToolOutput, String> {
     let out = std::process::Command::new(program)
         .args(args)
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
@@ -284,14 +279,14 @@ pub(crate) fn run_tool(
 /// this bundle ID, signed by the pinned Team ID (ad-hoc and unsigned bundles fail
 /// `anchor apple generic`; another developer's Developer ID fails the subject OU).
 #[must_use]
-pub(crate) fn macos_requirement(team_id: &str) -> String {
+pub fn macos_requirement(team_id: &str) -> String {
     format!(
         "=anchor apple generic and identifier \"{BUNDLE_ID}\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team_id}\""
     )
 }
 
 /// Verifies a staged `.app` bundle's Developer ID signature, Team ID and bundle identifier.
-pub(crate) fn verify_macos_bundle(
+pub fn verify_macos_bundle(
     bundle: &Path,
     team_id: Option<&str>,
     run: ToolRunner<'_>,
@@ -322,7 +317,7 @@ pub(crate) fn verify_macos_bundle(
 }
 
 /// Reads `CFBundleIdentifier` from `<bundle>/Contents/Info.plist` (XML plist).
-pub(crate) fn read_bundle_identifier(bundle: &Path) -> Result<String, String> {
+pub fn read_bundle_identifier(bundle: &Path) -> Result<String, String> {
     let path = bundle.join("Contents").join("Info.plist");
     let bytes = super::fsops::read_capped(&path, 1024 * 1024)
         .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
@@ -333,7 +328,7 @@ pub(crate) fn read_bundle_identifier(bundle: &Path) -> Result<String, String> {
 
 /// `CFBundleIdentifier` from an XML plist's text.
 #[must_use]
-pub(crate) fn plist_bundle_identifier(xml: &str) -> Option<String> {
+pub fn plist_bundle_identifier(xml: &str) -> Option<String> {
     let after_key = xml.split_once("<key>CFBundleIdentifier</key>")?.1;
     let after_open = after_key.trim_start().strip_prefix("<string>")?;
     let value = after_open.split_once("</string>")?.0.trim();
@@ -341,11 +336,11 @@ pub(crate) fn plist_bundle_identifier(xml: &str) -> Option<String> {
 }
 
 /// The environment variable naming the file [`AUTHENTICODE_SCRIPT`] checks.
-pub(crate) const VERIFY_PATH_ENV: &str = "SW_VERIFY_PATH";
+pub const VERIFY_PATH_ENV: &str = "SW_VERIFY_PATH";
 
 /// Prints `<status>|<SHA-1 thumbprint>|<SHA-256 thumbprint>` for `$env:SW_VERIFY_PATH`. A
 /// constant: the path arrives only through the environment, never inside the script text.
-pub(crate) const AUTHENTICODE_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+pub const AUTHENTICODE_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
 $s = Get-AuthenticodeSignature -LiteralPath $env:SW_VERIFY_PATH; \
 $c = $s.SignerCertificate; $t1 = ''; $t2 = ''; \
 if ($c) { $t1 = $c.Thumbprint; \
@@ -354,7 +349,7 @@ Write-Output ($s.Status.ToString() + '|' + $t1 + '|' + $t2)";
 
 /// The fixed PowerShell argument list for a constant `script`.
 #[must_use]
-pub(crate) fn powershell_args(script: &str) -> Vec<String> {
+pub fn powershell_args(script: &str) -> Vec<String> {
     vec![
         "-NoProfile".into(),
         "-NonInteractive".into(),
@@ -365,7 +360,7 @@ pub(crate) fn powershell_args(script: &str) -> Vec<String> {
 
 /// Verifies a Windows executable's Authenticode signature is `Valid` and its signer
 /// certificate matches the pinned `thumbprint` (SHA-1 or SHA-256, by length).
-pub(crate) fn verify_windows_authenticode(
+pub fn verify_windows_authenticode(
     exe: &Path,
     thumbprint: Option<&str>,
     run: ToolRunner<'_>,
@@ -398,7 +393,7 @@ pub(crate) fn verify_windows_authenticode(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use ed25519_dalek::{Signer as _, SigningKey};
 
     use super::*;
@@ -417,7 +412,7 @@ pub(crate) mod tests {
     fn sha256_streaming_pass_and_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("artifact");
-        crate::updater::fsops::write_atomic(&path, b"abc").unwrap();
+        crate::fsops::write_atomic(&path, b"abc").unwrap();
         let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert_eq!(sha256_reader(&b"abc"[..]).unwrap(), abc);
         assert_eq!(verify_file_sha256(&path, abc), Ok(()));
@@ -488,9 +483,9 @@ pub(crate) mod tests {
     }
 
     /// A test tool call: program, arguments and extra environment.
-    pub(crate) type Call = (String, Vec<String>, Vec<(String, String)>);
+    pub type Call = (String, Vec<String>, Vec<(String, String)>);
 
-    pub(crate) fn fake(
+    pub fn fake(
         success: bool,
         stdout: &'static str,
     ) -> impl Fn(&str, &[String], ToolEnv<'_>) -> Result<ToolOutput, String> {
@@ -504,9 +499,9 @@ pub(crate) mod tests {
     }
 
     /// A pinned Team ID for tests.
-    pub(crate) const TEAM: &str = "AB12CD34EF";
+    pub const TEAM: &str = "AB12CD34EF";
     /// A pinned SHA-1 signer thumbprint for tests.
-    pub(crate) const THUMB: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+    pub const THUMB: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
 
     fn bundle_with(dir: &Path, id: &str) -> std::path::PathBuf {
         let bundle = dir.join("Somewhere.app");
@@ -514,8 +509,7 @@ pub(crate) mod tests {
         let plist = format!(
             "<?xml version=\"1.0\"?><plist><dict><key>CFBundleName</key><string>Somewhere</string>\n<key>CFBundleIdentifier</key>\n  <string>{id}</string></dict></plist>"
         );
-        crate::updater::fsops::write_atomic(&bundle.join("Contents/Info.plist"), plist.as_bytes())
-            .unwrap();
+        crate::fsops::write_atomic(&bundle.join("Contents/Info.plist"), plist.as_bytes()).unwrap();
         bundle
     }
 

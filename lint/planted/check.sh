@@ -56,6 +56,7 @@ pub fn time_instant_now() -> std::time::Instant { std::time::Instant::now() }
 pub fn time_tokio_instant_now() -> tokio::time::Instant { tokio::time::Instant::now() }
 pub fn time_system_time_now() -> std::time::SystemTime { std::time::SystemTime::now() }
 pub fn time_jiff_timestamp_now() -> jiff::Timestamp { jiff::Timestamp::now() }
+pub fn time_jiff_zoned_now() -> jiff::Zoned { jiff::Zoned::now() }
 
 pub fn files_std_write(p: &Path) { let _ = std::fs::write(p, b""); }
 pub fn files_std_rename(p: &Path) { let _ = std::fs::rename(p, p); }

@@ -18,28 +18,55 @@
 //! runs ([`SelfUpdater::is_update_busy`]). Every worker event carries the `request_id` it
 //! was started with; [`SelfUpdater::coupled_event`] drops events from a superseded request.
 
-#![expect(
+#![allow(
     dead_code,
     reason = "wired into the backend worker in the next Phase 3 commit"
 )]
 
-pub(crate) mod download;
-pub(crate) mod fsops;
-pub(crate) mod install;
-pub(crate) mod linux;
-pub(crate) mod macos;
-pub(crate) mod managed;
-pub(crate) mod stage;
-pub(crate) mod verify;
-pub(crate) mod windows;
-pub(crate) mod zipcheck;
+pub mod download;
+pub mod fsops;
+pub mod install;
+pub mod linux;
+pub mod macos;
+pub mod managed;
+pub mod stage;
+pub mod verify;
+pub mod windows;
+pub mod zipcheck;
 
-pub(crate) use install::InstallMethod;
-pub(crate) use stage::StagedRelease;
+pub use install::InstallMethod;
+pub use stage::StagedRelease;
+
+/// This build's version, as registered and compared against the catalogue.
+#[must_use]
+pub fn current_desktop_version() -> &'static str {
+    option_env!("SOMEWHERE_DESKTOP_VERSION")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Formats a byte count with binary units (`"512 B"`, `"1.5 MiB"`).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = UNITS[0];
+    for next in &UNITS[1..] {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    format!("{value:.1} {unit}")
+}
 
 /// The desktop's own update flow.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) enum SelfUpdatePhase {
+pub enum SelfUpdatePhase {
     #[default]
     Idle,
     Downloading {
@@ -66,7 +93,7 @@ pub(crate) enum SelfUpdatePhase {
 impl SelfUpdatePhase {
     /// True while a download, verification or apply is running.
     #[must_use]
-    pub(crate) const fn is_busy(&self) -> bool {
+    pub const fn is_busy(&self) -> bool {
         matches!(
             self,
             Self::Downloading { .. } | Self::Verifying { .. } | Self::Applying { .. }
@@ -75,7 +102,7 @@ impl SelfUpdatePhase {
 
     /// The release waiting for a restart.
     #[must_use]
-    pub(crate) fn staged_version(&self) -> Option<&str> {
+    pub fn staged_version(&self) -> Option<&str> {
         match self {
             Self::Staged { version, .. } => Some(version),
             _ => None,
@@ -84,7 +111,7 @@ impl SelfUpdatePhase {
 
     /// A short status line for the Updates panel.
     #[must_use]
-    pub(crate) fn status_line(&self) -> Option<String> {
+    pub fn status_line(&self) -> Option<String> {
         Some(match self {
             Self::Idle => return None,
             Self::Downloading {
@@ -95,11 +122,11 @@ impl SelfUpdatePhase {
                 Some(total) if *total > 0 => format!(
                     "Downloading {version}: {}% of {}",
                     bytes_done.saturating_mul(100) / total,
-                    crate::format::format_bytes(*total)
+                    crate::format_bytes(*total)
                 ),
                 _ => format!(
                     "Downloading {version}: {}",
-                    crate::format::format_bytes(*bytes_done)
+                    crate::format_bytes(*bytes_done)
                 ),
             },
             Self::Verifying { version } => format!("Verifying {version}…"),
@@ -112,7 +139,7 @@ impl SelfUpdatePhase {
 
 /// The coupled "Update Host & Desktop" flow.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) enum CoupledUpdatePhase {
+pub enum CoupledUpdatePhase {
     #[default]
     Idle,
     /// Reserved by the UI; the worker has not yet admitted `host.upgrade.v1`.
@@ -140,7 +167,7 @@ pub(crate) enum CoupledUpdatePhase {
 
 /// What moves the coupled flow forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CoupledEvent {
+pub enum CoupledEvent {
     /// `host.upgrade.v1` was admitted as `op_id`.
     HostSubmitted {
         target_version: String,
@@ -166,7 +193,7 @@ pub(crate) enum CoupledEvent {
 impl CoupledUpdatePhase {
     /// True while the flow is running (a second start is refused).
     #[must_use]
-    pub(crate) const fn is_active(&self) -> bool {
+    pub const fn is_active(&self) -> bool {
         matches!(
             self,
             Self::Starting { .. }
@@ -178,7 +205,7 @@ impl CoupledUpdatePhase {
 
     /// The next phase after `event`; an event that does not apply leaves the phase unchanged.
     #[must_use]
-    pub(crate) fn advance(&self, event: CoupledEvent) -> Self {
+    pub fn advance(&self, event: CoupledEvent) -> Self {
         use CoupledEvent as E;
         match (self, event) {
             (_, E::Reset) => Self::Idle,
@@ -233,7 +260,7 @@ impl CoupledUpdatePhase {
 
     /// A short status line for the Updates panel.
     #[must_use]
-    pub(crate) fn status_line(&self) -> Option<String> {
+    pub fn status_line(&self) -> Option<String> {
         Some(match self {
             Self::Idle => return None,
             Self::Starting { target_version, .. } => {
@@ -258,29 +285,29 @@ impl CoupledUpdatePhase {
     }
 }
 
-/// The self-updater's view state, held in [`crate::updates::UpdatesState`].
+/// The self-updater's view state, held in the desktop app's `UpdatesState`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SelfUpdater {
-    pub(crate) install: InstallMethod,
-    pub(crate) phase: SelfUpdatePhase,
-    pub(crate) coupled: CoupledUpdatePhase,
+pub struct SelfUpdater {
+    pub install: InstallMethod,
+    pub phase: SelfUpdatePhase,
+    pub coupled: CoupledUpdatePhase,
     /// The verified release `RestartToApplyDesktopUpdate` swaps in.
-    pub(crate) staged: Option<StagedRelease>,
+    pub staged: Option<StagedRelease>,
     /// The `request_id` of the newest coupled flow; events from older ones are dropped.
-    pub(crate) coupled_request: u64,
+    pub coupled_request: u64,
 }
 
 impl SelfUpdater {
     /// True while a desktop download/verify/apply or a coupled host flow runs: one update at
     /// a time.
     #[must_use]
-    pub(crate) const fn is_update_busy(&self) -> bool {
+    pub const fn is_update_busy(&self) -> bool {
         self.phase.is_busy() || self.coupled.is_active()
     }
 
     /// Reserves the coupled flow for `target_version` before anything is sent. Returns the
     /// new `request_id`, or why another update blocks it.
-    pub(crate) fn begin_coupled(&mut self, target_version: &str) -> Result<u64, String> {
+    pub fn begin_coupled(&mut self, target_version: &str) -> Result<u64, String> {
         if self.is_update_busy() {
             return Err("Another update is already running. Wait for it to finish.".into());
         }
@@ -293,7 +320,7 @@ impl SelfUpdater {
     }
 
     /// Applies a worker event for `request_id`; `false` (and no change) for a stale request.
-    pub(crate) fn coupled_event(&mut self, request_id: u64, event: CoupledEvent) -> bool {
+    pub fn coupled_event(&mut self, request_id: u64, event: CoupledEvent) -> bool {
         if request_id != self.coupled_request {
             return false;
         }
@@ -303,7 +330,7 @@ impl SelfUpdater {
 
     /// True when a staged release is ready for a restart.
     #[must_use]
-    pub(crate) fn restart_ready(&self) -> bool {
+    pub fn restart_ready(&self) -> bool {
         self.staged.is_some() && matches!(self.phase, SelfUpdatePhase::Staged { .. })
     }
 }

@@ -493,9 +493,7 @@ fn parse_cursor_seq(cursor: &str) -> Option<(String, u64)> {
 /// This build's version, as registered and compared against the catalogue.
 #[must_use]
 pub(crate) fn current_desktop_version() -> &'static str {
-    option_env!("SOMEWHERE_DESKTOP_VERSION")
-        .filter(|v| !v.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
+    crate::updater::current_desktop_version()
 }
 
 /// The release catalogue target key for this host (`linux-x64`, `macos-arm64`, ...).

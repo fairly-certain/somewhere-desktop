@@ -27,14 +27,14 @@ const S_IFLNK: u32 = 0o120_000;
 
 /// What an update archive may contain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ZipLimits {
-    pub(crate) max_entries: usize,
-    pub(crate) max_total_bytes: u64,
+pub struct ZipLimits {
+    pub max_entries: usize,
+    pub max_total_bytes: u64,
 }
 
 impl ZipLimits {
     /// 4,096 entries and 512 MiB uncompressed.
-    pub(crate) const UPDATE: Self = Self {
+    pub const UPDATE: Self = Self {
         max_entries: 4096,
         max_total_bytes: 512 * 1024 * 1024,
     };
@@ -61,7 +61,7 @@ fn name_ok(name: &str) -> bool {
 }
 
 /// Inspects the archive at `path` against `limits`; returns `(entries, uncompressed bytes)`.
-pub(crate) fn inspect(path: &Path, limits: ZipLimits) -> Result<(usize, u64), String> {
+pub fn inspect(path: &Path, limits: ZipLimits) -> Result<(usize, u64), String> {
     let bad = |why: &str| format!("The update archive is refused: {why}.");
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
@@ -135,7 +135,7 @@ pub(crate) fn inspect(path: &Path, limits: ZipLimits) -> Result<(usize, u64), St
         if total > limits.max_total_bytes {
             return Err(bad(&format!(
                 "it unpacks to more than {}",
-                crate::format::format_bytes(limits.max_total_bytes)
+                crate::format_bytes(limits.max_total_bytes)
             )));
         }
         at += CDH_LEN + name_len + extra_len + comment_len;
@@ -151,7 +151,7 @@ pub(crate) fn inspect(path: &Path, limits: ZipLimits) -> Result<(usize, u64), St
 }
 
 /// Measures the extracted tree under `dir` against `limits` without following symlinks.
-pub(crate) fn check_extracted(dir: &Path, limits: ZipLimits) -> Result<(), String> {
+pub fn check_extracted(dir: &Path, limits: ZipLimits) -> Result<(), String> {
     let (mut count, mut total, mut stack) = (0usize, 0u64, vec![dir.to_path_buf()]);
     while let Some(next) = stack.pop() {
         for entry in std::fs::read_dir(&next)
@@ -173,21 +173,18 @@ pub(crate) fn check_extracted(dir: &Path, limits: ZipLimits) -> Result<(), Strin
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
 
     /// A synthetic archive: one stored central-directory entry per `(name, size, unix_mode)`,
     /// with no file data (the inspector reads only the central directory).
-    pub(crate) fn synthetic_zip(entries: &[(&str, u32, u32)]) -> Vec<u8> {
+    pub fn synthetic_zip(entries: &[(&str, u32, u32)]) -> Vec<u8> {
         synthetic_zip_with_cd_trailer(entries, &[])
     }
 
     /// [`synthetic_zip`] with `trailer` appended inside the central directory (counted in its
     /// size, but in no entry).
-    pub(crate) fn synthetic_zip_with_cd_trailer(
-        entries: &[(&str, u32, u32)],
-        trailer: &[u8],
-    ) -> Vec<u8> {
+    pub fn synthetic_zip_with_cd_trailer(entries: &[(&str, u32, u32)], trailer: &[u8]) -> Vec<u8> {
         let mut cd = Vec::new();
         for (name, size, mode) in entries {
             cd.extend_from_slice(&CDH_SIG.to_le_bytes());
@@ -218,7 +215,7 @@ pub(crate) mod tests {
     fn check(entries: &[(&str, u32, u32)], limits: ZipLimits) -> Result<(usize, u64), String> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update.zip");
-        crate::updater::fsops::write_atomic(&path, &synthetic_zip(entries)).unwrap();
+        crate::fsops::write_atomic(&path, &synthetic_zip(entries)).unwrap();
         inspect(&path, limits)
     }
 
@@ -281,12 +278,12 @@ pub(crate) mod tests {
     fn refuses_non_zip_and_truncated_archives() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update.zip");
-        crate::updater::fsops::write_atomic(&path, b"not a zip at all").unwrap();
+        crate::fsops::write_atomic(&path, b"not a zip at all").unwrap();
         assert!(inspect(&path, ZipLimits::UPDATE).is_err_and(|e| e.contains("not a ZIP")));
         let mut zip = synthetic_zip(&[("Somewhere.app/", 0, DIR)]);
         zip.drain(..10);
-        crate::updater::fsops::remove_any(&path).unwrap();
-        crate::updater::fsops::write_atomic(&path, &zip).unwrap();
+        crate::fsops::remove_any(&path).unwrap();
+        crate::fsops::write_atomic(&path, &zip).unwrap();
         assert!(inspect(&path, ZipLimits::UPDATE).is_err());
     }
 
@@ -300,8 +297,8 @@ pub(crate) mod tests {
         let hidden_cd = &hidden[..hidden.len() - 22];
         for trailer in [hidden_cd, b"junk".as_slice()] {
             let zip = synthetic_zip_with_cd_trailer(&entries, trailer);
-            crate::updater::fsops::remove_any(&path).unwrap();
-            crate::updater::fsops::write_atomic(&path, &zip).unwrap();
+            crate::fsops::remove_any(&path).unwrap();
+            crate::fsops::write_atomic(&path, &zip).unwrap();
             assert!(
                 inspect(&path, ZipLimits::UPDATE).is_err_and(|e| e.contains("trailing")),
                 "{trailer:?}"
@@ -313,8 +310,7 @@ pub(crate) mod tests {
     fn measures_the_extracted_tree() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("Somewhere.app/Contents")).unwrap();
-        crate::updater::fsops::write_atomic(&dir.path().join("Somewhere.app/Contents/x"), &[0; 64])
-            .unwrap();
+        crate::fsops::write_atomic(&dir.path().join("Somewhere.app/Contents/x"), &[0; 64]).unwrap();
         assert_eq!(check_extracted(dir.path(), ZipLimits::UPDATE), Ok(()));
         let tight = ZipLimits {
             max_entries: 2,

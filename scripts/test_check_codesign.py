@@ -268,7 +268,7 @@ class StaticRepoChecksTest(unittest.TestCase):
             )
 
     def test_updater_verifier_catches_mutations(self) -> None:
-        verify_rs = REPO_ROOT / "src/updater/verify.rs"
+        verify_rs = REPO_ROOT / "crates/sw-desktop-updater/src/verify.rs"
         original = verify_rs.read_text(encoding="utf-8")
         self.assertEqual(check_codesign.check_updater_verifier(verify_rs, original), [])
 

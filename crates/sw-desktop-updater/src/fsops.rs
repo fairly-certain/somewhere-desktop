@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// A 16-hex random suffix for temp names.
 #[must_use]
-pub(crate) fn random_suffix() -> String {
+pub fn random_suffix() -> String {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_err() {
         // Fall back to the PID: temp names stay unique per process, `create_new` refuses reuse.
@@ -24,7 +24,7 @@ pub(crate) fn random_suffix() -> String {
     clippy::disallowed_methods,
     reason = "debt(files): the desktop self-updater stages downloads into new 0600 files"
 )]
-pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+pub fn create_private(path: &Path) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -41,7 +41,7 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     clippy::disallowed_methods,
     reason = "debt(files): the self-updater's per-install lock file is opened, never written"
 )]
-pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(io::Error::other(format!("{} is a symlink", path.display())));
     }
@@ -117,7 +117,7 @@ fn ensure_log_parent_safe(path: &Path) -> io::Result<()> {
     clippy::disallowed_methods,
     reason = "debt(files): the detached updater helper appends diagnostics to its 0600 log"
 )]
-pub(crate) fn open_log_append(path: &Path) -> io::Result<File> {
+pub fn open_log_append(path: &Path) -> io::Result<File> {
     ensure_log_parent_safe(path)?;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && !meta.file_type().is_file()
@@ -150,7 +150,7 @@ pub(crate) fn open_log_append(path: &Path) -> io::Result<File> {
 }
 
 /// Whether the open `file` is the regular file `path` names, without following a symlink.
-pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+pub fn same_file(file: &File, path: &Path) -> io::Result<bool> {
     let link = std::fs::symlink_metadata(path)?;
     let opened = file.metadata()?;
     if !link.file_type().is_file() || !opened.is_file() {
@@ -169,7 +169,7 @@ pub(crate) fn same_file(file: &File, path: &Path) -> io::Result<bool> {
 
 /// Creates a new owner-only (`0700`) directory. The mode is set explicitly after creation as
 /// well, so no umask can leave it group- or world-writable.
-pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -187,12 +187,12 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     clippy::disallowed_methods,
     reason = "debt(files): the desktop self-updater publishes staged releases with an atomic rename"
 )]
-pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
 /// Writes `bytes` to `path` through a sibling temp file and an atomic rename (`0600`).
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_mode(path, bytes, 0o600)
 }
 
@@ -204,7 +204,7 @@ const MANAGED_RECEIPT_SEGMENTS: [&str; 4] = [".local", "state", "somewhere", "co
 /// - Otherwise returns just `[receipt_dir]` so custom/test paths do not trip over OS root
 ///   symlinks such as `/var -> /private/var`.
 #[must_use]
-pub(crate) fn managed_receipt_dir_paths(receipt_dir: &Path) -> Vec<PathBuf> {
+pub fn managed_receipt_dir_paths(receipt_dir: &Path) -> Vec<PathBuf> {
     let comps: Vec<&std::ffi::OsStr> = receipt_dir.components().map(|c| c.as_os_str()).collect();
     if comps.len() >= MANAGED_RECEIPT_SEGMENTS.len() {
         let tail = &comps[comps.len() - MANAGED_RECEIPT_SEGMENTS.len()..];
@@ -249,11 +249,7 @@ fn check_existing_dir_not_symlink(path: &Path) -> io::Result<bool> {
 /// Ensures `base` followed by each segment in `segments` exists as a real (non-symlink)
 /// directory. Only sets `mode` on the leaf directory so pre-existing parent permissions
 /// (such as `~/.local` being `0700`) are never widened.
-pub(crate) fn ensure_managed_dir_chain(
-    base: &Path,
-    segments: &[&str],
-    mode: u32,
-) -> io::Result<PathBuf> {
+pub fn ensure_managed_dir_chain(base: &Path, segments: &[&str], mode: u32) -> io::Result<PathBuf> {
     let mut cur = base.to_path_buf();
     for seg in segments {
         cur.push(seg);
@@ -285,10 +281,7 @@ pub(crate) fn ensure_managed_dir_chain(
 /// (`receipt_dir/file_name`) without creating anything. Missing directories or a missing
 /// destination file are allowed; any symlink, directory destination, or non-regular file is
 /// refused.
-pub(crate) fn validate_managed_receipt_path(
-    receipt_dir: &Path,
-    file_name: &str,
-) -> io::Result<PathBuf> {
+pub fn validate_managed_receipt_path(receipt_dir: &Path, file_name: &str) -> io::Result<PathBuf> {
     for dir in managed_receipt_dir_paths(receipt_dir) {
         if !check_existing_dir_not_symlink(&dir)? {
             break;
@@ -322,7 +315,7 @@ pub(crate) fn validate_managed_receipt_path(
 /// Ensures `dir` exists as a real (non-symlink) directory with mode `mode` on Unix.
 /// When `dir` ends in `.local/state/somewhere/components`, every managed ancestor segment
 /// under its base directory is validated and created segment-by-segment.
-pub(crate) fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
+pub fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
     let chain = managed_receipt_dir_paths(dir);
     if chain.len() == MANAGED_RECEIPT_SEGMENTS.len()
         && let Some(base) = dir.ancestors().nth(MANAGED_RECEIPT_SEGMENTS.len())
@@ -356,7 +349,7 @@ pub(crate) fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
 /// Writes `bytes` to `path` through a sibling temp file, sets `mode` on Unix, and atomically
 /// renames into place. Refuses symlinks on `path` and any managed ancestor directory, and
 /// refuses a directory or non-regular file at `path`.
-pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -387,7 +380,7 @@ pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Res
 }
 
 /// Copies `src` into a new file `dst` and marks it executable (`0755`) on Unix.
-pub(crate) fn copy_executable(src: &Path, dst: &Path) -> io::Result<()> {
+pub fn copy_executable(src: &Path, dst: &Path) -> io::Result<()> {
     let mut input = File::open(src)?;
     // Only a file this call created is removed on error: never an existing `dst`.
     let mut out = create_private(dst)?;
@@ -409,7 +402,7 @@ pub(crate) fn copy_executable(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Points the symlink `link` at `target` atomically: a temp symlink renamed over `link`.
 #[cfg(unix)]
-pub(crate) fn symlink_atomic(target: &Path, link: &Path) -> io::Result<()> {
+pub fn symlink_atomic(target: &Path, link: &Path) -> io::Result<()> {
     let parent = link.parent().unwrap_or_else(|| Path::new("."));
     let name = link
         .file_name()
@@ -421,7 +414,7 @@ pub(crate) fn symlink_atomic(target: &Path, link: &Path) -> io::Result<()> {
 }
 
 /// Reads at most `max` bytes of `path`; a larger file is an error.
-pub(crate) fn read_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+pub fn read_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     File::open(path)?.take(max + 1).read_to_end(&mut out)?;
     if out.len() as u64 > max {
@@ -434,7 +427,7 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 }
 
 /// Removes `path` whether it is a file, symlink or directory tree; a missing path is fine.
-pub(crate) fn remove_any(path: &Path) -> io::Result<()> {
+pub fn remove_any(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
@@ -445,7 +438,7 @@ pub(crate) fn remove_any(path: &Path) -> io::Result<()> {
 
 /// The directory entries of `dir` (empty when it cannot be read).
 #[must_use]
-pub(crate) fn entries(dir: &Path) -> Vec<PathBuf> {
+pub fn entries(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .map(|it| it.flatten().map(|e| e.path()).collect())
         .unwrap_or_default()
@@ -561,19 +554,18 @@ mod tests {
 /// Keeps tests that spawn a real child process apart from tests that take and retake an
 /// updater lock. A spawned child briefly holds a copy of every open descriptor until it
 /// `exec`s, so a lock a parallel test just dropped can still look held for a moment.
-#[cfg(test)]
-pub(crate) mod spawn_gate {
+pub mod spawn_gate {
     use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     static GATE: RwLock<()> = RwLock::new(());
 
     /// Taken once per lock-using test: no real child process spawns while it is held.
-    pub(crate) fn no_spawns() -> RwLockReadGuard<'static, ()> {
+    pub fn no_spawns() -> RwLockReadGuard<'static, ()> {
         GATE.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Taken by a test that spawns a real child process.
-    pub(crate) fn spawning() -> RwLockWriteGuard<'static, ()> {
+    pub fn spawning() -> RwLockWriteGuard<'static, ()> {
         GATE.write().unwrap_or_else(PoisonError::into_inner)
     }
 }

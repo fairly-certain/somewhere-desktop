@@ -111,6 +111,8 @@ jobs:
           print(f"classifier: {len(files)} files -> code={str(code).lower()} android={str(android).lower()} ios={str(ios).lower()}")
           PY
       - run: python3 scripts/check-path-deps.py
+      - run: python3 scripts/check-crate-deps.py
+      - run: make test-scripts
       - run: npm install -g @ast-grep/cli@0.51.4
       - run: make pins tokens ast-grep fmt
 
@@ -149,6 +151,9 @@ jobs:
           PLUGGED_IN_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_READ_DEPLOY_KEY }}
           PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY: ${{ secrets.PLUGGED_IN_DESKTOP_READ_DEPLOY_KEY }}
         run: bash scripts/fetch-locked.sh
+      - name: Planted clippy proof
+        if: matrix.variant == 'default'
+        run: make lint-planted
       - name: Clippy and tests (${{ matrix.variant }})
         shell: bash
         env:
@@ -162,7 +167,9 @@ jobs:
           set -euo pipefail
           EXTRA_ARGS=()
           if [[ "$VARIANT" == "plugged-in-live" ]]; then
-            EXTRA_ARGS=(--features plugged-in-live)
+            EXTRA_ARGS=(-p somewhere-desktop --features plugged-in-live)
+          else
+            EXTRA_ARGS=(--workspace)
           fi
           if [[ "$MBX_CACHE_HIT" != "true" && -n "${SCCACHE_WEBDAV_TOKEN:-}" ]] && command -v sccache >/dev/null 2>&1; then
             export CARGO_TARGET_DIR="${RUNNER_TEMP}/sccache-target"

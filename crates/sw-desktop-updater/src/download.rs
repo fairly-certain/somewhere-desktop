@@ -19,14 +19,14 @@ use super::fsops;
 use super::verify::{StreamingSha256, is_sha256_hex};
 
 /// The largest artifact (binary or archive) the updater accepts.
-pub(crate) const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 /// The largest detached signature the updater accepts.
-pub(crate) const MAX_SIG_BYTES: u64 = 64 * 1024;
+pub const MAX_SIG_BYTES: u64 = 64 * 1024;
 
 /// Whether `url` is an `https://` URL with a real host: no userinfo, whitespace, control
 /// character or backslash; DNS labels or a bracketed IPv6 literal; an optional 1-65535 port.
 #[must_use]
-pub(crate) fn is_https_url(url: &str) -> bool {
+pub fn is_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
@@ -83,7 +83,7 @@ pub(crate) fn is_https_url(url: &str) -> bool {
 }
 
 /// Re-validates a catalogue download before the updater touches the network.
-pub(crate) fn validate_download(d: &ClientDownload) -> Result<(), String> {
+pub fn validate_download(d: &ClientDownload) -> Result<(), String> {
     if !is_https_url(&d.url) {
         return Err(format!(
             "The download URL {:?} is not a safe https:// URL.",
@@ -104,7 +104,7 @@ pub(crate) fn validate_download(d: &ClientDownload) -> Result<(), String> {
 }
 
 /// The file name a download is saved under: the URL's last path segment, if it is plain.
-pub(crate) fn file_name_of(url: &str) -> Result<String, String> {
+pub fn file_name_of(url: &str) -> Result<String, String> {
     let path = url.split(['?', '#']).next().unwrap_or_default();
     let name = path.rsplit('/').next().unwrap_or_default();
     let plain = !name.is_empty()
@@ -119,7 +119,7 @@ pub(crate) fn file_name_of(url: &str) -> Result<String, String> {
 }
 
 /// Opens an HTTPS body for reading, with its advertised length.
-pub(crate) trait Fetch {
+pub trait Fetch {
     fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>), String>;
 }
 
@@ -139,14 +139,14 @@ fn now_monotonic() -> Instant {
 /// recalculates its timeout from that single absolute deadline before opening a connection, so
 /// one slow call never grants the next call a fresh budget.
 #[derive(Debug)]
-pub(crate) struct HttpsFetcher {
+pub struct HttpsFetcher {
     deadline: Option<Instant>,
     timeout: Duration,
 }
 
 impl HttpsFetcher {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             deadline: None,
             timeout: DEFAULT_GLOBAL_TIMEOUT,
@@ -155,7 +155,7 @@ impl HttpsFetcher {
 
     /// A fetcher whose calls all share one absolute monotonic `deadline`.
     #[must_use]
-    pub(crate) fn with_deadline(deadline: Instant) -> Self {
+    pub fn with_deadline(deadline: Instant) -> Self {
         Self {
             deadline: Some(deadline),
             timeout: DEFAULT_GLOBAL_TIMEOUT,
@@ -163,7 +163,7 @@ impl HttpsFetcher {
     }
 
     /// Time left for the next HTTPS call at `now`, or an error once the deadline has passed.
-    pub(crate) fn remaining_timeout(&self, now: Instant) -> Result<Duration, String> {
+    pub fn remaining_timeout(&self, now: Instant) -> Result<Duration, String> {
         let Some(deadline) = self.deadline else {
             return Ok(self.timeout);
         };
@@ -187,7 +187,7 @@ impl HttpsFetcher {
             .max_redirects(5)
             .user_agent(format!(
                 "somewhere-desktop/{}",
-                crate::updates::current_desktop_version()
+                crate::current_desktop_version()
             ))
             .timeout_connect(Some(timeout.min(Duration::from_secs(20))))
             .timeout_recv_response(Some(timeout.min(Duration::from_secs(60))))
@@ -195,6 +195,12 @@ impl HttpsFetcher {
             .tls_config(tls)
             .build();
         ureq::Agent::new_with_config(config)
+    }
+}
+
+impl Default for HttpsFetcher {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -224,15 +230,15 @@ impl Fetch for HttpsFetcher {
 
 /// A finished download: its path and the SHA-256 computed while streaming.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Downloaded {
-    pub(crate) path: PathBuf,
-    pub(crate) sha256: String,
-    pub(crate) bytes: u64,
+pub struct Downloaded {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 /// Streams `url` into a new private file `<dir>/<name>`, hashing as it goes. More than `max`
 /// bytes, a digest other than `expected_sha256`, or any I/O error deletes the file.
-pub(crate) fn download_to(
+pub fn download_to(
     fetch: &dyn Fetch,
     url: &str,
     dir: &Path,
@@ -293,14 +299,14 @@ pub(crate) fn download_to(
 
 /// A verified-by-digest artifact and its detached signature bytes (if the catalogue named one).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Fetched {
-    pub(crate) artifact: Downloaded,
-    pub(crate) signature: Option<Vec<u8>>,
+pub struct Fetched {
+    pub artifact: Downloaded,
+    pub signature: Option<Vec<u8>>,
 }
 
 /// Validates `download`, then fetches its signature (checked against `sig_sha256`) and its
 /// artifact (checked against `sha256`) into `dir`.
-pub(crate) fn fetch_release(
+pub fn fetch_release(
     fetch: &dyn Fetch,
     download: &ClientDownload,
     dir: &Path,
@@ -327,15 +333,15 @@ pub(crate) fn fetch_release(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::updater::verify::sha256_reader;
+    use crate::verify::sha256_reader;
 
     /// Serves fixed bodies by URL; an unknown URL is a fetch error.
     #[derive(Debug, Default)]
-    pub(crate) struct FakeFetch(pub(crate) BTreeMap<String, Vec<u8>>);
+    pub struct FakeFetch(pub BTreeMap<String, Vec<u8>>);
 
     impl Fetch for FakeFetch {
         fn open(&self, url: &str) -> Result<(Box<dyn Read>, Option<u64>), String> {
@@ -348,11 +354,11 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn sha(bytes: &[u8]) -> String {
+    pub fn sha(bytes: &[u8]) -> String {
         sha256_reader(bytes).unwrap()
     }
 
-    pub(crate) fn download(url: &str, body: &[u8], sig: Option<(&str, &[u8])>) -> ClientDownload {
+    pub fn download(url: &str, body: &[u8], sig: Option<(&str, &[u8])>) -> ClientDownload {
         ClientDownload {
             target: "linux-x64".into(),
             url: url.into(),
@@ -367,11 +373,10 @@ pub(crate) mod tests {
     /// `UpdateClientCatalogEntry` whose every target passes the updater's own checks.
     #[test]
     fn release_workflow_catalogue_decodes_and_validates() {
-        let text = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/release-catalog.json"
-        ))
-        .unwrap();
+        let catalog = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("tests/fixtures/release-catalog.json");
+        let text = std::fs::read_to_string(catalog).unwrap();
         let entry: sw_client_core::UpdateClientCatalogEntry = serde_json::from_str(&text).unwrap();
         assert_eq!(entry.version, "0.3.0");
         assert_eq!(entry.min_daemon_api, Some(9));

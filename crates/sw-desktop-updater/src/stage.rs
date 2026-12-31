@@ -18,7 +18,7 @@ use super::{fsops, linux, macos, windows};
 
 /// The OS family a self-update targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Platform {
+pub enum Platform {
     Linux,
     MacOs,
     Windows,
@@ -27,7 +27,7 @@ pub(crate) enum Platform {
 impl Platform {
     /// This build's platform, when it can self-update at all.
     #[must_use]
-    pub(crate) fn current() -> Option<Self> {
+    pub fn current() -> Option<Self> {
         match std::env::consts::OS {
             "linux" => Some(Self::Linux),
             "macos" => Some(Self::MacOs),
@@ -39,18 +39,18 @@ impl Platform {
 
 /// A verified release waiting to be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StagedRelease {
-    pub(crate) version: String,
+pub struct StagedRelease {
+    pub version: String,
     /// The version directory (Linux/Windows) or staged `.app` (macOS).
-    pub(crate) staged_path: PathBuf,
-    pub(crate) root: PathBuf,
-    pub(crate) platform: Platform,
+    pub staged_path: PathBuf,
+    pub root: PathBuf,
+    pub platform: Platform,
     /// The verified artifact's SHA-256 (the staged executable's, on Linux and Windows).
-    pub(crate) sha256: String,
+    pub sha256: String,
     /// Release channel (`canary`, `beta`, `stable`) recorded in the component receipt.
-    pub(crate) channel: String,
+    pub channel: String,
     /// Lowest `swd` contract API version required to activate/run this desktop release.
-    pub(crate) min_daemon_api: Option<u64>,
+    pub min_daemon_api: Option<u64>,
 }
 
 const COMPONENT_NAME: &str = "somewhere-desktop";
@@ -227,7 +227,7 @@ fn commit_staged_receipt_best_effort(tmp: &Path, dst: &Path) {
 }
 
 /// `<version>-<sha12>`, refusing a version that is not a plain SemVer-ish token.
-pub(crate) fn version_dir_name(version: &str, sha256: &str) -> Result<String, String> {
+pub fn version_dir_name(version: &str, sha256: &str) -> Result<String, String> {
     let version = version.trim().trim_start_matches('v');
     let plain = !version.is_empty()
         && version.len() <= 64
@@ -259,7 +259,7 @@ fn direct_root(install: &InstallMethod) -> Result<&Path, String> {
 }
 
 /// Takes this install's updater lock for staging; refuses while another process holds it.
-pub(crate) fn lock(install: &InstallMethod, platform: Platform) -> Result<UpdaterLock, String> {
+pub fn lock(install: &InstallMethod, platform: Platform) -> Result<UpdaterLock, String> {
     let root = direct_root(install)?;
     match platform {
         Platform::MacOs => {
@@ -273,7 +273,7 @@ pub(crate) fn lock(install: &InstallMethod, platform: Platform) -> Result<Update
 }
 
 /// A new private scratch directory for downloads, where the platform's cleanup finds it.
-pub(crate) fn scratch_dir(install: &InstallMethod, platform: Platform) -> Result<PathBuf, String> {
+pub fn scratch_dir(install: &InstallMethod, platform: Platform) -> Result<PathBuf, String> {
     let root = direct_root(install)?;
     let suffix = fsops::random_suffix();
     let dir = match platform {
@@ -303,7 +303,7 @@ pub(crate) fn scratch_dir(install: &InstallMethod, platform: Platform) -> Result
     clippy::too_many_arguments,
     reason = "stage_release takes explicit dependencies so every failure path is unit-testable"
 )]
-pub(crate) fn stage_release(
+pub fn stage_release(
     install: &InstallMethod,
     platform: Platform,
     version: &str,
@@ -356,16 +356,12 @@ pub(crate) fn stage_release(
 }
 
 /// Starts a detached helper with extra environment; tests pass a recorder.
-pub(crate) type Spawner<'a> = &'a dyn Fn(&str, &[String], ToolEnv<'_>) -> Result<(), String>;
+pub type Spawner<'a> = &'a dyn Fn(&str, &[String], ToolEnv<'_>) -> Result<(), String>;
 
 /// Starts `program` detached with `env` added, stdin/stdout discarded, and stderr redirected
 /// to the owner-only swap diagnostic log ([`swap_log_path`]) so receipt publication warnings
 /// and swap errors survive after the parent exits without holding an open pipe.
-pub(crate) fn spawn_detached(
-    program: &str,
-    args: &[String],
-    env: ToolEnv<'_>,
-) -> Result<(), String> {
+pub fn spawn_detached(program: &str, args: &[String], env: ToolEnv<'_>) -> Result<(), String> {
     spawn_detached_with_log(program, args, env, swap_log_path().as_deref())
 }
 
@@ -376,7 +372,7 @@ pub(crate) fn spawn_detached(
     clippy::disallowed_methods,
     reason = "debt(spawn): the relaunch helper must outlive the desktop it replaces, so it is never joined"
 )]
-pub(crate) fn spawn_detached_with_log(
+pub fn spawn_detached_with_log(
     program: &str,
     args: &[String],
     env: ToolEnv<'_>,
@@ -409,14 +405,14 @@ pub(crate) fn spawn_detached_with_log(
 
 /// Flips the install to `staged`, records the component receipt, and starts a helper that
 /// relaunches once `pid` exits. The caller quits the app afterwards.
-pub(crate) fn apply(staged: &StagedRelease, pid: u32, spawn: Spawner<'_>) -> Result<(), String> {
+pub fn apply(staged: &StagedRelease, pid: u32, spawn: Spawner<'_>) -> Result<(), String> {
     let receipt_dir = default_receipt_dir();
     apply_with_receipt_dir(staged, pid, spawn, receipt_dir.as_deref())
 }
 
 /// Like [`apply`], writing the `schema_version: 1` component receipt under `receipt_dir`
 /// when provided (so tests never touch the user's live component ledger).
-pub(crate) fn apply_with_receipt_dir(
+pub fn apply_with_receipt_dir(
     staged: &StagedRelease,
     pid: u32,
     spawn: Spawner<'_>,
@@ -517,7 +513,7 @@ pub(crate) fn apply_with_receipt_dir(
 
 /// Removes what an earlier update left behind: temp staging, `.previous` bundles after a
 /// finished swap, and versions nothing points at. Non-`Direct` installs are left alone.
-pub(crate) fn startup_cleanup(install: &InstallMethod, platform: Platform) -> Vec<PathBuf> {
+pub fn startup_cleanup(install: &InstallMethod, platform: Platform) -> Vec<PathBuf> {
     let InstallMethod::Direct { root } = install else {
         return Vec::new();
     };
@@ -537,10 +533,10 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use crate::updater::download::Downloaded;
-    use crate::updater::download::tests::sha;
-    use crate::updater::managed::tests::managed_root;
-    use crate::updater::verify::{ReleaseKeys, ToolOutput, signed_message};
+    use crate::download::Downloaded;
+    use crate::download::tests::sha;
+    use crate::managed::tests::managed_root;
+    use crate::verify::{ReleaseKeys, ToolOutput, signed_message};
     use ed25519_dalek::{Signer as _, SigningKey};
 
     fn no_tools(_: &str, _: &[String], _: ToolEnv<'_>) -> Result<ToolOutput, String> {
@@ -549,7 +545,7 @@ mod tests {
 
     #[test]
     fn version_names_are_plain() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let sha = "abcdef0123456789".repeat(4);
         assert_eq!(
             version_dir_name("v0.3.0", &sha).unwrap(),
@@ -566,7 +562,7 @@ mod tests {
 
     #[test]
     fn linux_end_to_end_stage_apply_and_cleanup_fail_closed_without_signature() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         let install = InstallMethod::Direct { root: root.clone() };
@@ -695,7 +691,7 @@ mod tests {
 
     #[test]
     fn linux_apply_refuses_symlink_before_activation_and_recovers_post_activation_commit_failure() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         let install = InstallMethod::Direct { root: root.clone() };
@@ -770,7 +766,7 @@ mod tests {
 
     #[test]
     fn windows_apply_pre_stages_receipt_and_commits_best_effort() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
         let bytes = b"MZwindows-release".to_vec();
@@ -898,7 +894,7 @@ mod tests {
 
     #[test]
     fn spawn_detached_captures_stderr_to_owner_only_log_and_refuses_symlinks() {
-        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let _gate = crate::fsops::spawn_gate::spawning();
         let dir = tempfile::tempdir().unwrap();
         let log = dir
             .path()
@@ -936,59 +932,10 @@ mod tests {
     }
 
     #[test]
-    fn desktop_receipt_records_canary_channel_when_host_channel_is_local() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
-        let sha_hex = "a".repeat(64);
-        let page = sw_client_core::ViewPage {
-            name: crate::updates::UPDATES_VIEW.into(),
-            cursor: Some("dmn_local:1:2".into()),
-            fold: None,
-            continuation: None,
-            cached: false,
-            age_ms: 0,
-            body: serde_json::json!({
-                "rows": [{
-                    "key": "host",
-                    "kind": "release",
-                    "channel": "local",
-                    "current_version": "0.1.0",
-                    "available_version": "9.0.0",
-                    "update_available": true,
-                    "state": "available",
-                    "return_to_channel_available": true,
-                    "return_to_channel_version": "v0.2.0-canary.42",
-                    "return_to_channel_manifest_digest": "sha256:canary",
-                    "dev_override": {
-                        "active": true,
-                        "version": "dev-local",
-                        "commit": "abcdef1",
-                        "dirty": false,
-                        "installed_at": "2026-12-27T01:00:00Z",
-                        "return_channel": "canary"
-                    },
-                    "clients": {
-                        crate::updates::CLIENT_KIND: {
-                            "version": "9.0.0",
-                            "archive": "somewhere-desktop-9.0.0.tar.zst",
-                            "archive_sha256": sha_hex,
-                            "targets": {
-                                "linux-x64": {
-                                    "url": "https://dl.example.invalid/d-linux-x64.tar.zst",
-                                    "sha256": sha_hex
-                                }
-                            }
-                        }
-                    }
-                }]
-            })
-            .to_string(),
-        };
-        let mut updates = crate::updates::UpdatesState::default();
-        updates.my_client_id = crate::updates::FIXTURE_CLIENT_ID.into();
-        updates.presence = crate::updates::Presence::Registered;
-        updates.apply_page(&page).unwrap();
-        let update = updates.desktop_update_for("linux-x64", None).unwrap();
-        assert_eq!(update.channel, "canary");
+    fn desktop_receipt_records_canary_channel() {
+        let _gate = crate::fsops::spawn_gate::no_spawns();
+        let version = "9.0.0";
+        let channel = "canary";
 
         let tmp = tempfile::tempdir().unwrap();
         let root = managed_root(tmp.path());
@@ -1019,9 +966,9 @@ mod tests {
         let staged = stage_release(
             &install,
             Platform::Linux,
-            &update.version,
-            &update.channel,
-            update.min_daemon_api,
+            version,
+            channel,
+            None,
             &fetched,
             &trust,
             &no_tools,
@@ -1048,7 +995,7 @@ mod tests {
 
     #[test]
     fn non_direct_installs_refuse_to_stage() {
-        let _gate = crate::updater::fsops::spawn_gate::no_spawns();
+        let _gate = crate::fsops::spawn_gate::no_spawns();
         let fetched = Fetched {
             artifact: Downloaded {
                 path: PathBuf::from("/x"),

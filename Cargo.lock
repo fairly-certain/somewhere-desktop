@@ -4647,6 +4647,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sw-client-core",
+ "sw-desktop-updater",
  "sw-names",
  "tempfile",
  "tokio",
@@ -4778,6 +4779,21 @@ dependencies = [
  "regress",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sw-desktop-updater"
+version = "0.2.0"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sw-client-core",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

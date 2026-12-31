@@ -13,12 +13,12 @@
 use std::path::{Component, Path, PathBuf};
 
 /// The macOS bundle directory name.
-pub(crate) const APP_BUNDLE: &str = "Somewhere.app";
+pub const APP_BUNDLE: &str = "Somewhere.app";
 const PACKAGE_NAMES: &[&str] = &["somewhere-desktop", "somewhere"];
 
 /// A package manager that owns this install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PackageManager {
+pub enum PackageManager {
     HomebrewCask,
     HomebrewFormula,
     Nix,
@@ -31,7 +31,7 @@ pub(crate) enum PackageManager {
 impl PackageManager {
     /// The `update_driver` this install registers with `swd`.
     #[must_use]
-    pub(crate) const fn driver(self) -> &'static str {
+    pub const fn driver(self) -> &'static str {
         match self {
             Self::HomebrewCask | Self::HomebrewFormula => "brew",
             Self::Nix => "nix",
@@ -44,7 +44,7 @@ impl PackageManager {
 
     /// A short human label for the Updates panel.
     #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::HomebrewCask => "Homebrew cask",
             Self::HomebrewFormula => "Homebrew",
@@ -58,7 +58,7 @@ impl PackageManager {
 
     /// The exact command a person runs to upgrade this install.
     #[must_use]
-    pub(crate) const fn upgrade_command(self) -> &'static str {
+    pub const fn upgrade_command(self) -> &'static str {
         match self {
             Self::HomebrewCask => "brew upgrade --cask somewhere",
             Self::HomebrewFormula => "brew upgrade somewhere",
@@ -73,7 +73,7 @@ impl PackageManager {
 
 /// How this desktop is installed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) enum InstallMethod {
+pub enum InstallMethod {
     /// Updates itself in place under `root` (the `.app` bundle, or the managed layout root).
     Direct { root: PathBuf },
     /// A build that can be replaced only by downloading it again (and why).
@@ -92,7 +92,7 @@ pub(crate) enum InstallMethod {
 impl InstallMethod {
     /// The `update_driver` value registered with `updates.client.register.v1`.
     #[must_use]
-    pub(crate) fn update_driver(&self) -> &'static str {
+    pub fn update_driver(&self) -> &'static str {
         match self {
             Self::Direct { .. } => "self",
             Self::DownloadOnly { .. } => "download-only",
@@ -104,7 +104,7 @@ impl InstallMethod {
 
     /// A short label for the Updates panel.
     #[must_use]
-    pub(crate) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::Direct { .. } => "Direct (self-updating)".into(),
             Self::DownloadOnly { .. } => "Download only".into(),
@@ -116,19 +116,19 @@ impl InstallMethod {
 
     /// True when this install may download, stage and swap a release itself.
     #[must_use]
-    pub(crate) const fn can_self_update(&self) -> bool {
+    pub const fn can_self_update(&self) -> bool {
         matches!(self, Self::Direct { .. })
     }
 
     /// Detects the running process's install method.
     #[must_use]
-    pub(crate) fn current() -> Self {
+    pub fn current() -> Self {
         detect(&InstallProbe::current())
     }
 
     /// A package-manager install for previews and tests.
     #[must_use]
-    pub(crate) fn package(manager: PackageManager) -> Self {
+    pub fn package(manager: PackageManager) -> Self {
         Self::Package {
             manager,
             upgrade_command: manager.upgrade_command().to_owned(),
@@ -138,28 +138,28 @@ impl InstallMethod {
 
 /// Facts about the running executable that decide its [`InstallMethod`].
 #[derive(Debug, Clone, Default)]
-pub(crate) struct InstallProbe {
+pub struct InstallProbe {
     /// The canonical executable path (`None` when the OS would not say).
-    pub(crate) exe: Option<PathBuf>,
+    pub exe: Option<PathBuf>,
     /// `std::env::consts::OS`.
-    pub(crate) os: &'static str,
-    pub(crate) debug_build: bool,
+    pub os: &'static str,
+    pub debug_build: bool,
     /// `/.flatpak-info` exists (this process runs inside a Flatpak sandbox).
-    pub(crate) flatpak: bool,
+    pub flatpak: bool,
     /// A Homebrew Caskroom holds a `somewhere` cask.
-    pub(crate) brew_cask: bool,
+    pub brew_cask: bool,
     /// A Linux package database lists the executable.
-    pub(crate) linux_package: Option<PackageManager>,
+    pub linux_package: Option<PackageManager>,
     /// The directory that must be writable to self-update can be written by this user.
-    pub(crate) writable: bool,
+    pub writable: bool,
     /// `<root>/install.json` is a valid receipt for the managed `versions/` layout.
-    pub(crate) receipt: bool,
+    pub receipt: bool,
 }
 
 impl InstallProbe {
     /// Reads the facts for this process. Cheap file checks only: no package-manager process.
     #[must_use]
-    pub(crate) fn current() -> Self {
+    pub fn current() -> Self {
         let exe = std::env::current_exe()
             .ok()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
@@ -168,7 +168,7 @@ impl InstallProbe {
 
     /// Reads the facts for the canonical executable `exe` on `os`.
     #[must_use]
-    pub(crate) fn for_exe(exe: Option<PathBuf>, os: &'static str, debug_build: bool) -> Self {
+    pub fn for_exe(exe: Option<PathBuf>, os: &'static str, debug_build: bool) -> Self {
         let mut probe = Self {
             exe: exe.clone(),
             os,
@@ -199,7 +199,7 @@ impl InstallProbe {
 
 /// Decides the install method from `probe`.
 #[must_use]
-pub(crate) fn detect(probe: &InstallProbe) -> InstallMethod {
+pub fn detect(probe: &InstallProbe) -> InstallMethod {
     let Some(exe) = probe.exe.as_deref() else {
         return InstallMethod::Unknown;
     };
@@ -268,7 +268,7 @@ fn detect_managed(exe: &Path, probe: &InstallProbe) -> InstallMethod {
 
 /// `<root>` for an executable at `<root>/versions/<v>/<exe>`.
 #[must_use]
-pub(crate) fn managed_root(exe: &Path) -> Option<PathBuf> {
+pub fn managed_root(exe: &Path) -> Option<PathBuf> {
     let version_dir = exe.parent()?;
     let versions = version_dir.parent()?;
     (versions.file_name()? == "versions").then(|| versions.parent().map(Path::to_path_buf))?
@@ -276,7 +276,7 @@ pub(crate) fn managed_root(exe: &Path) -> Option<PathBuf> {
 
 /// The `Somewhere.app` bundle containing `exe` (`…/Somewhere.app/Contents/MacOS/<exe>`).
 #[must_use]
-pub(crate) fn app_bundle_of(exe: &Path) -> Option<PathBuf> {
+pub fn app_bundle_of(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
     let bundle = contents.parent()?;
@@ -309,7 +309,7 @@ fn in_source_checkout(exe: &Path) -> bool {
 /// Whether this user can create a file in `dir` (probed with a `create_new` file).
 fn dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".somewhere-write-probe-{}", std::process::id()));
-    match crate::updater::fsops::create_private(&probe) {
+    match crate::fsops::create_private(&probe) {
         Ok(file) => {
             drop(file);
             drop(std::fs::remove_file(&probe));
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(driver(&debug), "source");
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        drop(crate::updater::fsops::create_private(&dir.path().join("Cargo.toml")).unwrap());
+        drop(crate::fsops::create_private(&dir.path().join("Cargo.toml")).unwrap());
         let exe = dir.path().join("out/somewhere-desktop");
         assert_eq!(driver(&probe(&exe.to_string_lossy(), "linux")), "source");
     }
@@ -502,13 +502,15 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn install_linux_script_layout_is_detected_as_direct() {
-        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let _gate = crate::fsops::spawn_gate::spawning();
         let home = tempfile::tempdir().unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-linux.sh");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("scripts/install-linux.sh");
         let install = |bytes: &[u8], version: &str| {
             let bin = home.path().join("built");
-            drop(crate::updater::fsops::remove_any(&bin));
-            crate::updater::fsops::write_atomic(&bin, bytes).unwrap();
+            drop(crate::fsops::remove_any(&bin));
+            crate::fsops::write_atomic(&bin, bytes).unwrap();
             let args = [
                 script.display().to_string(),
                 "--binary".into(),
@@ -518,7 +520,7 @@ mod tests {
                 "--no-desktop-integration".into(),
             ];
             let env = [("HOME", home.path().display().to_string())];
-            let out = crate::updater::verify::run_tool("bash", &args, &env).unwrap();
+            let out = crate::verify::run_tool("bash", &args, &env).unwrap();
             assert!(out.success, "{}{}", out.stdout, out.stderr);
         };
         let detect_link = || {
@@ -563,7 +565,7 @@ mod tests {
             mode(&dir) == 0o700 && dir.join("somewhere-desktop").is_file()
         }));
         // A tampered receipt drops the install back to Unknown.
-        crate::updater::fsops::write_atomic(&root.join("install.json"), b"{}").unwrap();
+        crate::fsops::write_atomic(&root.join("install.json"), b"{}").unwrap();
         assert_eq!(detect_link(), InstallMethod::Unknown);
     }
 
@@ -571,13 +573,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn install_linux_script_requires_flock_and_refuses_symlinked_version_dirs() {
         use std::os::unix::fs::PermissionsExt as _;
-        let _gate = crate::updater::fsops::spawn_gate::spawning();
+        let _gate = crate::fsops::spawn_gate::spawning();
         let home = tempfile::tempdir().unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-linux.sh");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("scripts/install-linux.sh");
         let bin = home.path().join("built");
         let bytes = b"\x7fELFguard";
-        crate::updater::fsops::write_atomic(&bin, bytes).unwrap();
-        let sha = crate::updater::download::tests::sha(bytes);
+        crate::fsops::write_atomic(&bin, bytes).unwrap();
+        let sha = crate::download::tests::sha(bytes);
         let root = home.path().join(".local/share/somewhere-desktop");
 
         // 1. Without `flock` on PATH, installation refuses before creating the layout.
@@ -604,7 +608,7 @@ mod tests {
             ("HOME", home.path().display().to_string()),
             ("PATH", no_flock_bin.display().to_string()),
         ];
-        let out = crate::updater::verify::run_tool("/bin/bash", &args, &env_no_flock).unwrap();
+        let out = crate::verify::run_tool("/bin/bash", &args, &env_no_flock).unwrap();
         assert!(!out.success, "missing flock must refuse the install");
         assert!(out.stderr.contains("flock"), "{}", out.stderr);
         assert!(
@@ -616,14 +620,14 @@ mod tests {
         let external = home.path().join("external-target");
         std::fs::create_dir(&external).unwrap();
         std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o755)).unwrap();
-        crate::updater::fsops::write_atomic(&external.join("somewhere-desktop"), bytes).unwrap();
+        crate::fsops::write_atomic(&external.join("somewhere-desktop"), bytes).unwrap();
         let versions = root.join("versions");
         std::fs::create_dir_all(&versions).unwrap();
         let name = format!("0.9.0-{}", &sha[..12]);
         std::os::unix::fs::symlink(&external, versions.join(&name)).unwrap();
 
         let env = [("HOME", home.path().display().to_string())];
-        let out = crate::updater::verify::run_tool("bash", &args, &env).unwrap();
+        let out = crate::verify::run_tool("bash", &args, &env).unwrap();
         assert!(!out.success, "symlinked version dir must be refused");
         assert!(out.stderr.contains("symlink"), "{}", out.stderr);
         let ext_mode = std::fs::metadata(&external).unwrap().permissions().mode() & 0o777;
@@ -642,7 +646,7 @@ mod tests {
             ("HOME", home2.path().display().to_string()),
             ("SW_INSTALL_LOCK_WAIT", "0".into()),
         ];
-        let out = crate::updater::verify::run_tool("bash", &args, &env_locked).unwrap();
+        let out = crate::verify::run_tool("bash", &args, &env_locked).unwrap();
         assert!(!out.success, "held lock must refuse the install");
         assert!(
             !root2.join("versions").exists(),

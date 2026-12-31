@@ -110,3 +110,7 @@ class Stalls(unittest.TestCase):
         (gap,) = self.evaluate()["phases"]["scroll"]["gaps"]
         self.assertEqual(gap["spacing"]["first_us"], -5000)
         self.assertNotIn("source_us", gap["spacing"])
+
+
+if __name__ == "__main__":
+    unittest.main()
