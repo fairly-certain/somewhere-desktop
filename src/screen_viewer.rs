@@ -25,8 +25,8 @@ mod mac_tap;
 mod notices;
 #[cfg(any(test, feature = "plugged-in-live"))]
 pub(crate) mod presentation;
-#[cfg(any(test, feature = "plugged-in-live"))]
-pub(crate) mod push_errors;
+#[cfg(feature = "plugged-in-live")]
+pub(crate) use plugged_in_desktop_surface::push_errors;
 pub(crate) mod receiver;
 #[cfg(feature = "plugged-in-live")]
 mod recovery;

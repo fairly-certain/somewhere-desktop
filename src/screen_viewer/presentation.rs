@@ -1,38 +1,23 @@
 //! Match Rune draw completions to video frames on the shared, reusable surface.
-use std::collections::VecDeque;
+//!
+//! Delegates pending-frame storage, epoch fencing, and confirmation accounting to
+//! [`plugged_in_desktop_surface::presentation::PresentationLedger`].
+
 use std::time::Instant;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PresentedFrame {
-    pub(crate) at_us: u64,
-    pub(crate) epoch: u64,
-    pub(crate) present_us: u64,
-    pub(crate) seq: u64,
-}
-
-#[derive(Debug)]
-struct Pending {
-    id: u32,
-    seq: u64,
-    start: Instant,
-    start_us: u64,
-    epoch: u64,
-    accepted: bool,
-    early: Option<PresentedFrame>,
-}
+pub(crate) use plugged_in_desktop_surface::presentation::CompletedPresentation as PresentedFrame;
+use plugged_in_desktop_surface::presentation::PresentationLedger;
 
 #[derive(Debug, Default)]
 pub(crate) struct Presentations {
-    // Rune can skip intermediate frames. Bound memory even if the window stays hidden.
-    pending: VecDeque<Pending>,
-    next_seq: u64,
+    ledger: PresentationLedger,
     pub(crate) completed: u64,
 }
 
 impl Presentations {
     #[cfg(feature = "plugged-in-live")]
     pub(crate) fn current_seq(&self) -> u64 {
-        self.next_seq
+        self.ledger.next_seq()
     }
 
     // Register before push_bytes wakes Rune. A static screen may only get one callback.
@@ -42,26 +27,11 @@ impl Presentations {
     }
 
     pub(crate) fn begin_with_epoch(&mut self, id: u32, start: Instant, start_us: u64, epoch: u64) {
-        if id == 0 {
-            return;
-        }
-        if self.pending.len() == 128 {
-            self.pending.pop_front();
-        }
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.pending.push_back(Pending {
-            id,
-            seq: self.next_seq,
-            start,
-            start_us,
-            epoch,
-            accepted: false,
-            early: None,
-        });
+        self.ledger.begin(id, start, start_us, epoch);
     }
 
     pub(crate) fn failed(&mut self, id: u32) {
-        self.pending.retain(|pending| pending.id != id);
+        let _ = self.ledger.failed_unaccepted(id);
     }
 
     // Only the second of push success and render completion releases the timestamp.
@@ -71,12 +41,8 @@ impl Presentations {
     }
 
     pub(crate) fn accepted_with_epoch(&mut self, id: u32) -> Option<PresentedFrame> {
-        let index = self.pending.iter().rposition(|p| p.id == id)?;
-        let pending = self.pending.get_mut(index)?;
-        pending.accepted = true;
-        let presented = pending.early?;
-        self.pending.remove(index);
-        self.completed += 1;
+        let presented = self.ledger.accepted(id)?;
+        self.completed = self.ledger.completed();
         Some(presented)
     }
 
@@ -92,32 +58,8 @@ impl Presentations {
         drawn: Instant,
         completed: Instant,
     ) -> Option<PresentedFrame> {
-        // clear() cannot retract an in-flight draw from a previous attempt using this ID.
-        let index = self
-            .pending
-            .iter()
-            .rposition(|p| p.id == id && drawn >= p.start)?;
-        let pending = self.pending.get_mut(index)?;
-        if completed < drawn {
-            return None;
-        }
-        // Anchor Rune's Instant to the media clock at push, independent of callback delay.
-        let delta = u64::try_from(completed.duration_since(pending.start).as_micros()).ok()?;
-        let at_us = pending.start_us.checked_add(delta)?;
-        let present_us = u64::try_from(completed.saturating_duration_since(drawn).as_micros())
-            .unwrap_or(u64::MAX);
-        let presented = PresentedFrame {
-            at_us,
-            epoch: pending.epoch,
-            present_us,
-            seq: pending.seq,
-        };
-        if !pending.accepted {
-            pending.early.get_or_insert(presented);
-            return None;
-        }
-        self.pending.remove(index);
-        self.completed += 1;
+        let presented = self.ledger.complete(id, drawn, completed)?;
+        self.completed = self.ledger.completed();
         Some(presented)
     }
 }
@@ -164,6 +106,7 @@ mod tests {
         assert_eq!(
             frames.accepted_with_epoch(2),
             Some(PresentedFrame {
+                id: 2,
                 at_us: 117,
                 epoch: 0,
                 present_us: 17,
@@ -176,17 +119,19 @@ mod tests {
 
     #[test]
     #[allow(clippy::disallowed_methods)]
-    fn skipped_pushes_do_not_block_later_frames() {
+    fn failed_retry_preserves_earlier_accepted_submission_with_same_id() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(8);
         let mut frames = Presentations::default();
-        let t = Instant::now();
-        for id in 1..=200 {
-            frames.begin(id, t, 100);
-            assert_eq!(frames.accepted(id), None);
-        }
-        assert_eq!(frames.complete(1, t, t), None);
-        assert_eq!(frames.complete(199, t, t), Some(100));
-        assert_eq!(frames.complete(198, t, t), Some(100));
-        assert_eq!(frames.completed, 2);
+        frames.begin(7, t0, 100);
+        assert_eq!(frames.accepted(7), None);
+        frames.begin(7, t1, 200);
+        frames.failed(7);
+        assert_eq!(
+            frames.complete(7, t0, t0 + Duration::from_micros(5)),
+            Some(105)
+        );
+        assert_eq!(frames.completed, 1);
     }
 
     #[test]
@@ -195,7 +140,6 @@ mod tests {
         let mut frames = Presentations::default();
         let t0 = Instant::now();
         let base_us = 1_000_000_u64;
-        // 45 seconds at 60 fps = 2,700 frames with zero compositor presentation callbacks.
         for id in 1..=2_700_u32 {
             let offset_us = u64::from(id) * 16_667;
             let at = t0 + Duration::from_micros(offset_us);
@@ -203,9 +147,8 @@ mod tests {
             assert_eq!(frames.accepted(id), None);
         }
         assert_eq!(frames.completed, 0);
-        assert_eq!(frames.pending.len(), 128);
+        assert_eq!(frames.ledger.pending_len(), 128);
 
-        // Window restores after 45 s and compositor draws the latest surface frame (2,700).
         let last_offset_us = 2_700_u64 * 16_667;
         let drawn = t0 + Duration::from_micros(last_offset_us + 2_000);
         let completed = t0 + Duration::from_micros(last_offset_us + 6_000);

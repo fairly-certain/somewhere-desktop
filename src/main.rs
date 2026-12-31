@@ -38,7 +38,7 @@ mod plugged_in_decode;
 mod prefs;
 mod private_staging;
 mod qr;
-mod rune_trace;
+use plugged_in_desktop_surface::rune_trace;
 #[cfg(feature = "screen-benchmark")]
 mod screen_benchmark;
 mod screen_input;

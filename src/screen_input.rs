@@ -8,11 +8,16 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(feature = "plugged-in-live")]
 use arc_swap::ArcSwapOption;
 pub(crate) use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
+pub(crate) use plugged_in_desktop_surface::keymap::keycode_to_hid;
 use plugged_in_media::now_monotonic_us;
-use plugged_in_protocol::{InputEvent, InputKind, hid};
+#[cfg(test)]
+use plugged_in_protocol::hid;
+use plugged_in_protocol::{InputEvent, InputKind};
 #[cfg(feature = "plugged-in-live")]
 use plugged_in_session::PinnedViewerHandle;
-use rune::{PhysicalKeyCode, PointerButton};
+#[cfg(test)]
+use rune::PhysicalKeyCode;
+use rune::PointerButton;
 
 /// Maps a Rune [`PointerButton`] onto the wire `InputKind::MouseButton` code (`0=left, 1=right,
 /// 2=middle, 3=back, 4=forward, 5..=15=extra`).
@@ -32,119 +37,6 @@ pub(crate) const fn pointer_button_code(button: PointerButton) -> u16 {
             }
         }
         _ => 0,
-    }
-}
-
-/// Maps a physical `rune::PhysicalKeyCode` (layout-independent scancode) to its
-/// USB HID Usage Page `0x07` usage ID for `InputEvent` (`InputKind::KeyDown` / `KeyUp`).
-#[must_use]
-pub(crate) const fn keycode_to_hid(code: PhysicalKeyCode) -> Option<u8> {
-    match code {
-        PhysicalKeyCode::KeyA => Some(hid::KEY_A),
-        PhysicalKeyCode::KeyB => Some(hid::KEY_B),
-        PhysicalKeyCode::KeyC => Some(hid::KEY_C),
-        PhysicalKeyCode::KeyD => Some(hid::KEY_D),
-        PhysicalKeyCode::KeyE => Some(hid::KEY_E),
-        PhysicalKeyCode::KeyF => Some(hid::KEY_F),
-        PhysicalKeyCode::KeyG => Some(hid::KEY_G),
-        PhysicalKeyCode::KeyH => Some(hid::KEY_H),
-        PhysicalKeyCode::KeyI => Some(hid::KEY_I),
-        PhysicalKeyCode::KeyJ => Some(hid::KEY_J),
-        PhysicalKeyCode::KeyK => Some(hid::KEY_K),
-        PhysicalKeyCode::KeyL => Some(hid::KEY_L),
-        PhysicalKeyCode::KeyM => Some(hid::KEY_M),
-        PhysicalKeyCode::KeyN => Some(hid::KEY_N),
-        PhysicalKeyCode::KeyO => Some(hid::KEY_O),
-        PhysicalKeyCode::KeyP => Some(hid::KEY_P),
-        PhysicalKeyCode::KeyQ => Some(hid::KEY_Q),
-        PhysicalKeyCode::KeyR => Some(hid::KEY_R),
-        PhysicalKeyCode::KeyS => Some(hid::KEY_S),
-        PhysicalKeyCode::KeyT => Some(hid::KEY_T),
-        PhysicalKeyCode::KeyU => Some(hid::KEY_U),
-        PhysicalKeyCode::KeyV => Some(hid::KEY_V),
-        PhysicalKeyCode::KeyW => Some(hid::KEY_W),
-        PhysicalKeyCode::KeyX => Some(hid::KEY_X),
-        PhysicalKeyCode::KeyY => Some(hid::KEY_Y),
-        PhysicalKeyCode::KeyZ => Some(hid::KEY_Z),
-        PhysicalKeyCode::Digit1 => Some(hid::KEY_1),
-        PhysicalKeyCode::Digit2 => Some(hid::KEY_2),
-        PhysicalKeyCode::Digit3 => Some(hid::KEY_3),
-        PhysicalKeyCode::Digit4 => Some(hid::KEY_4),
-        PhysicalKeyCode::Digit5 => Some(hid::KEY_5),
-        PhysicalKeyCode::Digit6 => Some(hid::KEY_6),
-        PhysicalKeyCode::Digit7 => Some(hid::KEY_7),
-        PhysicalKeyCode::Digit8 => Some(hid::KEY_8),
-        PhysicalKeyCode::Digit9 => Some(hid::KEY_9),
-        PhysicalKeyCode::Digit0 => Some(hid::KEY_0),
-        PhysicalKeyCode::Enter => Some(hid::KEY_ENTER),
-        PhysicalKeyCode::Escape => Some(hid::KEY_ESCAPE),
-        PhysicalKeyCode::Backspace => Some(hid::KEY_BACKSPACE),
-        PhysicalKeyCode::Tab => Some(hid::KEY_TAB),
-        PhysicalKeyCode::Space => Some(hid::KEY_SPACE),
-        PhysicalKeyCode::Minus => Some(0x2D),
-        PhysicalKeyCode::Equal => Some(0x2E),
-        PhysicalKeyCode::BracketLeft => Some(0x2F),
-        PhysicalKeyCode::BracketRight => Some(0x30),
-        PhysicalKeyCode::Backslash => Some(0x31),
-        PhysicalKeyCode::Semicolon => Some(0x33),
-        PhysicalKeyCode::Quote => Some(0x34),
-        PhysicalKeyCode::Backquote => Some(0x35),
-        PhysicalKeyCode::Comma => Some(0x36),
-        PhysicalKeyCode::Period => Some(0x37),
-        PhysicalKeyCode::Slash => Some(0x38),
-        PhysicalKeyCode::CapsLock => Some(0x39),
-        PhysicalKeyCode::F1 => Some(0x3A),
-        PhysicalKeyCode::F2 => Some(0x3B),
-        PhysicalKeyCode::F3 => Some(0x3C),
-        PhysicalKeyCode::F4 => Some(0x3D),
-        PhysicalKeyCode::F5 => Some(0x3E),
-        PhysicalKeyCode::F6 => Some(0x3F),
-        PhysicalKeyCode::F7 => Some(0x40),
-        PhysicalKeyCode::F8 => Some(0x41),
-        PhysicalKeyCode::F9 => Some(0x42),
-        PhysicalKeyCode::F10 => Some(0x43),
-        PhysicalKeyCode::F11 => Some(hid::KEY_F11),
-        PhysicalKeyCode::F12 => Some(hid::KEY_F12),
-        PhysicalKeyCode::PrintScreen => Some(0x46),
-        PhysicalKeyCode::ScrollLock => Some(0x47),
-        PhysicalKeyCode::Pause => Some(0x48),
-        PhysicalKeyCode::Insert => Some(hid::KEY_INSERT),
-        PhysicalKeyCode::Home => Some(hid::KEY_HOME),
-        PhysicalKeyCode::PageUp => Some(hid::KEY_PAGE_UP),
-        PhysicalKeyCode::Delete => Some(hid::KEY_DELETE),
-        PhysicalKeyCode::End => Some(hid::KEY_END),
-        PhysicalKeyCode::PageDown => Some(hid::KEY_PAGE_DOWN),
-        PhysicalKeyCode::ArrowRight => Some(0x4F),
-        PhysicalKeyCode::ArrowLeft => Some(0x50),
-        PhysicalKeyCode::ArrowDown => Some(0x51),
-        PhysicalKeyCode::ArrowUp => Some(0x52),
-        PhysicalKeyCode::NumLock => Some(0x53),
-        PhysicalKeyCode::NumpadDivide => Some(0x54),
-        PhysicalKeyCode::NumpadMultiply => Some(0x55),
-        PhysicalKeyCode::NumpadSubtract => Some(0x56),
-        PhysicalKeyCode::NumpadAdd => Some(0x57),
-        PhysicalKeyCode::NumpadEnter => Some(0x58),
-        PhysicalKeyCode::Numpad1 => Some(0x59),
-        PhysicalKeyCode::Numpad2 => Some(0x5A),
-        PhysicalKeyCode::Numpad3 => Some(0x5B),
-        PhysicalKeyCode::Numpad4 => Some(0x5C),
-        PhysicalKeyCode::Numpad5 => Some(0x5D),
-        PhysicalKeyCode::Numpad6 => Some(0x5E),
-        PhysicalKeyCode::Numpad7 => Some(0x5F),
-        PhysicalKeyCode::Numpad8 => Some(0x60),
-        PhysicalKeyCode::Numpad9 => Some(0x61),
-        PhysicalKeyCode::Numpad0 => Some(0x62),
-        PhysicalKeyCode::NumpadDecimal => Some(0x63),
-        PhysicalKeyCode::ContextMenu => Some(0x65),
-        PhysicalKeyCode::ControlLeft => Some(hid::KEY_LEFT_CTRL),
-        PhysicalKeyCode::ShiftLeft => Some(hid::KEY_LEFT_SHIFT),
-        PhysicalKeyCode::AltLeft => Some(hid::KEY_LEFT_ALT),
-        PhysicalKeyCode::SuperLeft => Some(hid::KEY_LEFT_GUI),
-        PhysicalKeyCode::ControlRight => Some(hid::KEY_RIGHT_CTRL),
-        PhysicalKeyCode::ShiftRight => Some(hid::KEY_RIGHT_SHIFT),
-        PhysicalKeyCode::AltRight => Some(hid::KEY_RIGHT_ALT),
-        PhysicalKeyCode::SuperRight => Some(hid::KEY_RIGHT_GUI),
-        _ => None,
     }
 }
 
