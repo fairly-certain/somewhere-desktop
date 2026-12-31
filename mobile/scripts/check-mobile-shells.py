@@ -50,7 +50,11 @@ ANDROID_SOURCES = [
 
 def cargo_version() -> str:
     with (ROOT / "Cargo.toml").open("rb") as f:
-        return tomllib.load(f)["package"]["version"]
+        manifest = tomllib.load(f)
+    version = manifest["package"]["version"]
+    if isinstance(version, dict) and version.get("workspace") is True:
+        return manifest["workspace"]["package"]["version"]
+    return version
 
 
 def check_ios(version: str) -> list[str]:
