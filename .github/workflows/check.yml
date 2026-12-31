@@ -112,6 +112,8 @@ jobs:
           PY
       - run: python3 scripts/check-path-deps.py
       - run: python3 scripts/check-crate-deps.py
+      - run: python3 scripts/check-contract-samples.py --self-test
+      - run: python3 scripts/check-contract-samples.py
       - run: make test-scripts
       - run: npm install -g @ast-grep/cli@0.51.4
       - run: make pins tokens ast-grep fmt

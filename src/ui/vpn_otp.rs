@@ -1,17 +1,10 @@
 //! Guided code setup lives in the VPN dialog so credentials stay in the current draft.
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
+use crate::ui::shared::muted_note;
 use crate::vpn_profiles::{OtpSource, VpnOtpGuide};
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
-
-fn note(label: &str, p: Paint) -> El {
-    text(label)
-        .font(p.k.ty.small)
-        .color(p.muted())
-        .wrap()
-        .w_full()
-}
 
 pub(super) fn guide(state: &AppState, p: Paint) -> El {
     let form = &state.vpn_profile_form;
@@ -58,10 +51,10 @@ pub(super) fn guide(state: &AppState, p: Paint) -> El {
     if let Some(setup) = &form.otp_guide {
         body = body.child(link_item(state, setup, p));
         if let Some(error) = &state.last_error {
-            body = body.child(note(error, p));
+            body = body.child(muted_note(error.as_str(), p));
         }
     } else if selected.is_empty() {
-        body = body.child(note(
+        body = body.child(muted_note(
             "If the VPN requests a code, enter it when prompted.",
             p,
         ));
@@ -102,7 +95,7 @@ pub(super) fn guide(state: &AppState, p: Paint) -> El {
     }
     if any {
         body = body
-            .child(note("Or use a saved code source", p))
+            .child(muted_note("Or use a saved code source", p))
             .child(saved);
     }
     if !selected.is_empty() {
@@ -135,7 +128,7 @@ fn verify(state: &AppState, name: &str, p: Paint) -> El {
                 .build(p.k)
                 .key("vpn-otp-verify"),
         )
-        .child(note(status, p).min_w(0.0).grow(1.0))
+        .child(muted_note(status, p).min_w(0.0).grow(1.0))
 }
 
 fn link_item(state: &AppState, guide: &VpnOtpGuide, p: Paint) -> El {
@@ -154,7 +147,7 @@ fn link_item(state: &AppState, guide: &VpnOtpGuide, p: Paint) -> El {
         .w_full()
         .min_w(0.0)
         .gap(METRICS.gap_sm)
-        .child(note(hint, p));
+        .child(muted_note(hint, p));
     let Some(pr) = state.secrets.providers.iter().find(|pr| pr.id == provider) else {
         return body.child(
             Button::new("Connect 1Password")
@@ -167,7 +160,7 @@ fn link_item(state: &AppState, guide: &VpnOtpGuide, p: Paint) -> El {
     };
     if !pr.is_ready() || pr.kind != "1password" {
         return body
-            .child(note(
+            .child(muted_note(
                 pr.remediation
                     .as_deref()
                     .unwrap_or("Check the provider in Secrets."),
@@ -191,13 +184,13 @@ fn link_item(state: &AppState, guide: &VpnOtpGuide, p: Paint) -> El {
         });
         if linked {
             body = body
-                .child(note(
-                    &format!("Linked {name}. Verify access before saving the VPN."),
+                .child(muted_note(
+                    format!("Linked {name}. Verify access before saving the VPN."),
                     p,
                 ))
                 .child(verify(state, name, p));
         } else {
-            body = body.child(note(
+            body = body.child(muted_note(
                 "Waiting for the saved item. If the request failed, edit the item and retry.",
                 p,
             ));
@@ -215,7 +208,7 @@ fn link_item(state: &AppState, guide: &VpnOtpGuide, p: Paint) -> El {
         );
     }
     let instructions = "Choose the login that generates your VPN codes. Allowing access saves this link in Secrets, even if you cancel the VPN setup.";
-    body.child(note(instructions, p))
+    body.child(muted_note(instructions, p))
         .child(
             TextInput::new(&form.otp_vault)
                 .label("1Password vault")

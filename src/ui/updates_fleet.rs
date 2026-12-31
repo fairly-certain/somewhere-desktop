@@ -11,7 +11,8 @@ use crate::model::{DecisionItem, OperationItem};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::shared::{
-    card, field_group, kv_row, labelled_switch, neutral_badge, status_pill, warning_banner,
+    card, card_header, field_group, kv_row, labelled_switch, muted_note, neutral_badge,
+    status_pill, warning_banner,
 };
 
 /// The canary picker's last option: an explicit, acknowledged Wave 1 skip.
@@ -43,34 +44,6 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
         .child(clients_card(state, p))
         .child(quarantine_card(state, p))
         .child(operations_card(state, p))
-}
-
-fn title(t: &str, badge: Option<El>, p: Paint) -> El {
-    let mut r = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(METRICS.gap_md)
-        .child(
-            text(t)
-                .font(p.card_title())
-                .color(p.text())
-                .role("heading")
-                .level(2)
-                .grow(1.0),
-        );
-    if let Some(b) = badge {
-        r = r.child(b);
-    }
-    r
-}
-
-fn caption(t: impl Into<String>, p: Paint) -> El {
-    text(t.into())
-        .font(p.k.ty.small)
-        .color(p.muted())
-        .wrap()
-        .w_full()
 }
 
 fn drift_pill(d: Drift, p: Paint) -> El {
@@ -120,11 +93,16 @@ fn drift_card(state: &AppState, p: Paint) -> El {
         };
         status_pill(&format!("{on} of {} on {target}", peers.len()), colors, p)
     });
-    let mut c = card(p)
-        .key("fleet-drift")
-        .child(title("Fleet drift", badge, p));
+    let mut c = card(p).key("fleet-drift").child(card_header(
+        "Fleet drift",
+        badge,
+        2,
+        false,
+        METRICS.gap_md,
+        p,
+    ));
     if peers.is_empty() {
-        c = c.child(caption("No enrolled hosts reported a release yet.", p));
+        c = c.child(muted_note("No enrolled hosts reported a release yet.", p));
     }
     for peer in peers {
         let d = drift(peer.version.as_deref(), &target);
@@ -165,11 +143,16 @@ fn drift_card(state: &AppState, p: Paint) -> El {
 
 fn clients_card(state: &AppState, p: Paint) -> El {
     let clients = &state.updates.snapshot.clients;
-    let mut c = card(p)
-        .key("fleet-clients")
-        .child(title("Connected clients", None, p));
+    let mut c = card(p).key("fleet-clients").child(card_header(
+        "Connected clients",
+        None,
+        2,
+        false,
+        METRICS.gap_md,
+        p,
+    ));
     if clients.is_empty() {
-        c = c.child(caption(
+        c = c.child(muted_note(
             "No thin clients have registered with this host.",
             p,
         ));
@@ -246,8 +229,8 @@ fn rollout_card(state: &AppState, p: Paint) -> El {
 
     let mut c = card(p)
         .key("fleet-rollout")
-        .child(title("Converge the fleet", None, p))
-        .child(caption("Rolls one release out wave by wave. Each wave must pass its health gate before the next starts; a failure halts and quarantines the release.", p))
+        .child(card_header("Converge the fleet", None, 2, false, METRICS.gap_md, p))
+        .child(muted_note("Rolls one release out wave by wave. Each wave must pass its health gate before the next starts; a failure halts and quarantines the release.", p))
         .child(
             row()
                 .w_full()
@@ -425,11 +408,16 @@ fn quarantine_card(state: &AppState, p: Paint) -> El {
     let snap = &state.updates.snapshot;
     let live = state.is_live();
     let active: Vec<_> = snap.quarantines.iter().filter(|q| q.quarantined).collect();
-    let mut c = card(p)
-        .key("fleet-quarantine")
-        .child(title("Quarantine & snooze", None, p));
+    let mut c = card(p).key("fleet-quarantine").child(card_header(
+        "Quarantine & snooze",
+        None,
+        2,
+        false,
+        METRICS.gap_md,
+        p,
+    ));
     if active.is_empty() {
-        c = c.child(caption("No release is quarantined.", p));
+        c = c.child(muted_note("No release is quarantined.", p));
     }
     for q in active {
         let version = q.version.clone();
@@ -542,11 +530,16 @@ fn fleet_operations(state: &AppState) -> Vec<&OperationItem> {
 
 fn operations_card(state: &AppState, p: Paint) -> El {
     let ops = fleet_operations(state);
-    let mut c = card(p)
-        .key("fleet-operations")
-        .child(title("Convergence activity", None, p));
+    let mut c = card(p).key("fleet-operations").child(card_header(
+        "Convergence activity",
+        None,
+        2,
+        false,
+        METRICS.gap_md,
+        p,
+    ));
     if ops.is_empty() {
-        c = c.child(caption(
+        c = c.child(muted_note(
             "No host upgrade or fleet convergence has run from this desktop yet.",
             p,
         ));

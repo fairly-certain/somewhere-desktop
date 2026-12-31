@@ -63,6 +63,8 @@ tokens:
 path-deps:
 	python3 scripts/check-path-deps.py
 	python3 scripts/check-crate-deps.py
+	python3 scripts/check-contract-samples.py --self-test
+	python3 scripts/check-contract-samples.py
 
 lint-planted:
 	bash lint/planted/check.sh

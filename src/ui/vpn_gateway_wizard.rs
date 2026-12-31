@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, Divider, TextInput};
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
-use crate::ui::shared::{card, field_group, neutral_badge, status_pill};
+use crate::ui::shared::{card, field_group, muted_note, neutral_badge, status_pill};
 use crate::vpn_gateway_setup::GatewayVerifyReportItem;
 
 mod disconnected;
@@ -300,14 +300,6 @@ fn wrap_row(gap: f32) -> El {
         .gap(gap)
 }
 
-fn muted_wrap(msg: impl Into<String>, p: Paint) -> El {
-    text(msg.into())
-        .font(p.k.ty.small)
-        .color(p.muted())
-        .wrap()
-        .w_full()
-}
-
 /// Renders the sequential 2-step Tailscale setup wizard when no OAuth binding exists yet
 /// or when the person explicitly opened the setup wizard.
 #[must_use]
@@ -350,7 +342,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
 
     if step == 0 {
         box_el = box_el
-            .child(muted_wrap(
+            .child(muted_note(
                 "Merge these entries into the existing Tailscale policy. Keep other tags and routes. This defines the gateway tag and lets Tailscale approve its split-tunnel routes automatically.",
                 p,
             ))
@@ -401,7 +393,7 @@ pub(crate) fn oauth_setup_wizard(state: &AppState, p: Paint) -> El {
             scopes = scopes.child(text(*item).font(p.k.ty.small).color(p.text()));
         }
         box_el = box_el
-            .child(muted_wrap(
+            .child(muted_note(
                 "In the Tailscale admin console, open Trust credentials and create one OAuth client with these 4 scopes. Paste its tskey-client secret below. It is stored in your local keyring and never written to logs.",
                 p,
             ))
@@ -532,7 +524,7 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
         );
 
     if let Some(meta) = verify_report_metadata_line(report) {
-        box_el = box_el.child(muted_wrap(meta, p).key("vpn-gateway-verify-metadata"));
+        box_el = box_el.child(muted_note(meta, p).key("vpn-gateway-verify-metadata"));
     }
 
     if tag_blocked {
@@ -558,7 +550,7 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
             );
         }
         box_el = box_el
-            .child(muted_wrap(
+            .child(muted_note(
                 "Check that tag:sw-vpn-gw exists in Tailscale Access Controls. Allow the gateway OAuth client to write Auth Keys for that tag, then click Verify gateway. You can leave the VPN connected.",
                 p,
             ))
@@ -603,7 +595,7 @@ pub(crate) fn verify_capabilities_section(state: &AppState, p: Paint) -> Option<
         if let Some(ref fix) = check.fix
             && !(tag_blocked && matches!(check.capability.as_str(), "auth_keys" | "gateway_tag"))
         {
-            box_el = box_el.child(muted_wrap(format!("Fix: {fix}"), p));
+            box_el = box_el.child(muted_note(format!("Fix: {fix}"), p));
         }
     }
 

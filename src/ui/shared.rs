@@ -25,6 +25,44 @@ pub(crate) fn card(p: Paint) -> El {
         .border(1.0, p.border())
 }
 
+/// Wrapping small muted caption note shared across panes.
+#[must_use]
+pub(crate) fn muted_note(msg: impl Into<String>, p: Paint) -> El {
+    text(msg.into())
+        .font(p.k.ty.small)
+        .color(p.muted())
+        .wrap()
+        .w_full()
+}
+
+/// Card heading row with an optional trailing badge, configurable heading level and wrapping.
+#[must_use]
+pub(crate) fn card_header(
+    title: &str,
+    badge: Option<El>,
+    level: u32,
+    wrap: bool,
+    gap: f32,
+    p: Paint,
+) -> El {
+    let mut r = row().w_full().min_w(0.0).items_center().gap(gap);
+    if wrap {
+        r = r.flex_wrap();
+    }
+    r = r.child(
+        text(title)
+            .font(p.card_title())
+            .color(p.text())
+            .role("heading")
+            .level(level)
+            .grow(1.0),
+    );
+    if let Some(b) = badge {
+        r = r.child(b);
+    }
+    r
+}
+
 /// Vertical form field wrapper with a persistent visible label above the control (WCAG 3.3.2).
 #[must_use]
 pub(crate) fn field_group(label: &str, control: El, p: Paint) -> El {

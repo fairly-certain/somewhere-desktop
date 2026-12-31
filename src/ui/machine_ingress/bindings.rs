@@ -9,7 +9,9 @@ use crate::bindings::{
 };
 use crate::state::AppState;
 use crate::theme::{METRICS, Paint};
-use crate::ui::shared::{card, copy_button, field_group, neutral_badge, status_pill};
+use crate::ui::shared::{
+    card, card_header, copy_button, field_group, muted_note, neutral_badge, status_pill,
+};
 
 fn mode_badge(b: &ServiceBindingRow, p: Paint) -> El {
     let label = if b.is_pinned() {
@@ -29,27 +31,14 @@ fn wrap_row() -> El {
         .gap(METRICS.gap_sm)
 }
 
-fn small_note(msg: &str, color: rune::Color, p: Paint) -> El {
-    text(msg).font(p.k.ty.small).color(color).wrap().w_full()
-}
-
-fn card_head(title: &str, count: usize, has_broken: bool, p: Paint) -> El {
-    let mut r = wrap_row().child(
-        text(title)
-            .font(p.card_title())
-            .color(p.text())
-            .role("heading")
-            .level(3)
-            .grow(1.0),
-    );
-    if count > 0 {
-        r = r.child(if has_broken {
+fn binding_count_badge(count: usize, has_broken: bool, p: Paint) -> Option<El> {
+    (count > 0).then(|| {
+        if has_broken {
             status_pill(&count.to_string(), p.warning_colors(), p)
         } else {
             neutral_badge(&count.to_string(), p)
-        });
-    }
-    r
+        }
+    })
 }
 
 fn witness_block(w: &ServiceWitnessView, p: Paint) -> El {
@@ -66,25 +55,29 @@ fn witness_block(w: &ServiceWitnessView, p: Paint) -> El {
     }
     let mut box_el = col().w_full().min_w(0.0).gap(2.0).child(header);
     if !w.reason.is_empty() {
-        box_el = box_el.child(small_note(&w.reason, p.muted(), p));
+        box_el = box_el.child(muted_note(w.reason.as_str(), p));
     }
     if w.revision_match == Some(false) {
         let exp = w.expected_revision.as_deref().unwrap_or("unknown");
         let got = w.responding_revision.as_deref().unwrap_or("unknown");
-        box_el = box_el.child(small_note(
-            &format!("Revision mismatch: expected {exp}, got {got}."),
-            p.warning_colors().fg,
-            p,
-        ));
+        box_el = box_el.child(
+            text(format!("Revision mismatch: expected {exp}, got {got}."))
+                .font(p.k.ty.small)
+                .color(p.warning_colors().fg)
+                .wrap()
+                .w_full(),
+        );
     }
     if w.fixture_match == Some(false) {
         let exp = w.fixture_ref.as_deref().unwrap_or("unknown");
         let got = w.responding_fixture_ref.as_deref().unwrap_or("unknown");
-        box_el = box_el.child(small_note(
-            &format!("Fixture mismatch: expected {exp}, got {got}."),
-            p.warning_colors().fg,
-            p,
-        ));
+        box_el = box_el.child(
+            text(format!("Fixture mismatch: expected {exp}, got {got}."))
+                .font(p.k.ty.small)
+                .color(p.warning_colors().fg)
+                .wrap()
+                .w_full(),
+        );
     }
     box_el
 }
@@ -122,9 +115,8 @@ fn connect_backend_form(state: &AppState, scope_name: &str, p: Paint) -> El {
         .border(1.0, p.border());
 
     if targets.is_empty() {
-        form_el = form_el.child(small_note(
+        form_el = form_el.child(muted_note(
             "Attach a port or start a local service first.",
-            p.muted(),
             p,
         ));
     } else {
@@ -243,7 +235,7 @@ fn connect_backend_form(state: &AppState, scope_name: &str, p: Paint) -> El {
             mode_seg.build(p.k).key("connect-backend-mode"),
             p,
         ))
-        .child(small_note(mode_note, p.muted(), p))
+        .child(muted_note(mode_note, p))
         .child(field_group(
             "Listen port (optional)",
             TextInput::new(&form.listen_port)
@@ -317,7 +309,14 @@ pub(crate) fn backends_card(
     let self_id = state.self_daemon_id();
     let bindings = state.bindings_consumed_by(scope_name, is_local, owner);
     let has_broken = bindings.iter().any(|b| b.is_broken());
-    let mut header = card_head("Backends", bindings.len(), has_broken, p);
+    let mut header = card_header(
+        "Backends",
+        binding_count_badge(bindings.len(), has_broken, p),
+        3,
+        true,
+        METRICS.gap_sm,
+        p,
+    );
 
     if is_local {
         let scope_prefill = scope_name.to_owned();
@@ -373,7 +372,7 @@ pub(crate) fn backends_card(
         } else {
             "No backends observed for this peer scope."
         };
-        return box_el.child(small_note(msg, p.muted(), p));
+        return box_el.child(muted_note(msg, p));
     }
 
     for b in bindings {
@@ -419,16 +418,18 @@ pub(crate) fn backends_card(
             .child(head)
             .child(listen_row);
         if shared {
-            item = item.child(small_note(
-                "These frontends share one database.",
-                p.muted(),
-                p,
-            ));
+            item = item.child(muted_note("These frontends share one database.", p));
         }
         if b.status.eq_ignore_ascii_case("unavailable")
             && let Some(err) = &b.last_error
         {
-            item = item.child(small_note(err, p.warning_colors().fg, p));
+            item = item.child(
+                text(err)
+                    .font(p.k.ty.small)
+                    .color(p.warning_colors().fg)
+                    .wrap()
+                    .w_full(),
+            );
         }
         if let Some(w) = state.binding_witnesses.get(&b.binding_id) {
             item = item.child(witness_block(w, p));
@@ -461,15 +462,18 @@ pub(crate) fn used_by_card(
     let has_broken = bindings.iter().any(|b| b.is_broken());
     let mut box_el = card(p)
         .key("used-by-card")
-        .child(card_head("Used by", bindings.len(), has_broken, p))
+        .child(card_header(
+            "Used by",
+            binding_count_badge(bindings.len(), has_broken, p),
+            3,
+            true,
+            METRICS.gap_sm,
+            p,
+        ))
         .child(Divider::horizontal().build(p.k));
 
     if bindings.is_empty() {
-        return Some(box_el.child(small_note(
-            "No frontends are connected to this target.",
-            p.muted(),
-            p,
-        )));
+        return Some(box_el.child(muted_note("No frontends are connected to this target.", p)));
     }
     let is_shared = bindings.len() > 1
         || bindings

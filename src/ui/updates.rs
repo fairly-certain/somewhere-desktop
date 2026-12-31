@@ -8,7 +8,9 @@ use rune_kit::{Button, ButtonVariant, Callout};
 use crate::state::{AppState, ConfirmAction};
 use crate::theme::{METRICS, Paint};
 use crate::ui::icons;
-use crate::ui::shared::{card, copy_button, kv_row, neutral_badge, status_pill, warning_banner};
+use crate::ui::shared::{
+    card, card_header, copy_button, kv_row, neutral_badge, status_pill, warning_banner,
+};
 use crate::ui::updates_components;
 use crate::ui::updates_fleet;
 use crate::updater::InstallMethod;
@@ -54,27 +56,6 @@ pub(crate) fn view(state: &AppState, p: Paint) -> El {
     }
 }
 
-fn card_header(title: &str, badge: Option<El>, p: Paint) -> El {
-    let mut r = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(METRICS.gap_md)
-        .flex_wrap()
-        .child(
-            text(title)
-                .font(p.card_title())
-                .color(p.text())
-                .role("heading")
-                .level(2)
-                .grow(1.0),
-        );
-    if let Some(b) = badge {
-        r = r.child(b);
-    }
-    r
-}
-
 fn button(
     label: &str,
     variant: ButtonVariant,
@@ -109,7 +90,14 @@ fn desktop_card(state: &AppState, p: Paint) -> El {
     };
     let mut c = card(p)
         .key("updates-desktop")
-        .child(card_header("This desktop", Some(badge), p))
+        .child(card_header(
+            "This desktop",
+            Some(badge),
+            2,
+            true,
+            METRICS.gap_md,
+            p,
+        ))
         .child(kv_row("Version", current_desktop_version(), p))
         .child(kv_row(
             "Platform",
@@ -295,7 +283,14 @@ fn host_card(state: &AppState, p: Paint) -> El {
     );
     let mut c = card(p)
         .key("updates-host")
-        .child(card_header("Host (swd)", Some(badge), p))
+        .child(card_header(
+            "Host (swd)",
+            Some(badge),
+            2,
+            true,
+            METRICS.gap_md,
+            p,
+        ))
         .child(kv_row(
             "Current version",
             u.host_version().unwrap_or("Not reported"),
